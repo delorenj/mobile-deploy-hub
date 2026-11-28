@@ -101,7 +101,7 @@ A Reservation ends when the run is done with the device (`releaseReservation` in
 
 ### Signals and Capacity tuning (`signals` and `capacity` blocks)
 
-Two strict blocks hold every v1c threshold (Story 11.1, AD-60), parsed with exact key lists and range checks like every other block: an unknown or missing key refuses the policy, no env, input or default fallback exists for any value, and changing one is a hub release. A conformance test (`tools/thresholds.test.mjs`) scans the hub source and fails if a threshold key appears anywhere except as a `signals.<key>` / `capacity.<key>` read of the parsed policy, or if any key path containing `low_data` exists other than the one low-data threshold, `queue.eta_low_data_min_holds`.
+Two strict blocks hold every v1c threshold (Story 11.1, AD-60), parsed with exact key lists and range checks like every other block: an unknown or missing key refuses the policy, no env, input or default fallback exists for any value, and changing one is a hub release. A conformance test (`tools/thresholds.test.mjs`) scans the hub source (`tools/`, `actions/`, `templates/`, `.github/`, `.candybars/`, `.mise/` and `mise.toml`) and fails if a threshold key appears anywhere except as a `signals.<key>` / `capacity.<key>` read of the parsed policy (each key tied to its own block, never with a hidden `??`/`||` default), or if any key path containing `low_data` exists other than the one low-data threshold, `queue.eta_low_data_min_holds`.
 
 - **`signals`** — the judgements Epic 11 serves, each a positive whole number:
   - **`starvation_wait_min`** (15): how long a waiter (`deploy`, `agent` or `person`) waits on a Queued lock or Pool before it is listed as starving.

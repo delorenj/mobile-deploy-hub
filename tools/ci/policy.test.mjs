@@ -362,6 +362,7 @@ test('the capacity block is strict: whole-number counts and spans, shares in (0,
     'a default window of zero': p => { p.capacity.default_window_days = 0; },
     'a fractional default window': p => { p.capacity.default_window_days = 0.5; },
     'a maximum window as text': p => { p.capacity.max_window_days = '30'; },
+    'a fractional maximum window': p => { p.capacity.max_window_days = 30.5; },
     'a warmup of zero': p => { p.capacity.warmup_h = 0; },
     'a negative warmup': p => { p.capacity.warmup_h = -24; },
     'a revisit count of zero': p => { p.capacity.contention_revisit_count = 0; },
@@ -383,7 +384,9 @@ test('the capacity block is strict: whole-number counts and spans, shares in (0,
     'a band whose high is one': p => { p.capacity.fidelity_band = [0.5, 1]; },
     'a band whose low is zero': p => { p.capacity.fidelity_band = [0, 2]; },
     'a band with a text high': p => { p.capacity.fidelity_band = [0.5, '2']; },
+    'a reversed band': p => { p.capacity.fidelity_band = [2, 0.5]; },
     'a band as an object': p => { p.capacity.fidelity_band = { lo: 0.5, hi: 2 }; },
+    'a band as a scalar': p => { p.capacity.fidelity_band = '0.5-2'; },
   };
   for (const [name, change] of Object.entries(bad)) {
     const copy = structuredClone(base);
