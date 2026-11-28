@@ -47,11 +47,35 @@ export function hostId(options) {
 const bytes = text => Buffer.byteLength(text);
 const lineOf = record => `${JSON.stringify(record)}\n`;
 
-// A line over 4 KiB loses free text first (the longest of `why` and `reason`, cut at a code point and ended with an
-// ellipsis) until it fits. Null when even empty free text does not fit, so the caller skips the write.
+// The `holds` of a `timeout` event shrink before any free text is touched (Story 11.3, AD-58): run only on a record over the
+// budget that has an array `holds`, each sub-step only while the line is still over budget. First every object entry's `why`
+// goes null; then trailing entries drop one at a time, each counted into `holds_more` (starting from the record's own, or 0);
+// last `holds` and `holds_more` are deleted together. True once the line fits; false when there was no array `holds` (the
+// free-text step takes over) or when the keys are gone and the line is still over.
+function fitHolds(out) {
+  if (!Array.isArray(out.holds)) return false;
+  const over = () => bytes(lineOf(out)) > EVENT_MAX_BYTES;
+  for (const entry of out.holds) if (entry !== null && typeof entry === 'object') entry.why = null;
+  if (!over()) return true;
+  let more = typeof out.holds_more === 'number' ? out.holds_more : 0;
+  while (out.holds.length > 0 && over()) {
+    out.holds.pop();
+    more += 1;
+  }
+  if (more > 0) out.holds_more = more;
+  if (!over()) return true;
+  delete out.holds;
+  delete out.holds_more;
+  return !over();
+}
+
+// A line over 4 KiB first shrinks an array `holds` (fitHolds: the whys, then trailing entries counted into `holds_more`, then
+// both keys), then loses free text (the longest of `why` and `reason`, cut at a code point and ended with an ellipsis) until
+// it fits. Null when even that does not fit, so the caller skips the write.
 function fit(record) {
   if (bytes(lineOf(record)) <= EVENT_MAX_BYTES) return record;
   const out = { ...record };
+  if (fitHolds(out)) return out;
   const keys = TRUNCATABLE.filter(key => typeof out[key] === 'string').sort((a, b) => out[b].length - out[a].length);
   for (const key of keys) {
     const chars = [...out[key]];
