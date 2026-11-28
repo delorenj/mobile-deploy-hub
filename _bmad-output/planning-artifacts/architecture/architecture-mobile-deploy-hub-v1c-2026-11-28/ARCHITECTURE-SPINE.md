@@ -5,7 +5,7 @@ purpose: build-substrate
 altitude: feature
 paradigm: 'the hub decides, Holocene shows: hub-computed judgements (Capacity Estimate, starvation, pending, away) served additively over the v1b hub-and-spoke control plane, rendered by a Holocene L4 page through a server-side module and stream relay'
 scope: 'v1c of the Hub Resource Registry: the Capacity Estimate and the starvation signal in the hub (FR-19, FR-20); the Control Surface as a Holocene page in ~/code/33GOD/holocene (FR-24 to FR-28); the observability v1b deferred. Contract 1 stays frozen; every v1c addition is additive.'
-status: draft
+status: final
 created: '2026-11-28'
 updated: '2026-11-28'
 binds: [FR-19, FR-20, FR-24, FR-25, FR-26, FR-27, FR-28, NFR-3, NFR-4, NFR-5, NFR-6, NFR-7, NFR-8, AD-17, AD-18, AD-19, AD-22, AD-23, AD-25, AD-26, AD-27, AD-31, AD-35, AD-36, AD-37, AD-38, AD-40, AD-41, AD-42, AD-43, AD-44, AD-46, AD-48, AD-49]
@@ -36,7 +36,7 @@ companions: []
 
 | Layer | Lives in | May import or call |
 | --- | --- | --- |
-| Pure functions (v1b + v1c) | `tools/ci/lib/eta.mjs`, `tools/registry/{match,history,capacity,signals}.mjs` | nothing; data comes in as arguments (`capacity.mjs` imports `percentile` from `eta.mjs`) |
+| Pure functions (v1b + v1c) | `tools/ci/lib/eta.mjs`, `tools/registry/{match,history,capacity,signals}.mjs` | nothing; data and policy come in as arguments (`capacity.mjs` imports `percentile` from `eta.mjs`) |
 | Hub API folds (v1b + v1c) | `tools/hub-api/{utilisation,capacity-fold,pending}.mjs` | `events.mjs` (`readEventsFrom`), `tools/hub-api/history.mjs` (`openReader`, `coverPeers`; `pending.mjs` never calls `coverPeers`), the pure functions |
 | Hub front doors | `tools/hub-api/*`, `tools/host-agent/*`, `tools/device/hub-device.mjs`, `tools/device/forward.mjs` | v1b's set plus the v1c pure functions and folds |
 | Health probe (v1c) | `tools/probe/health-probe.mjs`, run by the Candybar job `mobile-deploy-hub-health` | `tools/hub-client.mjs` (reads of the Hub API only), `node:` builtins |
@@ -53,7 +53,7 @@ All 49 decisions of the v1a and v1b spines bind v1c read-only, by their original
 | AD-1 One protocol owner [ADOPTED] | v1a spine | The additive `holds` field on `timeout` events and the `delivered` event (AD-58) are written by `lock.mjs`'s own event path; nothing in v1c writes a lock dir. |
 | AD-2 Layout versioned and additive | v1a spine | Every new event field and status field is additive; pinned readers ignore them. |
 | AD-6 One queue view | v1a spine | Signals read `queueView`/`statusView` output; nothing recomputes place or blocking. A no-wait try still writes no event (a known capacity bias, AD-52). |
-| AD-9 Event Log exactly once, never fatal | v1a spine | Only `lock.mjs` appends; v1c services read the log and never write it. `fit()` shortens `holds` before it would skip a line (AD-58). |
+| AD-9 Event Log exactly once, never fatal | v1a spine | Only `lock.mjs` appends; the v1c folds and the probe read the log and never write it, and the Host Agent's new `reachability` events go through `noteReachability` (AD-59). `fit()` shortens `holds` before it would skip a line (AD-58). |
 | AD-11 Queue tuning is policy | v1a spine | v1c tuning goes in strict policy blocks (AD-60). |
 | AD-17 The CLI only grows | v1a spine | `hub-device capacity` and the Signals section of `hub-device status` are additive (AD-50). |
 | AD-18 The ETA is a pure function | v1a spine | Capacity is a separate pure function; it does not reuse the ETA's claimant-kind filter (person Leases are demand, AD-52). |
@@ -74,7 +74,7 @@ All 49 decisions of the v1a and v1b spines bind v1c read-only, by their original
 | AD-43 One stream, Candybar wire | v1b spine | The relay depends on the 15 s `: keepalive` (AD-63); status frames carry `signals`. |
 | AD-44 Reads never block the event loop | v1b spine | `/capacity` is a log read like `/utilisation`: it yields while it reads and between replay traces and targets; a one-target answer meets 200 ms at the realistic size (AD-51, AD-56). |
 | AD-46 Strict policy blocks | v1b spine | `signals` and `capacity` blocks are parsed the same way (AD-60). |
-| AD-48 Forwarding contract | v1b spine | Every page Hold write but the Reservation cancel names its `resource`; the Reservation forward resolves by `name` (AD-64). A lost answer on another host is read from the board, because `GET /leases/<id>` never forwards (AD-65). |
+| AD-48 Forwarding contract | v1b spine | Every page Hold write but the Reservation cancel and the emulator slot force-release names its `resource`; the Reservation forward resolves by `name` (AD-64). A lost answer on another host is read from the board, because `GET /leases/<id>` never forwards (AD-65). |
 | AD-49 One Host Agent push message | v1b spine | Pushed readings carry the additive `since`, served from the Host Agent's readings cache (AD-59). |
 | v1b Open Questions 1 to 3 [ADOPTED] | v1b spine, decided 2026-11-28 | Module id `mobile-deploy-hub` and `MOBILE_DEPLOY_HUB_API_URL`; person Leases stay out of Lease ETA history; the S24 stays dedicated-QA and first in `phone`. |
 | Conventions (error `.code`, problem+json, `snake_case`, ISO UTC, seams, `hermetic()`, one test per AD) | v1a and v1b spines | Bind every v1c hub module; extended below. |
@@ -123,14 +123,13 @@ flowchart TD
   changes --> pfold
   api --> pfold
   cfold --> cap
-  cap --> sig
+  cfold --> sig
   cfold -. read .-> events
   pfold -. read own log .-> events
   claims --> lock
   agent --> lock
   lock --> events
-  cap --> policy
-  sig --> policy
+  api --> policy
 ```
 
 Arrows mean "may import or call". Nothing in the hub points at Holocene, and nothing in the deploy path points at v1c.
@@ -152,7 +151,7 @@ Arrows mean "may import or call". Nothing in the hub points at Holocene, and not
   - **Property test.** A synthetic M/M/c trace of 400 000 arrivals (infinite patience, no blocks, exponential holds), drawn by a mulberry32 generator with seed 1 that lives inside the test file. The replay's mean wait is within 5 % of `Wq` at E = 1.2, c = 2 and at E = 0.5, c = 1, and within 8 % at E = 2.4, c = 3.
   - **Hand traces** pin AD-53's rules (ties, fixed blocks, imputed holds, abandonment).
   - **Timing.** A 6 000-request, 30-day, one-target fixture finishes in under 200 ms of CPU; AD-44's 200 ms applies to a one-target answer. A 30 000-request one-target fixture finishes in under 1 s of wall time with the AD-56 yields. An unfiltered answer over the realistic fixture (6 000 requests across all locks, every target) finishes in under 1 s of wall time with the same yields.
-  - **Input.** `estimate` reads only the trace records `capacity-fold.mjs` builds (AD-52) and never an event.
+  - **Input.** `estimate` reads only what `capacity-fold.mjs` builds (AD-52, AD-55): the trace records plus each target's `starved` and `pending` entries, `sample.excluded` counts and `ios-lane-contention` timeout times. It never reads an event.
   - UJ-4's figures are illustration and never a test oracle.
 
 ### AD-52: The demand sample is defined once
@@ -168,7 +167,7 @@ Arrows mean "may import or call". Nothing in the hub points at Holocene, and not
   - **Excluded from arrivals, listed separately with counts:** `hub-job` Claimants; internal locks; smoke runs (a Claimant holder or Resource id containing `smoke-`, such as `res-smoke-*`, or the holder `hosts:smoke`); a `match:` request whose served-from set is not a target Pool's member set (`excluded.match`); administrative holds, meaning `held_ms` or `for_ms` over `capacity.admin_hold_min`. "Administrative" is never judged by `--no-connect` or lock-only, because every page and API Lease is lock-only (AD-36).
   - Excluded Holds still occupy their device: the replay places hub-job, internal and administrative Holds and `idle_while_reserved` (grace) spans as **fixed blocks** at their logged times.
   - A `reclaim` hold time is cut back to `last_alive_at`, as `eta.mjs` does.
-  - **Membership.** The members of a Pool as of the window's `to` are `match()` (AD-33, the one matcher) applied to the Registry as it stood at `to`: the rev 0 seed plus the `registry-add`, `registry-edit` and `registry-retire` events before `to`, never the current `/pools`. A Resource in the rev 0 seed counts as registered from the start of the log. Smoke Resources are dropped; `c` is the count. The emulator Pool's `c` is `hostPool` at `to`, and its method note says so. A `match:` request whose served-from set equals a Pool's member set is that Pool's flexible demand. A Resource target counts every arrival whose outcome was on its lock, pinned and flexible. So `GET /capacity?to=<a Resource's created_at>` reproduces the estimate shown before it was added (SM-5).
+  - **Membership.** The members of a Pool as of the window's `to` are `match()` (AD-33, the one matcher) applied to the current `registry.json` records registered and not retired at `to` (`created_at` ≤ `to`, and `retired_at` null or after `to`), with their current attributes and the current Pool list, never the current `/pools`. A Resource in the rev 0 seed counts as registered from the start of the log. A `registry-*` event names only the keys that changed, never their values (`noteRegistry`), so earlier attribute values are not rebuilt, and the method notes say membership uses current attributes. Smoke Resources are dropped; `c` is the count. The emulator Pool's `c` is `hostPool` at `to`, and its method note says so. A `match:` request whose served-from set equals a Pool's member set is that Pool's flexible demand. A Resource target counts every arrival whose outcome was on its lock, Pool requests included, and classes them all as pinned, so its `sample.flexible` is 0. So `GET /capacity?to=<a Resource's created_at>` reproduces the estimate shown before it was added (SM-5).
   - A no-wait try that found the lock busy writes no event (AD-6), so arrivals are undercounted while busy; every answer's method notes say so.
 
 ### AD-53: The always-on method is a bounded trace replay at c and c + 1
@@ -203,13 +202,13 @@ Arrows mean "may import or call". Nothing in the hub points at Holocene, and not
     - `target: {kind: pool|resource, id, host}`, `members` (an array of Resource ids), `c` (an integer);
     - `sample: {arrivals, holds, flexible, pinned, censored, excluded: {hub_job, internal, smoke, admin, match}}` (integers), `pinned_share`, `low_data` (a boolean);
     - `method: {name: "btr", warmup_h, traces, scenarios, notes}`, with integers and `notes` an array of strings;
-    - `measured: {arrivals_per_week, hold_mean_ms, hold_var_ms2, wait_mean_ms, wait_p95_ms, utilisation, abandoned_share}`; a Pool's `utilisation` is the mean over its members of busy time over window time, from the replay's held spans and fixed blocks;
+    - `measured: {arrivals_per_week, hold_mean_ms, hold_var_ms2, wait_mean_ms, wait_p95_ms, utilisation, abandoned_share}`; a Pool's `utilisation` is the mean over its members of logged busy time over window time: the trace records' `start_ms` to `end_ms` spans plus the fixed blocks, never a replayed span (AD-53: measured figures come from logged outcomes);
     - `replay: {c, c_plus_1}`, each `{wait_mean_ms: {lo, hi}, wait_p95_ms: {lo, hi}, abandoned: {lo, hi}, transient}`;
     - `savings_hours_per_week: {lo, hi}`, `fidelity` (a number or `null`), `flags` (an array of strings);
     - `model` (`null` or the AD-54 object `{name, offered_erlangs, stable, c_min, ca2, cs2, wq_ms_c, wq_ms_c_plus_1}`);
     - `series: [{start, arrivals, wait_mean_ms, wait_p95_ms, starved}]` with `bucket_ms`: 1 h when `to − from` ≤ 1 day, else 1 day, buckets UTC-aligned; `starved` counts the starving entries that began in the bucket. This is the wait history FR-27 plots;
     - `starved: [...]`, the AD-57 `starving` entries in the window that crossed `starving_at`, each plus `ended_at`; `pending: [...]`, the AD-57 `pending` entries opened in the window, each plus `closed_at` (`null` while open).
-  - **One predicate.** `signals.mjs` exports `isStarving` and `pendingOpen`; `capacity.mjs` imports them and never restates either. `hub-job` waiters are never in `starved`.
+  - **One predicate.** `signals.mjs` exports `isStarving` and `pendingOpen`. `capacity-fold.mjs` imports them and, from the events it reads, builds each target's `starved` and `pending` entries, the `sample.excluded` counts and the `ios-lane-contention` timeout times beside the trace records. `capacity.mjs` takes those as arguments and never restates either predicate. `hub-job` waiters are never in `starved`.
   - **Contract change.** The same change moves the row out of `## Reserved` with its description rewritten to FR-19's meaning, and adds `capacity` (`tools/registry/capacity.mjs`) to the `Calls` module list so the cell reads `capacity.estimate`. It replaces the reserved-route test with the route's contract test (GET sample, every refusal, the `Calls` cell) and extends `contract-freeze.json`. `contract` stays 1.
 
 ### AD-56: The capacity fold advances on request and never blocks the loop
@@ -224,10 +223,10 @@ Arrows mean "may import or call". Nothing in the hub points at Holocene, and not
 
 ### AD-57: Signals ride on `/status` as absolute times
 
-- **Binds:** Hub API snapshot, `tools/registry/signals.mjs`, `/status`, `/stream`, the page, `hub-device status`, FR-20, FR-28, AD-41
+- **Binds:** the Hub API status-document render (`routes.mjs`), `tools/registry/signals.mjs`, `claims.mjs` `statusView` waiter rows, `/status`, `/stream`, the page, `hub-device status`, FR-20, FR-28, AD-41
 - **Prevents:** a page that needs its own fold to know who is starving, a hub timer to flip a flag, a flag on the CLI but not on the page, and two sources for one fact.
 - **Rule:** `/status` gains the additive top-level key `signals`, computed by the pure `signals(views, readings, registry, pending, stale, policy)` inside the status-document render, the function that derives `stale`, at the same `at`. So every `/status` answer and every `status`, `ready` and `reset` frame carries signals consistent with its `stale` and its instant; signals are never cached across renders. `readings` is the Hub API readings cache as `GET /resources` serves it (own and pushed, each with `since`), the one source for `away` and `retire`, because an unheld iPad has no `/status` row. Its shape is:
-  - `starving: [{host, resource, pool, lock, lease_id, request, claimant, since, starving_at}]`, where `claimant` is the Claimant object `{kind, holder, repo, run}` from the waiter's `request` event, never a string;
+  - `starving: [{host, resource, pool, lock, lease_id, request, claimant, since, starving_at}]`, where `claimant` is the Claimant object `{kind, holder, repo, run}` built from the waiter's row in its host's view by `eventOf`'s rule: a Lease's `claimant_kind`, which the `statusView` waiter row gains as an additive field from its ticket, else `hub-job` or `deploy` from the row's `kind`. It is never a string, and a row from an older pin with no `claimant_kind` gives `kind: null`;
   - `pending: [{host, event_id, at, lock, resource, repo, run, job, holds, holds_more}]`;
   - `away: [{host, resource, state, since, flag_at, view_at}]`;
   - `retire: [{host, resource, absent_since, suggest_at, view_at}]`, where `view_at` is the time of the host reading the entry was judged from; readers print its age, and the hub renders no countdown from it.
@@ -248,7 +247,7 @@ Arrows mean "may import or call". Nothing in the hub points at Holocene, and not
 
     A `hub-job` acquire alone never closes a pending: the catch-up may take the S26 and install nothing while it is away. A pending never expires on time. `latest.json`'s `device.status` stays the record of what is installed; `pending.mjs` reads events only.
   - **The pending fold** lives in `pending.mjs`. It advances inside the change feed's re-read (`changes.mjs`), over the same new own-log lines the re-read sends as `event` frames, before the status document is rendered. The first snapshot after a start reads back `signals.pending_lookback_days` of the own log in 256 KiB chunks with yields. It never calls `coverPeers` or `/agent/sync`.
-  - **`holds`.** Every `timeout` event `queuedLock` writes gains the additive fields `holds` and `holds_more`. `holds` is `holdsOf(owner, blockers)` cut to its first 8 entries, each `why` cut to 120 code points with an ellipsis; `holds_more` is the count cut off, absent when 0. `events.mjs` `fit()` gains a holds step before it would ever skip a line: drop every `why` inside `holds`, then trailing entries, then `holds` itself. A test writes a timeout with 20 blockers of 2 KiB `why` and asserts the line is written under 4096 bytes. The `HUB_LOCK_TIMEOUT` error's `.holds` and the receipt's `contention.blocked_by` stay uncut. The page names the blocking Holds from the event alone; an event from an older pin with no `holds` shows its `blocked_by` string.
+  - **`holds`.** Every `timeout` event `queuedLock` writes gains the additive fields `holds` and `holds_more`. `holds` is `holdsOf(owner, blockers)` cut to its first 8 entries, each `why` cut to 120 code points with an ellipsis; `holds_more` is the count cut off, absent when 0. `events.mjs` `fit()` gains a holds step before it would ever skip a line: drop every `why` inside `holds`, then trailing entries, adding each to `holds_more`, then `holds` and `holds_more` together. A test writes a timeout with 20 blockers of 2 KiB `why` and asserts the line is written under 4096 bytes. The `HUB_LOCK_TIMEOUT` error's `.holds` and the receipt's `contention.blocked_by` stay uncut. The page names the blocking Holds from the event alone; an event from an older pin with no `holds` shows its `blocked_by` string.
   - **Revisit flag.** `/capacity` on the `ios-lane` target raises `ios-contention-revisit` when `capacity.contention_revisit_count` or more `ios-lane-contention` timeouts fall in any `capacity.contention_revisit_days` of the window: AD-22's revisit trigger.
 
 ### AD-59: Away comes from device readings; host silence is not away
@@ -320,7 +319,7 @@ Arrows mean "may import or call". Nothing in the hub points at Holocene, and not
 - **Binds:** the Holocene module's POST routes, the page's forms and confirms, `tools/device/forward.mjs`, FR-25, FR-26, AD-36, AD-38, AD-48
 - **Prevents:** a page reaching a hub route it should not, a body field passed through unchecked, a page write on a Mac Hold that silently does nothing, a Mac Reservation the page cannot end, a force-release without confirmation, and a refusal reduced to "HTTP 409".
 - **Rule:**
-  - **The allowlist.** The module forwards exactly these writes. Each body is built from validated fields, never passed through. Every Hold write carries `resource`, the board row's Resource id, except the Reservation cancel, which names its lock. No body carries `host`: the Hub API sets it when it forwards, and a `host` on another host's Hold is `HUB_WRONG_HOST`.
+  - **The allowlist.** The module forwards exactly these writes. Each body is built from validated fields, never passed through. Every Hold write carries `resource`, the board row's Resource id, except the Reservation cancel, which names its lock, and the emulator slot force-release, whose path names its slot. No body carries `host`: the Hub API sets it when it forwards, and a `host` on another host's Hold is `HUB_WRONG_HOST`.
 
     | Page action | Hub route | Fixed fields |
     | --- | --- | --- |
@@ -395,14 +394,14 @@ Arrows mean "may import or call". Nothing in the hub points at Holocene, and not
 
 | Concern | Convention |
 | --- | --- |
-| New fields | All additive to contract 1, documented in `docs/hub-api-contract.md` with a dated note: `/status.signals`, `since` on every reading (own and pushed), `holds` and `holds_more` on every `timeout` event `queuedLock` writes, the `delivered` event type, and the `/capacity` route. The Reservation force-release forward is a behaviour note, with no new body field and no new refusal. Removing or renaming any of them is a new contract version. |
+| New fields | All additive to contract 1, documented in `docs/hub-api-contract.md` with a dated note: `/status.signals`, `since` on every reading (own and pushed), `holds` and `holds_more` on every `timeout` event `queuedLock` writes, `claimant_kind` on `/status` waiter rows, the `delivered` event type, and the `/capacity` route. The Reservation force-release forward is a behaviour note, with no new body field and no new refusal. Removing or renaming any of them is a new contract version. |
 | Durations and times | Durations end in `_ms`, or `_hours_per_week` for the savings figure. Times are ISO UTC strings. A range is always `{lo, hi}` with `lo ≤ hi`. Threshold crossings are absolute times named `*_at`. No served field is a countdown. |
 | Capacity flags | A closed set: `low-data`, `no-flexible-demand`, `high-abandonment`, `model-mismatch`, `transient`, `partial`, `ios-contention-revisit`. The page renders unknown flags as text and never hides one. |
 | Holocene module | TypeScript in Holocene (the hub's `.mjs` rule binds hub code only). Upstream payloads go through allowlist projections, and every source carries Candybar's `source` shape. |
 | Module timeouts | One exported table, one undici `Agent` per class, `headersTimeout` and `bodyTimeout` both set (AD-65): reads 4 s; history reads (`capacity`, `utilisation`, `history`) 10 s; writes 25 s, so the module answers before Next's 30 s rewrite cut; an emulator slot force-release 210 s; an emulator take 900 s; the stream connect 10 s, then three upstream keepalives as `bodyTimeout` (45 s for the Hub API, 180 s for Candybar, AD-63). A write that times out after it was sent is `MDH_UNKNOWN` ("may have applied", the `HUB_API_UNKNOWN` meaning). The page treats it, a network error and any answer that is not a 2xx module body or problem+json with a `code` (Next's plain 500) the same way: it re-reads the board and never shows a refusal. |
 | Actor | `actor: {holder: <X-Forwarded-User>, via: "control-surface"}` on every page write (`control-surface` is already in `ACTOR_VIA`, `lock.mjs:192`; the contract documents it). |
 | Error codes | v1c adds no hub error code. `/capacity` refusals reuse `HUB_USAGE` (AD-55) and `HUB_NO_ROUTE` on the Host Agent. The module's own refusals are problem+json with `code`, `reason` and `detail`: `MDH_USAGE` 400 (a body or id the allowlist refuses), `MDH_NO_IDENTITY` 403, `MDH_HUB_DOWN` 502 (the hub is unreachable), `MDH_CONTRACT` 502 (an unsupported contract), `MDH_UNKNOWN` 504. Hub problems, the hub's own `HUB_API_UNKNOWN` included, pass through unchanged. |
-| Tests | Hub: `node --test`, `hermetic()`, fixtures for every AD Rule, the closed-form vectors, the 400 000-arrival property trace, hand traces and the timing fixtures. Holocene: `node --import tsx --test`, with injected `fetchImpl` and `baseUrl` in every test, a fake clock for the AD-65 bound, and the new test files added to the API's explicit test list. |
+| Tests | Hub: `node --test`, `hermetic()`, fixtures for every AD Rule, the closed-form vectors, the 400 000-arrival property trace, hand traces and the timing fixtures. Holocene: `node --import tsx --test`, with injected `fetchImpl` and `baseUrl` in every test, the AD-65 timeout-table test against a silent upstream on an ephemeral loopback port, and the new test files added to the API's explicit test list. |
 | Log markers | `HUB_CAPACITY` (`key=value`: target, window, `ms`, cached) and `HUB_PROBE` (service, up). |
 
 ## Stack
@@ -432,8 +431,10 @@ mobile-deploy-hub/
   tools/hub-api/readings.mjs         # + since on readings, own-log rebuild (AD-59)
   tools/hub-api/routes.mjs           # + GET /capacity row; signals in the status render; Reservation route in hold()
   tools/host-agent/server.mjs        # + readings cache via createReadings(own: lanes), noteReachability
-  tools/host-agent/push.mjs          # + laneReadings from the cache; since through stamp/serve/receive
-  tools/host-agent/routes.mjs        # Reservation NAMED entry stays gated; a forwarded call on its own lock acts
+  tools/host-agent/push.mjs          # + laneReadings from the cache (AD-59)
+  tools/registry/reachability.mjs    # + since through stamp, serve and receive (AD-59)
+  tools/device/claims.mjs            # + claimant_kind on statusView waiter rows (AD-57)
+  tools/host-agent/routes.mjs        # gated calls route.local ?? route.handler: the Reservation stays gated; a forwarded call on its own lock acts
   tools/device/forward.mjs           # + Reservation force-release forwarded by name, no carried resource (AD-64)
   tools/ci/lib/lock.mjs              # + holds/holds_more on queued-lock timeouts; noteDelivered (AD-58)
   tools/ci/lib/events.mjs            # + fit() shortens holds before it skips a line
