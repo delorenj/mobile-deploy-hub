@@ -5,7 +5,7 @@
 //
 // The app is found from the hub policy: the repo's `owner/name` (from its git remote, or --repo) names an apps entry,
 // and its ios.store_bundle (else ios.bundle) is the App Store bundle id. Screenshots are PNGs under
-// store/apple/screenshots/<DISPLAY_TYPE>/ (kept out of git; the app's own script makes them). Keys come from 1Password at call
+// store/apple/screenshots/<DISPLAY_TYPE>/ (kept out of git; the app's own script makes them). Keys come from DeLoSecrets at call
 // time; HUB_ASC_KEY=admin picks the Admin key. Price and availability are written only when the file has them, and only the
 // Admin key may read or write those. This never touches builds, TestFlight, in-app purchases or review submission.
 import { execFileSync } from 'node:child_process';

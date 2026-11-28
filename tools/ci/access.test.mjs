@@ -105,7 +105,7 @@ test('access: no anonymous listing, no private device APK, receipt, notes or pag
   }
   assert.equal(open('shortwave/index.html'), false);
   assert.equal(open('earshot/index.html'), false);
-  // every app's pointers name a build and never grant it: anonymous, so the catch-up's idle pass needs no 1Password read
+  // every app's pointers name a build and never grant it: anonymous, so the catch-up's idle pass needs no DeLoSecrets read
   for (const slug of ['shortwave', 'earshot', 'tower-of-lost-things', 'gruvato']) {
     assert.equal(open(`${slug}/latest.json`), true, `${slug} latest.json`);
     assert.equal(open(`${slug}/inflight.json`), true, `${slug} inflight.json`);
