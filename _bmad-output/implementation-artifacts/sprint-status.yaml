@@ -138,7 +138,7 @@ development_status:
   epic-10-retrospective: optional
 
   epic-11: backlog
-  11-1-v1c-tuning-lives-in-two-strict-policy-blocks: backlog
+  11-1-v1c-tuning-lives-in-two-strict-policy-blocks: done
   11-2-waiter-rows-carry-their-claimant-kind: backlog
   11-3-a-timeout-event-names-the-holds-that-blocked-it: backlog
   11-4-the-catch-up-writes-delivered-and-the-pending-fold-keeps-the: backlog
