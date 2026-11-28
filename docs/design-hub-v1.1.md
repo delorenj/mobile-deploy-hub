@@ -117,7 +117,7 @@ Notes on the file:
 - It sits beside `devices.json`, which is still the device identity registry (S26, iPad, team, development signer, Mac). The `HUB_DEVICES` override still exists, but only for that file and only on a runner host.
 - `lib/policy.mjs` parses it strictly: unknown keys are refused, and `"none"` can never be a bump level.
 - Every job logs `HUB_POLICY sha256=<8>`, and every receipt records the full digest.
-- The MinIO write credentials are not in the file. A1's `write` is only the endpoint. The keys come from 1Password at job time (B4).
+- The MinIO write credentials are not in the file. A1's `write` is only the endpoint. The keys come from DeLoSecrets at job time (B4).
 
 ### A2. Where each rule is enforced
 

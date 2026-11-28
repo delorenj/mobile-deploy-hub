@@ -112,7 +112,7 @@ export function parseListing(source) {
   return file;
 }
 
-// Replaces op:// references with their values. `read` is injected so a test never touches 1Password.
+// Replaces op:// references with their values. `read` is injected so a test never touches DeLoSecrets.
 export function resolveRefs(file, read) {
   const out = structuredClone(file);
   for (const group of Object.values(out)) {

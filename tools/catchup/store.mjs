@@ -83,7 +83,7 @@ export async function downloadVerified(url, dest, { bytes, sha256, fetchImpl = g
 // big-chungus, https://s3.delo.sh/builds on the Mac); `writer` exists only on big-chungus.
 // `credentials` (big-chungus only) is the writer's keys, or an async function returning them. `signs(key)` says which
 // reads need them (lib/access.mjs: whatever the bucket policy does not open); the rest go anonymous and never ask for
-// the keys, so a pass that only reads pointers never reaches 1Password (its account allows 1000 reads a day).
+// the keys, so a pass that only reads pointers never reaches DeLoSecrets (its account allows 1000 reads a day).
 export function createStore({ root, writer = null, fetchImpl = globalThis.fetch, cacheDir = null, credentials = null, signs = () => true }) {
   const base = `${root.replace(/\/$/, '')}/`;
   const url = key => `${base}${key}`;

@@ -1,5 +1,5 @@
 // Story 6.12 and 7.9: `mise run hosts:smoke` (tools/hosts/smoke.mjs), hermetic: a fake hub-device (`cli`), a fake fetchImpl, a fake clock whose
-// sleep advances it. No port, lock dir, 1Password or real hub-device is touched.
+// sleep advances it. No port, lock dir, DeLoSecrets or real hub-device is touched.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

@@ -1,7 +1,7 @@
 // Story 6.11 (FR-23, AD-45, AD-23) and Story 9.7: the service runs from a release, and a stop never kills an emulator; the Host Agent runs on the Mac
 // as its own LaunchAgent. Hermetic: a fake `run` (systemctl, bash, ssh, rsync, git), a fake fetchImpl, a fake `sshImpl` that runs the real relay, a fake
 // clock, a fake `heavy`, and for the units installer real bash over shims (`uname`, `id`, `systemctl`, `launchctl`, `plutil`), so no real unit,
-// LaunchAgent, port, ssh, systemd scope or 1Password read is touched.
+// LaunchAgent, port, ssh, systemd scope or DeLoSecrets read is touched.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

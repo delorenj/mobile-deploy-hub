@@ -1,6 +1,6 @@
 // The build directory on MinIO (design v1.1, C). Only big-chungus writes it, over the loopback port the MinIO stack
 // publishes (policy delivery.s3.write), as the MinIO user mobile-deploy-hub, whose policy can touch the builds bucket
-// only. Its keys come from 1Password at call time and reach exactly one place: the MC_HOST_builds variable in the
+// only. Its keys come from DeLoSecrets at call time and reach exactly one place: the MC_HOST_builds variable in the
 // environment of the `mc` child process. Never argv, never a file, never GITHUB_ENV, never a log line.
 //
 // MOBI-17 (docs/private-device-builds.md): the bucket is private by default. Anonymous readers (phones, the iPad, the
@@ -80,7 +80,7 @@ export function readSecret(ref, { env = process.env, timeoutMs = 45_000, spawnIm
 
 export async function writerCredentials({ env = process.env, read = readSecret } = {}) {
   const [access, secret] = await Promise.all([read(writerRefs.access, { env }), read(writerRefs.secret, { env })]);
-  if (!/^[A-Za-z0-9._-]{3,128}$/.test(access) || secret.length < 8 || /[\s]/.test(secret)) throw new Error(`the 1Password item ${writerItem} does not hold a usable MinIO access key and secret`);
+  if (!/^[A-Za-z0-9._-]{3,128}$/.test(access) || secret.length < 8 || /[\s]/.test(secret)) throw new Error(`the DeLoSecrets item ${writerItem} does not hold a usable MinIO access key and secret`);
   return Object.freeze({ access, secret });
 }
 
@@ -143,7 +143,7 @@ export function createS3({ policy, credentials, env = process.env, runner = atte
 }
 
 // The deploy jobs' writer. They write the real bucket only from a workflow job (or on purpose with HUB_S3_LOCAL=1): a
-// test or a local hub command that forgot its fake must not reach 1Password and MinIO just because this host can.
+// test or a local hub command that forgot its fake must not reach DeLoSecrets and MinIO just because this host can.
 // The catch-up reporter (a systemd unit, not a job) builds its own writer with writerCredentials and createS3.
 export function assertJobContext(env = process.env) {
   if (env.GITHUB_ACTIONS === 'true' || env.HUB_S3_LOCAL === '1') return;
@@ -153,7 +153,7 @@ export function assertJobContext(env = process.env) {
 export const jobContext = (env = process.env) => env.GITHUB_ACTIONS === 'true' || env.HUB_S3_LOCAL === '1';
 
 // One read of the writer's keys per job process, shared by the writer and every authenticated read (a failed read is
-// not remembered, so the next call asks 1Password again).
+// not remembered, so the next call asks DeLoSecrets again).
 let jobKeys = null;
 export async function jobCredentials(env = process.env, { read } = {}) {
   assertJobContext(env);

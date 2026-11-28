@@ -61,7 +61,7 @@ Each receipt records `hub_ref` (the ref the runner fetched the hub at: `main` du
 | `build` | iOS build override, positive integer | blank, meaning next after App Store Connect |
 | `dry_run` | bool | true on dispatch |
 | `dry_handoff` | bool | false |
-| `strict` | bool | true (caller leaves it at the default). A dry run fails, as a real run does, when a check could not be made: a locked Mac leaves the 1Password references unread |
+| `strict` | bool | true (caller leaves it at the default). A dry run fails, as a real run does, when a check could not be made: a locked Mac leaves the DeLoSecrets references unread |
 | `linux_runner`, `mac_runner` | JSON label arrays | `["self-hosted","linux","godot"]`, `["self-hosted","macOS","ios-signing"]` |
 | `wif_provider`, `play_sa` | strings | caller passes `vars.GCP_WIF_PROVIDER`, `vars.PLAY_SA_EMAIL` |
 
@@ -112,7 +112,7 @@ apksigner execs bare `java`, and the runner service has no `JAVA_HOME` or `ANDRO
 
 **Where the APK goes.** A GitHub artifact is login-gated and expires, so it is not delivery. A real sideload run publishes the APK, the app receipt and the hub receipt as a **private GitHub Release** `vX.Y.Z` on the app repo (`contents: write`), and refuses to overwrite an existing release of that version. Get it onto a phone: `gh release download v0.3.0 -p '*.apk' -D artifacts --clobber && mise run android:install`. The human still carries the file to the family phones and confirms the update installs (docs/acceptance.md); "deployed through the hub" means built, signer-checked and published, not installed. The run keeps the artifact `android-out` (receipts only) for 7 days. The `android` job publishes the Release before the iOS lane finishes, so an iOS failure leaves the Release in place: recover with `gh run rerun <id> --failed` (docs/deploy.md), never by deleting a good Release.
 
-`debug.keystore` exists only on big-chungus, so this lane is pinned to that machine and the signer check is the guard, until Jarad approves saving it to 1Password.
+`debug.keystore` exists only on big-chungus, so this lane is pinned to that machine and the signer check is the guard, until Jarad approves saving it to Bitwarden (folder DeLoSecrets).
 
 **Play.** With `android_channel=play` the hub needs an `android.bundle` hook (and `bundle_artifact`); Tower declares none, so `plan` refuses with a clear message. It stays blocked on the Play spec: release keystore, Gradle template, versionCode and the bundled-only call. The uploader still ships now. It refuses a versionCode at or below the Console maximum (bundles and APKs), deletes its edit on any failure, and defaults the release status to `completed` on the internal track and `draft` on every other (owner decision 2026-10-18, auto-rollout for internal; before that it was `draft` everywhere). Google refuses a non-draft release on an app that has never been published (HTTP 400, "Only releases with status draft may be created on draft app.", seen on the track PUT and on the commit): when the status came from the default, the uploader retries once in the same edit as `draft`, logs `PLAY_DRAFT_APP` and returns status `draft`; an explicit status from a caller is never softened, and any other error still deletes the edit and fails. Unit-tested against a fake API.
 
@@ -179,7 +179,7 @@ apksigner execs bare `java`, and the runner service has no `JAVA_HOME` or `ANDRO
 
 ## Proof: export only, uploads nothing
 
-Both commits on `main` first, the Mac unlocked and 1Password approved. Then, with `@main` refs, from the game checkout:
+Both commits on `main` first, the Mac unlocked and its DeLoSecrets access (`op`) available. Then, with `@main` refs, from the game checkout:
 
 ```sh
 mise run deploy --dry-handoff true   # dispatches deploy.yml, finds the run it started, watches that run
@@ -191,7 +191,7 @@ mise run deploy --dry-handoff true   # dispatches deploy.yml, finds the run it s
 2. `plan` prints `HUB_PLAN version=0.2.1 android_code=3 ... dry_run=true`.
 3. `android` on big-chungus runs `prepare`, exports the APK, and prints `APK_SIGNER_OK 2d49...1a97`. It uploads artifact `android-out` (the two receipts, 1 day). The Play auth, Play upload and Release steps are skipped.
 4. `ios-export` on big-chungus runs `testflight.mjs export`: SDK and audio prep, a read-only ASC build lookup, the Godot iOS export, the icon fix. Artifacts `ios-receipt` and (with `dry_handoff`) `xcode-project`.
-5. `ios-upload` on carries-macbook-air, dry: downloads both, checks the tgz sha256 against the receipt, finds the `.xcodeproj` in it, runs `xcodebuild -version` and `security find-identity -v -p codesigning` (the pinned SHA-1 must be listed), and resolves each secret reference. It prints `HUB_IOS_DRY_RUN` and never calls `upload` or `assign`. Each `op read` is bounded (45 s, `HUB_OP_TIMEOUT_MS`): with the Mac's screen locked 1Password waits for a person, so the run fails there with "Unlock the Mac, approve 1Password" before anything uploads. A dry run is strict by default for the same reason; only an explicit `strict=false` dry run warns instead, writes `UNVERIFIED` into its receipt and does not count the references as proven. **A dry run is a valid gate only if `hub-receipt-ios-upload.json` says "3 secret references resolve" and carries no `UNVERIFIED` note.**
+5. `ios-upload` on carries-macbook-air, dry: downloads both, checks the tgz sha256 against the receipt, finds the `.xcodeproj` in it, runs `xcodebuild -version` and `security find-identity -v -p codesigning` (the pinned SHA-1 must be listed), and resolves each secret reference. It prints `HUB_IOS_DRY_RUN` and never calls `upload` or `assign`. Each `op read` is bounded (45 s, `HUB_OP_TIMEOUT_MS`): with the Mac's screen locked DeLoSecrets waits for a person, so the run fails there with "Unlock the Mac, approve DeLoSecrets" before anything uploads. A dry run is strict by default for the same reason; only an explicit `strict=false` dry run warns instead, writes `UNVERIFIED` into its receipt and does not count the references as proven. **A dry run is a valid gate only if `hub-receipt-ios-upload.json` says "3 secret references resolve" and carries no `UNVERIFIED` note.**
 6. Nothing left the machines. Logs lack `TESTFLIGHT_UPLOADED`. The ASC build list is the same before and after (GET only). Play was never contacted. No Release exists.
 7. Both `hub-receipt-*.json` files show `dry_run: true`. `gh workflow view testflight.yml` still lists the workflow. Never dispatch `testflight.yml` as proof: it has no dry run and uploads.
 
@@ -210,7 +210,7 @@ Run 1 (37892301252, `dry_handoff=true`) was cancelled by hand: its `ios-upload` 
 
 ### Not yet proven
 
-- **The three `op://` references on the Mac.** Needs the Mac unlocked and 1Password approved. Why it depends on a person: see "Needs Jarad".
+- **The three `op://` references on the Mac.** Needs the Mac unlocked and DeLoSecrets approved. Why it depends on a person: see "Needs Jarad".
 - **The Xcode handoff.** The archive was not shipped (`dry_handoff=false`): the Mac's sha256 and `.xcodeproj` check has not run on a real handoff.
 - **A real Release** (`gh release create` as the `android` job, `contents: write`), including the refusal to overwrite.
 - **Upload and assign through the hub.** `testflight.mjs upload` and `assign` as hub hooks, up to `TESTFLIGHT_READY`.
@@ -221,8 +221,8 @@ Likely first-run findings: missing Android templates, ImageMagick, Kokoro paths.
 
 ## Needs Jarad
 
-- **How the Mac gets its 1Password access.** The `ios-upload` job reads the App Store Connect key with `op read`, and on the Mac `op` answers through the desktop app, which waits for a person when the screen is locked or the app wants approval. big-chungus is different: `runsvc-op.sh` exports `OP_SERVICE_ACCOUNT_TOKEN`, so its jobs run unattended. `docs/testflight.md` says both runners start through `runsvc-op.sh`, but the observed hang means the Mac job did not authenticate with a service-account token. Until that changes, every real iOS release (and the old `testflight.yml`) needs a person at the Mac, and the 45 s bound only makes the failure quick. Preferred fix: give the Mac runner's LaunchAgent a service-account token scoped to the App Store Connect item, as on Linux, then re-run the dry run. Otherwise "unlock the Mac and approve 1Password" is a hard step before every deploy (docs/deploy.md and R1-14 say so). Not done here: it changes credentials on the Mac.
-- Saving the Godot `debug.keystore` (`~/.local/share/godot/keystores/debug.keystore`, not `~/.android/debug.keystore`) to 1Password.
+- **How the Mac gets its DeLoSecrets access.** The `ios-upload` job reads the App Store Connect key with `op read`, and on the Mac `op` answers through the desktop app, which waits for a person when the screen is locked or the app wants approval. big-chungus is different: `runsvc-op.sh` exports `OP_SERVICE_ACCOUNT_TOKEN`, so its jobs run unattended. `docs/testflight.md` says both runners start through `runsvc-op.sh`, but the observed hang means the Mac job did not authenticate with a service-account token. Until that changes, every real iOS release (and the old `testflight.yml`) needs a person at the Mac, and the 45 s bound only makes the failure quick. Preferred fix: give the Mac runner's LaunchAgent a service-account token scoped to the App Store Connect item, as on Linux, then re-run the dry run. Otherwise "unlock the Mac and approve DeLoSecrets" is a hard step before every deploy (docs/deploy.md and R1-14 say so). Not done here: it changes credentials on the Mac.
+- Saving the Godot `debug.keystore` (`~/.local/share/godot/keystores/debug.keystore`, not `~/.android/debug.keystore`) to DeLoSecrets.
 - The GCP provider and binding above, plus the Play spec decisions, before any Play run.
 - Confirmation that a `v*` tag means a real TestFlight upload after cutover.
 - Whether hub iOS runs should also put the build in the Family group (with Beta App Review), or stay Owner Testing only.

@@ -21,7 +21,7 @@
 //
 // The order for a change that makes something private: release the hub, `mise run hosts:install`, then apply. One that
 // opens something: apply, then release (docs/private-device-builds.md, "Applying it").
-// The admin keys come from 1Password at call time (the refs below) into the mc child's MC_HOST_builds only, over the
+// The admin keys come from DeLoSecrets at call time (the refs below) into the mc child's MC_HOST_builds only, over the
 // loopback port, like the writer's. apply replaces the bucket's anonymous policy as one document; running it twice
 // changes nothing the second time.
 import { spawnSync } from 'node:child_process';

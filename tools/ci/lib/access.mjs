@@ -12,7 +12,7 @@
 //   - an app with an iOS lane: what the iPad and the Mac's catch-up read without a key (D4): the over-the-air manifest,
 //     IPAs and icons, the app page with its Install on iPad button
 //   - every app's two pointers, latest.json and inflight.json: they name a build and never grant it (the bucket policy
-//     refuses the APK they name). Anonymous so the catch-up's two-minute pass reads them without 1Password, whose
+//     refuses the APK they name). Anonymous so the catch-up's two-minute pass reads them without DeLoSecrets, whose
 //     account allows 1000 service-account reads a day; a signed read every pass would spend 1440
 //   - the root index (builds/index.html, index.json), rendered with only anonymous links
 // Everything else needs the hub's credentials or a presigned link: device APKs, their checksums, receipts and release

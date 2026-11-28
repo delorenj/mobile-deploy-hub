@@ -15,7 +15,7 @@
 //     A release directory is never removed or replaced by any step: when releases/<ref> already exists on a host the installers run
 //     from that copy (on the Mac it is copied only when missing, into <ref>.part and then moved), so a same-ref reinstall never
 //     swaps the tree a running service reads. The services switch only at the installer's own restart or bootout and bootstrap.
-// Writes to the bucket use the hub writer's keys from 1Password, as deliver does.
+// Writes to the bucket use the hub writer's keys from DeLoSecrets, as deliver does.
 import { spawnSync } from 'node:child_process';
 import { existsSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';

@@ -13,7 +13,7 @@ Applies to every app in the policy, not one.
 | --- | --- | --- |
 | Listing the bucket | never | no `s3:ListBucket` for the public, ever (the live bucket already refused it; the check keeps it so) |
 | A public edition, `builds/<slug>/editions/<name>/*` | yes | `apps.<repo>.android.editions.<name>.public: true` (MOBI-14). Obtainium and buyers read these |
-| Every app's pointers, `builds/<slug>/latest.json` and `inflight.json` | yes | they name a build (key, version, sha256) and never grant it: the APK they name answers 403. Anonymous so the catch-up's two-minute pass reads them without 1Password (below) |
+| Every app's pointers, `builds/<slug>/latest.json` and `inflight.json` | yes | they name a build (key, version, sha256) and never grant it: the APK they name answers 403. Anonymous so the catch-up's two-minute pass reads them without DeLoSecrets (below) |
 | An iOS-lane app's over-the-air set | yes | the iPad has no key: `index.html`, `ios/manifest.plist`, `*.ipa`, the two icons (D4: the iPad lane keeps its behavior) |
 | A device-public app, `builds/<slug>/*` | yes | `apps.<repo>.android.public: true`, an explicit opt-in, and never together with a public edition |
 | The root `index.html` and `index.json` | yes | rendered with only anonymous links |
@@ -29,12 +29,12 @@ that URL 403. The write guard (below) exempts exactly those two pointer files.
 
 ### Why the pointers are anonymous
 
-The catch-up on big-chungus runs every two minutes and reads every app's `latest.json` each pass. The 1Password account
+The catch-up on big-chungus runs every two minutes and reads every app's `latest.json` each pass. The DeLoSecrets account
 allows **1000 service-account reads a day** (`op service-account ratelimit`: `account read_write 1000`), shared by every
-agent and deploy on the machine. A signed pointer read would cost two `op read`s a pass, 1440 a day, and lock 1Password
-for everyone before evening. With anonymous pointers an idle pass reads nothing from 1Password; the keys are read only
+agent and deploy on the machine. A signed pointer read would cost two `op read`s a pass, 1440 a day, and lock DeLoSecrets
+for everyone before evening. With anonymous pointers an idle pass reads nothing from DeLoSecrets; the keys are read only
 when a pass downloads a private APK or writes `latest.json`, as before MOBI-17. A test holds it (`a pass with nothing to
-install never asks 1Password`).
+install never asks DeLoSecrets`).
 
 ### Decision record (owner-delegated, 2026-11-19)
 
@@ -72,7 +72,7 @@ finding a free download link". The ticket's own acceptance was "anonymous GET/li
 
 ## Credentials
 
-Nothing secret is in policy, code, docs or receipts; every credential is a 1Password reference.
+Nothing secret is in policy, code, docs or receipts; every credential is a DeLoSecrets reference.
 
 - The hub writer (jobs, the catch-up on big-chungus): `op://DeLoSecrets/dfch6zwvscl3ootrcbkwbfelka/{username,credential}`,
   read at call time (`writerCredentials`), memoized per process (`jobCredentials`) and used for writes through `mc` and,
@@ -88,8 +88,8 @@ Nothing secret is in policy, code, docs or receipts; every credential is a 1Pass
   `credentials: null`, it reads anonymously and a private object answers 403 with an error that says why.
 - **The catch-up on big-chungus**: `createStore({credentials, signs})` signs exactly the reads the bucket policy does
   not open (`!isAnonymous(policy, key)`: the APK download), with the writer's keys (`hubWriter().credentials()`), read
-  lazily. Pointers go anonymous, so an idle pass never reads 1Password. sha256 and signer checks are unchanged.
-- **The catch-up on the Mac**: no keys, no 1Password token. It reads `https://s3.delo.sh` anonymously, and only for
+  lazily. Pointers go anonymous, so an idle pass never reads DeLoSecrets. sha256 and signer checks are unchanged.
+- **The catch-up on the Mac**: no keys, no DeLoSecrets token. It reads `https://s3.delo.sh` anonymously, and only for
   apps with an iOS lane. An Android-only app is skipped there (`<slug> no ios build`); big-chungus owns it.
 
 ## Links a person gets
@@ -105,7 +105,7 @@ exactly two places, the deploy notification and the catch-up event, built by `to
 
 Which links are presigned, per app: the "Install APK" button when the device edition is private (the S26 away case),
 and the "Builds" page when the page is private (Android-only apps). Links to anonymous objects (the iPad OTA button, a
-device-public app's APK, an iOS-lane app's page, public editions) stay plain. announce asks 1Password for the keys twice
+device-public app's APK, an iOS-lane app's page, public editions) stay plain. announce asks DeLoSecrets for the keys twice
 before giving up; without keys a private link is dropped, never replaced by a URL that answers 403, and the notification
 says so (`... + Install APK link withheld (no signing keys)`, and `HUB_LINKS_DROPPED` in the log). A notification older
 than 7 days has dead links; the next deploy sends fresh ones. The logs and receipts keep the plain canonical URL.
@@ -130,7 +130,7 @@ mise run bucket-policy               strict check: the committed file equals the
                                      key 403, a public key 404 or 200, ...). Exit 1 on any drift.
 node tools/bucket-policy.mjs check --pending-ok    what the release runs: a private key that still answers is a warning
                                      (BUCKET_POLICY_PENDING); listing, a public key answering 403, no answer still fail
-mise run bucket-policy:apply         refuses unless ready (below); mc anonymous set-json (admin keys from 1Password), read it
+mise run bucket-policy:apply         refuses unless ready (below); mc anonymous set-json (admin keys from DeLoSecrets), read it
                                      back and compare, re-render every app page and the root index, then the strict check
 node tools/bucket-policy.mjs apply --dry-run     the statements it would add and remove
 node tools/bucket-policy.mjs diff                live against committed
@@ -177,7 +177,7 @@ failed install, and give up on the build for good after `max_failures` passes.
 | `BUCKET_POLICY_NOT_READY the catch-up installed on this host ... predates MOBI-17` | apply ran before hosts:install | `mise run hosts:install` from the released main |
 | `HUB_RELEASE_DEVICE_HELD` | a public app repo, a private device edition | none: the device APK stays off a public Release |
 | `BUCKET_POLICY_DRIFT tools/ci/bucket-policy.json is not what policy.json renders` | `policy.json` changed | `node tools/bucket-policy.mjs write`, commit |
-| `HUB_LINKS_DROPPED apk, page`, "link withheld (no signing keys)" in the notification | the announce job had no writer keys (two tries) | check the 1Password service token on the runner, and `op service-account ratelimit` |
+| `HUB_LINKS_DROPPED apk, page`, "link withheld (no signing keys)" in the notification | the announce job had no writer keys (two tries) | check the DeLoSecrets service token on the runner, and `op service-account ratelimit` |
 | catch-up `HTTP 403` on an APK | big-chungus catch-up lost its keys | the units' service account token; `HUB_CATCHUP_ERROR` says which read |
 | the Mac pass logs `<slug> no ios build` | normal: the Mac skips Android-only apps | none |
 

@@ -204,7 +204,7 @@ test('hooks get throwaway job-control files and never an mc alias with keys', as
     }
     assert.equal(env.MC_HOST_builds, undefined);
     assert.equal(env.MC_HOST_other, undefined);
-    assert.ok(isCredentialVariable('MC_HOST_anything') && isCredentialVariable('GH_TOKEN') && !isCredentialVariable('OP_SERVICE_ACCOUNT_TOKEN'), 'hooks keep the 1Password token (gib fetches its keystore), never a MinIO alias');
+    assert.ok(isCredentialVariable('MC_HOST_anything') && isCredentialVariable('GH_TOKEN') && !isCredentialVariable('OP_SERVICE_ACCOUNT_TOKEN'), 'hooks keep the DeLoSecrets token (gib fetches its keystore), never a MinIO alias');
   } finally { await rm(out, { recursive: true, force: true }); }
 });
 

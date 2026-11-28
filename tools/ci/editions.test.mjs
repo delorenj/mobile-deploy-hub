@@ -403,7 +403,7 @@ test('MOBI-17: a deliver that sells a public edition keeps the device edition pr
     assert.ok(d.writes.some(write => write.key === deviceApk), 'the device APK is published (privately)');
     assert.equal(isAnonymous(synthetic, deviceApk), false);
     for (const key of ['example-app/index.html', 'example-app/0.2.2/receipt-android.json', 'example-app/0.2.2/release-notes.json', 'example-app/0.2.2/example-app-0.2.2-5.apk.sha256']) assert.equal(isAnonymous(synthetic, key), false, key);
-    // the pointers name the device APK and never grant it: anonymous, so the catch-up reads them without 1Password
+    // the pointers name the device APK and never grant it: anonymous, so the catch-up reads them without DeLoSecrets
     for (const key of ['example-app/latest.json', 'example-app/inflight.json', 'example-app/editions/beta/index.html', 'example-app/editions/beta/latest.json']) assert.equal(isAnonymous(synthetic, key), true, key);
     for (const write of d.writes.filter(item => item.text !== undefined)) {
       assert.equal(publicTextProblem(synthetic, write.key, write.text), null, write.key);

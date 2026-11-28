@@ -24,7 +24,7 @@ export const device = (name, model, status, extra = {}) => ({ name, model, statu
 // Outside a job: the runner's own GITHUB_ACTIONS, GITHUB_WORKFLOW_REF, GITHUB_STEP_SUMMARY... (and a shell's exported
 // HUB_S3_LOCAL or HUB_ADB) are dropped from process.env, so a fixture that spreads process.env is the same on a GitHub
 // runner as at a shell: the plan does not refuse the test as a foreign caller (the runner's check.yml), readObject does
-// not ask 1Password for the writer's keys, and receipts do not land in the check job's summary. A test that wants job
+// not ask DeLoSecrets for the writer's keys, and receipts do not land in the check job's summary. A test that wants job
 // context sets it on the env it passes, as before. Call once at the top of a test file.
 //
 // The Event Log: lock transitions on Queued names append to HUB_EVENT_DIR, which defaults to the real

@@ -275,7 +275,7 @@ export async function reachIpad(ipad, { waitMs = 60_000, pollMs = 5000, sleep = 
   }
 }
 
-// Reads one 1Password reference and discards the value. stderr goes to a file, not a pipe: `op read` leaves an `op
+// Reads one DeLoSecrets reference and discards the value. stderr goes to a file, not a pipe: `op read` leaves an `op
 // daemon` behind that keeps a pipe open, and spawnSync would wait on it even after the timeout killed `op read`.
 function readSecretRef(ref, { env, timeout }) {
   const dir = mkdtempSync(join(tmpdir(), 'hub-op-'));
@@ -291,14 +291,14 @@ function readSecretRef(ref, { env, timeout }) {
 }
 
 // Each reference must resolve; values are discarded unread and only reference names are printed. A strict run fails
-// when 1Password does not answer; only strict=false (refused by the gate since v1.1) warns.
+// when DeLoSecrets does not answer; only strict=false (refused by the gate since v1.1) warns.
 export function checkSecrets(refs, { config, env, notes }) {
   const opTimeout = Number(env.HUB_OP_TIMEOUT_MS) > 0 ? Number(env.HUB_OP_TIMEOUT_MS) : 45_000;
   let verified = 0;
   for (const ref of refs) {
     const read = readSecretRef(ref, { env, timeout: opTimeout });
     if (read.timedOut) {
-      const why = `op did not answer within ${opTimeout / 1000}s reading ${ref}: 1Password is waiting for a person on the Mac (screen locked, or the app wants approval). Unlock the Mac, approve 1Password and run again.`;
+      const why = `op did not answer within ${opTimeout / 1000}s reading ${ref}: DeLoSecrets (op) is not answering on the Mac (screen locked, or op is not available there). Unlock the Mac, check that op read works and run again.`;
       if (!config.dryRun || config.strict) throw new Error(why);
       console.log(`::warning::${why}`);
       notes.push(`UNVERIFIED: ${refs.length - verified} secret references were not checked (${why})`);

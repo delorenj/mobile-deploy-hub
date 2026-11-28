@@ -1,5 +1,5 @@
 // A small App Store Connect API client for the listing tool (tools/listing.mjs). It signs the ES256 token itself,
-// retries the calls Apple says to retry, and reads the key from 1Password at call time: nothing here (or anywhere in
+// retries the calls Apple says to retry, and reads the key from DeLoSecrets at call time: nothing here (or anywhere in
 // the hub) writes a key to a file. Two keys exist: the App Manager key reads and edits a listing; a few calls
 // (price schedule, availability) need the Admin key, so HUB_ASC_KEY=admin picks that one.
 import { spawnSync } from 'node:child_process';
@@ -13,7 +13,7 @@ export const keyRefs = Object.freeze({
 
 export function opRead(ref, { run = spawnSync } = {}) {
   const result = run('op', ['read', '-n', ref], { encoding: 'utf8' });
-  if (result.status !== 0 || !result.stdout) throw new Error(`could not read ${ref} from 1Password`);
+  if (result.status !== 0 || !result.stdout) throw new Error(`could not read ${ref} from DeLoSecrets`);
   return result.stdout;
 }
 

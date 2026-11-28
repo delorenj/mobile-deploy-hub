@@ -1332,7 +1332,7 @@ test('MOBI-17 catch-up: the S26 pass reads a private device APK with the hub wri
   } finally { host.cleanup(); }
 });
 
-test('MOBI-17 catch-up: a pass with nothing to install never asks 1Password for the keys (its account allows 1000 reads a day)', async () => {
+test('MOBI-17 catch-up: a pass with nothing to install never asks DeLoSecrets for the keys (its account allows 1000 reads a day)', async () => {
   const signed = [];
   const counter = { asked: 0 };
   const s3 = privateBucket(fakeS3(), { signed });

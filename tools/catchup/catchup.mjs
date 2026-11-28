@@ -1221,7 +1221,7 @@ function base({ env, home, log, now, settings, devices, lockWaitMs }) {
   };
 }
 
-// The runners' 1Password service account (runsvc-op.sh reads the same file), for `op read` only: the systemd unit and
+// The runners' DeLoSecrets service account (runsvc-op.sh reads the same file), for `op read` only: the systemd unit and
 // the Mac's ssh call carry no token of their own.
 export function serviceAccountEnv(env = process.env, home = homedir()) {
   if (env.OP_SERVICE_ACCOUNT_TOKEN) return env;
@@ -1232,7 +1232,7 @@ export function serviceAccountEnv(env = process.env, home = homedir()) {
   }
 }
 
-// The hub's builds writer (C1): keys from 1Password at the first write, into the mc child's MC_HOST_builds only.
+// The hub's builds writer (C1): keys from DeLoSecrets at the first write, into the mc child's MC_HOST_builds only.
 // open() hands the same writer to the hub's publishPages.
 // credentials() hands the same keys to the catch-up's signed reads (MOBI-17); a failed read is asked again next time.
 export function hubWriter({ settings, env = process.env, home = homedir(), read, runner }) {
@@ -1272,7 +1272,7 @@ export function linuxContext({
   lockWaitMs,
 } = {}) {
   // A read of what the bucket policy keeps private (a device APK) is signed with the writer's keys; the pointers are
-  // anonymous, so an idle pass never asks 1Password for them (lib/access.mjs).
+  // anonymous, so an idle pass never asks DeLoSecrets for them (lib/access.mjs).
   const credentials = typeof writer.credentials === 'function' ? () => writer.credentials() : null;
   const store = createStore({ root: settings.loopbackRoot, writer, fetchImpl, credentials, signs: key => !isAnonymous(settings.policy, key) });
   const cache = join(home, '.cache/mobile-deploy-hub/catchup');
