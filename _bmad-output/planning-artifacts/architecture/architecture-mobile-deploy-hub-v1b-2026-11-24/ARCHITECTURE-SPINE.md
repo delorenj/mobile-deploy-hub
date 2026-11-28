@@ -427,9 +427,11 @@ Each is deliberate; the addendum is the older proposal and the AD named here dec
 
 ## Open Questions
 
+All three were decided by Jarad on 2026-11-28: keep the spine defaults (module id `mobile-deploy-hub` + `MOBILE_DEPLOY_HUB_API_URL`; `person` Lease history stays separate from Lease ETA history; FR-3 wins, the S24 stays dedicated-QA and first in `phone`, AD-33).
+
 1. **v1c Holocene module id and env var.** `/api/modules/hub` is taken and `HUB_*` env names collide inside Holocene. The contract proposes module id `mobile-deploy-hub` and `MOBILE_DEPLOY_HUB_API_URL` (default `http://127.0.0.1:8794`). Non-blocking for v1b.
 2. **Do person Leases count toward Lease ETA history?** v1a's ETA matches history by claimant kind, so `person` history stays separate until Jarad decides.
-3. **The S24 is the dedicated-QA phone and the first member of `phone`.** FR-6 says a dedicated-QA phone is served only to a request that names it; FR-3 says `phone` behaves exactly as before, S24 first. The spine lets FR-3 win (a seeded named list ignores the `dedicated_qa` exclusion, AD-33); queries still exclude it. Jarad to confirm.
+3. **The S24 is the dedicated-QA phone and the first member of `phone`.** FR-6 says a dedicated-QA phone is served only to a request that names it; FR-3 says `phone` behaves exactly as before, S24 first. The spine lets FR-3 win (a seeded named list ignores the `dedicated_qa` exclusion, AD-33); queries still exclude it. Confirmed by Jarad, 2026-11-28.
 
 ## Deferred
 
