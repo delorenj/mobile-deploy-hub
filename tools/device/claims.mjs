@@ -1748,9 +1748,12 @@ export async function statusView(key, options, ctx) {
       if (history) etas = waiterEtas({ owner: readOwnerOf(name, env), view, events: history, policy: settings, now: nowMs });
     }
     tickets.forEach((waiter, index) => {
+      // claimant_kind is the ticket's value as written (null when the ticket has none, as a v1.2.46 ticket's): the row stays a
+      // faithful copy of disk and all interpretation lives in claimantOf (Story 11.2, AD-57; tools/registry/signals.mjs).
       const row = {
         lock: name, device, position: index + 1, lease_id: waiter.lease_id, holder: waiter.holder, why: waiter.why, since: waiter.enqueued_at, stale: waiter.stale,
         kind: waiter.kind, repo: waiter.repo ?? null, run: waiter.run ?? null, job: waiter.job ?? null, eta: waiter.stale ? null : etas.get(waiter.file) ?? null,
+        claimant_kind: waiter.claimant_kind ?? null,
       };
       // A Pool request has a ticket in every member's queue (AD-33): one row for the request, with the keys of the member where it
       // stands nearest the front (the first walked on a tie), its place in each member and the earliest of their ETAs.
