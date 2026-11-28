@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 11-24-2026 08:06
-last_updated: 2026-11-28
+last_updated: 11-28-2026 17:32
 project: Mobile Deploy Hub
 project_key: MOBI
 tracking_system: file-system
@@ -68,7 +68,7 @@ development_status:
   4-3-status-shows-every-waiter-reservations-and-etas: done
   epic-4-retrospective: optional
 
-  epic-5: backlog
+  epic-5: done
   5-1-one-claims-library-under-an-unchanged-cli: done
   5-2-one-reserved-word-list-one-slug-rule-res-locks-queue: done
   5-3-a-host-knows-its-own-key: done
@@ -81,7 +81,7 @@ development_status:
   5-10-ship-the-cli-release: done
   epic-5-retrospective: optional
 
-  epic-6: backlog
+  epic-6: done
   6-1-event-log-vocabulary-for-registry-reachability-and-prune: done
   6-2-the-registry-store-has-one-writer: done
   6-3-seed-at-start-import-qa-phones-on-first-creation: done
@@ -96,7 +96,7 @@ development_status:
   6-12-ship-the-registry-and-the-hub-api: done
   epic-6-retrospective: optional
 
-  epic-7: backlog
+  epic-7: done
   7-1-take-a-lease-through-the-api: done
   7-2-wait-for-a-lease-through-the-api: done
   7-3-extend-and-release-a-lease-with-a-recorded-override: done
@@ -108,7 +108,7 @@ development_status:
   7-9-ship-leases-through-the-api: done
   epic-7-retrospective: optional
 
-  epic-8: backlog
+  epic-8: done
   8-1-one-status-document-from-the-api: done
   8-2-reads-and-waits-never-block-the-event-loop: done
   8-3-live-reachability-from-one-adb-socket: done
@@ -118,7 +118,7 @@ development_status:
   8-7-ship-the-live-status: done
   epic-8-retrospective: optional
 
-  epic-9: backlog
+  epic-9: done
   9-1-cross-host-calls-go-through-one-client: done
   9-2-the-host-agent-serves-the-mac-s-own-state: done
   9-3-forwarded-actions-reach-the-right-host: done
@@ -129,10 +129,68 @@ development_status:
   9-8-ship-the-mac-host-agent: done
   epic-9-retrospective: optional
 
-  epic-10: backlog
+  epic-10: done
   10-1-replicate-the-mac-s-event-log: done
   10-2-query-history-across-both-hosts: done
   10-3-utilisation-per-resource: done
   10-4-freeze-the-contract-and-prove-nothing-leaks: done
   10-5-ship-v1b: done
   epic-10-retrospective: optional
+
+  epic-11: backlog
+  11-1-v1c-tuning-lives-in-two-strict-policy-blocks: backlog
+  11-2-waiter-rows-carry-their-claimant-kind: backlog
+  11-3-a-timeout-event-names-the-holds-that-blocked-it: backlog
+  11-4-the-catch-up-writes-delivered-and-the-pending-fold-keeps-the: backlog
+  11-5-every-reachability-reading-says-how-long-its-state-has-held: backlog
+  11-6-one-pure-function-decides-starving-away-and-retire: backlog
+  11-7-status-carries-signals-computed-once-per-render: backlog
+  11-8-hub-device-status-shows-the-signals-section: backlog
+  11-9-the-reservation-force-release-forwards-by-name: backlog
+  11-10-ship-the-signals-release: backlog
+  epic-11-retrospective: optional
+
+  epic-12: backlog
+  12-1-the-demand-sample-is-defined-once: backlog
+  12-2-the-fold-advances-on-request-and-never-blocks-the-loop: backlog
+  12-3-the-replay-is-bounded-deterministic-and-honest-about-its-ran: backlog
+  12-4-the-modelled-number-appears-only-where-it-is-valid: backlog
+  12-5-get-capacity-is-one-additive-route-of-contract-1: backlog
+  12-6-hub-device-capacity-asks-the-hub-api: backlog
+  12-7-ship-the-capacity-release: backlog
+  epic-12-retrospective: optional
+
+  epic-13: backlog
+  13-1-the-probe-reads-the-hub-api-and-writes-the-textfile: backlog
+  13-2-the-probe-runs-as-a-candybar-job: backlog
+  13-3-ship-the-probe-release: backlog
+  epic-13-retrospective: optional
+
+  epic-14: backlog
+  14-1-the-relay-is-extracted-and-candybar-is-unchanged: backlog
+  14-2-the-shared-client-stream-moves-to-app-hub: backlog
+  14-3-push-the-relay: backlog
+  epic-14-retrospective: optional
+
+  epic-15: backlog
+  15-1-registermobiledeployhubroutes-serves-the-mirrored-reads: backlog
+  15-2-the-module-reads-the-contract-defensively-and-degrades-per-s: backlog
+  15-3-page-writes-are-an-allowlist-built-server-side: backlog
+  15-4-the-actor-is-the-authenticated-person-recorded-as-given: backlog
+  15-5-a-page-write-s-upstream-leg-is-bound-by-the-hub-not-the-brow: backlog
+  15-6-push-the-module: backlog
+  epic-15-retrospective: optional
+
+  epic-16: backlog
+  16-1-the-page-and-the-live-board: backlog
+  16-2-the-signals-strip: backlog
+  16-3-register-edit-and-retire-from-the-page: backlog
+  16-4-act-on-holds: backlog
+  16-5-the-history-and-capacity-panel: backlog
+  16-6-push-the-page-and-prove-the-public-path: backlog
+  epic-16-retrospective: optional
+
+  epic-17: backlog
+  17-1-prometheus-watches-the-probe: backlog
+  17-2-docs-of-record-and-every-repo-clean: backlog
+  epic-17-retrospective: optional
