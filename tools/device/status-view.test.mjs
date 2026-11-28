@@ -98,7 +98,7 @@ test('statusView keeps today\'s root keys and every v1a key in place, then adds 
     const v1a = {
       phones: ['device', 'lock', 'deploy', 'name', 'model', 'serial', 'held', 'holder', 'lease_id', 'why', 'expires_at', 'adb_id', 'repo', 'run', 'presence'],
       locks: ['lock', 'device', 'kind', 'stale', 'lease_id', 'holder', 'why', 'repo', 'run', 'pid', 'holder_pid', 'started_at', 'expires_at', 'phone', 'emulator'],
-      waiters: ['lock', 'device', 'position', 'lease_id', 'holder', 'why', 'since', 'stale', 'kind', 'repo', 'run', 'job', 'eta'],
+      waiters: ['lock', 'device', 'position', 'lease_id', 'holder', 'why', 'since', 'stale', 'kind', 'repo', 'run', 'job', 'eta', 'claimant_kind'],
       reservations: ['lock', 'device', 'run_key', 'repo', 'run', 'place', 'blocking', 'grace', 'reserved_at', 'expires_at', 'stale'],
       emulators: ['lease_id', 'slot', 'profile', 'serial', 'console_port', 'adb_server_port', 'avd', 'created_at', 'pids'],
     };
@@ -117,6 +117,52 @@ test('statusView keeps today\'s root keys and every v1a key in place, then adds 
     assert.deepEqual(view.emulators.map(entry => [entry.lease_id, entry.slot, entry.resource]), [['e-aaaaaaaaaaaa', 'emulator-1', 'emulator']]);
     assert.deepEqual(view.emulators[0].reachability, { state: 'unknown', checked_at: null, age_ms: null, stale: true }, 'the emulator Pool has no transport yet: nobody checked');
     assert.deepEqual(Object.keys(view.inventory), ['adb_servers', 'emulators', 'xvfb']);
+  } finally { s.cleanup(); }
+});
+
+// ---- claimant_kind (Story 11.2, AD-57) ----
+
+// A waiter row's claimant_kind is its ticket's value as written: 'person' when the ticket says so, null for a job ticket, null for a
+// v1.2.46-shape Lease ticket (no such key). Interpretation is claimantOf's, never the row builder's.
+test('a waiter row\'s claimant_kind is the ticket\'s value as written', async () => {
+  const s = side();
+  try {
+    const queue = join(s.env.HUB_LOCK_DIR, 'adb.queue');
+    mkdirSync(queue, { recursive: true });
+    const lease = id => buildTicket('lease', { env: s.env, requested: T0, lease_id: id, holder: 'jarad', why: 'queued', expires_at: iso(T0 + 3_600_000) });
+    writeFileSync(join(queue, `${String(T0).padStart(15, '0')}-000001-00000001.json`), JSON.stringify({ ...lease('w-person'), claimant_kind: 'person' }));
+    writeFileSync(join(queue, `${String(T0).padStart(15, '0')}-000002-00000001.json`), JSON.stringify(buildTicket('job', { env: { ...s.env, GITHUB_REPOSITORY: 'delorenj/gruvato', GITHUB_RUN_ID: '77' }, requested: T0 })));
+    const old = lease('w-old');
+    delete old.claimant_kind;
+    writeFileSync(join(queue, `${String(T0).padStart(15, '0')}-000003-00000001.json`), JSON.stringify(old));
+    const view = await s.view();
+    assert.deepEqual(view.waiters.map(waiter => [waiter.lease_id, waiter.claimant_kind]), [['w-person', 'person'], ['job:delorenj/gruvato#77.1/job', null], ['w-old', null]]);
+    for (const waiter of view.waiters) assert.ok(Object.hasOwn(waiter, 'claimant_kind'), 'the key is always present on rows this pin builds');
+  } finally { s.cleanup(); }
+});
+
+// AD-2: the v1a text reader predates the field. A Lease waiter whose ticket carries claimant_kind prints exactly as the same ticket
+// without the key; `status --json` carries the field.
+test('the status text is identical with and without claimant_kind, and --json carries the field', async () => {
+  const s = side();
+  try {
+    const queue = join(s.env.HUB_LOCK_DIR, 'adb.queue');
+    mkdirSync(queue, { recursive: true });
+    const file = join(queue, `${String(T0).padStart(15, '0')}-000001-00000001.json`);
+    const ticket = buildTicket('lease', { env: s.env, requested: T0, lease_id: 'w-person', holder: 'jarad', why: 'queued', expires_at: iso(T0 + 3_600_000), claimant_kind: 'person' });
+    writeFileSync(file, JSON.stringify(ticket));
+    const withField = await s.cli(['status']);
+    assert.equal(withField.code, 0, withField.err.join('\n'));
+    const without = { ...ticket };
+    delete without.claimant_kind;
+    writeFileSync(file, JSON.stringify(without));
+    const withoutField = await s.cli(['status']);
+    assert.equal(withoutField.code, 0, withoutField.err.join('\n'));
+    assert.deepEqual(withField.out, withoutField.out, 'the text reader never sees the field');
+    writeFileSync(file, JSON.stringify(ticket));
+    const json = await s.cli(['status', '--json']);
+    assert.equal(json.code, 0, json.err.join('\n'));
+    assert.equal(JSON.parse(json.out.join('\n')).waiters[0].claimant_kind, 'person');
   } finally { s.cleanup(); }
 });
 
