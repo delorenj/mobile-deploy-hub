@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 11-24-2026 08:06
-last_updated: 2026-11-26
+last_updated: 2026-11-28
 project: Mobile Deploy Hub
 project_key: MOBI
 tracking_system: file-system
@@ -134,5 +134,5 @@ development_status:
   10-2-query-history-across-both-hosts: done
   10-3-utilisation-per-resource: done
   10-4-freeze-the-contract-and-prove-nothing-leaks: done
-  10-5-ship-v1b: awaiting-operator
+  10-5-ship-v1b: done
   epic-10-retrospective: optional

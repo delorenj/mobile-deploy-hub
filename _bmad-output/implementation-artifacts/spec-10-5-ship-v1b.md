@@ -2,7 +2,7 @@
 title: 'Story 10.5: Ship v1b (pre-release half)'
 type: 'chore'
 created: '2026-11-26'
-status: 'awaiting-operator'
+status: done
 operator_actions:
   - 'Merge this story branch into main and push main to origin; the release refuses a main that is not origin/main.'
   - 'Confirm `git ls-remote origin refs/tags/v1 refs/tags/v1.2.60` shows v1 on v1.2.59 and no v1.2.60 tag; if v1 moved or 1.2.60 is taken, retitle the `## v1.2.60` section of docs/hub-releases.md (and its test in tools/ci/v11.test.mjs) first.'
@@ -297,3 +297,18 @@ Each one is listed under `operator_actions` in the frontmatter.
 - The history phase has never run live. Its first live run is the operator's `hosts:smoke -- --lanes --history`. The real-route test covers the field names and the replica read, but not the agent's real push over ssh.
 - The sleep/wake gap path (`partial: true`, then complete) has only been proven in hermetic tests (10.2's suite). The live proof is an operator action.
 - Local main (`02ba0f2`) is ahead of origin/main (`ade5a8d`) by the whole of Epic 10, so the release must wait for the merge and push.
+
+## Operator Confirmation
+
+Confirmed 2026-11-28: the external actions this story owed were carried out.
+
+- Merge this story branch into main and push main to origin; the release refuses a main that is not origin/main.
+- Confirm `git ls-remote origin refs/tags/v1 refs/tags/v1.2.60` shows v1 on v1.2.59 and no v1.2.60 tag; if v1 moved or 1.2.60 is taken, retitle the `## v1.2.60` section of docs/hub-releases.md (and its test in tools/ci/v11.test.mjs) first.
+- From a fresh clean clone of main on big-chungus, run `mise run release -- 1.2.60`; confirm every app strict dry run is green, v1 moved to v1.2.60, and `git show v1.2.60` carries the notes and a `Roll back:` line.
+- After the release runner confirms its runs are finished, run `mise run hosts:install` on big-chungus from a clean checkout at tag v1.2.60 (the Mac must be awake); confirm the Hub API and Host Agent /health readbacks print equal contract and hub_version, and the services agree step passes.
+- Run `mise run hosts:smoke -- --lanes --history` on big-chungus when no iOS deploy holds or waits on mac-ios, and confirm HUB_SMOKE_OK v1.2.60 with a `HUB_SMOKE history: ios-lane on mac: ...` line (partial false, nothing in big-chungus own log).
+- Prove the sleep/wake /history path once by hand on big-chungus: note T, take and release the lane (`hub-device lease ios-lane --no-connect --wait 0 --for 2m --why sleep-check`, then `hub-device release <id> --resource ios-lane`), close the Mac lid, run `curl -s "http://127.0.0.1:8794/history?claimant=<your holder>&from=<T>" | jq "{partial, synced_through, unreachable_ranges}"` and see partial: true with a mac range in unreachable_ranges, open the lid, run the same query and see partial: false with the acquire and release under host mac.
+- Run `git unpushed` after the release and land what it lists; a clean report is the definition of done.
+- If the release is red or anything regresses: move v1 back to v1.2.59, then run `mise run hosts:install -- --allow-downgrade` from a clean checkout at v1.2.59; leave replicas/ in place.
+
+_Appended by the bmad-loop orchestrator (`bmad-loop confirm`, #335): a human confirmed these external actions out of band, and the story was advanced from `awaiting-operator` to `done`._
