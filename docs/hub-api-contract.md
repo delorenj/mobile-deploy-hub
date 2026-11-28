@@ -4,6 +4,8 @@ Status: contract 1, 2026-11-25
 
 Additive note, 2026-11-26 (Story 10.4): contract 1 is frozen in `tools/hub-api/contract-freeze.json`, which `contract.test.mjs` holds as a floor (a route, shape field, error code or problem extension member listed there can never leave this document; additions pass). Every route row gained a `Calls` cell, a route name is reserved for v1c (see Reserved), and a `Lease` on a `dedicated_qa` Resource serves `env.ANDROID_SERIAL` as `null`. No route or shape changed, and the `null` is AD-30's existing redaction rule (keys stay, values `null`) applied to the Lease, so `contract` stays 1.
 
+Additive note, 2026-11-28 (Story 11.2): every waiter row of the `Status` and `HostView` shapes gains `claimant_kind`, the ticket's value as written (`null` when it has none). `contract` stays 1 and old readers ignore the field. A reader builds the Claimant of a row as `{kind, holder, repo, run}` where `holder`, `repo` and `run` are the row's (`null` when missing) and `kind` is: the row's `claimant_kind` when it is a non-empty string; else `hub-job` for a `hub-job` row and `deploy` for any other non-Lease row; else `null` for a Lease row (a missing, `null` or empty `kind` counts as a Lease). `claimantOf` in `tools/registry/signals.mjs` is the hub's own implementation of this rule.
+
 The Hub API is the one writer of the Registry (design v1.1, AD-42). Holocene's page and every other client code against this document. `tools/hub-api/contract.test.mjs` parses it and fails when a route or a field exists in only one of this document and `tools/hub-api/routes.mjs`, so a route-adding story updates both.
 
 ## Base URL
@@ -217,6 +219,7 @@ The age rule: a reader on the service's host computes `age_ms = age_ms_at_receip
 - `hosts.{host}.waiters[].run` a deploy job's run, or `null`
 - `hosts.{host}.waiters[].job` a deploy job's job name, or `null`
 - `hosts.{host}.waiters[].eta.*` the live ETA `{lo_ms, hi_ms, low_data}`, or `null`
+- `hosts.{host}.waiters[].claimant_kind` `agent` or `person` from a Lease's ticket, `null` for a job or a hub-job or for a ticket written before v1.2.56; readers build the Claimant per the 2026-11-28 additive note (`claimantOf` in `tools/registry/signals.mjs` is the hub's own implementation of it)
 - `hosts.{host}.waiters[].request` a Pool request's id; only on the row of a Pool request, which is listed once
 - `hosts.{host}.waiters[].pool` the Pool the request waits on; only on the row of a Pool request
 - `hosts.{host}.waiters[].positions.*` the request's place in each member's queue, by lock; only on the row of a Pool request
@@ -816,6 +819,7 @@ Base URL: `http://127.0.0.1:8795`, loopback only, no path prefix. The port is `a
 - `waiters[].run` a deploy job's run, or `null`
 - `waiters[].job` a deploy job's job name, or `null`
 - `waiters[].eta.*` the live ETA `{lo_ms, hi_ms, low_data}`, or `null`
+- `waiters[].claimant_kind` `agent` or `person` from a Lease's ticket, `null` for a job or a hub-job or for a ticket written before v1.2.56; readers build the Claimant per the 2026-11-28 additive note (`claimantOf` in `tools/registry/signals.mjs` is the hub's own implementation of it)
 - `waiters[].request` a Pool request's id; only on the row of a Pool request, which is listed once
 - `waiters[].pool` the Pool the request waits on; only on the row of a Pool request
 - `waiters[].positions.*` the request's place in each member's queue, by lock; only on the row of a Pool request

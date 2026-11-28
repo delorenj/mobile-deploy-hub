@@ -139,7 +139,7 @@ development_status:
 
   epic-11: backlog
   11-1-v1c-tuning-lives-in-two-strict-policy-blocks: done
-  11-2-waiter-rows-carry-their-claimant-kind: backlog
+  11-2-waiter-rows-carry-their-claimant-kind: done
   11-3-a-timeout-event-names-the-holds-that-blocked-it: backlog
   11-4-the-catch-up-writes-delivered-and-the-pending-fold-keeps-the: backlog
   11-5-every-reachability-reading-says-how-long-its-state-has-held: backlog
