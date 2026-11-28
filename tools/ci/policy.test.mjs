@@ -292,3 +292,114 @@ test('the api block is strict: two different ports, a keepalive of 1..30 s, a po
   Object.assign(copy.api, { hub_api_port: 9000, host_agent_port: 9001, stream_keepalive_s: 30, peer_connect_timeout_s: 10 });
   assert.doesNotThrow(() => parsePolicy(JSON.stringify(copy)), 'a tuning change is a valid release, not a parse error');
 });
+
+// ---------------------------------------------------------------------------------------------------- Story 11.1 (AD-60, AD-46)
+
+test('the signals block is strict: four positive whole numbers, and no other key', () => {
+  const base = JSON.parse(source);
+  const want = { starvation_wait_min: 15, away_flag_min: 30, retire_suggest_absent_days: 14, pending_lookback_days: 30 };
+  assert.deepEqual(base.signals, want);
+  assert.deepEqual(loadPolicy().policy.signals, want);
+  const bad = {
+    'no signals block': p => { delete p.signals; },
+    'signals is not an object': p => { p.signals = 15; },
+    'signals is a list': p => { p.signals = [15, 30, 14, 30]; },
+    'an unknown signals key (a later story adds its own key and its own test)': p => { p.signals.stale_after_min = 5; },
+    'no starvation wait': p => { delete p.signals.starvation_wait_min; },
+    'no away flag': p => { delete p.signals.away_flag_min; },
+    'no retire suggestion': p => { delete p.signals.retire_suggest_absent_days; },
+    'no pending look-back': p => { delete p.signals.pending_lookback_days; },
+    'starvation wait zero': p => { p.signals.starvation_wait_min = 0; },
+    'a negative starvation wait': p => { p.signals.starvation_wait_min = -15; },
+    'a fractional starvation wait': p => { p.signals.starvation_wait_min = 7.5; },
+    'a starvation wait as text': p => { p.signals.starvation_wait_min = '15'; },
+    'a starvation wait as a boolean': p => { p.signals.starvation_wait_min = true; },
+    'an away flag of zero': p => { p.signals.away_flag_min = 0; },
+    'a fractional away flag': p => { p.signals.away_flag_min = 0.5; },
+    'an away flag as text': p => { p.signals.away_flag_min = '30'; },
+    'retire suggestion of zero': p => { p.signals.retire_suggest_absent_days = 0; },
+    'a negative retire suggestion': p => { p.signals.retire_suggest_absent_days = -14; },
+    'a retire suggestion as text': p => { p.signals.retire_suggest_absent_days = '14'; },
+    'a pending look-back of zero': p => { p.signals.pending_lookback_days = 0; },
+    'a fractional pending look-back': p => { p.signals.pending_lookback_days = 1.5; },
+    'a pending look-back as a boolean': p => { p.signals.pending_lookback_days = false; },
+  };
+  for (const [name, change] of Object.entries(bad)) {
+    const copy = structuredClone(base);
+    change(copy);
+    assert.throws(() => parsePolicy(JSON.stringify(copy)), /policy\.json: .*signals/, name);
+  }
+  const copy = structuredClone(base);
+  copy.signals.starvation_wait_min = 20;
+  assert.doesNotThrow(() => parsePolicy(JSON.stringify(copy)), 'a tuning change is a valid release, not a parse error');
+});
+
+test('the capacity block is strict: whole-number counts and spans, shares in (0, 1), a fidelity band, the window in order, and no other key', () => {
+  const base = JSON.parse(source);
+  const want = { admin_hold_min: 240, default_window_days: 14, max_window_days: 30, warmup_h: 24, model_max_pinned_share: 0.2, abandon_flag_share: 0.1, fidelity_band: [0.5, 2], contention_revisit_count: 2, contention_revisit_days: 14 };
+  assert.deepEqual(base.capacity, want);
+  assert.deepEqual(loadPolicy().policy.capacity, want);
+  const bad = {
+    'no capacity block': p => { delete p.capacity; },
+    'capacity is not an object': p => { p.capacity = 240; },
+    'capacity is a list': p => { p.capacity = [240]; },
+    'an unknown capacity key': p => { p.capacity.unknown_key = 1; },
+    'a second low-data threshold (the one low-data key stays queue.eta_low_data_min_holds)': p => { p.capacity.low_data_min_holds = 20; },
+    'no admin hold': p => { delete p.capacity.admin_hold_min; },
+    'no default window': p => { delete p.capacity.default_window_days; },
+    'no maximum window': p => { delete p.capacity.max_window_days; },
+    'no warmup': p => { delete p.capacity.warmup_h; },
+    'no pinned share': p => { delete p.capacity.model_max_pinned_share; },
+    'no abandon share': p => { delete p.capacity.abandon_flag_share; },
+    'no fidelity band': p => { delete p.capacity.fidelity_band; },
+    'no revisit count': p => { delete p.capacity.contention_revisit_count; },
+    'no revisit days': p => { delete p.capacity.contention_revisit_days; },
+    'an admin hold of zero': p => { p.capacity.admin_hold_min = 0; },
+    'a negative admin hold': p => { p.capacity.admin_hold_min = -240; },
+    'a fractional admin hold': p => { p.capacity.admin_hold_min = 2.5; },
+    'an admin hold as text': p => { p.capacity.admin_hold_min = '240'; },
+    'an admin hold as a boolean': p => { p.capacity.admin_hold_min = true; },
+    'a default window of zero': p => { p.capacity.default_window_days = 0; },
+    'a fractional default window': p => { p.capacity.default_window_days = 0.5; },
+    'a maximum window as text': p => { p.capacity.max_window_days = '30'; },
+    'a warmup of zero': p => { p.capacity.warmup_h = 0; },
+    'a negative warmup': p => { p.capacity.warmup_h = -24; },
+    'a revisit count of zero': p => { p.capacity.contention_revisit_count = 0; },
+    'a fractional revisit count': p => { p.capacity.contention_revisit_count = 1.5; },
+    'a revisit days of zero': p => { p.capacity.contention_revisit_days = 0; },
+    'a revisit days as text': p => { p.capacity.contention_revisit_days = '14'; },
+    'a pinned share of zero': p => { p.capacity.model_max_pinned_share = 0; },
+    'a pinned share of one': p => { p.capacity.model_max_pinned_share = 1; },
+    'a negative pinned share': p => { p.capacity.model_max_pinned_share = -0.1; },
+    'a pinned share over one': p => { p.capacity.model_max_pinned_share = 1.5; },
+    'a pinned share as text': p => { p.capacity.model_max_pinned_share = '0.2'; },
+    'a pinned share as a boolean': p => { p.capacity.model_max_pinned_share = true; },
+    'an abandon share of zero': p => { p.capacity.abandon_flag_share = 0; },
+    'an abandon share of one': p => { p.capacity.abandon_flag_share = 1; },
+    'an abandon share as text': p => { p.capacity.abandon_flag_share = '0.1'; },
+    'a band of one number': p => { p.capacity.fidelity_band = [0.5]; },
+    'a band of three numbers': p => { p.capacity.fidelity_band = [0.5, 2, 3]; },
+    'a band whose low is one': p => { p.capacity.fidelity_band = [1, 2]; },
+    'a band whose high is one': p => { p.capacity.fidelity_band = [0.5, 1]; },
+    'a band whose low is zero': p => { p.capacity.fidelity_band = [0, 2]; },
+    'a band with a text high': p => { p.capacity.fidelity_band = [0.5, '2']; },
+    'a band as an object': p => { p.capacity.fidelity_band = { lo: 0.5, hi: 2 }; },
+  };
+  for (const [name, change] of Object.entries(bad)) {
+    const copy = structuredClone(base);
+    change(copy);
+    assert.throws(() => parsePolicy(JSON.stringify(copy)), /policy\.json: .*capacity/, name);
+  }
+  const outOfOrder = structuredClone(base);
+  outOfOrder.capacity.max_window_days = 10;
+  assert.throws(() => parsePolicy(JSON.stringify(outOfOrder)), /policy\.json: .*max_window_days.*default_window_days/, 'the window-order refusal names both keys');
+  for (const change of [
+    p => { p.capacity.max_window_days = p.capacity.default_window_days; },
+    p => { p.capacity.fidelity_band = [0.25, 4]; },
+    p => { p.capacity.admin_hold_min = 480; p.capacity.warmup_h = 48; p.capacity.model_max_pinned_share = 0.5; p.capacity.abandon_flag_share = 0.05; p.capacity.contention_revisit_count = 3; p.capacity.contention_revisit_days = 7; },
+  ]) {
+    const copy = structuredClone(base);
+    change(copy);
+    assert.doesNotThrow(() => parsePolicy(JSON.stringify(copy)), 'a tuning change is a valid release, not a parse error');
+  }
+});
