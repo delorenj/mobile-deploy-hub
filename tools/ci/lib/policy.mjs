@@ -159,7 +159,7 @@ export const editionPinOf = (app, name) => app?.android?.editions?.[name] ?? nul
 export function parsePolicy(source) {
   let policy;
   try { policy = JSON.parse(source); } catch (error) { fail(`not valid JSON (${error.message})`); }
-  exact('policy', policy, ['schema', 'bump', 'event', 'manifest_schema', 'apps', 'callers', 'runners', 'devices', 'delivery', 'mac', 'catch_up', 'queue', 'registry', 'api'], ['completion', 'shared_bundle_allowlist']);
+  exact('policy', policy, ['schema', 'bump', 'event', 'manifest_schema', 'apps', 'callers', 'runners', 'devices', 'delivery', 'mac', 'catch_up', 'queue', 'registry', 'signals', 'capacity', 'api'], ['completion', 'shared_bundle_allowlist']);
   if (policy.schema !== 1) fail('schema must be 1');
 
   exact('bump', policy.bump, ['levels', 'default']);
@@ -261,6 +261,8 @@ export function parsePolicy(source) {
 
   queueBlock(policy.queue);
   registryBlock(policy.registry);
+  signalsBlock(policy.signals);
+  capacityBlock(policy.capacity);
   apiBlock(policy.api);
 
   // What "shipped" means, for every app at once (TOWE-76): the required targets, what the gate does when a required
@@ -309,6 +311,34 @@ function queueBlock(queue) {
 function registryBlock(registry) {
   exact('registry', registry, ['reachability_max_age_s']);
   positive('registry.reachability_max_age_s', registry.reachability_max_age_s);
+}
+
+// The v1c Signals' tuning (Story 11.1; AD-60, AD-46), one strict block that each Signals story grows by its own keys and no others.
+// Story 11.1 pins the four judgements Epic 11 serves: how long a waiter waits before it is starving, how long a device reading holds
+// before the device is flagged away, how many absent days suggest retiring a runtime Resource, and how far back the pending fold
+// looks on its first snapshot. Every value is a positive whole number. The one low-data threshold stays
+// queue.eta_low_data_min_holds: no *low_data* key may ever appear here (tools/thresholds.test.mjs scans for one).
+export const signalsKeys = Object.freeze(['starvation_wait_min', 'away_flag_min', 'retire_suggest_absent_days', 'pending_lookback_days']);
+function signalsBlock(signals) {
+  exact('signals', signals, [...signalsKeys]);
+  for (const key of signalsKeys) positive(`signals.${key}`, signals[key]);
+}
+
+// The Capacity Estimate's tuning (Story 11.1; AD-60, AD-46), one strict block, inert until Epic 12 reads it. Story 11.1 pins the
+// window the estimate reads (default and maximum days, max never below default), the warmup hours a Resource serves before its
+// record counts, the shares (each a finite number strictly between 0 and 1) of the model a pinned Resource may take and of
+// contention that flags an abandon, the fidelity band a ratio must stay inside ([lo, hi] with 0 < lo < 1 < hi), and the contention
+// revisit's count and days. Every count, minute, hour and day is a positive whole number.
+export const capacityKeys = Object.freeze(['admin_hold_min', 'default_window_days', 'max_window_days', 'warmup_h', 'model_max_pinned_share', 'abandon_flag_share', 'fidelity_band', 'contention_revisit_count', 'contention_revisit_days']);
+const share = (where, value) => { if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value >= 1) fail(`${where} must be a number strictly between 0 and 1`); };
+function capacityBlock(capacity) {
+  exact('capacity', capacity, [...capacityKeys]);
+  for (const key of ['admin_hold_min', 'default_window_days', 'max_window_days', 'warmup_h', 'contention_revisit_count', 'contention_revisit_days']) positive(`capacity.${key}`, capacity[key]);
+  share('capacity.model_max_pinned_share', capacity.model_max_pinned_share);
+  share('capacity.abandon_flag_share', capacity.abandon_flag_share);
+  const band = capacity.fidelity_band;
+  if (!Array.isArray(band) || band.length !== 2 || band.some(value => typeof value !== 'number' || !Number.isFinite(value)) || !(band[0] > 0 && band[0] < 1 && band[1] > 1)) fail('capacity.fidelity_band must be [lo, hi], two finite numbers with 0 < lo < 1 < hi');
+  if (capacity.max_window_days < capacity.default_window_days) fail('capacity.max_window_days must be at least capacity.default_window_days');
 }
 
 // The Hub API's and the Host Agent's tuning (AD-46), one strict block that each service story grows by its own keys and no others.

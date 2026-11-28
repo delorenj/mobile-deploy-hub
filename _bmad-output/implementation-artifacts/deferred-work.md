@@ -236,3 +236,11 @@ source_spec: `spec-10-4-freeze-the-contract-and-prove-nothing-leaks.md`
 severity: medium
 reason: `withQa` (tools/host-agent/routes.mjs) takes `knownOf(ctx).qaIds()`: the Hub API's last `GET /resources` answer, else the seed. `known.refresh` runs once after bind, and again only on a Hold request that names a Resource. `GET /leases/{id}`, and an extend with no `resource`, name none. A phone can be in the agent's seed (devices.json) as non-QA and later marked `dedicated_qa` through `POST /registry/resources/{id}`. If the boot refresh failed, or the mark came after it, a CLI Lease with a connect on that phone serves `env.ANDROID_SERIAL`. A phone missing from `known` is not in the agent's fleet, so its Lease is 404 and does not leak. The agent's `GET /status` depends on `known` the same way (pre-existing, AD-41). This cannot happen in today's deployment: the only spoke is the Mac, which has no phones. To settle it, add a Host Agent test whose `request` seam fails, plus a seed phone that the Registry marks QA. Then either refresh `known` on Lease reads or redact every phone serial while (declared severity: medium (unverified))
 status: open
+
+### DW-20: The catch-up hardcodes a 6-hour pending look-back that shares its name with the new signals.pending_lookback_days (30 days).
+origin: spec-deferred 2b7635fefb8f
+location: tools/catchup/catchup.mjs:298
+source_spec: `spec-11-1-v1c-tuning-lives-in-two-strict-policy-blocks.md`
+severity: low
+reason: tools/catchup/catchup.mjs:298 has `pendingLookbackMs = 6 * 3600_000`, which finds the delivery-pending event on the catch-up refusal path. It predates this story and is a different concept from the Epic 11 pending fold's first-snapshot look-back, so it does not violate AD-60 today. Two "pending look-back" values (6 h and 30 d) now exist side by side, and the key-name scan cannot catch a copied bare number. Story 11.4 (the pending fold) should name which one it uses and whether the catch-up's window belongs in policy.
+status: open

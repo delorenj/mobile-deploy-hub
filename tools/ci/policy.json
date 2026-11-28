@@ -58,5 +58,7 @@
   "catch_up": { "android_every_s": 120, "ios_every_s": 300, "max_failures": 3 },
   "queue": { "wait_margin_min": 2, "hold_allowance_min": { "plan": 5, "android": 15, "ios": 60 }, "grace_min": 10, "reservation_ceiling_min": 180, "deploy_target_lease_max_min": 60, "catchup_attempt_s": 5, "catchup_pending_wait_min": 30, "eta_window_days": 30, "eta_low_data_min_holds": 20 },
   "registry": { "reachability_max_age_s": 60 },
+  "signals": { "starvation_wait_min": 15, "away_flag_min": 30, "retire_suggest_absent_days": 14, "pending_lookback_days": 30 },
+  "capacity": { "admin_hold_min": 240, "default_window_days": 14, "max_window_days": 30, "warmup_h": 24, "model_max_pinned_share": 0.2, "abandon_flag_share": 0.1, "fidelity_band": [0.5, 2], "contention_revisit_count": 2, "contention_revisit_days": 14 },
   "api": { "hub_api_port": 8794, "host_agent_port": 8795, "stream_keepalive_s": 15, "peer_connect_timeout_s": 5 }
 }
