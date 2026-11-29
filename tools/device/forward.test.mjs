@@ -186,6 +186,24 @@ test('forwardHold of a cancel carries host (the target\'s key) and its own pool;
   assert.deepEqual([b.sent[0].body.host, b.sent[0].body.pool, b.sent[0].waitMs, b.sent[0].body.id], ['linux', 'phone', 0, undefined]);
 });
 
+test('forwardHold of a Reservation force-release sends the body as received plus the actor and carries no resource, though one Resource is named', async () => {
+  const key = 'POST /reservations/{run_key}/force-release';
+  assert.equal(NAMED[key].carries, false);
+  assert.ok(Object.entries(NAMED).every(([other, entry]) => other === key || entry.carries !== false), 'every other route carries');
+  const b = bridge();
+  const body = { why: 'dead run', holder: 'ops', name: 'mac-ios' };
+  const place = placeFor(null, 'linux', key, body);
+  assert.equal(place.host, 'mac');
+  assert.equal(place.single.id, 'ios-lane', 'one Resource is named, and still nothing is carried');
+  await forwardHold({ key, request: { method: 'POST', path: '/reservations/acme--app--1/force-release', body }, input: NAMED[key].check(body), place, rev: 7, door: 'api', ctx: { request: b.request } });
+  const sent = b.sent[0];
+  assert.deepEqual([sent.host, sent.path, sent.forwarded, sent.waitMs, sent.budgetMs], ['mac', '/reservations/acme--app--1/force-release', 'api', 0, 0]);
+  assert.deepEqual(Object.keys(sent.body).sort(), ['actor', 'holder', 'name', 'why']);
+  assert.deepEqual(sent.body.actor, { holder: 'ops', via: 'api' });
+  assert.equal(sent.body.id, undefined);
+  assert.equal(sent.body.resource, undefined);
+});
+
 test('forwardHold with no seam uses the hub-client request: a far host that does not answer is HUB_DEVICE_AWAY, and the signal ends it', async () => {
   const body = { resource: 's24', for_ms: 1000, holder: 'a', why: 'x' };
   const ctx = { hostKey: () => 'mac', policy, devices, sshImpl: () => { throw Object.assign(new Error('spawn ssh ENOENT'), { code: 'ENOENT' }); } };
