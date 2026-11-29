@@ -1,6 +1,6 @@
 # MOBI-7 implementation review checkpoint
 
-Status: **independent SPEC PASS then QUALITY PASS on exact `f7c361a8c7c60879cb95325375869017586f1377`; remote-main pull was a no-op and the fresh full gate passed; newer local-main integration blocked, not landed**. Both reports were read and their exact verdicts are preserved in [the ordered review record](https://github.com/delorenj/mobile-deploy-hub/blob/mobi-7/docs/mobi-7-reviews.md). Q1 and Q2 are independently resolved. No production or test files changed in this delivery slice. The parent owns integration compatibility confirmation, ticket links and final main landing instruction. This checkpoint does not close MOBI-7 or claim live Holocene/Bloodbank integration.
+Status: **independent SPEC PASS then QUALITY PASS on exact `f7c361a8c7c60879cb95325375869017586f1377`; current local main `f1e133b8df0cf3919e5c98bff069e39eaf33e119` incorporated into `mobi-7` as `be1a8289dc99d2f9b9a34abfecd4a8c4cc4350e9`; single integrated full gate FAILED (2405/2406); ready for narrow independent integration review with that verification blocker; not landed**. Both original reports were read and their exact verdicts are preserved in [the ordered review record](https://github.com/delorenj/mobile-deploy-hub/blob/mobi-7/docs/mobi-7-reviews.md). Q1 and Q2 are independently resolved. All MOBI-7-owned production and test files remain byte-identical to F7C361A; newer upstream source arrived through the automatic normal merge only. The parent owns integration compatibility confirmation, ticket links and final main landing instruction. This checkpoint does not close MOBI-7 or claim live Holocene/Bloodbank integration.
 
 Ticket: https://plane.delo.sh/33god/browse/MOBI-7/
 
@@ -12,7 +12,7 @@ Ticket: https://plane.delo.sh/33god/browse/MOBI-7/
 - Main advanced during implementation. After inspecting its nine-path diff, a second `git merge --no-edit main` fast-forwarded **only the implementation branch** to `0829191c86aed800c5c5dc417efeb450949e6cb4`. During F3 correction, main advanced to `fa8b838637644471cf043d1fdd07c068563960c1`; its four-path workflow/operator diff was inspected and normal-merged **into `mobi-7` only** as `8dd16002d87b721dd3a8ac2297c74d1a233c671e`. These upstream changes were not authored by this worker. No main checkout edit or feature landing occurred.
 - During Q1 correction, inspected main's 19-path release-notes and capacity-sample advancement, then normal-merged main `9285df40dbca45026fdb53d21854b4ab69d9cf62` into `mobi-7` as `1149c858ec8b99d223b21069267cf2199c496246`. Those upstream changes are not Q1-owned edits. Gates below ran after that merge. Later main advancement is not claimed as tested by this checkpoint.
 - Q2 correction starts from published `166a1d50f6ebca495587a8d6c9de54fd602f58a3` and makes **no new main merge**. Incorporated/tested main remains `9285df40dbca45026fdb53d21854b4ab69d9cf62`; later local main `6ebb67379cba7e6d76979b0526ce910dd287733b` was observed read-only, not incorporated or claimed tested. Q2-owned paths are only `tools/device/farm-lifecycle.test.mjs` and this document.
-- Reviewed implementation/test candidate: [`f7c361a8c7c60879cb95325375869017586f1377`](https://github.com/delorenj/mobile-deploy-hub/commit/f7c361a8c7c60879cb95325375869017586f1377). Both ordered independent verdicts bind to that exact SHA. Later delivery commits change evidence only; their SHA is reported separately and is not substituted for the reviewed artifact.
+- Reviewed implementation/test candidate: [`f7c361a8c7c60879cb95325375869017586f1377`](https://github.com/delorenj/mobile-deploy-hub/commit/f7c361a8c7c60879cb95325375869017586f1377). Both ordered independent verdicts bind to that exact SHA. Later manual delivery edits change evidence only; newer upstream source is incorporated solely by the automatic merge below. Delivery/integration SHAs are reported separately, not substituted for the originally reviewed artifact.
 - Independent verdicts and evidence attribution: [SPEC PASS then QUALITY PASS](https://github.com/delorenj/mobile-deploy-hub/blob/mobi-7/docs/mobi-7-reviews.md).
 - Owned paths only:
   - `tools/device/farm-snapshot.mjs`
@@ -59,9 +59,9 @@ The prerequisite was assessed from owner acceptance **and artifacts**, not the P
 | 2 — Versioned inventory | `format: 1`; documented illustrative response and fixture tests for Android phones, a registered Android tablet with capability limits, existing `ios-lane`, Leases/job Holds/waiters/Reservations, declared emulator profiles/configured capacity versus managed records and running managed/foreign instances. Dedicated-QA identity redaction uses the service audience. Real mapper regression keeps unobserved lanes, aliases and mismatched seeded identities unknown (F2). | Corrected; independent SPEC PASS, then QUALITY PASS on F7C361A. |
 | 3 — Honest availability | Fixtures cover reachable/free, held, unauthorized, offline, absent, unknown and stale. Availability requires current reachable/free, no live waiter (including folded Pool member positions), and no blocking Reservation. Real lower-level lock/Queue/Reservation/managed-state failures (F1) and process-root `ENOTDIR`/`EACCES` plus the related source-health audit (F3) explicitly degrade dependent state, not healthy-empty. Readable Registry/capacity, process rows and unaffected observations remain. Failed capacity/ownership/liveness/ETA are not asserted as known. The iPad is bound to the mapper's exact identity (F2); unsupported/other-host observations are unknown. | Corrected; independent SPEC PASS, then QUALITY PASS on F7C361A. |
 | 4 — Bounded and isolated reads | Maximum production query deadline is 6000 ms. An authority-free supervisor now retains deadline/disconnect cleanup even when its caller exits or blocks (Q1). Actual CLI SIGTERM/SIGINT leave no live reader/supervisor and keep signal semantics; explicit library exit cleans three concurrent reader groups and preserves caller handlers. Startup disconnect, early exit, six concurrent success/timeouts, Registry/Claims FIFO partial results, real CLI deadline and stale exports all pass. Only query-created groups are signaled. | Corrected; independent SPEC PASS, then QUALITY PASS on F7C361A. |
-| 5 — Existing implementation reused | `claims.statusView`, `phonesOf`, `viewRecord`, `viewPools`, `readRegistry`, `hostPool`, `PROFILES` and existing process inventory remain authorities. Narrow opt-in reader diagnostics preserve existing return contracts; default/diagnosed status parity and frozen Hub API/Host Agent tests pass. Contract documentation states local-host-only live observation and unchanged transport; `/capacity` remains reserved, not a new route. | Corrected; independent SPEC PASS, then QUALITY PASS on F7C361A. |
+| 5 — Existing implementation reused | `claims.statusView`, `phonesOf`, `viewRecord`, `viewPools`, `readRegistry`, `hostPool`, `PROFILES` and existing process inventory remain authorities. Narrow opt-in reader diagnostics preserve existing return contracts; default/diagnosed status parity and frozen Hub API/Host Agent tests pass. The snapshot adds no route. Upstream Story 12.5 subsequently adds the independent `/capacity` route to contract 1 through the merge below; that is not a MOBI-7 implementation change. | Corrected; independent SPEC PASS, then QUALITY PASS on F7C361A; newer-main compatibility review pending. |
 | 6 — Bloodbank contract only | `docs/device-farm-snapshot.md` defines non-routable request/result/failure payloads, payload request correlation, canonical CloudEvents metadata, `correlationid`/`causationid`, degraded/failure behavior and owner registration gates after reading Bloodbank naming and schemas. No locally invented publishable event type, subscription, direct interservice call or recurring schedule. | Accepted by both independent reviews; Bloodbank-owned registration remains deliberately deferred before activation. |
-| 7 — Evidence and review | Node 24 hermetic tests use injected observations, fake ADB trap, managed/foreign process inventory, nonempty scratch state digests, a live unrelated sentinel, and real blocked-reader/CLI deadline checks. Relevant suites and the complete gate passed below. Branch publication is authorized; parent must attach exact-candidate independent spec and then quality verdicts to the ticket before landing. | Verification and exact-candidate ordered reviews complete; **newer-main integration, ticket links and landing remain pending**. |
+| 7 — Evidence and review | Node 24 hermetic tests use injected observations, fake ADB trap, managed/foreign process inventory, nonempty scratch state digests, a live unrelated sentinel, and real blocked-reader/CLI deadline checks. Relevant suites and the complete gate passed below. Branch publication is authorized; parent must attach exact-candidate independent spec and then quality verdicts to the ticket before landing. | Verification and exact-candidate ordered reviews complete; local main integrated; **integrated full gate has one failure; narrow integration review, ticket links and landing remain pending**. |
 
 ## Actual verification
 
@@ -88,7 +88,9 @@ No failed or cancelled Q2 verification runs occurred. Repeated green runs are st
 
 Historical gates: F3 `efb078fa5f109b9d934dfad6e6c548b700f8376e` had **132 targeted / 2268 full** but subsequently failed QUALITY Q1. Q1 `166a1d50f6ebca495587a8d6c9de54fd602f58a3` had **140 targeted / 2311 full** and fresh SPEC PASS; QUALITY confirmed Q1 fixed but reproduced Q2 in an initial targeted run and the first of twelve repetitions. Those earlier green worker gates did not refute Q2. Initial Q1 fixture issues (awaiting `close` after IPC disconnect and overstrict healthy-status assertion) were corrected before its published gates and remain historical, not Q2 failures.
 
-## Delivery checkpoint — 2026-11-29
+## Historical delivery checkpoint — 2026-11-29 (before explicit local-main incorporation)
+
+The remote/local-tip blocker in this subsection was subsequently resolved by the explicit incorporation instruction and the actual merge recorded below. Its earlier gate is not relabelled as an integrated-candidate pass.
 
 ### Exact review acceptance
 
@@ -128,10 +130,64 @@ All production and test paths remained byte-identical to F7C361A; only this docu
 - Two earlier full-gate attempts were **not passes**. The first timed out at the tool's 300-second bound (exit **124**); the second was explicitly stopped after the same unchanged legacy `tools/device/emulator.test.mjs` stalled, leaving one test-owned `setInterval` sleeper. Its wrapper returned **1**, with SIGTERM/interrupted-test output, not a green test footer. The runner group's PID/start identity and the sleeper's exact child lineage were recorded before stopping only those test-created processes; no discovered managed/foreign process was signaled.
 - Attribution: `heavy env TMPDIR=/home/delorenj/.hermes/profiles/mobile-deploy-hub-pm/cache/scratch mise x node@24 -- node --test --test-timeout=20000 tools/device/emulator.test.mjs` exited **0**, **30/30**, zero failures/cancellations/skips, **33058.464374 ms**. The subsequent complete gate above passed with the explicit scratch TMPDIR. Earlier attempts inherited `/home/delorenj/.claude/tmp` through the shell environment. That is an observed environment difference, **not a proven root cause**. No legacy-test/source changes were made.
 
+## Local-main integration checkpoint — 2026-11-29
+
+### Actual merge and source identity
+
+The parent explicitly directed incorporation of local `main` with `git merge main --no-edit` in the existing `mobi-7` worktree, without landing or publishing standalone main. The initial clean preflight saw the named `64331cb4ed4ee46b05229d4571f2f8abcbac92ad`. Before mutation its tip advanced to **`f1e133b8df0cf3919e5c98bff069e39eaf33e119`**. The guarded command stopped before merging the old assumption (exit 1, no merge state or files changed). The additional Story 12.5 two-commit/16-path delta was inspected, then the current tip was incorporated as authorized.
+
+- `git merge main --no-edit`: exit **0**, normal `ort` merge, **no conflicts**. Merge/source candidate: [`be1a8289dc99d2f9b9a34abfecd4a8c4cc4350e9`](https://github.com/delorenj/mobile-deploy-hub/commit/be1a8289dc99d2f9b9a34abfecd4a8c4cc4350e9), parents `23c98ba5e5ee7b17d5edf995fb035acbc5c308e8` and `f1e133b8df0cf3919e5c98bff069e39eaf33e119`.
+- The latter includes the requested `64331cb` plus Story 12.5 (`798c958b7a0f82364772738ffb81069e53e1768a` and its main merge). Main was clean and ten commits ahead of origin at incorporation; its checkout/ref were not edited or pushed by this worker.
+- Merge delta against the feature parent: **22 paths, 3768 insertions, 54 deletions** (eight newer commits/four story implementation/merge pairs relative to incorporated main `9285df4`). These changes are owned upstream, not manual MOBI-7 edits.
+- Exact-path `git diff --quiet F7C361A BE1A828 -- <all MOBI-7-owned source/test/contract-doc paths>`: exit **0**. All original owned production/test files and `docs/device-farm-snapshot.md` remain byte-identical to the accepted candidate.
+- Exact-path comparison of all 22 incoming paths against upstream `f1e133b`: exit **0**. No conflict resolution or manual change of upstream source/tests/contracts/planning records occurred. `git diff --check`: exit **0**.
+- This evidence update is the **only manual file edit** in this integration slice. The final evidence commit has the same production/test tree as tested merge BE1A828; its exact SHA is handed back separately.
+
+### Incoming upstream delta for narrow compatibility review
+
+Stories 12.2–12.4 add request-driven incremental capacity folding/cache, bounded deterministic replay, and a modelled number only where valid. Story 12.5 additionally activates `GET /capacity` as an **additive Hub-API-only contract-1 route** (Host Agent still 404), adds its answer glue/series/flags/async estimator turn seam, exports `timeOf`, and advances the frozen contract/tests. Therefore the earlier statement that `/capacity` was reserved is historical; MOBI-7 itself still adds no HTTP route. The incoming files, all retained exactly from upstream, are:
+
+- `_bmad-output/implementation-artifacts/deferred-work.md`
+- `_bmad-output/implementation-artifacts/spec-12-2-the-fold-advances-on-request-and-never-blocks-the-loop.md`
+- `_bmad-output/implementation-artifacts/spec-12-3-the-replay-is-bounded-deterministic-and-honest-about-its-range.md`
+- `_bmad-output/implementation-artifacts/spec-12-4-the-modelled-number-appears-only-where-it-is-valid.md`
+- `_bmad-output/implementation-artifacts/spec-12-5-get-capacity-is-one-additive-route-of-contract-1.md`
+- `_bmad-output/implementation-artifacts/sprint-status.yaml`
+- `docs/hub-api-contract.md`
+- `tools/host-agent/server.test.mjs`
+- `tools/hub-api/capacity-answer.mjs`
+- `tools/hub-api/capacity-answer.test.mjs`
+- `tools/hub-api/capacity-fold-reader.test.mjs`
+- `tools/hub-api/capacity-fold-timing.test.mjs`
+- `tools/hub-api/capacity-fold.mjs`
+- `tools/hub-api/contract-freeze.json`
+- `tools/hub-api/contract.test.mjs`
+- `tools/hub-api/leak.test.mjs`
+- `tools/hub-api/routes.mjs`
+- `tools/hub-api/server.mjs`
+- `tools/registry/capacity.mjs`
+- `tools/registry/capacity.test.mjs`
+- `tools/registry/history.mjs`
+- `tools/thresholds.test.mjs`
+
+Narrow review should validate this integration delta against the already accepted snapshot/optional-reader-diagnostic behavior, including the changed contract-1 floor. The original ordered reviews bind to F7C361A, not to BE1A828 or this upstream work. No new review verdict is asserted here.
+
+### One actual integrated full gate — FAILED, not stalled or retried
+
+Executed once on merge BE1A828:
+
+`heavy env TMPDIR=/home/delorenj/.hermes/profiles/mobile-deploy-hub-pm/cache/scratch mise run check`
+
+- Actual command/exit receipt: **1**. Node **v24.15.0**, actionlint **passed**; complete test footer: **2406 tests, 2405 pass, 1 fail, 0 cancelled, 0 skipped, 0 todo**, **153011.577743 ms**. This is a completed **failed** gate, not a green gate or an inferred wrapper result.
+- Sole failure: `tools/device/emulator.test.mjs:641:1`, “release emulator never takes an empty or malformed id, and a bare `release emulator` means $HUB_LEASE_ID, never the s26.” At **line 646**, the second fake `lease emulator` result was **1**, expected **0** (`AssertionError [ERR_ASSERTION]`). The assertion does not print its stderr, so its underlying cause is **not established** by this log.
+- The failing file, `tools/device/emulator.mjs`, and `tools/device/emulator-fixtures.mjs` are each byte-identical to F7C361A (`git diff --quiet` exits **0**). This is unchanged-code attribution, **not proof that the failure is unrelated or pre-existing**; the integrated full-gate acceptance remains blocked.
+- The snapshot/lifecycle/source-health and changed contract/capacity cases ran in the same complete gate without an additional failure. Observed CLI SIGTERM/SIGINT query-owned cleanup **95.7 / 24.0 ms**; unrelated sentinel survived. These successes do not override the sole failed test.
+- Raw runtime output/exit receipt remain **untracked scratch only**: `mobi7-integrated-be1a828-check.log` and `mobi7-integrated-be1a828-check.exit` (`1`). No broad retry, standalone rerun, source/test repair, or manufactured pass followed this result, per the parent's verification budget.
+
 ## Review handoff and remaining boundaries
 
 - Ordered exact-candidate SPEC and QUALITY reviews are complete. Parent still owns attaching the published verdict/execution links to MOBI-7; no ticket mutation or closure occurred here.
-- Preserve `origin/mobi-7`. Resolve the remote/local-main mismatch, incorporate only the intended upstream into this existing worktree, then run the integrated gate and parent compatibility validation before final main landing. This checkpoint does not authorize skipping that specific checkpoint.
+- Preserve `origin/mobi-7`. Local main F1E133B is incorporated; the old remote/local-tip permission blocker is resolved. The candidate is available for **narrow independent integration review**, with the one full-gate failure above explicitly open. No final-main merge/push until the parent resolves integration compatibility and instructs landing. No standalone main publication occurred.
 - Bloodbank type/schema/routing/transport-size/redelivery/idempotency registration is a separate activation gate, not a live integration claim.
 - Local CLI cannot assert the remote host's live state. Declarations remain visible with unknown remote observations; existing multi-host Hub API transport is unchanged.
 - CodeGraph was unavailable because this worktree has no `.codegraph/` index; normal source reads/searches were used without initializing an index. This did not block implementation or verification.
