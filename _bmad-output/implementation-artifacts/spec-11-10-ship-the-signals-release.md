@@ -2,7 +2,7 @@
 title: 'Story 11.10: Ship the signals release (pre-release half)'
 type: 'chore'
 created: '2026-11-28'
-status: 'awaiting-operator'
+status: done
 operator_actions:
   - 'Merge this story branch into main and push main to origin; the release refuses a main that is not origin/main.'
   - 'Confirm `git ls-remote origin refs/tags/v1 refs/tags/v1.2.63` shows v1 on v1.2.62 and no v1.2.63 tag; if v1 moved or 1.2.63 is taken, retitle the `## v1.2.63` section of docs/hub-releases.md (and its test in tools/ci/v11.test.mjs) first.'
@@ -299,3 +299,18 @@ Status: awaiting-operator
 - The signals phase has never run live. Its first live run is the operator's `hosts:smoke`. The fake world matches the entry shape of `tools/registry/signals.mjs`, but it is not the real service.
 - Because the phase is on by default, a mismatch between the fake and the real `/status` or `status --json` would fail every smoke until fixed. `--no-signals` is the escape hatch.
 - Local main (`a99f056`) is ahead of origin/main (`ff83023`) by the whole of Epic 11, so the release must wait for the merge and push.
+
+## Operator Confirmation
+
+Confirmed 2026-11-29: the external actions this story owed were carried out.
+
+- Merge this story branch into main and push main to origin; the release refuses a main that is not origin/main.
+- Confirm `git ls-remote origin refs/tags/v1 refs/tags/v1.2.63` shows v1 on v1.2.62 and no v1.2.63 tag; if v1 moved or 1.2.63 is taken, retitle the `## v1.2.63` section of docs/hub-releases.md (and its test in tools/ci/v11.test.mjs) first.
+- From a fresh clean clone of main on big-chungus, run `mise run release -- 1.2.63`; confirm every app strict dry run is green, v1 moved to v1.2.63, and `git show v1.2.63` carries the notes and a `Roll back:` line.
+- After the release runner confirms its runs are finished, run `mise run hosts:install` on big-chungus from a clean checkout at tag v1.2.63 (the Mac must be awake); confirm the Hub API and Host Agent /health readbacks print equal contract and hub_version, and the services agree step passes.
+- Run `mise run hosts:smoke` on big-chungus (the signals phase is on by default; add `--lanes --history` when no iOS deploy holds or waits on mac-ios) and confirm HUB_SMOKE_OK v1.2.63 with a `HUB_SMOKE signals: ... listed under signals.starving by /status and hub-device status ... cleared <m> ms after the release` line.
+- Check the Mac Reservation force-release by name once by hand (Story 11.9): reserve `mac-ios` on the Mac, run `POST /reservations/{run_key}/force-release` against big-chungus with the Reservation's `name`, and confirm the Mac released it (and that a closed lid answers HUB_DEVICE_AWAY, exit 75).
+- Run `git unpushed` after the release and land what it lists; a clean report is the definition of done.
+- If the release is red or anything regresses: move v1 back to v1.2.62, then run `mise run hosts:install -- --allow-downgrade` from a clean checkout at v1.2.62.
+
+_Appended by the bmad-loop orchestrator (`bmad-loop confirm`, #335): a human confirmed these external actions out of band, and the story was advanced from `awaiting-operator` to `done`._
