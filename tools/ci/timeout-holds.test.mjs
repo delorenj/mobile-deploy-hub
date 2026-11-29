@@ -84,6 +84,23 @@ test('holder and two waiters ahead: three entries in order, whys intact', async 
   } finally { f.cleanup(); }
 });
 
+test('a deploy-job holder is kind job, holder <repo>#<run>, and its null why stays as it is', async () => {
+  const f = fixture();
+  try {
+    // A raw job owner record holds adb (a withLock job that never wrote a why), live because its pid is this process.
+    const dir = join(f.root, 'locks/adb.lock');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'owner.json'), JSON.stringify({ pid: process.pid, host: hostname(), repo: 'delorenj/other', run: '42', attempt: '1', job: 'android', format: 1, kind: 'job', started_at: new Date(T0).toISOString() }));
+    const error = await timeout(f);
+    const event = timeoutEvent(f);
+    assert.equal(event.holds.length, 1);
+    assert.deepEqual(event.holds[0], { role: 'holder', kind: 'job', holder: 'delorenj/other#42', lease_id: null, why: null, since: new Date(T0).toISOString(), until: null });
+    assert.equal(event.holds[0].why, null, 'a non-string why stays as it is');
+    assert.ok(!('holds_more' in event));
+    assert.deepEqual(error.holds, [{ ...event.holds[0] }], 'the error carries the same entry');
+  } finally { f.cleanup(); }
+});
+
 test('twenty blockers of 2 KiB whys: 8 named with cut whys, holds_more 13, the line under 4 KiB, the error uncut', async () => {
   const f = fixture();
   try {
@@ -142,12 +159,13 @@ test('fit step 1: oversized holds lose only their whys and all 8 entries stay', 
   const f = fitFixture();
   try {
     const holds = Array.from({ length: 8 }, (_, n) => ({ role: 'ahead', place: n + 1, kind: 'lease', holder: `agent-${n}`, lease_id: `l-${n}`, why: 'w'.repeat(1024), since: null, until: null }));
-    assert.equal(appendEvent({ event: 'timeout', lock: 'adb', holds }, f.seams), true, 'the line fits after the whys go');
+    assert.equal(appendEvent({ event: 'timeout', lock: 'adb', reason: 'delivery-pending', holds }, f.seams), true, 'the line fits after the whys go');
     const event = f.last();
     assert.equal(event.holds.length, 8, 'every entry kept');
     assert.ok(event.holds.every(hold => hold.why === null), 'every why is null');
     assert.deepEqual(event.holds.map(hold => hold.holder), holds.map(hold => hold.holder), 'the rest of each entry is intact');
     assert.ok(!('holds_more' in event), 'nothing was dropped, so no count');
+    assert.equal(event.reason, 'delivery-pending', 'holds shrink before free text, so the machine word is never cut');
     assert.ok(holds.every(hold => hold.why === 'w'.repeat(1024)), "the caller's entries are not mutated");
   } finally { f.cleanup(); }
 });
