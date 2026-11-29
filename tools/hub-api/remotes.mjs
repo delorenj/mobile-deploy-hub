@@ -13,7 +13,7 @@
 //                                  view, null when it has none>, unreachable: null | {since: <ISO>, reason}}`. `stale` is derived on every call and never stored.
 import { exitCodeOf } from '../device/claims.mjs';
 import { HOST_KEYS } from '../hub-client.mjs';
-import { isReachability } from '../registry/reachability.mjs';
+import { isIsoTime, isReachability } from '../registry/reachability.mjs';
 import { checkEvents } from './replica.mjs';
 
 export const PUSH_FORMAT = 1;
@@ -35,7 +35,8 @@ function checkReading(reading) {
     && orNull(isText)(reading.checked_at)
     && orNull(value => isNumber(value) && value >= 0)(reading.age_ms_at_receipt)
     && orNull(isNumber)(reading.received_at)
-    && orNull(isText)(reading.source);
+    && orNull(isText)(reading.source)
+    && (reading.since === undefined || orNull(isIsoTime)(reading.since));
 }
 
 // Checks the body of a push into the same fields, or throws HUB_USAGE 400 with a `reason` (checked in this order, before anything is stored):

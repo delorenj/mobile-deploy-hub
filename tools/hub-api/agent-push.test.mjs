@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadDevices } from '../ci/lib/devices.mjs';
-import { processStart } from '../ci/lib/lock.mjs';
+import { noteReachability, processStart } from '../ci/lib/lock.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
 import { fakeWire } from '../device/wire-fixtures.mjs';
@@ -325,6 +325,50 @@ test('stream: a push is a status frame within 250 ms (mocked), carrying the Mac\
     mock.timers.tick(CHANGE_DEBOUNCE_MS * 2);
     await flush();
     assert.equal(framesOf(sink).length, 2, 'a duplicate sends no frame');
+  } finally {
+    signals.emit('SIGTERM');
+    await running?.stopped;
+    mock.timers.reset();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the service primes its readings from the own log at start: since is the old run\'s start, not the restart (Story 11.5)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hub-api-since-'));
+  const env = { PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_ADB_SERVER_PORT: '5037' };
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const signals = new EventEmitter();
+  let listener;
+  class FakeServer extends EventEmitter {
+    constructor(handler) { super(); listener = handler; }
+    listen(port, host, callback) { process.nextTick(callback); return this; }
+    address() { return { port: 1 }; }
+    close(callback) { process.nextTick(callback); return this; }
+  }
+  const get = async url => {
+    const req = { method: 'GET', url, headers: {}, async *[Symbol.asyncIterator]() {} };
+    const res = new FakeSink();
+    await listener(req, res);
+    return JSON.parse(res.text);
+  };
+  let running;
+  try {
+    const old = T0 - 3 * 24 * 3600_000;
+    assert.equal(noteReachability({ resource: 's26', from: null, to: 'absent', checked_at: old, reason: 'probe' }, { env, now: () => old, hostId: 'test-host', log: () => {} }), true);
+    const real = processStart(process.pid);
+    running = await startHubApi({
+      env, policy, now: () => T0, hostId: 'test-host', devices: structuredClone(loadDevices({})), qaDevices: () => [], versions: { node: '24.15.0' }, onPath: () => true, signals, hostKey: () => 'linux',
+      log: { out: () => {}, err: () => {} }, createServer: handler => new FakeServer(handler), watch: () => ({ close() {}, on() { return this; } }),
+      observe: async () => ({ inventory: { adb_servers: [{ port: 5037, pid: 4242, managed: true, cwd: null }], emulators: [], xvfb: [] }, adb: { port: 5037, note: null, listed: [], serials: new Map() }, starts: new Map([[process.pid, real]]), live_starts: new Map() }),
+    });
+    let row;
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      await flush();
+      row = (await get('/resources')).resources.find(resource => resource.id === 's26');
+      if (row.reachability.state === 'absent' && row.reachability.since !== null) break;
+    }
+    assert.equal(row.reachability.state, 'absent');
+    assert.equal(row.reachability.since, iso(old), 'the run began before the restart');
   } finally {
     signals.emit('SIGTERM');
     await running?.stopped;

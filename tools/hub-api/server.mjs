@@ -18,7 +18,7 @@ import { eventDir, followEvents } from '../ci/lib/events.mjs';
 import { lockDir } from '../ci/lib/lock.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { trackDevices as realTrackDevices } from '../device/adb-wire.mjs';
-import { createLeaseWaits, exitCodeOf, hostKey as realHostKey, phoneReadings, withoutDeployIdentity } from '../device/claims.mjs';
+import { createLeaseWaits, exitCodeOf, hostKey as realHostKey, phoneReadings, phonesOf, withoutDeployIdentity } from '../device/claims.mjs';
 import { observeHost, observeOffThread } from '../device/observe-thread.mjs';
 import { retirement } from '../registry/match.mjs';
 import { recoverRegistry, applySeed, readRegistry } from '../registry/store.mjs';
@@ -211,6 +211,8 @@ export async function startHubApi({ policy, env: given = process.env, log = defa
       try { mkdirSync(dir, options); } catch (error) { log.err(`HUB_API_WATCH_FAILED ${dir} ${oneLine(error)}`); }
     }
     feed.start();
+    // The readings' run fold (Story 11.5): primed from the own log, never waited for; an own reading's `since` is null until it ends.
+    readings.prime();
   };
   const inThread = inventory !== undefined || adbWire !== undefined;
   const snapshot = injected ?? createSnapshot({
@@ -225,7 +227,7 @@ export async function startHubApi({ policy, env: given = process.env, log = defa
   };
   // The readings probe: a refresh of the snapshot (the host asked again), then the phones' states mapped from it. Nothing is scanned or
   // queried on the main thread.
-  const probe = async phones => { await snapshot.refresh(); return phoneReadings(phones, deviceCtx({ env, now, log: { err: log.err }, ...device })); };
+  const probe = async own => { await snapshot.refresh(); return phoneReadings(phonesOf(own), deviceCtx({ env, now, log: { err: log.err }, ...device })); };
   const readings = createReadings({ env, policy: resolved, now, hostId, log: log.err, hostKey, probe });
   // The one track socket (Story 8.3, tools/hub-api/track.mjs): the real `trackDevices` unless a test fakes the host (it injected `observe`,
   // `inventory`, `adbWire`, `snapshot` or `adbQuery` without a `trackDevices`), because a faked inventory can list a server that is not
