@@ -1123,7 +1123,7 @@ test('the catch-up never removes an app, clears its data or downgrades: its only
   const hits = files.flatMap(file => readFileSync(file, 'utf8').split('\n').flatMap((line, index) => forbidden.filter(pattern => pattern.test(line)).map(() => `${relative(hubRoot, file)}:${index + 1}`)));
   assert.deepEqual(hits, []);
   const source = readFileSync(join(hubRoot, 'tools/catchup/catchup.mjs'), 'utf8');
-  assert.deepEqual(source.match(/\.install\([^)]*\)/g), ['.install(id, apk)', '.install(id, apk, user)', '.install(unpacked.app)'], 'the frozen hub calls: adb install -r (the S26; a dedicated QA phone, once per allowed Android user) and devicectl device install app');
+  assert.deepEqual(source.match(/\.install\([^)]*\)/g), ['.install(id, apk, user)', '.install(id, apk, user)', '.install(unpacked.app)'], 'the frozen hub calls: adb install -r (the policy-selected Android target; a dedicated QA phone, once per allowed Android user) and devicectl device install app');
 });
 
 test('record writes through the hub\'s builds writer and re-renders the app page and the index with its publishPages', async () => {

@@ -157,6 +157,11 @@ Apps need no edit for a policy change: their callers pin `@v1`. A caller changes
 4. One hub release adds the app to `apps` and its caller hash to `callers.accept`.
 5. Put the deploy sentence in the app's `AGENTS.md` (see the skillex `mobile-devex` skill) so its agents follow the same rule.
 
+The root-level schema-2 manifest also supports Android projects inside a monorepo.
+For repo-root hook paths, signed-APK requirements, policy-selected AAOS targets,
+and the held Holocene Auto onboarding checkpoint, see
+[Android Automotive and monorepo onboarding](docs/android-automotive-monorepo.md).
+
 Everything out-of-hub is refused or retired: no app path may bump a version, mint a tag, `gh release create`, upload to TestFlight or install a release build on a device.
 
 *Status (2026-10-25): `v1` points at `v1.2.25` (`36dc85d`), moved by hand on the operator's call. Its release proof stopped red at Navi (40136564561), but that red was a `curl: (56) Recv failure: Operation timed out` inside Navi's own `ios.device` hook, not a hub defect; Tower 40132955028, Green In Between 40133369554 and Gruvato 40135846496 were green. v1.2.23 (red at Gruvato) and v1.2.24 (red at Green In Between) had rolled back to `v1.2.22`, which lacks `a74688b`: an iPad that `devicectl` lists without its live hardware details (asleep or away) is pending, not a red preflight. Without it, every Green In Between and Tower deploy with the iPad asleep failed at `preflight-ios` (GIB 40139297297, Tower 40141625760). If a deploy breaks on it, move `v1` back to `9d4e5c9`.*

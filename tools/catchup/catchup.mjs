@@ -42,6 +42,7 @@ import { sanitizeReason } from '../ci/lib/announce.mjs';
 import { loadDevices } from '../ci/lib/devices.mjs';
 import { createDevicectl, createIpad } from '../ci/lib/devicectl.mjs';
 import { runBounded } from '../ci/lib/exec.mjs';
+import { devicesForApp, findAndroid, targetEnv } from '../ci/lib/android-target.mjs';
 import { apkKey, compareRelease, compareSemver, inflightKey, ipaKey, isBusyPending, latestKey, platforms, serializeLatest, updateDevice, validateLatest } from '../ci/lib/latest.mjs';
 import { checkDelivery, deliveryPendingEvent, leaseHoldersSince, noteDelivered, noteRefused, withLock } from '../ci/lib/lock.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
@@ -298,15 +299,20 @@ export function factsOf(result) {
 // How far before a build's `device.since` the deploy's `delivery-pending` timeout is looked for (FR-30): the deploy waits its budget
 // before it marks the device pending, so the event is minutes earlier; six hours is far more than any wait.
 export const pendingLookbackMs = 6 * 3600_000;
-// The Queued lock each platform's device sits behind.
-const lockOf = { android: 'adb', ios: 'mac-ios' };
+// The Queued lock each platform's device sits behind: the S26's `adb` and the iPad's `mac-ios`, or the app's own
+// policy-pinned Resource lock when the policy routes the app to an AAOS target.
+const lockOf = (platform, app = null) => {
+  if (platform === 'android' && app?.android?.target) return app.android.target;
+  return { android: 'adb', ios: 'mac-ios' }[platform] ?? null;
+};
+const appOf = (ctx, slug) => ctx.settings?.apps?.find(entry => entry.slug === slug) ?? null;
 
 // Who put the newer build on the device (AD-15, FR-30): the Lease holders on the device's lock since the build went pending, read
 // from this host's Event Log. The window starts at the deploy's `delivery-pending` timeout for this build when the log has one,
 // else at latest.json's `device.since`. Never throws: an unreadable log reads as no holders. Names stay in the Event Log and the
 // host's own log line; never in latest.json, the pages or a bus event.
 export function whoInstalled(ctx, result) {
-  const lock = lockOf[result.platform] ?? null;
+  const lock = lockOf(result.platform, appOf(ctx, result.slug));
   let delivery = null;
   try { delivery = checkDelivery({ repo: result.repo, run: String(result.block.run.id), version: result.block.version }); } catch { delivery = null; }
   const sinceDevice = Date.parse(result.block?.device?.since);
@@ -351,7 +357,7 @@ async function settle(ctx, result) {
   if (result.kind === 'installed' || result.kind === 'confirmed') {
     try {
       const delivery = { repo: result.repo, run: String(result.block.run.id), version: result.block.version };
-      const written = noteDelivered(lockOf[result.platform], { delivery, by: result.kind === 'installed' ? 'catch-up' : 'manual' }, { env: ctx.env });
+      const written = noteDelivered(lockOf(result.platform, appOf(ctx, result.slug)), { delivery, by: result.kind === 'installed' ? 'catch-up' : 'manual' }, { env: ctx.env });
       if (!written) ctx.log(`HUB_CATCHUP_EVENT_FAILED ${where}: the delivered event was not written (the write returned false); the install stands`);
     } catch (error) {
       ctx.log(`HUB_CATCHUP_EVENT_FAILED ${where}: the delivered event was not written (${oneLine(error)}); the install stands`);
@@ -432,25 +438,27 @@ async function readApps(ctx, platform, { skip = null } = {}) {
 
 // ---------------------------------------------------------------------------------------------------- the S26 pass
 
-async function androidApp(ctx, item, id) {
+// One app's build against the device the pass found: in place only, never over a newer build, always read back.
+// `label` and `user` carry the selected device's display name and Android user.
+async function androidApp(ctx, item, id, { label = 'the S26', user = null } = {}) {
   const { block } = item;
   const pkg = block.package;
   let installed;
   try {
     installed = ctx.adb.installed(id, pkg);
   } catch (error) {
-    return outcome(item, 'android', 'idle', { message: `the S26 did not answer (${oneLine(error)})` });
+    return outcome(item, 'android', 'idle', { message: `${label} did not answer (${oneLine(error)})` });
   }
   const plan = androidPlan(installed, block);
   try {
-    if (plan.action === 'ahead') return outcome(item, 'android', 'ahead', { marker: 'HUB_CATCHUP_AHEAD', was: plan.was, reason: `the S26 runs ${plan.was}, ahead of this build`, message: `the S26 runs ${plan.was}; not touched` });
-    if (plan.action === 'conflict') throw stageError('install', `the S26 has versionCode ${block.code} as ${installed.versionName}, not ${block.version}; something else installed that code`);
+    if (plan.action === 'ahead') return outcome(item, 'android', 'ahead', { marker: 'HUB_CATCHUP_AHEAD', was: plan.was, reason: `${label} runs ${plan.was}, ahead of this build`, message: `${label} runs ${plan.was}; not touched` });
+    if (plan.action === 'conflict') throw stageError('install', `${label} has versionCode ${block.code} as ${installed.versionName}, not ${block.version}; something else installed that code`);
     let reinstall = false;
     if (plan.action === 'compare-bytes') {
-      const onDevice = ctx.adb.sha256(id, ctx.adb.baseApk(id, pkg));
+      const onDevice = ctx.adb.sha256(id, ctx.adb.baseApk(id, pkg, user));
       if (onDevice === block.sha256) {
         const mine = ctx.journal.mine(item.app.slug, 'android', block);
-        return outcome(item, 'android', mine ? 'installed' : 'confirmed', { message: `the S26 already runs ${plan.was}, base.apk sha256 matches${mine ? ' (installed by an earlier catch-up pass)' : ' (installed from the link or Quickdrop)'}` });
+        return outcome(item, 'android', mine ? 'installed' : 'confirmed', { message: `${label} already runs ${plan.was}, base.apk sha256 matches${mine ? ' (installed by an earlier catch-up pass)' : ' (installed from the link or Quickdrop)'}` });
       }
       reinstall = true;
     }
@@ -458,15 +466,15 @@ async function androidApp(ctx, item, id) {
     // adb install -r closes a running app: a kid playing (the app on top, the screen on) waits for the next pass.
     let playing = false;
     try { playing = typeof ctx.adb.inUse === 'function' && ctx.adb.inUse(id, pkg) === true; } catch { playing = false; }
-    if (playing) return outcome(item, 'android', 'idle', { message: `${pkg} is on screen on the S26; the install waits for a pass when it is not in use` });
+    if (playing) return outcome(item, 'android', 'idle', { message: `${pkg} is on screen on ${label}; the install waits for a pass when it is not in use` });
     if (ctx.mode !== 'live') return outcome(item, 'android', 'would-install', { message: `${describe(block.version, block.code)} over ${over} from ${ctx.store.url(block.key)} (${block.bytes} bytes), after sha256 and signer checks` });
     const apk = await ctx.fetchApk(item.app.slug, block);
     ctx.checkApk(apk, block, item.app);
-    try { ctx.adb.install(id, apk); } catch (error) { throw stageError('install', error.message); }
+    try { ctx.adb.install(id, apk, user); } catch (error) { throw stageError('install', error.message); }
     const after = ctx.adb.installed(id, pkg);
-    if (!after || after.versionCode !== block.code || after.versionName !== block.version) throw stageError('verify', `readback: the S26 reports ${after ? describe(after.versionName, after.versionCode) : 'no package'}, expected ${describe(block.version, block.code)}`);
-    const onDevice = ctx.adb.sha256(id, ctx.adb.baseApk(id, pkg));
-    if (onDevice !== block.sha256) throw stageError('verify', `readback: base.apk on the S26 has sha256 ${String(onDevice).slice(0, 12)}, the build has ${block.sha256.slice(0, 12)}`);
+    if (!after || after.versionCode !== block.code || after.versionName !== block.version) throw stageError('verify', `readback: ${label} reports ${after ? describe(after.versionName, after.versionCode) : 'no package'}, expected ${describe(block.version, block.code)}`);
+    const onDevice = ctx.adb.sha256(id, ctx.adb.baseApk(id, pkg, user));
+    if (onDevice !== block.sha256) throw stageError('verify', `readback: base.apk on ${label} has sha256 ${String(onDevice).slice(0, 12)}, the build has ${block.sha256.slice(0, 12)}`);
     ctx.journal.put(item.app.slug, 'android', block);
     return outcome(item, 'android', 'installed', { message: `installed over ${over}; readback ${describe(block.version, block.code)}, base.apk sha256 matches` });
   } catch (error) {
@@ -548,6 +556,47 @@ async function notInFlight(ctx, listed, platform) {
   return { work, errors };
 }
 
+// One batch of pending android builds against one device, under that device's own lock: the S26's `adb`, or a
+// policy-targeted app's own Resource lock. `open` finds the device and returns the ctx the batch uses
+// (a target's own adb server and routed device facts), or throws HUB_PHONE_AWAY.
+async function androidBatch(ctx, work, { lock, label, open }) {
+  let errors = 0;
+  const { wait, options } = queueWait(ctx, work, { platform: 'android', lock });
+  let results = null;
+  let sideCtx = ctx;
+  try {
+    results = await ctx.lock(lock, async () => {
+      let side;
+      try {
+        side = await open();
+      } catch (error) {
+        if (lock !== 'adb' && error?.code !== 'HUB_PHONE_AWAY') throw error;
+        ctx.log(`HUB_CATCHUP_IDLE android ${ctx.mode}: ${work.map(item => `${item.app.slug} ${describe(item.block.version, item.block.code)}`).join(', ')} pending; ${label} is away (${oneLine(error).slice(0, 120)})`);
+        return null;
+      }
+      sideCtx = side.ctx;
+      // A long wait can outlast a deploy that started meanwhile: read inflight.json again before installing an older build.
+      let todo = work;
+      if (wait.ms > (ctx.lockWaitMs ?? ctx.settings.attemptMs)) {
+        const again = await notInFlight(ctx, work, 'android');
+        errors += again.errors;
+        todo = again.work;
+        if (todo.length === 0) return [];
+      }
+      const found = [];
+      for (const item of todo) found.push(await androidApp(side.ctx, item, side.id, side));
+      return found;
+    }, options);
+  } catch (error) {
+    const items = work.map(item => `${item.app.slug} ${describe(item.block.version, item.block.code)}`).join(', ');
+    if (!idleOnQueue(ctx, error, { platform: 'android', lock, items, waitedMs: wait.ms })) throw error;
+    return { errors, results: [] };
+  }
+  if (!results) return { errors, results: [] };
+  for (const result of results) if (!await settle(sideCtx, result)) errors += 1;
+  return { errors, results };
+}
+
 export async function androidPass(ctx) {
   const { work: listed, quiet, errors: readErrors, resend, unreadable } = await readApps(ctx, 'android');
   let errors = readErrors;
@@ -559,36 +608,42 @@ export async function androidPass(ctx) {
     if (listed.length === 0) ctx.log(`HUB_CATCHUP_IDLE android ${ctx.mode}: nothing pending (${idleSummary(quiet, unreadable)})`);
     return { errors, results: [] };
   }
-  let results = null;
-  const { wait, options } = queueWait(ctx, work, { platform: 'android', lock: 'adb' });
-  try {
-    results = await ctx.lock('adb', async () => {
-      let id;
-      try {
-        id = await ctx.findPhone();
-      } catch (error) {
-        ctx.log(`HUB_CATCHUP_IDLE android ${ctx.mode}: ${work.map(item => `${item.app.slug} ${describe(item.block.version, item.block.code)}`).join(', ')} pending; the S26 is away (${oneLine(error).slice(0, 120)})`);
-        return null;
-      }
-      // A long wait can outlast a deploy that started meanwhile: read inflight.json again before installing an older build.
-      let todo = work;
-      if (wait.ms > (ctx.lockWaitMs ?? ctx.settings.attemptMs)) {
-        const again = await notInFlight(ctx, work, 'android');
-        errors += again.errors;
-        todo = again.work;
-        if (todo.length === 0) return [];
-      }
-      const found = [];
-      for (const item of todo) found.push(await androidApp(ctx, item, id));
-      return found;
-    }, options);
-  } catch (error) {
-    const items = work.map(item => `${item.app.slug} ${describe(item.block.version, item.block.code)}`).join(', ');
-    if (!idleOnQueue(ctx, error, { platform: 'android', lock: 'adb', items, waitedMs: wait.ms })) throw error;
-    return { errors, results: [] };
+  // Each policy-targeted app installs on its own Resource; everything else is the S26's, as it always was.
+  const groups = new Map();
+  for (const item of work) {
+    const key = item.app?.android?.target ?? null;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
   }
-  if (!results) return { errors, results: [] };
-  for (const result of results) if (!await settle(ctx, result)) errors += 1;
+  const results = [];
+  const phoneWork = groups.get(null) ?? [];
+  if (phoneWork.length > 0) {
+    const done = await androidBatch(ctx, phoneWork, { lock: 'adb', label: 'the S26', open: async () => ({ ctx, id: await ctx.findPhone(), label: 'the S26', user: null }) });
+    errors += done.errors;
+    results.push(...done.results);
+  }
+  for (const [resource, items] of groups) {
+    if (resource === null) continue;
+    const target = ctx.devices?.android_targets?.[resource];
+    if (!target) {
+      errors += items.length;
+      ctx.log(`HUB_CATCHUP_ERROR ${items.map(item => item.app.slug).join(', ')}: the policy routes android to ${resource}, which devices.json does not declare in android_targets; left pending (never the S26)`);
+      continue;
+    }
+    const label = `the ${target.name}`;
+    const done = await androidBatch(ctx, items, {
+      lock: resource,
+      label,
+      open: async () => {
+        const adb = ctx.targetAdb(target);
+        const routed = { ...target, resource };
+        const id = await ctx.targetFind(routed, adb);
+        return { ctx: { ...ctx, adb, devices: { ...ctx.devices, android: routed } }, id, label, user: target.user ?? null };
+      },
+    });
+    errors += done.errors;
+    results.push(...done.results);
+  }
   return { errors, results };
 }
 
@@ -771,7 +826,12 @@ async function qaPhonePass(ctx, phone) {
   errors += readErrors;
   const held = await notInFlight(ctx, listed, 'android');
   errors += held.errors;
-  const work = held.work;
+  // A policy-targeted app is never a QA phone's business: its own pass installs it.
+  const work = held.work.filter(item => {
+    if (!item.app?.android?.target) return true;
+    quiet.push(`${item.app.slug} targets ${item.app.android.target}`);
+    return false;
+  });
   if (work.length === 0) {
     if (listed.length === 0) ctx.log(`HUB_CATCHUP_IDLE qa ${phone.name} ${ctx.mode}: nothing pending (${idleSummary(quiet, unreadable)})`);
     return { errors, results: [] };
@@ -993,7 +1053,8 @@ async function pageLink(ctx, slug) {
 }
 
 async function eventFor(ctx, { name, slug, platform, block, device, hubRef }) {
-  return catchupEvent({ name, slug, platform, block, device, run: block.run, commit: block.commit, hubRef, correlation: block.correlation, devices: ctx.devices, publicBase: ctx.settings.publicRoot, pageUrl: await pageLink(ctx, slug), now: ctx.now() });
+  const devices = platform === 'android' ? devicesForApp(ctx.devices, appOf(ctx, slug)) : ctx.devices;
+  return catchupEvent({ name, slug, platform, block, device, run: block.run, commit: block.commit, hubRef, correlation: block.correlation, devices, publicBase: ctx.settings.publicRoot, pageUrl: await pageLink(ctx, slug), now: ctx.now() });
 }
 
 const hubRefOf = (latest, block) => (block.run.id === latest.run.id ? latest.hub_ref : null);
@@ -1320,6 +1381,10 @@ export function linuxContext({
       const identity = apkIdentity({ apk, env, home });
       if (identity.package !== pin.package || identity.versionCode !== block.code || identity.versionName !== block.version) throw stageError('install', `the APK is ${identity.package} ${describe(identity.versionName, identity.versionCode)}, the policy and latest.json name ${pin.package} ${describe(block.version, block.code)}`);
     },
+    // Policy-targeted AAOS devices: each is found on the adb server its devices.json entry pins, and must
+    // prove the automotive feature before anything installs (findAndroid).
+    targetAdb: target => createAdb({ env: targetEnv(env, target), home }),
+    targetFind: (target, adbForTarget) => findAndroid(adbForTarget, { android: target }, { waitMs: adbWaitMs, pollMs: Math.min(2_000, adbWaitMs), log }),
     emit,
     // Dedicated QA phones (MOBI-48): each has the hub's own adb server on its own port, held by the phone's lock and stopped with it.
     qaState: createQaState({ env, home }),

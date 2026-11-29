@@ -15,7 +15,7 @@ import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { accessFor } from '../lib/access.mjs';
-import { createAdb, findPhone } from '../lib/adb.mjs';
+import { androidLockOf, devicesForApp, findAndroid, phoneTargetOf, targetAdb, targetLabel, targetMarker } from '../lib/android-target.mjs';
 import { checkBundleIdentity, verifyPlayBundle } from '../lib/aab.mjs';
 import { apkIdentity, verifySigner } from '../lib/android.mjs';
 import { hookEnvironment } from '../lib/config.mjs';
@@ -41,7 +41,12 @@ const notOnAdb = error => error?.code === 'HUB_PHONE_AWAY';
 
 async function androidLane(config, manifest, { env, home, track, policy, log, quickdropLink, lockOptions }) {
   const spec = manifest.android ?? (() => { throw new Error('the manifest has no android section'); })();
-  const devices = loadDevices(env);
+  const app = policy.apps[env.GITHUB_REPOSITORY ?? ''] ?? null;
+  const devices = devicesForApp(loadDevices(env), app);
+  const lock = androidLockOf(app);
+  const label = targetLabel(devices);
+  const marker = targetMarker(devices);
+  const user = devices.android.user ?? null;
   requirePlan(config);
   const out = join(config.out, 'android');
   await mkdir(out, { recursive: true });
@@ -113,7 +118,7 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
   if (editions.length > 0) track.receipt.editions = editions.map(({ edition, package: pkg, staged: copy }) => ({ edition, package: pkg, staged: copy }));
 
   const planned = Number(config.androidCode);
-  const delivery = { platform: 'android', target: devices.android.model, device: devices.android.name, version: config.version, build: String(planned), sha256, verified: false, status: 'pending', reason: null };
+  const delivery = { platform: 'android', target: devices.android.model ?? devices.android.name, device: devices.android.name, version: config.version, build: String(planned), sha256, verified: false, status: 'pending', reason: null, ...(devices.android.resource ? { resource: devices.android.resource } : {}) };
   track.receipt.delivery = delivery;
   const notes = [];
   track.stage = 'preflight';
@@ -121,69 +126,71 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
   // a busy device (FR-30); anything the held step throws still fails the lane.
   let entered = false;
   try {
-    await withLock('adb', async () => {
+    await withLock(lock, async () => {
       entered = true;
-      const adb = createAdb({ env, home });
+      const adb = targetAdb({ env, home, devices });
       let id;
       try {
-        id = await findPhone(adb, { serial: devices.android.serial, model: devices.android.model, waitMs: Number(env.HUB_ADB_LANE_WAIT_MS) || 30_000 });
+        id = await findAndroid(adb, devices, { waitMs: Number(env.HUB_ADB_LANE_WAIT_MS) || 30_000 });
       } catch (error) {
         if (!notOnAdb(error)) throw error;
-        delivery.reason = "not on big-chungus's adb";
-        notes.push('the S26 is away: pending; the build is published for Install APK, Quickdrop and the catch-up');
-        log(`HUB_S26_PENDING ${config.version} (${planned}) is published for a later install`);
+        delivery.reason = devices.android.resource ? `not on adb port ${devices.android.adb_port}` : "not on big-chungus's adb";
+        notes.push(`${label} is away: pending; the build is published for Install APK, ${phoneTargetOf(app) ? 'Quickdrop and the catch-up' : 'the catch-up and the sim tooling in the app repo'}`);
+        log(`${marker}_PENDING ${config.version} (${planned}) is published for a later install`);
         return;
       }
       const before = adb.installed(id, spec.package);
       const was = before ? `${before.versionName} (${before.versionCode})` : 'nothing';
-      if (before && before.versionCode > planned) throw new Error(`the S26 has versionCode ${before.versionCode}, above the planned ${planned}; Android would refuse the update (the hub never downgrades)`);
+      if (before && before.versionCode > planned) throw new Error(`${label} has versionCode ${before.versionCode}, above the planned ${planned}; Android would refuse the update (the hub never downgrades)`);
       if (before && before.versionCode === planned) {
         // Only "Re-run failed jobs" of this deploy gets here (or a person who installed it from the link): the same
         // bytes are verified, other bytes reinstall in place.
-        if (before.versionName !== config.version) throw new Error(`the S26 has versionCode ${planned} as ${before.versionName}, not ${config.version}; something else installed that code`);
-        const onDevice = adb.sha256(id, adb.baseApk(id, spec.package));
+        if (before.versionName !== config.version) throw new Error(`${label} has versionCode ${planned} as ${before.versionName}, not ${config.version}; something else installed that code`);
+        const onDevice = adb.sha256(id, adb.baseApk(id, spec.package, user));
         if (onDevice === sha256) {
           Object.assign(delivery, { verified: true, status: 'installed', reason: null });
-          notes.push(`the S26 already runs ${was} with this APK (base.apk sha256 matches); not installed again`);
-          log(`HUB_S26_CURRENT ${was} sha256 verified`);
+          notes.push(`${label} already runs ${was} with this APK (base.apk sha256 matches); not installed again`);
+          log(`${marker}_CURRENT ${was} sha256 verified`);
           return;
         }
-        notes.push(`the S26 runs ${was} with other bytes; this APK replaces it in place`);
+        notes.push(`${label} runs ${was} with other bytes; this APK replaces it in place`);
       }
       if (config.dryRun) {
         delivery.reason = `dry run: would install over ${was}`;
-        notes.push(`dry run: would install ${config.version} (${planned}) over ${was} on the S26`);
-        log(`HUB_S26_DRY_RUN would install ${config.version} (${planned}) over ${was}`);
+        notes.push(`dry run: would install ${config.version} (${planned}) over ${was} on ${label}`);
+        log(`${marker}_DRY_RUN would install ${config.version} (${planned}) over ${was}`);
         return;
       }
       track.stage = 'install';
-      adb.install(id, apk);
+      adb.install(id, apk, user);
       track.stage = 'verify';
       const after = adb.installed(id, spec.package);
-      if (!after || after.versionCode !== planned || after.versionName !== config.version) throw new Error(`readback: the S26 reports ${after ? `${after.versionName} (${after.versionCode})` : 'no package'} after the install, expected ${config.version} (${planned})`);
-      const onDevice = adb.sha256(id, adb.baseApk(id, spec.package));
-      if (onDevice !== sha256) throw new Error(`readback: base.apk on the S26 has sha256 ${onDevice}, the built APK has ${sha256}`);
+      if (!after || after.versionCode !== planned || after.versionName !== config.version) throw new Error(`readback: ${label} reports ${after ? `${after.versionName} (${after.versionCode})` : 'no package'} after the install, expected ${config.version} (${planned})`);
+      const onDevice = adb.sha256(id, adb.baseApk(id, spec.package, user));
+      if (onDevice !== sha256) throw new Error(`readback: base.apk on ${label} has sha256 ${onDevice}, the built APK has ${sha256}`);
       Object.assign(delivery, { verified: true, status: 'installed', reason: null });
-      notes.push(`installed on the S26 over ${was}; readback ${config.version} (${planned}), base.apk sha256 matches`);
-      log(`HUB_S26_INSTALLED ${config.version} (${planned}) over ${was}, sha256 verified`);
+      notes.push(`installed on ${label} over ${was}; readback ${config.version} (${planned}), base.apk sha256 matches`);
+      log(`${marker}_INSTALLED ${config.version} (${planned}) over ${was}, sha256 verified`);
     }, { env, timeoutMs: 20 * 60_000, endsReservation: true, timeoutReason: 'delivery-pending', ...lockOptions });
   } catch (error) {
     if (entered || error?.code !== 'HUB_LOCK_TIMEOUT') throw error;
-    // The wait for the S26 ran out (FR-30, AD-14): the build is good, so the delivery goes pending for the catch-up and the run
+    // The wait for the device ran out (FR-30, AD-14): the build is good, so the delivery goes pending for the catch-up and the run
     // stays green. The lock wrote the one `timeout` event (reason delivery-pending). Who blocked it goes to this receipt, the
     // summary and the log, never to the public delivery reason, notes or latest.json.
     delivery.reason = busyReason(devices.android.name);
-    track.receipt.contention = { lock: 'adb', reason: 'delivery-pending', blocked_by: error.holds ?? holdsOf(error.owner) };
-    notes.push(`the ${devices.android.name} stayed busy past the wait: pending; the build is published for Install APK, Quickdrop and the catch-up`);
-    log(`HUB_S26_BUSY ${config.version} (${planned}) is published and the catch-up installs it: ${String(error.message).replace(/\s*Another deploy is using the device; run again when it finishes\.\s*$/, '')}`);
-    const ended = releaseReservation('adb', { env, reason: 'delivery-pending' });
-    if (ended.status === 'released') log(`HUB_RESERVATION_RELEASED adb ${ended.key}`);
+    track.receipt.contention = { lock, reason: 'delivery-pending', blocked_by: error.holds ?? holdsOf(error.owner) };
+    notes.push(`the ${devices.android.name} stayed busy past the wait: pending; the build is published for Install APK${phoneTargetOf(app) ? ', Quickdrop' : ''} and the catch-up`);
+    log(`${marker}_BUSY ${config.version} (${planned}) is published and the catch-up installs it: ${String(error.message).replace(/\s*Another deploy is using the device; run again when it finishes\.\s*$/, '')}`);
+    const ended = releaseReservation(lock, { env, reason: 'delivery-pending' });
+    if (ended.status === 'released') log(`HUB_RESERVATION_RELEASED ${lock} ${ended.key}`);
   }
 
-  // Quickdrop: real runs only (a dry run writes nothing a phone could pick up), after the S26's own checks, and only
-  // while the S26 syncs from the LAN.
+  // Quickdrop: real runs only (a dry run writes nothing a phone could pick up), after the device's own checks, and only
+  // for the S26 (it syncs the folder over LAN). A target lane has no Quickdrop: the APK is on Install APK and the catch-up.
   let quickdrop = { status: 'skipped', reason: 'dry run' };
-  if (!config.dryRun) {
+  if (!config.dryRun && !phoneTargetOf(app)) {
+    quickdrop = { status: 'skipped', reason: `${devices.android.name} has no Quickdrop folder` };
+  } else if (!config.dryRun) {
     const link = quickdropLink ? await quickdropLink() : await s26OnLan({ deviceId: devices.android.syncthing, lanCidr: policy.mac.lan_cidr, home });
     if (!link.onLan) {
       quickdrop = { status: 'deferred', bytes, name: null, reason: link.reason };

@@ -195,10 +195,11 @@ export function parsePolicy(source) {
     if (slugs.has(app.slug)) fail(`apps: slug ${app.slug} is used twice`);
     slugs.add(app.slug);
     if (app.lanes.includes('android')) {
-      exact(`apps.${repo}.android`, app.android, ['package', 'signer_sha256'], ['editions', 'public', 'store_package', 'store_upload_sha256']);
+      exact(`apps.${repo}.android`, app.android, ['package', 'signer_sha256'], ['editions', 'public', 'store_package', 'store_upload_sha256', 'target']);
       if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(app.android.package ?? '')) fail(`apps.${repo}.android.package must be an Android package name`);
       if (!/^[0-9a-f]{64}$/.test(app.android.signer_sha256 ?? '')) fail(`apps.${repo}.android.signer_sha256 must be the lowercase sha256 of the signing certificate`);
       if ('editions' in app.android) androidEditions(`apps.${repo}.android.editions`, app.android);
+      if ('target' in app.android && (typeof app.android.target !== 'string' || app.android.target.length > 32 || !/^res-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(app.android.target))) fail(`apps.${repo}.android.target must be a Registry Resource id (res-<slug>), at most 32 characters; omit it for the S26`);
       androidStore(`apps.${repo}.android`, app.android);
       // MOBI-17: the device edition is private unless the policy publishes it (its APKs, pointers and page anonymous, as
       // before MOBI-17). An app that sells a public edition can never publish its device edition: that would be a free

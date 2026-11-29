@@ -58,8 +58,8 @@ export function scopeOf({ platform, manifest }) {
 }
 
 export function targetOf(scope, devices) {
-  if (scope.android && scope.ios) return { kind: 'device-set', name: `${devices.android.model} + ${devices.ios.model}`, id: null };
-  if (scope.android) return { kind: 'android-device', name: devices.android.model, id: devices.android.serial };
+  if (scope.android && scope.ios) return { kind: 'device-set', name: `${devices.android.model ?? devices.android.name} + ${devices.ios.model}`, id: null };
+  if (scope.android) return { kind: 'android-device', name: devices.android.model ?? devices.android.name, id: devices.android.serial };
   return { kind: 'ios-device', name: devices.ios.model, id: devices.ios.udid };
 }
 
@@ -103,7 +103,7 @@ export function deliveriesFrom({ declared, platform = 'both', devices, needs, re
     const receipt = receipts[job];
     const from = receipt?.delivery ?? {};
     const base = {
-      platform: name, target: device.model, device: device.name ?? (name === 'android' ? 'S26' : 'iPad'),
+      platform: name, target: device.model ?? device.name, device: device.name ?? (name === 'android' ? 'S26' : 'iPad'),
       version: from.version ?? version, build: from.build === undefined || from.build === null ? null : String(from.build), sha256: from.sha256 ?? null, verified: false,
     };
     if (platform !== 'both' && platform !== name) return { delivery: { ...base, status: 'skipped', reason: `--platform ${platform}` } };

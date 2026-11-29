@@ -41,6 +41,9 @@ export function seed(devices, { qaDevices = loadQaDevices } = {}) {
   const { android, ios } = devices;
   resources.push(record({ id: 's26', lock: 'adb', name: 's26', display_name: android.name, kind: 'phone', host: 'linux', identity: { serial: android.serial, model: android.model }, deploy_target: true }));
   resources.push(record({ id: 'ios-lane', lock: 'mac-ios', name: 'ios-lane', words: ['ipad', 'mac'], display_name: ios.name, kind: 'ios-lane', host: 'mac', identity: { udid: ios.udid, model: ios.model }, deploy_target: true }));
+  for (const [id, target] of Object.entries(devices.android_targets ?? {})) {
+    resources.push(record({ id, lock: id, name: id.slice(4), display_name: target.name, kind: 'phone', host: 'linux', identity: { serial: target.serial, ...(target.model ? { model: target.model } : {}) }, capabilities: { automotive: true }, deploy_target: true }));
+  }
   resources.push(record({ id: 'emulator', lock: 'emulator', name: 'emulator', display_name: 'Emulator pool', kind: 'emulator-pool', host: 'linux' }));
 
   const warnings = [];

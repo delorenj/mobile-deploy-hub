@@ -22,6 +22,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { correlationFor } from '../lib/announce.mjs';
 import { apkIdentity, verifySigner } from '../lib/android.mjs';
+import { devicesForApp } from '../lib/android-target.mjs';
 import { refusal } from '../lib/caller.mjs';
 import { loadDevices } from '../lib/devices.mjs';
 import { apkKey, compareSemver, inflightKey, installUrl, ipaKey, latestKey, manifestKey, mayReplace, pageKey, parseLatest, publicUrl, serializeLatest, versionKey } from '../lib/latest.mjs';
@@ -45,7 +46,7 @@ export function deviceOf(device, receipt, { stamp, catchup = null, host = 'this 
   const status = failed ? 'failed' : ['installed', 'pending', 'skipped', 'failed'].includes(delivery?.status) ? delivery.status : 'pending';
   let why = failed ? publicReason(receipt) ?? delivery?.reason : delivery?.reason;
   if (status === 'pending') why = catchupNote(why, catchup, host);
-  return { name: device.name, model: device.model, status, since: stamp, by: status === 'installed' ? 'deploy' : null, reason: why ? String(why).slice(0, 300) : null, failures: 0 };
+  return { name: device.name, model: device.model ?? device.name, status, since: stamp, by: status === 'installed' ? 'deploy' : null, reason: why ? String(why).slice(0, 300) : null, failures: 0 };
 }
 
 // The new latest.json: each built platform replaces its block only when mayReplace says so. A rerun of the same release
@@ -100,8 +101,8 @@ export async function deliver(config, { env = process.env, home = homedir(), fet
   return guarded(lane, join(config.out, 'deliver'), config, env, async track => {
     track.stage = 'deliver';
     requirePlan(config);
-    const devices = loadDevices(env);
     const app = appFor(policy, env.GITHUB_REPOSITORY ?? '');
+    const devices = devicesForApp(loadDevices(env), app);
     // The policy's slug, never the manifest's alone: a manifest renamed on main after the gate cannot open a new folder.
     if (manifest.project.slug !== app.slug) throw refusal('slug', `the manifest at the build commit says project.slug ${manifest.project.slug}; the policy lists this repository as ${app.slug}`);
     const slug = app.slug;

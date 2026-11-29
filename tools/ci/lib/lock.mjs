@@ -570,7 +570,7 @@ export const DEPLOY_TARGETS = Object.freeze(['adb', 'mac-ios']);
 // The cap on a Lease of `name` in ms: the policy's queue.deploy_target_lease_max_min for a deploy target, null for any other name.
 // `policy` is injected by tests; a policy object without the key (a hand-made one) reads the real policy file.
 export function deployTargetCapMs(name, { policy = null } = {}) {
-  if (!DEPLOY_TARGETS.includes(name)) return null;
+  if (!DEPLOY_TARGETS.includes(name) && !Object.values((policy ?? loadPolicy().policy).apps ?? {}).some(app => app.android?.target === name)) return null;
   let minutes = policy?.queue?.deploy_target_lease_max_min;
   if (!(minutes > 0)) minutes = loadPolicy().policy.queue.deploy_target_lease_max_min;
   return minutes * 60_000;
@@ -825,6 +825,8 @@ function notePruned(name, pruned, { env, hostId }) {
 // `.released-<key>-<ms>` and then deleted by the process whose rename won (AD-9); a late grace stamp then fails with ENOENT.
 export const RESERVATION_FORMAT = 1;
 export const RESERVABLE = Object.freeze(['adb', 'mac-ios']);
+// Resource locks already share the queue protocol. Reservations on them use the same record and FIFO as the seeded lanes.
+export const isReservable = name => RESERVABLE.includes(name) || isRegistryLock(name);
 const reservationsPath = (name, env) => join(lockDir(env), `${leaseName(name)}.reservations`);
 const RESERVATION_ABSENT_MS = 60_000;
 
@@ -874,7 +876,7 @@ const askingKey = (repo, run) => `${repo}\u0000${run}`;
 // Where a run stands: its live Reservation on this name, or null. The place a Job Hold's ticket takes (AD-6).
 function ownReservation(name, env, now) {
   const key = runKey(env);
-  if (key === null || !isQueued(name) || !RESERVABLE.includes(name)) return null;
+  if (key === null || !isQueued(name) || !isReservable(name)) return null;
   const found = readReservation(join(reservationsPath(name, env), key), key);
   return found && now() < found.expires_ms ? found : null;
 }
@@ -931,7 +933,7 @@ export function releaseReservation(name, { env = process.env, now = Date.now, ho
   const forced = actor !== null && actor !== undefined ? checkActor(actor) : null;
   if (forced && (typeof why !== 'string' || why.trim() === '')) throw Object.assign(failure('HUB_USAGE', 'a force-release says why: a non-empty why'), { reason: 'bad-why' });
   const run = key ?? runKey(env);
-  if (!RESERVABLE.includes(name) || typeof run !== 'string' || run === '' || run.startsWith('.') || run.includes('/')) return { status: 'none', key: run };
+  if (!isReservable(name) || typeof run !== 'string' || run === '' || run.startsWith('.') || run.includes('/')) return { status: 'none', key: run };
   try {
     const found = readReservation(join(reservationsPath(name, env), run), run);
     if (!found) return { status: 'none', key: run };
@@ -947,7 +949,7 @@ export function releaseReservation(name, { env = process.env, now = Date.now, ho
 // Reservation of the same run (a rerun) is reused and writes nothing. Returns { status: 'claimed' | 'reused' | 'skipped', key,
 // reservation } (skipped when this is not a run). The policy's queue block gives the grace and the ceiling; tests inject it.
 export function reserve(name, { env = process.env, now = Date.now, policy = null, hostId = machineId(), log = console.log, wait = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } = {}) {
-  if (!RESERVABLE.includes(name)) throw new Error(`bad reservation name "${name}" (${RESERVABLE.join(' or ')})`);
+  if (!isReservable(name)) throw new Error(`bad reservation name "${name}" (${RESERVABLE.join(' or ')})`);
   const key = runKey(env);
   if (key === null) return { status: 'skipped', key: null, reservation: null };
   const queue = (policy ?? loadPolicy().policy).queue;

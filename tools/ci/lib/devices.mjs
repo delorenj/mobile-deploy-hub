@@ -38,6 +38,32 @@ export function parseDevices(source) {
       if (reason) fail(`android_extra[].name may not be "${name}" (${reason})`);
     }
   }
+  // Optional AAOS Resources: the broker seed and deploys share exactly these ids and lock names. `model` is
+  // optional: an emulator's ro.product.model is not knowable from its image, so the live AAOS feature check carries
+  // compatibility (lib/android-target.mjs); a declared model is still verified.
+  if (devices.android_targets !== undefined) {
+    const targets = devices.android_targets;
+    if (!targets || typeof targets !== 'object' || Array.isArray(targets) || Object.keys(targets).length === 0) fail('android_targets must map res-<slug> to AAOS targets');
+    const serials = new Set([android.serial, ...(devices.android_extra ?? []).map(entry => entry.serial)]);
+    for (const [id, target] of Object.entries(targets)) {
+      if (!/^res-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id) || id.length > 32) fail('android_targets key must be res-<slug>, at most 32 characters');
+      const wordRefusal = nameRefusal(id.slice(4));
+      if (wordRefusal) fail(`android_targets key ${id}: its word "${id.slice(4)}" is not allowed (${wordRefusal})`);
+      const keys = ['name', 'serial', 'model', 'adb_port', 'user', 'avd'];
+      const required = ['name', 'serial', 'adb_port', 'user'];
+      if (!target || typeof target !== 'object' || Array.isArray(target) || Object.keys(target).some(key => !keys.includes(key)) || required.some(key => !(key in target))) fail(`android_targets.${id} needs ${required.join(', ')} (model optional)`);
+      if (typeof target.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_. -]*$/.test(target.name)) fail(`android_targets.${id}.name must be a display name`);
+      if (target.name.length > 40) fail(`android_targets.${id}.name must be at most 40 characters`);
+      if (typeof target.serial !== 'string' || !/^[A-Za-z0-9_.-]+$/.test(target.serial)) fail(`android_targets.${id}.serial must be a ro.serialno or an emulator adb id`);
+      if ('model' in target && (typeof target.model !== 'string' || !/^[A-Za-z0-9_. -]+$/.test(target.model))) fail(`android_targets.${id}.model must be the ro.product.model`);
+      if (/^emulator-/.test(target.serial) && (!/^emulator-\d+$/.test(target.serial) || typeof target.avd !== 'string' || !/^[A-Za-z0-9_.-]+$/.test(target.avd))) fail(`android_targets.${id}.avd must pin the emulator AVD name`);
+      if ('avd' in target && !/^emulator-\d+$/.test(target.serial)) fail(`android_targets.${id}.avd is only for emulator ids`);
+      if (serials.has(target.serial)) fail(`android_targets.${id} repeats a phone or target serial`);
+      serials.add(target.serial);
+      if (!Number.isSafeInteger(target.adb_port) || target.adb_port < 1024 || target.adb_port > 65535) fail(`android_targets.${id}.adb_port must be 1024..65535`);
+      if (!Number.isSafeInteger(target.user) || target.user < 0) fail(`android_targets.${id}.user must be an Android user id`);
+    }
+  }
   if (!/^[0-9A-F]{8}-[0-9A-F]{16}$|^[0-9a-f]{40}$/.test(ios?.udid ?? '')) fail('ios.udid must be the device UDID');
   if (!/^[A-Za-z]+\d+,\d+$/.test(ios?.model ?? '')) fail('ios.model must be a product type like iPad14,5');
   if (!/^[A-Z0-9]{10}$/.test(apple?.team ?? '')) fail('apple.team must be a 10-character team id');
