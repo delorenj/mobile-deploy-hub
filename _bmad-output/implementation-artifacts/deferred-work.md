@@ -252,3 +252,35 @@ source_spec: `spec-11-3-a-timeout-event-names-the-holds-that-blocked-it.md`
 severity: low
 reason: `describe(owner)` (tools/ci/lib/lock.mjs:114) embeds the holder's full `why` in `blocked_by`. `blocked_by` is not in `TRUNCATABLE` (tools/ci/lib/events.mjs:15), and `checkWhy` in tools/device/claims.mjs sets no length limit. With a `why` over ~4 KiB, `fit` returns null even after `fitHolds` deletes `holds`, and `appendEvent` logs HUB_EVENT_LOG_FAILED E2BIG. The same thing happened before this story, because `blocked_by` was already uncut. The spec requires `blocked_by` to keep its value, so the fix (cut `blocked_by` in `fit`, or bound a Lease `why` at take time) is a separate decision. Story 11.4's pending fold would miss such a `delivery-pending` timeout.
 status: open
+
+### DW-22: The live fold keeps an opener past pending_lookback_days, while a restart drops it, so a pending older than the lookback disappears at a restart without any closer.
+origin: spec-deferred c21344f2cd52
+location: tools/hub-api/pending.mjs:96-118
+source_spec: `spec-11-4-the-catch-up-writes-delivered-and-the-pending-fold-keeps-the-ledger.md`
+severity: low
+reason: prime() folds only events with ts >= now - pending_lookback_days, while advance() never expires an entry. The lookback bounds the first snapshot by design (spec Boundaries). Story 11.7 should state this where it serves the list, or add an aged-out marker.
+status: open
+
+### DW-23: If follow() throws in the feed's start(), the fold primes to the end of the log, and lines before a later tail ??= follow() in reread() are never folded.
+origin: spec-deferred 7c9795036601
+location: tools/hub-api/changes.mjs:155-168
+source_spec: `spec-11-4-the-catch-up-writes-delivered-and-the-pending-fold-keeps-the-ledger.md`
+severity: low
+reason: changes.mjs start() passes until: null when tail is null, and reread() creates the tail at the then-current end. The event frames already have the same gap; it predates this story.
+status: open
+
+### DW-24: A corrupt month (HUB_API_HISTORY_SKIPPED in the prime, HUB_EVENT_FOLLOW_SKIPPED in the tail) drops lines from the fold without marking it partial.
+origin: spec-deferred 7ff9db69a077
+location: tools/hub-api/pending.mjs:99-109
+source_spec: `spec-11-4-the-catch-up-writes-delivered-and-the-pending-fold-keeps-the-ledger.md`
+severity: low
+reason: Both paths log the skip through log.err and jump to the month's end. The fold still reports primed() true. A corrupt-month replay test would show whether an opener or closer is lost. Revisit with Story 11.6's signals.
+status: open
+
+### DW-25: An iPad confirmed result (by: manual on mac-ios) has no dedicated catch-up test.
+origin: spec-deferred ebb763678202
+location: tools/catchup/catchup.test.mjs
+source_spec: `spec-11-4-the-catch-up-writes-delivered-and-the-pending-fold-keeps-the-ledger.md`
+severity: low
+reason: settle() shares one branch for installed/confirmed on both platforms. The Android confirmed row and the iPad installed row cover it, so the remaining risk is a platform-specific regression in that branch.
+status: open

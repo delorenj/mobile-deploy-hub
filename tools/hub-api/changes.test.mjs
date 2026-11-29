@@ -7,6 +7,7 @@ import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, truncateSync, utimesSync, watch as fsWatch, writeFileSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadDevices } from '../ci/lib/devices.mjs';
@@ -23,7 +24,9 @@ hermetic();
 const policy = loadPolicy().policy;
 const BOOT = 'abcdef012345';
 const T0 = Date.parse('2026-11-25T10:00:00Z');
-const flush = async (rounds = 25) => { for (let round = 0; round < rounds; round += 1) await new Promise(done => setImmediate(done)); };
+// Each round is one macrotask turn and one real threadpool round trip: the fold's prime (Story 11.4) reads the event dir with async fs calls,
+// so a flush of bare turns could end before a loaded machine's readdir answered.
+const flush = async (rounds = 25) => { for (let round = 0; round < rounds; round += 1) { await new Promise(done => setImmediate(done)); await stat(tmpdir()); } };
 
 function scratchDir(prefix = 'hub-api-changes-') {
   const root = mkdtempSync(join(tmpdir(), prefix));

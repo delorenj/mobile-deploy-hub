@@ -2163,6 +2163,23 @@ export function noteRefused(name, { delivery = null, installed, installedBy = []
   }), { env, at, hostId });
 }
 
+// Who a `delivered` event names as the installer (AD-58): the catch-up, or a person whose install the catch-up confirmed.
+export const DELIVERED_BY = Object.freeze(['catch-up', 'manual']);
+
+// Appends one `delivered` event (AD-58, Story 11.4): the catch-up installed a pending build on the device, or found the
+// device already running its exact bytes and confirmed it (`by` tells the two apart). Unlike `refused`, the delivery is
+// required (a null delivery is a TypeError): a delivered event always names its build, so the pending fold (tools/hub-api/pending.mjs)
+// can close the delivery it answers. The claimant is the caller as a `hub-job`. True when the line was written; false for a
+// name that is not Queued or a failed write (the Event Log is never fatal).
+export function noteDelivered(name, { delivery, by }, { env = process.env, now = Date.now, hostId = machineId(), host = hostname() } = {}) {
+  if (delivery === null || delivery === undefined) throw new TypeError('a delivered event always names its build (delivery must be {repo, run, version})');
+  checkDelivery(delivery);
+  if (!DELIVERED_BY.includes(by)) throw new TypeError(`by must be one of ${DELIVERED_BY.join(', ')}`);
+  const { me, more } = jobIdentity({ env, host, hostId, kind: 'hub-job' });
+  const at = now();
+  return note(name, eventOf('delivered', name, { ...me, ...more, started_at: iso(at) }, { delivery, by }), { env, at, hostId });
+}
+
 // Every lock in the directory, read only: leases and jobs' locks, each with whether it is stale now.
 export function listLocks({ env = process.env, now = Date.now, staleMs = 4 * 3600_000, host, hostId, processStart: startOf } = {}) {
   const dir = lockDir(env);

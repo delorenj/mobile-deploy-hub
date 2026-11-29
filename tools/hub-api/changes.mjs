@@ -5,7 +5,9 @@
 //     directory created or replaced after the start is watched from its first notification on;
 //   - `createChangeFeed`: notifications (or `poke()`, for an in-process source such as Epic 9's Mac push) schedule one trailing re-read.
 //     It emits the Event Log lines appended since the last one as `event` frames, and a `status` frame only when the document changed for a
-//     reason other than time.
+//     reason other than time. An optional `fold` seam (`{prime({until}), advance(entries)}`, Story 11.4's pending fold) is primed in
+//     `start()` over the log up to the fresh tail's position, then advanced in `reread()` over the same new own-log lines the re-read
+//     sends as `event` frames, before the status render — a fold's view is never one line behind the document.
 //
 // Whatever the OS says about a change is never trusted: the event type and the filename are ignored, and every notification means "look
 // again". The timer is `trailing` in stream.mjs (the hub's one clock file); nothing here emits from a timer or a poll.
@@ -96,9 +98,10 @@ export function createWatchSet({ paths, watch, stat = statSync, onNotify = () =>
 // render at an old instant of the current disk is identical to the old document exactly when nothing but time moved). `render(at, {steady:
 // true})` is the same document with the one clock the caller cannot freeze (a reading stamped by a live source) pinned to `at` too: the feed
 // compares only steady renders, and sends only plain ones, so a heartbeat touch or a duplicate notification is never a frame. `follow()`
-// makes the Event Log tail (`{read()}`). `watch` is `fs.watch`, or null (no watcher: only `poke()` schedules a re-read). `paths` is what to
-// watch. Returns `{start, poke, settled, close, watched}`; `start()` resolves once the baseline is primed (it never throws).
-export function createChangeFeed({ stream, render, now = Date.now, paths, watch = null, follow, debounceMs = CHANGE_DEBOUNCE_MS, timers, log = () => {} } = {}) {
+// makes the Event Log tail (`{read(), position()}`). `watch` is `fs.watch`, or null (no watcher: only `poke()` schedules a re-read). `paths`
+// is what to watch. `fold` is an optional in-memory fold over the own log (`{prime, advance}`, pending.mjs), or null. Returns `{start, poke,
+// settled, close, watched}`; `start()` resolves once the baseline is primed (it never throws).
+export function createChangeFeed({ stream, render, now = Date.now, paths, watch = null, follow, fold = null, debounceMs = CHANGE_DEBOUNCE_MS, timers, log = () => {} } = {}) {
   if (!Number.isFinite(debounceMs) || debounceMs < 0 || debounceMs > CHANGE_DEBOUNCE_MS) throw new RangeError(`debounceMs must be between 0 and ${CHANGE_DEBOUNCE_MS}`);
   let tail = null;
   let baseline = null;    // {at, text}: the steady render of the last document sent (or primed)
@@ -123,6 +126,9 @@ export function createChangeFeed({ stream, render, now = Date.now, paths, watch 
     try { tail ??= follow(); } catch (error) { ok = false; fail(error); }
     let entries = [];
     try { entries = tail ? tail.read() : []; } catch (error) { ok = false; fail(error); }
+    // The fold advances over the same lines the event frames carry, before the render: a status document never answers
+    // from a fold that is a line behind the log the subscriber just saw.
+    try { fold?.advance(entries); } catch (error) { ok = false; fail(error); }
     for (const entry of entries) {
       try { stream.event(entry); } catch (error) { ok = false; fail(error); }
     }
@@ -149,6 +155,9 @@ export function createChangeFeed({ stream, render, now = Date.now, paths, watch 
       try { tail = follow(); } catch (error) { fail(error); }
       try { set?.sync(); } catch (error) { try { log(`HUB_API_WATCH_FAILED sync ${oneLine(error)}`); } catch { /* see fail */ } }
       primed = (async () => {
+        // The fold primes over the log up to the tail's start position before the baseline render: the tail folds
+        // everything from that position on, so no line is folded twice and none is skipped.
+        try { if (fold !== null) await fold.prime({ until: tail ? tail.position() : null }); } catch (error) { fail(error); }
         try {
           const at = now();
           baseline = { at, text: await steady(at) };
