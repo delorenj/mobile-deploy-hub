@@ -115,9 +115,18 @@ const scannedPaths = [
   ...SCAN_ROOTS.filter(dir => existsSync(join(root, dir))).flatMap(dir => files(join(root, dir))),
   ...SCAN_FILES.map(name => join(root, name)).filter(path => existsSync(path)),
 ];
+
+// The one allowance for a threshold key's name in a data file (Story 12.5): the contract freeze lists the served field `targets[].method.warmup_h`
+// (AD-55: the warm-up is echoed under its own name), so its own file holds that exact path as a list entry. Only that line of only that file is
+// blanked before the scan; the same text anywhere else, and any other threshold key in the freeze, is still a leak.
+export const FREEZE_FILE = 'tools/hub-api/contract-freeze.json';
+const FROZEN_FIELD = /^[ \t]*"targets\[\]\.method\.warmup_h",?[ \t]*$/gm;
+export const withoutFrozenField = (rel, text) => (rel === FREEZE_FILE ? text.replace(FROZEN_FIELD, '') : text);
+
 const sources = scannedPaths
   .map(path => ({ rel: relative(root, path).split('\\').join('/'), text: readFileSync(path, 'utf8') }))
-  .filter(({ rel }) => !EXEMPT.includes(rel));
+  .filter(({ rel }) => !EXEMPT.includes(rel))
+  .map(({ rel, text }) => ({ rel, text: withoutFrozenField(rel, text) }));
 
 test('the threshold key lists come from the parser, frozen, and name the AD-60 keys', () => {
   assert.throws(() => { signalsKeys.push('x'); }, TypeError);
@@ -215,4 +224,23 @@ test('the scan covers the hub source roots, with only the policy file and its pa
 test('no hub source mentions a v1c threshold key except through the parsed policy', () => {
   const leaks = sources.flatMap(({ rel, text }) => thresholdLeaks(text, thresholdKeys).map(({ line, key }) => `${rel}:${line} ${key}`));
   assert.deepEqual(leaks, []);
+});
+
+test('the freeze allowance is the one served warm-up field path in the contract freeze, and nothing broader', () => {
+  const entry = '      "targets[].method.warmup_h",';
+  const frozen = `{\n  "shapes": {\n    "Capacity": [\n      "targets[].method.traces",\n${entry}\n      "targets[].method.scenarios"\n    ]\n  }\n}\n`;
+  assert.deepEqual(thresholdLeaks(frozen, thresholdKeys), [{ line: 5, key: 'warmup_h' }], 'raw, the entry is a leak');
+  assert.deepEqual(thresholdLeaks(withoutFrozenField(FREEZE_FILE, frozen), thresholdKeys), [], 'in the freeze file the entry is allowed');
+  assert.equal(withoutFrozenField(FREEZE_FILE, frozen).split('\n').length, frozen.split('\n').length, 'line numbers stay');
+  assert.deepEqual(thresholdLeaks(withoutFrozenField('tools/other.json', frozen), thresholdKeys).length, 1, 'the same text in another file is a leak');
+  assert.deepEqual(withoutFrozenField('tools/other.json', frozen), frozen);
+  const last = '      "targets[].method.warmup_h"';
+  assert.deepEqual(thresholdLeaks(withoutFrozenField(FREEZE_FILE, frozen.replace(entry, last)), thresholdKeys), [], 'a last entry has no comma');
+  for (const other of ['"targets[].method.max_window_days",', '"targets[].method.warmup_h.x",', '"method.warmup_h",', '"targets[].method.warmup_h", "x",', '"targets[].warmup_h",']) {
+    assert.equal(thresholdLeaks(withoutFrozenField(FREEZE_FILE, `[\n      ${other}\n]`), thresholdKeys).length, 1, other);
+  }
+  assert.equal(thresholdLeaks(withoutFrozenField(FREEZE_FILE, `{ "a": "targets[].method.warmup_h" }`), thresholdKeys).length, 1, 'inline in a value is a leak');
+  const real = readFileSync(join(root, FREEZE_FILE), 'utf8');
+  assert.equal(real.match(FROZEN_FIELD).length, 1, 'the real freeze holds the entry once');
+  assert.deepEqual(thresholdLeaks(withoutFrozenField(FREEZE_FILE, real), thresholdKeys), []);
 });

@@ -418,7 +418,7 @@ test('a Resource on this host passes the gate: a waiter is cancelled and a Reser
 test('the Registry and every other Hub API route are 404 HUB_NO_ROUTE', async () => {
   const s = scratch();
   try {
-    for (const [method, url] of [['GET', '/registry/resources'], ['POST', '/registry/resources'], ['POST', '/registry/resources/s24'], ['GET', '/resources'], ['GET', '/pools'], ['GET', '/discovery'], ['GET', '/stream']]) {
+    for (const [method, url] of [['GET', '/registry/resources'], ['POST', '/registry/resources'], ['POST', '/registry/resources/s24'], ['GET', '/resources'], ['GET', '/pools'], ['GET', '/discovery'], ['GET', '/stream'], ['GET', '/capacity']]) {
       const answer = await handle({ method, url, body: method === 'POST' ? {} : undefined }, s.ctx());
       assert.deepEqual(problemOf(answer), [404, 'HUB_NO_ROUTE', 2, 'no-route'], `${method} ${url}`);
     }

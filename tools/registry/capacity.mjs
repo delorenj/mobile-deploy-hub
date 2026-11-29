@@ -10,7 +10,9 @@
 //   estimation(trace, {target, members, window, policy, notes, excluded})  a generator: it yields once after each trace's runs and
 //                      returns the answer, so the caller (the fold's `finish`) can give the loop a turn between traces.
 //   estimate(...)      drains `estimation`: `{target, members, c, window, sample, pinned_share, low_data, method, measured,
-//                      replay: {c, c_plus_1}, savings_hours_per_week, fidelity, flags, model}`.
+//                      replay: {c, c_plus_1}, savings_hours_per_week, fidelity, flags, model, series, bucket_ms, starved, pending}`.
+//                      Without `turn` it is synchronous; with `turn` (a function) it returns a Promise of the same answer and awaits
+//                      `turn()` after each trace's step, so the caller's one async function is the only async thing here.
 //   erlangB, erlangC   the closed forms the model uses (Story 12.4, AD-54).
 //
 // Story 12.4 adds the modelled number: Erlang C times Allen-Cunneen over the flexible demand of the window, and only where the math is
@@ -18,6 +20,10 @@
 // flexible arrivals, or when the flexible sample cannot give a number. With offered load at or over c it is an unstable object with
 // no figure, and the replay at c is transient. No Erlang A figure is ever computed. The answer's sample, pinned share, method name,
 // warm-up and the three remaining flags (`low-data`, `high-abandonment`, `transient`) are raised here too.
+//
+// Story 12.5 adds what the route serves beside them: `series` (per bucket, the window's arrivals, the measured waits and the starved entries that
+// began in it; `bucket_ms` is an hour for a window of a day or less, else a day, buckets aligned to UTC), the fold's `starved` and `pending` side
+// products passed through, and the `ios-contention-revisit` flag, raised from the target's own `contention_ms` (never from an id).
 //
 // The walk takes the pinned and flexible requests that arrived from the policy's warm-up before the window to its end, in arrival order, ties
 // broken by host rank, then key, over the c real members and, for c + 1, one hypothetical member with no pinned demand and no blocks.
@@ -39,7 +45,7 @@ export const SCENARIOS = Object.freeze({
 });
 
 // The closed set of flags an answer can carry, in the order they are listed. This module raises `low-data`, `no-flexible-demand`,
-// `high-abandonment`, `model-mismatch` and `transient`; Story 12.5 raises `partial` and `ios-contention-revisit`.
+// `high-abandonment`, `model-mismatch`, `transient` and `ios-contention-revisit`; `partial` is the route's, per call (the memo never holds it).
 export const CAPACITY_FLAGS = Object.freeze(['low-data', 'no-flexible-demand', 'high-abandonment', 'model-mismatch', 'transient', 'partial', 'ios-contention-revisit']);
 
 // What every answer says about its own method, after the caller's notes.
@@ -81,7 +87,8 @@ function policyOf(policy) {
   return { warmup: warmupH * HOUR_MS, band };
 }
 
-// The keys only an estimate reads: the one low-data threshold and the two shares. A missing or bad one throws a TypeError.
+// The keys only an estimate reads: the one low-data threshold, the two shares and the contention revisit count and days. A missing or bad
+// one throws a TypeError.
 function estimationPolicyOf(policy) {
   const minHolds = policy.queue?.eta_low_data_min_holds;
   if (!Number.isInteger(minHolds) || minHolds < 1) throw new TypeError('capacity: policy.queue.eta_low_data_min_holds must be a positive whole number');
@@ -90,7 +97,11 @@ function estimationPolicyOf(policy) {
   const share = value => typeof value === 'number' && finite(value) && value > 0 && value < 1;
   if (!share(maxPinned)) throw new TypeError('capacity: policy.capacity.model_max_pinned_share must be a number between 0 and 1');
   if (!share(abandonShare)) throw new TypeError('capacity: policy.capacity.abandon_flag_share must be a number between 0 and 1');
-  return { minHolds, maxPinned, abandonShare };
+  const revisitCount = policy.capacity.contention_revisit_count;
+  const revisitDays = policy.capacity.contention_revisit_days;
+  if (!Number.isInteger(revisitCount) || revisitCount < 1) throw new TypeError('capacity: policy.capacity.contention_revisit_count must be a positive whole number');
+  if (!Number.isInteger(revisitDays) || revisitDays < 1) throw new TypeError('capacity: policy.capacity.contention_revisit_days must be a positive whole number');
+  return { minHolds, maxPinned, abandonShare, revisitCount, revisitMs: revisitDays * DAY_MS };
 }
 
 function scenarioOf(scenario) {
@@ -248,6 +259,14 @@ const lowHigh = (lo, hi) => (lo === null || hi === null ? null : lo <= hi ? { lo
 const smaller = (a, b) => (a === null ? b : b === null ? a : Math.min(a, b));
 const larger = (a, b) => (a === null ? b : b === null ? a : Math.max(a, b));
 
+// The measured wait of one arrival, in ms, or null when the trace records none: a served request waited to its start, a timeout or a still-waiting
+// (censored) one to its deadline capped at the window's end, and a cancelled or pruned one left no end. The one rule `measure` and the series share.
+function waitOf(record, to) {
+  if (record.outcome === 'acquire' && finite(record.start_ms)) return Math.max(0, record.start_ms - record.arrival_ms);
+  if (record.outcome === 'timeout' || record.outcome === 'censored') return Math.max(0, Math.min(finite(record.deadline_ms) ? record.deadline_ms : to, to) - record.arrival_ms);
+  return null;
+}
+
 // The measured figures: logged outcomes of the window's arrivals only, never a replay.
 function measure(trace, context, weeks) {
   const { members, index, from, to } = context;
@@ -257,10 +276,9 @@ function measure(trace, context, weeks) {
   const waits = [];
   let timeouts = 0;
   for (const record of arrivals) {
-    const patience = Math.max(0, Math.min(finite(record.deadline_ms) ? record.deadline_ms : to, to) - record.arrival_ms);
     if (record.outcome === 'timeout') timeouts += 1;
-    if (record.outcome === 'acquire' && finite(record.start_ms)) waits.push(Math.max(0, record.start_ms - record.arrival_ms));
-    else if (record.outcome === 'timeout' || record.outcome === 'censored') waits.push(patience);
+    const wait = waitOf(record, to);
+    if (wait !== null) waits.push(wait);
   }
   const mean = list => (list.length === 0 ? null : list.reduce((sum, value) => sum + value, 0) / list.length);
   const holdMean = mean(holds);
@@ -364,9 +382,61 @@ function modelOf(flexible, c, length) {
   return { load: E, model: { name, offered_erlangs: four(E), stable: true, c_min: cMin, ca2: four(ca2), cs2: four(cs2), wq_ms_c: whole(wq(c)), wq_ms_c_plus_1: whole(wq(c + 1)) } };
 }
 
+// The series of the window (Story 12.5): `bucket_ms` (an hour for a window of a day or less, else a day) and, for each bucket from the one holding
+// `from` (UTC-aligned) through the last that starts before `to`, `{start (ms), arrivals, wait_mean_ms, wait_p95_ms, starved}`. `arrivals` and the
+// waits are the window's pinned and flexible arrivals by their arrival time, the waits by the one rule `measure` uses (null when a bucket has none);
+// `starved` counts the starved entries whose `starving_at` falls in the bucket.
+function seriesOf(context, starved) {
+  const { from, to } = context;
+  const bucket = to - from <= DAY_MS ? HOUR_MS : DAY_MS;
+  const first = Math.floor(from / bucket) * bucket;
+  const count = Math.ceil((to - first) / bucket);
+  const buckets = Array.from({ length: count }, () => ({ arrivals: 0, waits: [], starved: 0 }));
+  const at = ms => Math.floor((ms - first) / bucket);
+  for (const record of context.demand) {
+    if (record.arrival_ms < from) continue;
+    const found = buckets[at(record.arrival_ms)];
+    if (found === undefined) continue;
+    found.arrivals += 1;
+    const wait = waitOf(record, to);
+    if (wait !== null) found.waits.push(wait);
+  }
+  for (const entry of starved) {
+    const ms = msOf(entry?.starving_at);
+    const found = finite(ms) ? buckets[at(ms)] : undefined;
+    if (found !== undefined) found.starved += 1;
+  }
+  const mean = list => (list.length === 0 ? null : list.reduce((sum, value) => sum + value, 0) / list.length);
+  return {
+    bucket_ms: bucket,
+    series: buckets.map((found, index) => ({
+      start: first + index * bucket,
+      arrivals: found.arrivals,
+      wait_mean_ms: whole(mean(found.waits)),
+      wait_p95_ms: whole(percentile(Float64Array.from(found.waits).sort(), 0.95)),
+      starved: found.starved,
+    })),
+  };
+}
+
+// True when `limits.revisitCount` or more of the contention times (ms) fall within less than `limits.revisitMs` of each other.
+function revisitOf(times, limits) {
+  const sorted = times.filter(finite).sort(byValue);
+  for (let at = 0; at + limits.revisitCount - 1 < sorted.length; at += 1) {
+    if (sorted[at + limits.revisitCount - 1] - sorted[at] < limits.revisitMs) return true;
+  }
+  return false;
+}
+
+const listOf = (value, name) => {
+  if (!Array.isArray(value)) throw new TypeError(`capacity: ${name} must be a list`);
+  return value;
+};
+
 // The answer, as a generator that yields once after each trace's runs (the full trace, then each leave-one-day-out trace) and
-// returns the answer. The arguments are checked when it is called, not at the first step.
-export function estimation(trace, { target, members, window, policy, notes = [], excluded = {} }) {
+// returns the answer. The arguments are checked when it is called, not at the first step. `starved` and `pending` are the fold's side
+// products (served as they are, copied); `contention_ms` the target's own contention timeouts, which raise `ios-contention-revisit`.
+export function estimation(trace, { target, members, window, policy, notes = [], excluded = {}, starved = [], pending = [], contention_ms: contention = [] }) {
   const list = membersOf(members);
   const { from, to } = windowOf(window);
   const { warmup, band } = policyOf(policy);
@@ -374,10 +444,10 @@ export function estimation(trace, { target, members, window, policy, notes = [],
   if (!Array.isArray(notes)) throw new TypeError('capacity: notes must be a list');
   if (!isObject(excluded)) throw new TypeError('capacity: excluded must be an object of counts');
   const context = contextOf(trace, list, from, to, warmup);
-  return run({ trace, target, list, from, to, band, notes, excluded, limits, policy, context });
+  return run({ trace, target, list, from, to, band, notes, excluded, limits, policy, context, starved: listOf(starved, 'starved'), pending: listOf(pending, 'pending'), contention: listOf(contention, 'contention_ms') });
 }
 
-function* run({ trace, target, list, from, to, band, notes, excluded, limits, policy, context }) {
+function* run({ trace, target, list, from, to, band, notes, excluded, limits, policy, context, starved, pending, contention }) {
   const c = list.length;
   const weeks = (to - from) / WEEK_MS;
   const days = Math.ceil((to - from) / DAY_MS);
@@ -434,6 +504,8 @@ function* run({ trace, target, list, from, to, band, notes, excluded, limits, po
   if (measured.abandoned_share !== null && measured.abandoned_share > limits.abandonShare) present.add('high-abandonment');
   if (fidelity !== null && (fidelity < band[0] || fidelity > band[1])) present.add('model-mismatch');
   if (unstable) present.add('transient');
+  if (revisitOf(contention, limits)) present.add('ios-contention-revisit');
+  const { series, bucket_ms: bucketMs } = seriesOf(context, starved);
 
   // The warm-up field echoes policy.capacity.warmup_h under its own name (AD-55), the one field form the threshold scan allows.
   const method = { name: 'btr', warmup_h: policy.capacity.warmup_h, traces: traces.length, scenarios: 3, notes: [...notes, ...REPLAY_NOTES, ...MODEL_NOTES] };
@@ -452,13 +524,31 @@ function* run({ trace, target, list, from, to, band, notes, excluded, limits, po
     fidelity,
     flags: CAPACITY_FLAGS.filter(flag => present.has(flag)),
     model,
+    series,
+    bucket_ms: bucketMs,
+    starved: structuredClone(starved),
+    pending: structuredClone(pending),
   };
 }
 
-// The answer of `estimation`, drained: for `estimate(trace, {target, members, window, policy, notes, excluded})` see the header.
+// The answer of `estimation`, drained: for `estimate(trace, {target, members, window, policy, notes, excluded, starved, pending, contention_ms, turn})`
+// see the header. With `turn` (a function) it returns a Promise of the same answer and awaits `turn()` after each trace's step.
 export function estimate(trace, options) {
-  const steps = estimation(trace, options);
-  let step = steps.next();
-  while (!step.done) step = steps.next();
-  return step.value;
+  const turn = options?.turn;
+  if (turn === undefined || turn === null) {
+    const steps = estimation(trace, options);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return step.value;
+  }
+  return (async () => {
+    if (typeof turn !== 'function') throw new TypeError('capacity: turn must be a function');
+    const steps = estimation(trace, options);
+    let step = steps.next();
+    while (!step.done) {
+      await turn();
+      step = steps.next();
+    }
+    return step.value;
+  })();
 }

@@ -14,7 +14,7 @@ const MIN = 60_000;
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
 const T0 = Date.UTC(2026, 10, 1);
-const policy = { queue: { eta_low_data_min_holds: 20 }, capacity: { warmup_h: 24, fidelity_band: [0.5, 2], model_max_pinned_share: 0.2, abandon_flag_share: 0.1 } };
+const policy = { queue: { eta_low_data_min_holds: 20 }, capacity: { warmup_h: 24, fidelity_band: [0.5, 2], model_max_pinned_share: 0.2, abandon_flag_share: 0.1, contention_revisit_count: 2, contention_revisit_days: 14 } };
 const window1 = { from: T0, to: T0 + DAY };
 const window3 = { from: T0, to: T0 + 3 * DAY };
 let serial = 0;
@@ -341,7 +341,7 @@ test('flags come out in CAPACITY_FLAGS order', () => {
 
 test('the output has the answer shape', () => {
   const answer = ask([flex(0, 10)]);
-  assert.deepEqual(Object.keys(answer), ['target', 'members', 'c', 'window', 'sample', 'pinned_share', 'low_data', 'method', 'measured', 'replay', 'savings_hours_per_week', 'fidelity', 'flags', 'model']);
+  assert.deepEqual(Object.keys(answer), ['target', 'members', 'c', 'window', 'sample', 'pinned_share', 'low_data', 'method', 'measured', 'replay', 'savings_hours_per_week', 'fidelity', 'flags', 'model', 'series', 'bucket_ms', 'starved', 'pending']);
   assert.equal(answer.c, 1);
   assert.deepEqual(Object.keys(answer.replay), ['c', 'c_plus_1']);
   assert.deepEqual(Object.keys(answer.replay.c), ['wait_mean_ms', 'wait_p95_ms', 'abandoned', 'transient']);
@@ -610,4 +610,102 @@ test('M/M/c property: the replayed mean wait matches Erlang C within tolerance',
     assert.equal(out.arrivals, N);
     assert.ok(error < tolerance, `E=${E} c=${c}: error ${error}`);
   }
+});
+
+// ---- Story 12.5: the series, the passthrough, the revisit flag and the `turn` mode ----
+
+test('series: hour buckets for a window of a day or less, UTC-aligned, waits by the measure rule, null where a bucket has none', () => {
+  const window = { from: T0 + 30 * MIN, to: T0 + 30 * MIN + DAY };
+  const trace = [
+    demand('pinned', 45, { member: 'a', hold: 10, start: 55 }), // arrives in bucket 0 (T0 + 0h), waits 10 min
+    demand('pinned', 50, { member: 'a', hold: 10, start: 80 }), // bucket 0, waits 30 min
+    demand('flexible', 125, { patience: 30 }), // bucket 2, a timeout waits its 30 min
+    demand('flexible', 130, { patience: 30, outcome: 'cancel' }), // bucket 2, a cancel has no wait
+    demand('flexible', 10, { hold: 5, start: 10 }), // before `from`: warm-up, not counted
+  ];
+  const answer = ask(trace, { window });
+  assert.equal(answer.bucket_ms, HOUR);
+  assert.equal(answer.series.length, 25, 'the last bucket that starts before `to` is the 25th');
+  assert.equal(answer.series[0].start, T0);
+  assert.equal(answer.series[24].start, T0 + 24 * HOUR);
+  assert.deepEqual(answer.series[0], { start: T0, arrivals: 2, wait_mean_ms: 20 * MIN, wait_p95_ms: 29 * MIN, starved: 0 });
+  assert.deepEqual(answer.series[1], { start: T0 + HOUR, arrivals: 0, wait_mean_ms: null, wait_p95_ms: null, starved: 0 });
+  assert.deepEqual(answer.series[2], { start: T0 + 2 * HOUR, arrivals: 2, wait_mean_ms: 30 * MIN, wait_p95_ms: 30 * MIN, starved: 0 });
+  assert.deepEqual(Object.keys(answer.series[0]), ['start', 'arrivals', 'wait_mean_ms', 'wait_p95_ms', 'starved']);
+  assert.equal(answer.series.reduce((sum, bucket) => sum + bucket.arrivals, 0), answer.sample.arrivals);
+});
+
+test('series: day buckets from a window over a day, and the one-day edge is hourly', () => {
+  assert.equal(ask([], { window: { from: T0, to: T0 + DAY } }).bucket_ms, HOUR);
+  const over = ask([], { window: { from: T0, to: T0 + DAY + 1 } });
+  assert.equal(over.bucket_ms, DAY);
+  assert.equal(over.series.length, 2, 'a bucket that starts before `to` is in');
+  const wide = ask([flex(0, 5), flex(DAY / MIN + 5, 5)], { window: { from: T0 + 6 * HOUR, to: T0 + 6 * HOUR + 3 * DAY } });
+  assert.equal(wide.bucket_ms, DAY);
+  assert.deepEqual(wide.series.map(bucket => bucket.start), [T0, T0 + DAY, T0 + 2 * DAY, T0 + 3 * DAY]);
+  assert.deepEqual(wide.series.map(bucket => bucket.arrivals), [0, 1, 0, 0], 'the arrival before `from` is the warm-up, not the window\'s');
+});
+
+test('series: a starved entry counts in the bucket of its starving_at, and starved and pending are served as copies', () => {
+  const entry = at => ({ host: 'linux', resource: 'a', pool: 'p', lock: 'a', lease_id: 'x', request: 'x', claimant: { kind: 'agent', holder: 'h', repo: null, run: null }, since: new Date(at - 15 * MIN).toISOString(), starving_at: new Date(at).toISOString(), ended_at: null });
+  const starved = [entry(T0 + 2 * HOUR + 5 * MIN), entry(T0 + 2 * HOUR + 59 * MIN), entry(T0 + 3 * HOUR), entry(T0 - HOUR), entry(T0 + 5 * DAY)];
+  const pending = [{ host: 'linux', event_id: 'e/1', at: '2026-11-01T01:00:00.000Z', lock: 'a', resource: 'a', repo: 'o/app', run: '5', job: 'build', holds: null, holds_more: 0, blocked_by: null, closed_at: null }];
+  const before = structuredClone({ starved, pending });
+  const answer = ask([], { starved, pending });
+  assert.deepEqual(answer.series.map(bucket => bucket.starved).slice(0, 5), [0, 0, 2, 1, 0]);
+  assert.equal(answer.series.reduce((sum, bucket) => sum + bucket.starved, 0), 3, 'one before the window and one after it are in no bucket');
+  assert.deepEqual(answer.starved, starved);
+  assert.deepEqual(answer.pending, pending);
+  assert.notEqual(answer.starved, starved);
+  assert.notEqual(answer.pending[0], pending[0]);
+  assert.deepEqual({ starved, pending }, before, 'the input is untouched');
+  assert.deepEqual([ask([]).starved, ask([]).pending], [[], []]);
+  assert.throws(() => ask([], { starved: {} }), TypeError);
+  assert.throws(() => ask([], { pending: 'x' }), TypeError);
+  assert.throws(() => ask([], { contention_ms: 5 }), TypeError);
+});
+
+test('ios-contention-revisit: count times inside less than days of each other, never keyed on an id', () => {
+  const at = ms => T0 + ms;
+  const flags = (times, options = {}) => ask([], { contention_ms: times, ...options }).flags;
+  assert.deepEqual(flags([at(0), at(14 * DAY - 1)]), ['low-data', 'no-flexible-demand', 'ios-contention-revisit'], 'just under the days');
+  assert.ok(!flags([at(0), at(14 * DAY)]).includes('ios-contention-revisit'), 'exactly the days is not within it');
+  assert.ok(!flags([at(0)]).includes('ios-contention-revisit'), 'fewer than the count');
+  assert.ok(!flags([]).includes('ios-contention-revisit'));
+  assert.ok(flags([at(9 * DAY), at(0), at(13 * DAY)]).includes('ios-contention-revisit'), 'unsorted times are read sorted');
+  const three = { policy: { ...policy, capacity: { ...policy.capacity, contention_revisit_count: 3 } } };
+  assert.ok(!flags([at(0), at(1), at(14 * DAY)], three).includes('ios-contention-revisit'), 'three needed, only two close');
+  assert.ok(flags([at(0), at(1 * DAY), at(2 * DAY)], three).includes('ios-contention-revisit'));
+  const named = estimate([], { target: { kind: 'resource', id: 'ios-lane' }, members: ['mac-ios'], window: window1, policy, contention_ms: [] });
+  assert.ok(!named.flags.includes('ios-contention-revisit'), 'the id alone raises nothing');
+  const other = estimate([], { target: { kind: 'resource', id: 's24' }, members: ['s24'], window: window1, policy, contention_ms: [at(0), at(DAY)] });
+  assert.ok(other.flags.includes('ios-contention-revisit'), 'any target with the contention times raises it');
+  assert.deepEqual(CAPACITY_FLAGS.filter(flag => other.flags.includes(flag)), other.flags);
+});
+
+test('estimation policy: the revisit count and days are positive whole numbers, read literally', () => {
+  const bad = changed => () => estimate([], { target: null, members: ['a'], window: window1, policy: changed });
+  for (const key of ['contention_revisit_count', 'contention_revisit_days']) {
+    assert.throws(bad({ ...policy, capacity: Object.fromEntries(Object.entries(policy.capacity).filter(([name]) => name !== key)) }), TypeError, `${key} missing`);
+    for (const value of [0, -1, 1.5, '2', NaN, null]) assert.throws(bad({ ...policy, capacity: { ...policy.capacity, [key]: value } }), TypeError, `${key} ${value}`);
+  }
+});
+
+test('turn: a Promise of the same answer, awaited once per trace; without it the answer is synchronous', async () => {
+  const { trace, members } = sweep(3);
+  const options = { target: { id: 'p' }, members, window: window3, policy, starved: [], pending: [], contention_ms: [T0] };
+  const plain = estimate(trace, options);
+  assert.ok(!(plain instanceof Promise));
+  let turns = 0;
+  const pending = estimate(trace, { ...options, turn: async () => { turns += 1; } });
+  assert.ok(pending instanceof Promise);
+  const answer = await pending;
+  assert.deepEqual(answer, plain);
+  assert.equal(turns, plain.method.traces);
+  assert.equal(turns, 4);
+  const single = await estimate([], { ...options, window: window1, turn: () => { turns += 1; } });
+  assert.equal(single.method.traces, 1);
+  assert.equal(turns, 5);
+  await assert.rejects(estimate(trace, { ...options, turn: 5 }), TypeError);
+  await assert.rejects(estimate(trace, { ...options, window: { from: 1, to: 1 }, turn: () => {} }), TypeError, 'a bad argument rejects in turn mode');
 });
