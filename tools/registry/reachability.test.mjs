@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { inspectIpad, pickIpad } from '../ci/lib/devicectl.mjs';
-import { MISSING, REACHABILITY, ipadReachability, isReachability, phoneReachability, present, readIpad, stamp } from './reachability.mjs';
+import { MISSING, REACHABILITY, foldSince, ipadReachability, isReachability, phoneReachability, present, readIpad, receive, serve, sinceOf, stamp } from './reachability.mjs';
 
 const UDID = '00008112-000138390CFB401E';
 const MODEL = 'iPad14,5';
@@ -109,7 +109,7 @@ test('stamp refuses a state outside the enum and stores the age at receipt on th
   assert.throws(() => stamp('reachable', { checkedAt: 1, receivedAt: 1, ageMsAtReceipt: -1 }), /ageMsAtReceipt/);
   assert.throws(() => stamp('reachable', { checkedAt: 'soon', receivedAt: 1 }), /not a time/);
   const T = Date.parse('2026-11-25T10:00:00.000Z');
-  assert.deepEqual(stamp('reachable', { checkedAt: T, receivedAt: T }), { state: 'reachable', checked_at: '2026-11-25T10:00:00.000Z', age_ms_at_receipt: 0, received_at: T });
+  assert.deepEqual(stamp('reachable', { checkedAt: T, receivedAt: T }), { state: 'reachable', checked_at: '2026-11-25T10:00:00.000Z', age_ms_at_receipt: 0, received_at: T, since: null });
   assert.deepEqual(stamp('offline', { checkedAt: '2026-11-25T09:59:00.000Z', receivedAt: T, ageMsAtReceipt: 60_000 }).checked_at, '2026-11-25T09:59:00.000Z');
 });
 
@@ -120,7 +120,7 @@ test('present tells the age on the reader\'s clock and derives stale; it is neve
   assert.equal(present(stored, { now: T + 60_000, maxAgeS: 60 }).stale, false, 'exactly the limit is still current');
   assert.deepEqual([present(stored, { now: T + 60_001, maxAgeS: 60 }).age_ms, present(stored, { now: T + 60_001, maxAgeS: 60 }).stale], [60_001, true], 'one millisecond over is stale, and shown with its age');
   assert.equal(present(stored, { now: T + 60_001, maxAgeS: 60 }).state, 'reachable', 'a stale reading keeps its state; it is shown with its age, not hidden');
-  assert.deepEqual(Object.keys(stored), ['state', 'checked_at', 'age_ms_at_receipt', 'received_at'], 'no stale flag is stored');
+  assert.deepEqual(Object.keys(stored), ['state', 'checked_at', 'age_ms_at_receipt', 'received_at', 'since'], 'no stale flag is stored');
   // A reading that came from another host already aged 30 s when it arrived; the sender's clock (checked_at) plays no part.
   const relayed = stamp('reachable', { checkedAt: T - 3_600_000, receivedAt: T, ageMsAtReceipt: 30_000 });
   assert.equal(present(relayed, { now: T, maxAgeS: 60 }).age_ms, 30_000);
@@ -141,4 +141,54 @@ test('a missing reading, an unavailable limit and a bad limit are all stale and 
   assert.notEqual(present(null, { now: T, maxAgeS: 60 }), MISSING, 'every row gets its own object');
   for (const limit of [undefined, null, 0, -1, 1.5, '60', NaN, Infinity]) assert.equal(present(stored, { now: T, maxAgeS: limit }).stale, true, `limit ${String(limit)}`);
   assert.equal(present(stored, { now: T }).stale, true);
+});
+
+// ---- since: how long a state has held (Story 11.5, AD-59) ----
+
+const at = minutes => new Date(Date.parse('2026-11-25T10:00:00.000Z') + minutes * 60_000).toISOString();
+const fold = (...steps) => {
+  const runs = new Map();
+  for (const [to, minutes, from = null] of steps) foldSince(runs, { event: 'reachability', resource: 'r', from, to, ts: at(minutes) });
+  return runs;
+};
+
+test('foldSince: the run rule over the matrix of the story', () => {
+  assert.equal(sinceOf(fold(['absent', 0]), 'r', 'absent'), at(0), 'a fresh run');
+  assert.equal(sinceOf(fold(['absent', 0], ['absent', 10]), 'r', 'absent'), at(0), 'a post-start from: null reading of the same state continues the run');
+  assert.equal(sinceOf(fold(['reachable', 0], ['unknown', 1], ['reachable', 2, 'unknown']), 'r', 'reachable'), at(0), 'a gap of the same state keeps the run');
+  assert.equal(sinceOf(fold(['reachable', 0], ['unknown', 1], ['offline', 2]), 'r', 'offline'), at(2), 'another state after a gap starts a run');
+  assert.equal(sinceOf(fold(['reachable', 0], ['unknown', 1], ['unknown', 2]), 'r', 'unknown'), at(1), 'the first unknown of a gap is its start');
+  assert.equal(sinceOf(fold(['reachable', 0], ['unknown', 1]), 'r', 'reachable'), at(0), 'a state held across a still-open gap keeps its run');
+  assert.equal(sinceOf(fold(['reachable', 0], ['offline', 1], ['reachable', 2]), 'r', 'reachable'), at(2), 'a different state in between breaks the run');
+  assert.equal(sinceOf(fold(['reachable', 0]), 'r', 'offline'), null, 'a state the log has not seen');
+  assert.equal(sinceOf(fold(['reachable', 0]), 'r', 'unknown'), null, 'no gap');
+  assert.equal(sinceOf(new Map(), 'r', 'reachable'), null, 'an id with no event');
+  assert.equal(sinceOf(fold(['unknown', 3]), 'r', 'unknown'), at(3), 'an unknown with no run before it');
+  assert.equal(sinceOf(fold(['unknown', 3]), 'r', 'reachable'), null);
+});
+
+test('foldSince reads only reachability lines with a resource, a Reachability to and a parseable ts', () => {
+  const runs = new Map();
+  for (const event of [
+    null, {}, { event: 'host-reachability', resource: 'r', to: 'absent', ts: at(0) }, { event: 'reachability', resource: null, to: 'absent', ts: at(0) },
+    { event: 'reachability', resource: 'r', to: 'device', ts: at(0) }, { event: 'reachability', resource: 'r', to: 'absent', ts: 'soon' }, { event: 'reachability', resource: 'r', to: 'absent' },
+    { event: 'timeout', resource: 'r', to: 'absent', ts: at(0) },
+  ]) foldSince(runs, event);
+  assert.equal(runs.size, 0);
+  foldSince(runs, { event: 'reachability', resource: 'r', to: 'absent', ts: at(5) });
+  assert.deepEqual([...runs], [['r', { state: 'absent', since: at(5), gap: null }]]);
+});
+
+test('stamp, serve and receive carry since; a bad one is null and an old reading has none', () => {
+  const T = Date.parse('2026-11-25T10:00:00.000Z');
+  assert.equal(stamp('reachable', { checkedAt: T, receivedAt: T }).since, null);
+  assert.equal(stamp('reachable', { checkedAt: T, receivedAt: T, since: T - 60_000 }).since, at(-1));
+  assert.equal(serve(stamp('reachable', { checkedAt: T, receivedAt: T, since: at(-5) }), { now: T }).since, at(-5));
+  assert.equal(serve({ state: 'reachable', received_at: T, age_ms_at_receipt: 0 }, { now: T }).since, null, 'an old stored reading');
+  const served = { state: 'absent', checked_at: at(0), age_ms_at_receipt: 0, received_at: T, source: 'probe' };
+  assert.equal(receive(served, { now: T }).since, null, 'an old agent\'s reading');
+  assert.equal(receive({ ...served, since: at(-90) }, { now: T }).since, at(-90));
+  assert.equal(receive({ ...served, since: '2026-11-25T15:00:00+05:00' }, { now: T }).since, '2026-11-25T10:00:00.000Z', 'an offset form comes back canonical');
+  for (const bad of [42, 'yesterday', {}, '']) assert.equal(receive({ ...served, since: bad }, { now: T }).since, null);
+  assert.equal(present(stamp('reachable', { checkedAt: T, receivedAt: T, since: at(-5) }), { now: T, maxAgeS: 60 }).since, undefined, 'present is unchanged');
 });

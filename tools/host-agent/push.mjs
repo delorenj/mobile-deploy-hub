@@ -84,14 +84,23 @@ function validReplica(value) {
 }
 
 // The readings of this host's lanes in the served form (`serve`), or null when this host's key is unknown. `ctx` is the agent's context
-// with its RAW `devicectl` (a read here must not look like a request-path read: see watch.mjs). The iPad is asked once, however many lanes
-// the host has; a host with no lane asks nothing. A devicectl that cannot answer reads `unknown` (laneReachability never throws).
+// with its RAW `devicectl` (a read here must not look like a request-path read: see watch.mjs). With `ctx.readings` (Story 11.5, the
+// agent's readings cache over its lanes) they are served from it: the cache is primed from the Mac's own Event Log, refreshes a stale
+// reading through the raw devicectl (awaited here) and carries `since`. Without one the iPad is asked directly, once however many lanes
+// the host has, with `since: null`; a host with no lane asks nothing. A devicectl that cannot answer reads `unknown` (laneReachability never throws).
 export async function laneReadings(ctx) {
   const env = ctx.env ?? process.env;
   let key;
   try { key = (ctx.hostKey ?? realHostKey)({ env }); } catch { return null; }
   const lanes = ctx.known.current().resources.filter(record => isLane(record) && isLocal(record, { hostKey: () => key }));
   if (lanes.length === 0) return [];
+  if (ctx.readings) {
+    await ctx.readings.ready();
+    ctx.readings.read(lanes);
+    await ctx.readings.settled();
+    const served = ctx.readings.read(lanes);
+    return lanes.map(record => ({ resource: record.id, ...served.get(record.id) }));
+  }
   const state = await laneReachability(ctx);
   const at = (ctx.now ?? Date.now)();
   return lanes.map(record => ({ resource: record.id, ...serve({ ...stamp(state, { checkedAt: at, receivedAt: at }), source: 'probe' }, { now: at }) }));

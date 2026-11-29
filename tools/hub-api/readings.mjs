@@ -19,11 +19,25 @@
 // on its host, each `receive`d on this service's clock (`at`), so a reader's clock and the sender's never decide how old one looks. A pushed
 // reading is never probed, never live and never written to the Event Log: only a host's own service logs a `reachability` event.
 //
+// How long a state has held (Story 11.5, AD-59): every own reading is served with `since`, from `foldSince` (tools/registry/reachability.mjs)
+// over this host's own Event Log. `prime()` (memoized, never rejects, started once after the bind) reads the own log from its oldest month
+// to the end position fixed when it starts, through `openReader` (256 KiB chunks, the event loop yields between two); each own write this
+// cache makes is folded when it succeeds (its `ts` is the instant of the write), and the ones made while priming wait and fold after
+// it, in order, so no line is folded twice. An own reading's `since` is null while priming. `own(records, hostKey)` is the seam that chooses
+// which records this cache probes and logs (phones on this host by default; the Host Agent passes its lanes), and `probe(records)` takes
+// them. `observe(entries, {at})` is the request path's way in: `{id, state}` stored as probe readings, one event per change.
+//
 // The deploy path never imports this directory (tools/deploy-path.test.mjs).
+import { readdirSync } from 'node:fs';
+import { eventDir, eventsEnd } from '../ci/lib/events.mjs';
 import { noteReachability } from '../ci/lib/lock.mjs';
 import { sleep as realSleep } from '../ci/lib/pause.mjs';
 import { hostKey as realHostKey, phoneReadings, phonesOf } from '../device/claims.mjs';
-import { isReachability, present, receive, serve, stamp } from '../registry/reachability.mjs';
+import { foldSince, isReachability, present, receive, serve, sinceOf, stamp } from '../registry/reachability.mjs';
+import { openReader } from './history.mjs';
+
+const MONTH_FILE = /^(\d{4}-(?:0[1-9]|1[0-2]))\.jsonl$/;
+const defaultOwn = (records, key) => records.filter(record => record.kind === 'phone' && record.host === key);
 
 const oneLine = value => String(value?.message ?? value).replace(/\s+/g, ' ').trim();
 
@@ -38,39 +52,86 @@ export function deviceCtx(ctx = {}) {
 // `log` is a line function, or the service's `{out, err}` pair (its `err` is used).
 const lineLog = log => (typeof log === 'function' ? log : typeof log?.err === 'function' ? log.err : () => {});
 
-export function createReadings({ env = process.env, policy, now = Date.now, hostId, log, hostKey, probe, note = noteReachability, ...seams } = {}) {
+export function createReadings({ env = process.env, policy, now = Date.now, hostId, log, hostKey, probe, own: ownOf = defaultOwn, chunkBytes, note = noteReachability, ...seams } = {}) {
   const say = lineLog(log);
   const failed = error => { try { say(`HUB_API_REACHABILITY_FAILED ${oneLine(error)}`); } catch { /* the log is best effort */ } };
   const keyOf = () => (typeof hostKey === 'function' ? hostKey : realHostKey)({ env });
-  const ask = probe ?? (phones => phoneReadings(phones, deviceCtx({ env, now, log: { err: say }, ...seams })));
+  const ask = probe ?? (records => phoneReadings(phonesOf(records), deviceCtx({ env, now, log: { err: say }, ...seams })));
   const stored = new Map();    // Resource id -> stored reading
   const logged = new Map();    // Resource id -> the last state this cache wrote an event for
   const live = new Set();      // Resource ids the track socket is reporting on right now
   let inflight = null;
+  let runs = new Map();        // Resource id -> {state, since, gap}: the run fold of this host's own log (foldSince)
+  let phase = 'idle';          // idle (never primed), priming, primed
+  let buffered = [];           // the events written while priming, folded after it
+  let priming = null;
 
   const hostKeyOrNull = () => { try { return keyOf() ?? null; } catch { return null; } };
 
   // Writes one `reachability` event when `state` differs from the last this cache logged (the one rule for the probe and the socket;
   // `always` is a loss of the socket, which is written for every live id).
-  function noteChange(id, state, checkedAt, reason, { always = false } = {}) {
+  // `at` (ms) is the instant the reading was taken (`checked_at`). The event's `ts` is the instant of the write, so the own log's `ts` never
+  // goes backwards behind a slow probe; the fold takes the same instant.
+  function noteChange(id, state, at, reason, { always = false } = {}) {
     if (!always && logged.get(id) === state) return;
-    const noted = note({ resource: id, from: logged.get(id) ?? null, to: state, checked_at: checkedAt, reason }, { env, now, hostId, log: say });
-    if (noted === true) logged.set(id, state);
+    const written = now();
+    const noted = note({ resource: id, from: logged.get(id) ?? null, to: state, checked_at: at, reason }, { env, now: () => written, hostId, log: say });
+    if (noted !== true) return;
+    logged.set(id, state);
+    const event = { event: 'reachability', resource: id, from: null, to: state, ts: new Date(written).toISOString() };
+    if (phase === 'priming') buffered.push(event);
+    else foldSince(runs, event);
+  }
+
+  // Reads the own log once into the run fold. Never rejects.
+  function prime() {
+    if (priming !== null) return priming;
+    let until = null;
+    let dir;
+    try {
+      dir = eventDir(env);
+      const months = readdirSync(dir).map(name => MONTH_FILE.exec(name)?.[1]).filter(month => month !== undefined).sort();
+      const last = months.at(-1);
+      if (last !== undefined) until = { month: last, offset: eventsEnd({ env, month: last }) };
+    } catch (error) { if (error?.code !== 'ENOENT') failed(error); }
+    // Everything this cache wrote before now is before `until` and is read back; what it writes from here on is buffered.
+    runs = new Map();
+    phase = 'priming';
+    priming = (async () => {
+      try {
+        if (until !== null) {
+          const reader = openReader({
+            host: 'own', root: dir, env, accept: event => event?.event === 'reachability',
+            ...(hostId === undefined ? {} : { hostId }), ...(chunkBytes === undefined ? {} : { chunkBytes }), log: say,
+          });
+          for (let entry = await reader.peek(); entry !== null; entry = await reader.peek()) {
+            if (entry.month > until.month || (entry.month === until.month && entry.offset >= until.offset)) break;
+            foldSince(runs, reader.take().event);
+          }
+        }
+      } catch (error) { failed(error); }
+      phase = 'primed';
+      const waiting = buffered;
+      buffered = [];
+      for (const event of waiting) foldSince(runs, event);
+    })();
+    return priming;
   }
 
   async function refresh(own) {
     // Stamped when adb was asked, not when it answered: a slow probe must not make its reading look fresher than it is.
     const at = now();
     let states;
-    try { states = await ask(phonesOf(own)); } catch (error) { failed(error); return; }
+    try { states = await ask(own); } catch (error) { failed(error); return; }
     for (const record of own) {
       try {
         const state = states?.get?.(record.name) ?? states?.get?.(record.id);
         if (!isReachability(state)) continue;
         if (live.has(record.id)) continue;   // the socket's word is newer than a probe that started before it
+        if (stored.get(record.id)?.received_at > at) continue;   // a reading stored after this probe started (`observe`) is newer
         const reading = { ...stamp(state, { checkedAt: at, receivedAt: at }), source: 'probe' };
         stored.set(record.id, reading);
-        noteChange(record.id, state, reading.checked_at, 'probe');
+        noteChange(record.id, state, at, 'probe');
       } catch (error) { failed(error); }
     }
   }
@@ -80,17 +141,23 @@ export function createReadings({ env = process.env, policy, now = Date.now, host
     const maxAgeS = policy?.registry?.reachability_max_age_s;
     const key = hostKeyOrNull();
     const served = new Map();
+    let mine = [];
+    try { mine = key === null ? [] : ownOf(records, key) ?? []; } catch (error) { failed(error); }
+    const ownIds = new Set(mine.map(record => record.id));
     const own = [];
     let needed = false;
     for (const record of records) {
       const isLive = live.has(record.id) && stored.has(record.id);
       // A live reading is as old as this read: the socket would have said otherwise.
       const reading = isLive ? { ...stamp(stored.get(record.id).state, { checkedAt: at, receivedAt: at }), source: 'track' } : stored.get(record.id) ?? null;
-      served.set(record.id, serve(reading, { now: at }));
-      if (key !== null && record.kind === 'phone' && record.host === key) {
+      const row = serve(reading, { now: at });
+      if (ownIds.has(record.id)) {
+        // An own reading's `since` is this host's own fold; null while it is still being read from the log.
+        row.since = phase === 'priming' ? null : sinceOf(runs, record.id, row.state);
+        served.set(record.id, row);
         own.push(record);
         if (!isLive && present(reading, { now: at, maxAgeS }).stale) needed = true;
-      }
+      } else served.set(record.id, row);
     }
     if (needed && inflight === null) {
       inflight = refresh(own).catch(failed).finally(() => { inflight = null; });
@@ -109,10 +176,22 @@ export function createReadings({ env = process.env, policy, now = Date.now, host
         stored.set(entry.id, reading);
         covered.add(entry.id);
         live.add(entry.id);
-        noteChange(entry.id, entry.state, reading.checked_at, 'track');
+        noteChange(entry.id, entry.state, at, 'track');
       } catch (error) { failed(error); }
     }
     for (const id of [...live]) if (!covered.has(id)) { live.delete(id); stored.delete(id); }
+  }
+
+  // The request path's way in (Story 11.5): `entries` are `{id, state}` for own Resources whose state was seen on a request. Each is stored as a probe
+  // reading taken at `at`, with one event per change; a Resource the track socket reports live is skipped (its word is current).
+  function observe(entries = [], { at = now() } = {}) {
+    for (const entry of entries) {
+      try {
+        if (!isReachability(entry?.state) || live.has(entry.id)) continue;
+        stored.set(entry.id, { ...stamp(entry.state, { checkedAt: at, receivedAt: at }), source: 'probe' });
+        noteChange(entry.id, entry.state, at, 'probe');
+      } catch (error) { failed(error); }
+    }
   }
 
   // The socket closed: nobody is watching any more. One event per live id (`to: 'unknown'`), then the readings go and the next read probes.
@@ -138,5 +217,5 @@ export function createReadings({ env = process.env, policy, now = Date.now, host
     }
   }
 
-  return { read, track, trackLost, remote, settled: () => inflight ?? Promise.resolve() };
+  return { read, track, trackLost, remote, observe, prime, ready: () => priming ?? Promise.resolve(), settled: () => inflight ?? Promise.resolve() };
 }

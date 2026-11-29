@@ -4,12 +4,13 @@
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadDevices } from '../ci/lib/devices.mjs';
-import { acquireLease } from '../ci/lib/lock.mjs';
+import { readEvents } from '../ci/lib/events.mjs';
+import { acquireLease, noteReachability } from '../ci/lib/lock.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { strip } from '../ci/lib/source-scan.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
@@ -121,7 +122,8 @@ async function mac({ transport, key = 'mac', ipad: first = {}, start = true } = 
 }
 
 const pushLines = s => s.err.filter(line => line.startsWith('HUB_AGENT_PUSH_FAILED'));
-const iPadReading = (state, at = FAR) => ({ resource: 'ios-lane', state, checked_at: iso(at), age_ms_at_receipt: 0, received_at: at, source: 'probe' });
+// `since` is the Mac's own log: the first change of the state, which here is the instant of the reading unless a run began earlier.
+const iPadReading = (state, at = FAR, since = at) => ({ resource: 'ios-lane', state, checked_at: iso(at), age_ms_at_receipt: 0, received_at: at, source: 'probe', since: iso(since) });
 
 // ---- the agent ----
 
@@ -289,6 +291,44 @@ test('reading change: an iPad read on a request that differs from what the last 
     assert.equal(s.pushes[3].readings[0].state, 'offline');
     assert.equal(s.pushes[3].status.locks[0].reachability.state, 'offline', 'the pushed view and its reading agree');
     assert.deepEqual(s.pushes.map(body => body.seq), [1, 2, 3, 4]);
+  } finally { await s.running.stop(); s.cleanup(); }
+});
+
+test('the Mac\'s own log holds one reachability event per lane change, and the next push carries since from it (Story 11.5)', async () => {
+  const s = await mac();
+  try {
+    await s.settle();
+    const events = () => [...readEvents({ env: s.env })].filter(event => event.event === 'reachability').map(event => [event.resource, event.from, event.to, event.ts]);
+    assert.deepEqual(events(), [['ios-lane', null, 'reachable', iso(FAR)]]);
+    assert.deepEqual(s.pushes[0].readings, [iPadReading('reachable', FAR, FAR)]);
+    // The request path sees the iPad go away: one event, and the push carries the new run's start.
+    s.ipad.patch = { bootState: 'shutdown' };
+    s.clock.t += 5000;
+    await s.post('/leases', { resource: 'ipad', for_ms: 60_000, holder: 'agent-a', why: 'lane', require_reachable: true });
+    await s.settle();
+    assert.deepEqual(events().at(-1), ['ios-lane', 'reachable', 'offline', iso(FAR + 5000)]);
+    assert.equal(events().length, 2, 'the request and the push that followed it wrote one event between them');
+    assert.deepEqual(s.pushes.at(-1).readings, [iPadReading('offline', FAR + 5000, FAR + 5000)]);
+    // The same state seen again is the same run: no event, and since stays.
+    s.clock.t += 5000;
+    await s.get('/health');
+    s.watcher.fire(s.env.HUB_LOCK_DIR);
+    await s.settle();
+    assert.equal(events().length, 2);
+    assert.equal(s.pushes.at(-1).readings[0].since, iso(FAR + 5000));
+    assert.deepEqual(s.err, []);
+  } finally { await s.running.stop(); s.cleanup(); }
+});
+
+test('the agent primes its readings from the Mac\'s own log at start: the first push carries the old run\'s start (Story 11.5)', async () => {
+  const s = await mac({ start: false });
+  try {
+    const old = FAR - 2 * 24 * 3600_000;
+    mkdirSync(s.env.HUB_EVENT_DIR, { recursive: true });
+    assert.equal(noteReachability({ resource: 'ios-lane', from: null, to: 'reachable', checked_at: old, reason: 'probe' }, { env: s.env, now: () => old, hostId: 'MAC-UUID', log: () => {} }), true);
+    await s.begin();
+    await s.settle();
+    assert.deepEqual(s.pushes[0].readings, [iPadReading('reachable', FAR, old)]);
   } finally { await s.running.stop(); s.cleanup(); }
 });
 
@@ -466,7 +506,8 @@ test('end to end: a Lease on the Mac reaches /status.hosts.mac within 250 ms wit
     const lane = list.body.resources.find(resource => resource.id === 'ios-lane');
     assert.equal(lane.reachability.state, 'reachable');
     assert.equal(lane.reachability.source, 'probe');
-    assert.equal(lane.reachability.age_ms_at_receipt, 0);
+    assert.equal(lane.reachability.age_ms_at_receipt, 20_000, 'the push served the Mac\'s cached reading (taken at the start), which was 20 s old and still fresh');
+    assert.equal(lane.reachability.since, iso(FAR), 'since is the start of the run in the Mac\'s own log');
     // Staleness is the Hub API's clock since the receipt (hub time FAR + 25 s).
     hub.t = FAR + 25_000 + 60_000;
     assert.deepEqual((await hubGet('/status')).body.stale, {});

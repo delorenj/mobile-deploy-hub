@@ -14,8 +14,9 @@ import { pathToFileURL } from 'node:url';
 import { hostId as realHostId, eventDir } from '../ci/lib/events.mjs';
 import { lockDir } from '../ci/lib/lock.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
-import { withoutDeployIdentity, exitCodeOf, hostKey as realHostKey } from '../device/claims.mjs';
+import { withoutDeployIdentity, exitCodeOf, hostKey as realHostKey, isLane, isLocal, laneReachability } from '../device/claims.mjs';
 import { startService, watchFor } from '../hub-api/server.mjs';
+import { createReadings } from '../hub-api/readings.mjs';
 import { mintBoot } from '../hub-api/stream.mjs';
 import { HOST_AGENT_SERVICE, request as hubRequest } from '../hub-client.mjs';
 import { AGENT_ROUTES, agentStatus } from './routes.mjs';
@@ -41,6 +42,15 @@ export async function startHostAgent({ policy, env: given = process.env, log = d
   const keyOf = () => (hostKey ?? realHostKey)({ env });
   // The push's own reads (`agentStatus` and the lane readings) use the RAW devicectl, so a push never looks like a request-path read.
   const pushCtx = { env, policy: resolved, now, devices, qaDevices, hostKey, devicectl, inventory, processStart, liveStart, known, request: send, log };
+  // The agent's readings cache over its lanes (Story 11.5, AD-59): the Mac's one appender of `reachability` events, so a push carries `since`
+  // from the Mac's own log. Its probe reads the iPad through the RAW devicectl (the push's own seam) and answers every own lane with it.
+  const ownLanes = (records, key) => records.filter(record => isLane(record) && isLocal(record, { hostKey: () => key }));
+  const readings = createReadings({
+    env, policy: resolved, ...(now ? { now } : {}), hostKey: keyOf, log, own: ownLanes,
+    ...(injectedHostId === undefined ? {} : { hostId: typeof injectedHostId === 'function' ? injectedHostId() : injectedHostId }),
+    probe: async lanes => { const state = await laneReachability(pushCtx); return new Map(lanes.map(record => [record.id, state])); },
+  });
+  pushCtx.readings = readings;
   const pusher = createPusher({
     policy: resolved, env, hostKey: keyOf, hostId: typeof injectedHostId === 'function' ? injectedHostId : injectedHostId !== undefined ? () => injectedHostId : () => realHostId(),
     boot, now: now ?? Date.now, send, status: () => agentStatus(pushCtx), readings: () => laneReadings(pushCtx), log,
@@ -50,7 +60,14 @@ export async function startHostAgent({ policy, env: given = process.env, log = d
   // The request path's devicectl: an iPad state that differs from the one the last push carried is a change, so it pokes.
   const observed = observeDevicectl(devicectl, {
     env,
-    onState: state => { const carried = pusher.carried(); if (carried === null || [...carried.values()].some(held => held !== state)) pushes.poke(); },
+    onState: state => {
+      // The cache hears it first (one event per change), then the push is poked as before.
+      try {
+        const lanes = ownLanes(known.current().resources, keyOf());
+        readings.observe(lanes.map(record => ({ id: record.id, state })), { at: (now ?? Date.now)() });
+      } catch { /* an observer never changes an answer */ }
+      const carried = pusher.carried(); if (carried === null || [...carried.values()].some(held => held !== state)) pushes.poke();
+    },
   });
   const ctx = {
     ...pushCtx, devicectl: observed,
@@ -63,6 +80,7 @@ export async function startHostAgent({ policy, env: given = process.env, log = d
   // (the directories exist first: a watch needs them, and a writer creates them lazily; only when a watcher really runs) and the one start poke.
   const afterBind = () => {
     known.refresh({ request: send });
+    readings.prime();
     if (watch) {
       for (const [dir, options] of [[lockDir(env), { recursive: true }], [eventDir(env), { recursive: true, mode: 0o700 }]]) {
         try { mkdirSync(dir, options); } catch (error) { log.err(`HUB_API_WATCH_FAILED ${dir} ${oneLine(error)}`); }

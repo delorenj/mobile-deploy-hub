@@ -1,7 +1,9 @@
 // Reachability (AD-35): the one enum a Resource's reading is told in, and the one mapper per transport that produces it. An
 // agent that reads `unknown` knows nobody checked (or the transport could not say); it is never shown as `reachable`. Pure: no
 // timers, no I/O beyond the `list` a caller injects to `readIpad`. A reading carries its age, computed on the reader's clock
-// (`present`), and its staleness is derived when a view is built and never stored.
+// (`present`), and its staleness is derived when a view is built and never stored. It also says how long its state has held
+// (`since`, Story 11.5, AD-59): the `ts` of the first event of the current unbroken run of that state in the host's own Event Log,
+// computed by the pure fold `foldSince` and read with `sinceOf`; null when the log has no event for the state.
 //
 // The deploy path never imports this directory (tools/deploy-path.test.mjs).
 import { idMatchesSerial } from '../ci/lib/adb.mjs';
@@ -157,11 +159,44 @@ const isoOf = value => {
 // What is stored of one reading: the state, when it was checked (`checked_at`), and the age it already had when this reader
 // received it (`age_ms_at_receipt`, 0 for a reading this reader took itself) with the reader's own clock at receipt
 // (`received_at`, ms). A state outside the enum is refused.
-export function stamp(state, { checkedAt, receivedAt, ageMsAtReceipt = 0 }) {
+export function stamp(state, { checkedAt, receivedAt, ageMsAtReceipt = 0, since = null }) {
   if (!isReachability(state)) throw new TypeError(`stamp: "${state}" is not a Reachability (${Object.values(REACHABILITY).join(', ')})`);
   if (!Number.isFinite(receivedAt)) throw new TypeError('stamp: receivedAt is the reader\'s clock in ms');
   if (!Number.isFinite(ageMsAtReceipt) || ageMsAtReceipt < 0) throw new TypeError('stamp: ageMsAtReceipt is 0 or more ms');
-  return { state, checked_at: isoOf(checkedAt), age_ms_at_receipt: ageMsAtReceipt, received_at: receivedAt };
+  return { state, checked_at: isoOf(checkedAt), age_ms_at_receipt: ageMsAtReceipt, received_at: receivedAt, since: since === null || since === undefined ? null : isoOf(since) };
+}
+
+// ---- how long a state has held (AD-59) ----
+
+// ISO text a reading's `since` may be: a string that parses to a time.
+export const isIsoTime = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value));
+
+// The run rule, pure: folds one Event Log line into `runs` (a Map of Resource id to `{state, since, gap}`, mutated), in log order. Only a
+// `reachability` event with a string `resource`, a Reachability `to` and a parseable `ts` counts. `to: unknown` is a gap: it records the time
+// it began (`gap`) and leaves the run alone; a `to` equal to the run's state ends any gap and keeps `since`; any other `to` starts a new run.
+// `from` is never read, so a reading of the same state after a restart (`from: null`) continues the run.
+export function foldSince(runs, event) {
+  if (!event || event.event !== 'reachability' || typeof event.resource !== 'string' || !isReachability(event.to)) return;
+  const ms = typeof event.ts === 'string' ? Date.parse(event.ts) : NaN;
+  if (!Number.isFinite(ms)) return;
+  const ts = new Date(ms).toISOString();
+  const run = runs.get(event.resource);
+  if (event.to === REACHABILITY.unknown) {
+    if (run === undefined) runs.set(event.resource, { state: null, since: null, gap: ts });
+    else if (run.gap === null) run.gap = ts;
+    return;
+  }
+  if (run !== undefined && run.state === event.to) { run.gap = null; return; }
+  runs.set(event.resource, { state: event.to, since: ts, gap: null });
+}
+
+// How long `state` has held for `id`: the gap's start for `unknown`, the run's start when `state` is the run's, else null (no event, or a
+// state the log has not seen).
+export function sinceOf(runs, id, state) {
+  const run = runs.get(id);
+  if (!run) return null;
+  if (state === REACHABILITY.unknown) return run.gap;
+  return state === run.state ? run.since : null;
 }
 
 // A row with no reading: nobody checked.
@@ -180,7 +215,7 @@ export function present(stored, { now, maxAgeS } = {}) {
 // ---- crossing a boundary: serve and receive ----
 
 // The served form of "nobody checked": every field of a reading, null but the state.
-export const NO_READING = Object.freeze({ state: REACHABILITY.unknown, checked_at: null, age_ms_at_receipt: null, received_at: null, source: null });
+export const NO_READING = Object.freeze({ state: REACHABILITY.unknown, checked_at: null, age_ms_at_receipt: null, received_at: null, source: null, since: null });
 
 const isReading = stored => Boolean(stored) && isReachability(stored.state) && Number.isFinite(stored.received_at) && Number.isFinite(stored.age_ms_at_receipt);
 
@@ -191,7 +226,7 @@ const isReading = stored => Boolean(stored) && isReachability(stored.state) && N
 export function serve(stored, { now } = {}) {
   if (!isReading(stored)) return { ...NO_READING };
   const age = Math.max(0, stored.age_ms_at_receipt + now - stored.received_at);
-  return { state: stored.state, checked_at: stored.checked_at ?? null, age_ms_at_receipt: age, received_at: now, source: stored.source ?? 'probe' };
+  return { state: stored.state, checked_at: stored.checked_at ?? null, age_ms_at_receipt: age, received_at: now, source: stored.source ?? 'probe', since: stored.since ?? null };
 }
 
 // A served reading as the reader stores it: the age it was served with stays, `received_at` becomes the READER's clock `now` (ms), so
@@ -199,5 +234,5 @@ export function serve(stored, { now } = {}) {
 // reading (nobody checked, or nobody could say) is null: a reader shows it as the missing reading.
 export function receive(served, { now } = {}) {
   if (!isReading(served) || served.state === REACHABILITY.unknown) return null;
-  return { state: served.state, checked_at: served.checked_at ?? null, age_ms_at_receipt: served.age_ms_at_receipt, received_at: now, source: served.source ?? 'probe' };
+  return { state: served.state, checked_at: served.checked_at ?? null, age_ms_at_receipt: served.age_ms_at_receipt, received_at: now, source: served.source ?? 'probe', since: isIsoTime(served.since) ? new Date(Date.parse(served.since)).toISOString() : null };
 }

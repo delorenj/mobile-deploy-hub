@@ -174,7 +174,7 @@ test('first read: answers at once with unknown for every row, and two back-to-ba
     assert.equal(p.calls.length, 1);
     for (const answer of [first, second]) {
       assert.equal(answer.status, 200);
-      for (const resource of answer.body.resources) assert.deepEqual(resource.reachability, { state: 'unknown', checked_at: null, age_ms_at_receipt: null, received_at: null, source: null });
+      for (const resource of answer.body.resources) assert.deepEqual(resource.reachability, { state: 'unknown', checked_at: null, age_ms_at_receipt: null, received_at: null, source: null, since: null });
     }
     p.answer({});
     await readings.settled();
@@ -198,12 +198,12 @@ test('after a refresh: the own-host phones carry the probe, the rest stay unknow
   try {
     const readings = createReadings({ env: s.env, policy, now: s.now, hostId: HOST, log: s.log, hostKey: () => 'linux', probe: p.probe });
     await s.get('/resources', { readings });
-    assert.deepEqual(p.calls[0].phones.map(phone => phone.device), ['s24', 's26'], 'the probe is given the own-host phones only');
+    assert.deepEqual(p.calls[0].phones.map(phone => phone.name), ['s24', 's26'], 'the probe is given the own-host phones only');
     p.answer({ s26: 'reachable', s24: 'absent' });
     await readings.settled();
     s.clock.t += 2000;
     const answer = await s.get('/resources', { readings });
-    assert.deepEqual(rowOf(answer, 's26').reachability, { state: 'reachable', checked_at: '2026-11-25T10:00:00.000Z', age_ms_at_receipt: 2000, received_at: s.clock.t, source: 'probe' });
+    assert.deepEqual(rowOf(answer, 's26').reachability, { state: 'reachable', checked_at: '2026-11-25T10:00:00.000Z', age_ms_at_receipt: 2000, received_at: s.clock.t, source: 'probe', since: '2026-11-25T10:00:00.000Z' });
     assert.equal(rowOf(answer, 's24').reachability.state, 'absent');
     for (const id of ['ios-lane', 'emulator']) assert.deepEqual(rowOf(answer, id).reachability, { ...NO_READING });
     assert.equal(p.calls.length, 1, 'a fresh reading starts no refresh');
@@ -343,7 +343,7 @@ test('a phone registered through POST /registry/resources gets its reading: the 
     assert.equal((await s.post('/registry/resources', PIXEL)).status, 201);
     const readings = createReadings({ env: s.env, policy, now: s.now, hostId: HOST, log: s.log, hostKey: () => 'linux', probe: p.probe });
     await s.get('/resources', { readings });
-    assert.ok(p.calls[0].phones.some(phone => phone.device === 'pixel' && phone.serial === 'ZY22PIX'), 'the probe is given the registered phone');
+    assert.ok(p.calls[0].phones.some(phone => phone.name === 'pixel' && phone.identity?.serial === 'ZY22PIX'), 'the probe is given the registered phone');
     p.answer({ pixel: 'reachable', s24: 'absent', s26: 'absent' });
     await readings.settled();
     const answer = await s.get('/resources', { readings });
@@ -359,7 +359,7 @@ test('serve re-stamps on the service clock and receive re-stamps on the reader c
   const R = 1_000_000;
   const stored = stamp('reachable', { checkedAt: R, receivedAt: R });
   const served = serve(stored, { now: R + 70_000 });
-  assert.deepEqual(Object.keys(served), ['state', 'checked_at', 'age_ms_at_receipt', 'received_at', 'source']);
+  assert.deepEqual(Object.keys(served), ['state', 'checked_at', 'age_ms_at_receipt', 'received_at', 'source', 'since']);
   assert.ok(served.age_ms_at_receipt >= 70_000);
   assert.deepEqual([served.received_at, served.source], [R + 70_000, 'probe']);
   const behind = R - 3_600_000;
@@ -373,7 +373,7 @@ test('serve re-stamps on the service clock and receive re-stamps on the reader c
 });
 
 test('serve of no reading, and receive of an unknown or empty one', () => {
-  assert.deepEqual(serve(null, { now: 5 }), { state: 'unknown', checked_at: null, age_ms_at_receipt: null, received_at: null, source: null });
+  assert.deepEqual(serve(null, { now: 5 }), { state: 'unknown', checked_at: null, age_ms_at_receipt: null, received_at: null, source: null, since: null });
   assert.deepEqual(serve({ state: 'bogus', received_at: 1, age_ms_at_receipt: 0 }, { now: 5 }), { ...NO_READING });
   assert.equal(receive({ ...NO_READING }, { now: 5 }), null);
   assert.equal(receive(null, { now: 5 }), null);
