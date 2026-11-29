@@ -67,4 +67,31 @@ The sole P3 finding was upstream README capacity wording, not a MOBI-7 defect or
 
 The worker's diagnostic-only commit `36dccb6154ee94dd92a4776d277d682d3fb40873` and normal merge of main 1CE3036 form tested `8666b4557286dbfcb019a443cc171632e752ef02`. Controlled scratch second-lease proof produced EADDRINUSE on candidate and main, while explicitly retaining that the old gate's missing stderr cannot be retrospectively recovered. No production allocator/authority change was made. The original case plus deterministic first-lease-preserving diagnostic regression passed **2/2**, exit **0**; the one post-attribution full gate passed **2417/2417**, exit **0**, zero fail/cancelled/skipped/todo, Node **24.15.0**, actionlint passed, **152858.634922 ms**. Actual exit artifact and complete footer were checked.
 
-These are worker execution results, **not** an upgrade of the exact-2E8E1DB integration verdict. The published evidence-only child has the same runnable tree as tested 8666B455. Focused independent verification may now examine just the two emulator diagnostic paths and five incoming upstream Story 12.6 paths; the original snapshot production/tests/contract remain F7C361A-identical. The parent owns that verification and final delivery-worker landing instruction. No new broad-gate retry, board write or main landing occurred.
+## Final focused QUALITY / integration — PASS, exact 4ABFA36
+
+Reviewed candidate: [`4abfa3605f4d3190dba8d14a8a89cad799fea072`](https://github.com/delorenj/mobile-deploy-hub/commit/4abfa3605f4d3190dba8d14a8a89cad799fea072).
+
+Exact quoted verdict:
+
+> **PASS — `4abfa3605f4d3190dba8d14a8a89cad799fea072`. No actionable QUALITY or integration finding remains in the requested diagnostic/Story 12.6 delta.**
+
+Report: “MOBI-7 final focused QUALITY / integration review.” The delivery worker read the complete independent report; SHA-256 **`609de95bfaff1f70297917b47e00273a3b3bc9157bcc0aa01daddafc56d0f047`**.
+
+Fresh independent execution on exact 4ABFA36: the original release-ID and deterministic second-lease collision/first-preservation cases **2/2**, exit **0**, **2241.141585 ms**; capacity CLI **10/10**, exit **0**, **113.063427 ms**. All counts have zero fail/cancelled/skipped/todo. The reviewer inspected the raw worker gate receipt **0** and complete **2417/2417** footer on 8666B455, and independently verified that every tracked path except exactly the two evidence documents matches that tested tree. That full gate was inspected, not independently rerun.
+
+The report accepts the two test-only emulator diagnostic paths and the five incoming Story 12.6 paths. Accepted snapshot production, lifecycle/snapshot/read-health tests, optional authority diagnostics and snapshot contract remain F7C361A-identical. It explicitly leaves the old 2405/2406 result and missing stderr historical. It recommends normal delivery under standing worker authority, without another PM approval or a redundant evidence-only review. Its verdict does **not** accept later Story 12.7 source; the normal integration checks below cover that separate boundary.
+
+## Normal landing integration — worker verification, exact DF1A4AE
+
+The live MOBI-7 ticket was reread before integration and again before publication: still In Progress, no active hold/needs-input/blocked label or new stop comment. Under the user's explicit ordinary-landing instruction, `git pull --no-rebase origin main` cleanly merged inspected upstream `2e579df483a907da88781458f55f307ecc1cc868`; subsequent `git merge main --no-edit` reported already up to date. Exact tested merge: [`df1a4ae547c11eab89bee426489cddbcbf3ae44a`](https://github.com/delorenj/mobile-deploy-hub/commit/df1a4ae547c11eab89bee426489cddbcbf3ae44a), parents 4ABFA36 and 2E579DF.
+
+Incoming Story 12.7 adds smoke/capacity tests and tooling plus its release/config/documentation records (ten inspected paths). The additional workflow commit changes only twelve existing `actions/hub@v1.2.64` references to `@v1.2.65`. All eleven incoming paths match upstream exactly; reviewed MOBI authority/source/test/contract paths match 4ABFA36 exactly. No manual collision resolution, upstream edit, release, live smoke or install was performed.
+
+Fresh worker execution on clean DF1A4AE:
+
+- Immediate snapshot/CLI/contract/leak/Host Agent/smoke/deploy-path boundary selection: **278/278**, exit **0**, **6951.007994 ms**.
+- Changed release-note assertion: **1/1**, exit **0**, **57.065936 ms**.
+- One earlier combined selection used an insufficient 30-second test limit and 120-second tool limit: the legacy iPad gate test timed out and the wrapper was interrupted, leaving no complete footer/exit receipt. It is **not** counted as green. The same isolated iPad case with a 60-second test limit passed **1/1**, exit **0**, **54120.58042 ms**; no code or expectation changed.
+- Required normal full gate, `heavy env TMPDIR=<profile scratch> mise run check`: actual receipt **0**, Node **24.15.0**, actionlint passed, **2433/2433**, zero fail/cancelled/skipped/todo, **152762.452288 ms**. The legacy iPad case passed in **54045.827652 ms**. Original emulator release-ID and deterministic collision cases passed in **1365.512417 / 996.430123 ms**.
+
+These results are worker integration proof, **not** a new independent source verdict. Original ordered SPEC→QUALITY remains F7C361A-bound; final focused QUALITY/integration remains 4ABFA36-bound. The later evidence-only child is eligible for ordinary landing only after the whole-tree comparison to tested DF1A4AE excludes exactly `docs/mobi-7-implementation-evidence.md` and `docs/mobi-7-reviews.md` and returns 0, with truthful document deltas and a clean checkout. The final commit/remote readback and cleanup outcome belong in the delivery handoff, not an advance claim here. The parent retains ticket-link/board ownership; no board write occurred.

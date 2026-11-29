@@ -228,4 +228,65 @@ Current main advanced to **`1ce3036d0232f208c40098cbe23e8b20f51b64c9`** (Story 1
 - Raw log and receipt stay untracked in profile scratch: `mobi7-post-attribution-8666b45-check.log` / `.exit`. Log SHA-256 **`b4b9023ee11d0bfe94197f282b99dca863f9088c2a6c3067389c5e41df7f7a87`**; receipt SHA-256 **`9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa`**. Controlled proof JSON SHA-256 **`43cbdc6ef928a2b0befe700593d196ec511f6bf429b70ca3fbcc856d3f1305c0`**.
 - Final checkpoint child changes only this document and the owned review record. Its exact SHA is supplied in the handoff; its runnable/source/test tree is identical to tested 8666B455. Documentation-only receipt changes do not justify another broad gate.
 
-**Next executable handoff:** focused independent verification of the diagnostic slice/current-main incorporation on the published final candidate, then parent-directed final delivery/landing. No new owner permission request or unrelated repair is needed. There is no open failed current-candidate gate. The old failure's missing stderr remains historically unprovable; the controlled mechanism is demonstrated on both trees, and the old red result remains recorded rather than rewritten. Original independent verdicts are not silently upgraded to this candidate. No board write, event publication, real device operation, policy/deploy/release edit or main landing occurred.
+**Historical handoff at 4ABFA36:** focused independent verification of the diagnostic slice/current-main incorporation was next; it has since passed as recorded below. The old failure's missing stderr remains historically unprovable, and the old red result stays recorded rather than rewritten. Original independent verdicts are not silently upgraded to another candidate.
+
+## Final accepted review and normal landing verification — 2026-11-29
+
+### Independent verdict and authority
+
+The complete final focused QUALITY/integration report accepts exact [`4abfa3605f4d3190dba8d14a8a89cad799fea072`](https://github.com/delorenj/mobile-deploy-hub/commit/4abfa3605f4d3190dba8d14a8a89cad799fea072), with no actionable finding, **12/12** fresh independent tests, inspected raw worker receipt **0** / **2417/2417**, and the whole-tree evidence-only predicate verified. Report SHA-256 **`609de95bfaff1f70297917b47e00273a3b3bc9157bcc0aa01daddafc56d0f047`**; exact verdict and independent-versus-worker attribution are preserved in [the review record](https://github.com/delorenj/mobile-deploy-hub/blob/mobi-7/docs/mobi-7-reviews.md). The report does not silently accept later upstream source.
+
+The user explicitly instructed the delivery worker to perform ordinary landing under standing authority after normal integration checks; the parent PM is not a second merge approver. Read-only `px --workspace 33god --board 35ca538a-5ddf-4ea9-a832-dad0f3a7992a show MOBI-7 --json` exited **0** before integration and before publication. Both fresh snapshots show In Progress, `lifecycle:triaged`, `agent:working`, `device-broker`, unchanged November comments, and no active hold/needs-input/blocked label or new stop instruction. No board mutation was made; the parent owns linking the published evidence to the ticket.
+
+### Inspected incoming main and exact candidate
+
+- Local main was **`513d13fa5778646065a8bfe5be912c543f299464`**. Its complete Story 12.7 delta from incorporated 1CE3036 was read: `.bmad-loop/operator/12-7-ship-the-capacity-release.json`, `README.md`, story specification, sprint status, `docs/hub-releases.md`, `mise.toml`, `tools/ci/v11.test.mjs`, `tools/deploy-path.test.mjs`, `tools/hosts/smoke.mjs`, `tools/hosts/smoke.test.mjs`. The upstream story records implemented/reviewed completion; its parked release/install/live-smoke follow-ups were **not executed** here.
+- Fetch discovered **`2e579df483a907da88781458f55f307ecc1cc868`**. Its actual additional one-path diff was read before integration: `.github/workflows/mobile-deploy.yml` changes only twelve existing inner `actions/hub@v1.2.64` refs to `@v1.2.65`, with no policy/source/command change. This worker made no manual workflow/release change.
+- `git pull --no-rebase origin main` exited **0**, clean normal merge; `git merge main --no-edit` exited **0**, already up to date. Exact tested candidate **[`df1a4ae547c11eab89bee426489cddbcbf3ae44a`](https://github.com/delorenj/mobile-deploy-hub/commit/df1a4ae547c11eab89bee426489cddbcbf3ae44a)** has parents 4ABFA36 and 2E579DF. No conflict or semantic authority collision required resolution.
+- All eleven incoming paths match upstream 2E579DF exactly (diff exit **0**). Reviewed MOBI source/authority/test/snapshot-contract paths match 4ABFA36 exactly (diff exit **0**); `git diff --check` exited **0**. Existing Hub/Host Agent contract 1 stays unchanged by MOBI-7; upstream capacity smoke/CLI behavior is not attributed to this implementation.
+
+### Actual fresh execution on clean DF1A4AE
+
+Node executable **`/home/delorenj/.local/share/mise/installs/node/24.15.0/bin/node`**, scratch HOME/TMPDIR and sanitized environment for targeted commands:
+
+```sh
+node --test --test-timeout=30000 \
+  tools/hosts/smoke.test.mjs tools/deploy-path.test.mjs \
+  tools/device/capacity-cli.test.mjs tools/hub-api/contract.test.mjs \
+  tools/hub-api/leak.test.mjs tools/host-agent/server.test.mjs \
+  tools/device/farm-snapshot.test.mjs tools/device/farm-read-health.test.mjs \
+  tools/device/farm-lifecycle.test.mjs
+node --test --test-timeout=30000 \
+  --test-name-pattern='^the v1.2.65 release notes' tools/ci/v11.test.mjs
+node --test --test-timeout=60000 \
+  --test-name-pattern='^the gate decides the iPad lane' tools/ci/v11.test.mjs
+heavy env TMPDIR=/home/delorenj/.hermes/profiles/mobile-deploy-hub-pm/cache/scratch mise run check
+```
+
+| Gate | Actual result | Duration |
+|---|---|---|
+| Boundary selection | **278/278**, exit **0** | **6951.007994 ms** |
+| Changed release-note assertion | **1/1**, exit **0** | **57.065936 ms** |
+| Isolated legacy iPad gate case | **1/1**, exit **0** | **54120.58042 ms** |
+| Required full gate | Node **24.15.0**, actionlint passed, **2433/2433**, exit **0** | **152762.452288 ms** |
+
+All four complete footers/actual `.exit` receipts were checked: zero fail/cancelled/skipped/todo. Full-gate iPad case: **54045.827652 ms**; original emulator release-ID case **1365.512417 ms**; retained deterministic second-lease/first-lifetime regression **996.430123 ms**. This was one normal full gate after the new runnable upstream integration, not a retry of the earlier accepted tree.
+
+**Interrupted targeted attempt, not a pass:** the initial combined selection also included all `v11.test.mjs` cases, with an inappropriate 30-second per-test limit and a 120-second foreground tool limit. The iPad case timed out at **30002.033685 ms**; the tool returned **124** before a full footer/exit receipt was written. The isolated same case passed with a 60-second test limit, and it also passed in the normal full gate. No source change, relaxed expectation or fabricated receipt was substituted. The interrupted attempt remains in scratch as `mobi7-final-df1a4ae-targeted.log`, without a `.exit` artifact.
+
+Raw logs and receipts stay untracked in profile scratch: `mobi7-final-df1a4ae-{boundary,release-notes,ipad-attribution,check}.{log,exit}`. SHA-256 of full log **`6194f3e2f2dcdad909ddebb0c02f470730ec7d209860b6ec94db4b3c64783320`**; full receipt **`9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa`**. Boundary log **`7fae9b96ad3c432e4028467f60c704c94ea88031660253dd136e47f5b7939b27`**; release-note log **`d1bc1728b85ea07d87ccd5185a27cbc64829f9d760429daf334a6bf29aacfbd5`**; isolated-iPad log **`9315aa9e2c4910769e800695165b0cff908ea722e904bc35210594c93ee45d0d`**.
+
+### Evidence-only delivery predicate and preservation
+
+The final documentation child must retain **every tracked path** from tested DF1A4AE except exactly these two evidence Markdown files:
+
+```sh
+git diff --exit-code df1a4ae547c11eab89bee426489cddbcbf3ae44a -- . \
+  ':(top,exclude)docs/mobi-7-implementation-evidence.md' \
+  ':(top,exclude)docs/mobi-7-reviews.md'
+git diff --check
+```
+
+The source-review carry-forward still binds to its exact reviewed files; this predicate applies the **new actual worker integration gate**, not a claim that the independent review accepted Story 12.7. No additional source/config/test edits or broad gate are needed for truthful evidence-only text. The delivery handoff supplies the final commit, predicate results, main/remote readback and scoped status after landing.
+
+Only the two owned evidence documents are manually changed in this landing slice, using explicit path staging/`git commit --only`. The shared main checkout and all unrelated work remain preserved. The registered nested `PJAN-166-setup-proof` worktree is inside the owned worktree directory: cleanup must retain that directory/branch if removal could disturb the proof; no recursive/forced removal is permitted. No board write, live device/ADB operation, event publication, daemon/clock deployment, hub release or app deploy is part of this delivery.
