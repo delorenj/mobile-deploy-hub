@@ -216,13 +216,51 @@ On 2026-11-29 in branch `mobi-54-aaos`, based on
   remains held on the prerequisites above; no main merge or release is part of
   this repair.
 
+### Polling cancellation follow-up
+
+The source repair `b09994108fd547e191446f14a56cb74607346f5f` keeps cancellation
+inside the existing `pause`/`realSleep` abstraction and forwards the CLI signal
+through absent-target polling. Before repair, the three permanent regressions
+failed: the default timer and real CLI SIGINT/SIGTERM waits each lasted about
+3000 ms. After repair, the real child CLI returned 130/143 in 4 ms each in the
+latest full run, with its Resource and queue released, no lease exports and no
+subsequent discovery attempt. These hermetic fixtures are not live target proof.
+
+Saved evidence for that exact source commit (under the active profile's scratch
+directory):
+
+- `mobi54-b099941-focused.log`: 117/117, exit 0, including phone CLI, AAOS,
+  snapshot/event-loop and runtime-QA leak coverage.
+- `mobi54-b099941-review-probes.log`: both independent absent-poll/CLI probes
+  passed, exit 0. The CLI abort originally reproduced a 3002 ms delay with the
+  Resource still held at 250 ms.
+- `mobi54-b099941-conformance.log`: six enabled apps passed, exit 0; Holocene
+  is still not enabled or adopted.
+- `mobi54-b099941-check.log`: full Node v24.15.0/actionlint gate exited 1,
+  2284/2285. The untouched emulator force-release fixture failed because its fake
+  adb server exited while binding port 25205. That file passed 20/20 in isolation
+  (`mobi54-b099941-emulator-isolated.log`).
+- `mobi54-b099941-check-final.log`: full gate exited 1, 2284/2285, this time at
+  the untouched emulator FIFO fixture's `one is queued` assertion. That case
+  passed in isolation (`mobi54-b099941-emulator-fifo-isolated.log`). All three
+  polling regressions passed in both full runs. **Neither full gate is green.**
+- A private controlled bind collision (`mobi54-b099941-bind-attribution.log`)
+  reproduced EADDRINUSE and verified failed-second cleanup and an unchanged first
+  fixture's record/processes. It does **not** establish the historical bind
+  failure's cause. No unrelated emulator source or fixture was modified.
+
+The polling repair is preserved on `origin/mobi-54-aaos`. Full-green acceptance
+remains unproven and must be resolved separately from the passing polling proof;
+do not conceal the failed gates with isolated results. Production activation,
+main merge and release remain held.
+
 | Acceptance criterion | Candidate status |
 | --- | --- |
 | AC1 verified policy onboarding | Partial: repo/package and public AAB signer evidence recorded; strict optional target policy tests preserve existing apps. Production slug/APK signer/target activation held on actual adoption and target verification. |
 | AC2 schema-2 monorepo contract | Shared hooks/path/pin refusal fixtures and this contract complete. App-owned version/export hooks remain HOLOC-51 work. |
 | AC3 AAOS delivery and unchanged phones | Shared routing, Resource FIFO, user-scoped install/readback, downgrade/absent/busy refusal, delayed/QA/preflight isolation covered hermetically; real device proof not performed. |
 | AC4 canonical conformance | Acceptance and caller/extra-workflow refusals covered; no bypass. Live six-app check passed. Holocene adoption/conformance held. |
-| AC5 regression and full checks | Node24 focused/full checks pass. All-policy-app live conformance after adoption still owed. |
+| AC5 regression and full checks | F1–F4 full gate passed previously; polling regressions/focused checks pass, but the latest full source gates are red on untouched emulator fixtures as recorded above. Full-green acceptance and all-policy-app conformance after adoption remain owed. |
 | AC6 release procedure | Procedure and activation ordering documented; no hub release, live dry run, publish or install performed. Parent owns independent review and live readiness. |
 
 ## Release and acceptance procedure (parent-controlled, not executed here)
