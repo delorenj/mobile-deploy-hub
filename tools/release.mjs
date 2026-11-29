@@ -17,6 +17,9 @@
 // A release that adds a service (a tools/hosts/units/*.service that the rollback target does not have) also says to stop it, before the
 // target's hosts:install: the old tag's installer knows no such unit, so the service would otherwise keep running from the new
 // release. Stopping first is right either way: a target that does install the unit enables and restarts it again.
+// A release that adds a project candybar (a .candybars/*.candybar.toml that the rollback target does not have) also says to pause it
+// (`candybar pause <name>`), first: no installer resumes or pauses a job, so a resumed job would otherwise keep firing at a tree that has
+// no code for it.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -62,11 +65,12 @@ export function pinTag(names) {
 // How to undo a release: put the callers' pin (the major tag) and the hosts' tools back on what the major tag named before.
 // `previous` is remoteTag(major) read before the first tag of the release ({object, commit} or null when the major is new);
 // `previousTag` is pinTag of the tags on that commit. Without a tag the full commit is named (a short form can be ambiguous).
-export function rollbackLine({ major, previous, previousTag = null, stopUnits = [], stopAgents = [] }) {
+export function rollbackLine({ major, previous, previousTag = null, stopUnits = [], stopAgents = [], pauseCandybars = [] }) {
   if (!previous) return `Roll back: none: ${major} is new with this release.`;
   const ref = previousTag ?? previous.commit;
   // What this release added that the target's installer does not know: a systemd unit on big-chungus, a LaunchAgent on the Mac (`<label>.plist`).
   const stops = [];
+  for (const name of pauseCandybars ?? []) stops.push(`candybar pause ${name} on big-chungus`);
   if (stopUnits?.length > 0) stops.push(`systemctl --user disable --now ${stopUnits.join(' ')} on big-chungus`);
   if (stopAgents?.length > 0) {
     // One remote command, single-quoted so `$(id -u)` and `~` expand on the Mac, not on big-chungus.
@@ -77,11 +81,12 @@ export function rollbackLine({ major, previous, previousTag = null, stopUnits = 
   return `Roll back: move ${major} back to ${ref} (git tag -f ${major} '${ref}^{commit}' && git push -f origin refs/tags/${major}), ${stop}then run mise run hosts:install on big-chungus from a clean checkout at ${ref} (it installs the Mac through hub-mac).`;
 }
 
-// The rollback line of a release at HEAD: the units and LaunchAgents HEAD adds that the rollback target (`previous.commit`) lacks, then `rollbackLine`.
+// The rollback line of a release at HEAD: the units, LaunchAgents and project candybars HEAD adds that the rollback target (`previous.commit`) lacks, then `rollbackLine`.
 export function rollbackFor({ major, previous, previousTag = null, run = git }) {
+  const pauseCandybars = previous ? pauseCandybarsOf('HEAD', previous.commit, run) : [];
   const stopUnits = previous ? stopUnitsOf('HEAD', previous.commit, run) : [];
   const stopAgents = previous ? stopUnitsOf('HEAD', previous.commit, run, '.plist') : [];
-  return rollbackLine({ major, previous, previousTag, stopUnits, stopAgents });
+  return rollbackLine({ major, previous, previousTag, stopUnits, stopAgents, pauseCandybars });
 }
 
 // The files ending in `suffix` (`.service`, a systemd unit; `.plist`, a LaunchAgent) of a `git ls-tree --name-only <commit> tools/hosts/units/` listing, as
@@ -101,6 +106,22 @@ export function stopUnitsOf(head, previousCommit, run = git, suffix = '.service'
   if (added === null) return [];
   const before = at(previousCommit);
   return before === null ? added : added.filter(name => !before.includes(name));
+}
+
+// The project candybars to pause on a rollback: the names (the `<name>.candybar.toml` basenames of `git ls-tree --name-only <commit> .candybars/`, sorted)
+// at `head` that `previousCommit` does not have. Unlike units, a failed lookup of either commit names nothing: pausing a job the target also runs would
+// silently stop it (no installer resumes jobs), while a job left running fails loudly in `candybar history`.
+export function pauseCandybarsOf(head, previousCommit, run = git) {
+  const at = commit => {
+    const listing = run(['ls-tree', '--name-only', commit, '.candybars/'], { allowFail: true });
+    const text = listing !== null && typeof listing === 'object' ? (listing.ok ? listing.out : null) : listing;
+    if (typeof text !== 'string') return null;
+    return text.split(/\r?\n/).map(line => line.trim().split('/').pop()).filter(name => name.endsWith('.candybar.toml')).map(name => name.slice(0, -'.candybar.toml'.length)).sort();
+  };
+  const added = at(head);
+  const before = at(previousCommit);
+  if (added === null || before === null) return [];
+  return added.filter(name => !before.includes(name));
 }
 
 // `git tag` strips `#` lines from a message by default; whitespace cleanup keeps a notes heading.
