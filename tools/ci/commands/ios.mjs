@@ -155,7 +155,9 @@ export function parseStoreState(text, { version, build }) {
   try { answer = JSON.parse(line); } catch { throw new Error(`hook ios.store.state must print one line of JSON ({"present": true|false, "version", "build"}), got ${JSON.stringify(line.slice(0, 80))}`); }
   if (!answer || typeof answer !== 'object' || Array.isArray(answer) || typeof answer.present !== 'boolean') throw new Error('hook ios.store.state must answer {"present": true|false, ...}');
   if (answer.state !== undefined && answer.state !== null && (typeof answer.state !== 'string' || answer.state.length > 60)) throw new Error('hook ios.store.state: state must be a short string');
-  if (answer.present && (String(answer.version) !== String(version) || String(answer.build) !== String(build))) {
+  // Legacy negative answers may omit identity entirely. Once either identity field is
+  // supplied, both must name the plan, even when the build was reported absent.
+  if ((answer.present || 'version' in answer || 'build' in answer) && (typeof answer.version !== 'string' || !['string', 'number'].includes(typeof answer.build) || answer.version !== String(version) || String(answer.build) !== String(build))) {
     throw new Error(`hook ios.store.state answered for ${answer.version} (${answer.build}), not the planned ${version} (${build})`);
   }
   return { present: answer.present, state: answer.state ?? null };

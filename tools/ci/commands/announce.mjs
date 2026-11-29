@@ -104,8 +104,8 @@ export function releaseFinished({ env, needs, devices, releaser = releaseReserva
   return done;
 }
 
-export async function announce(config, { env = process.env, home = homedir(), fetchImpl = fetch, log = console.log, lostMac = undefined, credentials = undefined, credentialsFor = null, now = () => new Date(), releaser = releaseReservation, runner = runBounded } = {}) {
-  const { policy } = policyBanner(log);
+export async function announce(config, { env = process.env, home = homedir(), fetchImpl = fetch, log = console.log, lostMac = undefined, credentials = undefined, credentialsFor = null, now = () => new Date(), releaser = releaseReservation, runner = runBounded, policyFile = undefined } = {}) {
+  const { policy } = policyBanner(log, policyFile);
   const app = policy.apps[env.GITHUB_REPOSITORY ?? ''];
   const devices = devicesForApp(loadDevices(env), app);
   const needs = parseNeeds(env.HUB_NEEDS);

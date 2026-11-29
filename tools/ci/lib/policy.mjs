@@ -363,6 +363,9 @@ export const completionTestflight = Object.freeze(['store', 'never']);
 export const laneUnavailable = Object.freeze(['refuse', 'skip']);
 export const maxReruns = 3;
 
+// True only when completion actually mandates targets; the v1 compatibility defaults do not.
+export const strictCompletion = policy => policy.completion.required.devices === 'lanes' || policy.completion.required.testflight === 'store';
+
 // The targets an app owes under an explicitly configured completion policy. Absent completion requires none;
 // caller-requested TestFlight is added to the gate's per-run required set when selected.
 export function requiredTargets(policy, app, { store = false } = {}) {

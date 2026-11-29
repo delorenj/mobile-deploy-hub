@@ -58,7 +58,7 @@ async function fixture({ app = manifest(), policyText = strictPolicyText } = {})
   if (policyText) { policyFile = join(root, 'policy.json'); await writeFile(policyFile, policyText); }
   const env = {
     PATH: process.env.PATH, HOME: root, GITHUB_REPOSITORY: 'delorenj/tower-of-lost-things', GITHUB_WORKFLOW_REF: 'delorenj/tower-of-lost-things/.github/workflows/deploy.yml@refs/heads/main',
-    GITHUB_REF: 'refs/heads/main', GITHUB_RUN_ID: '555', GITHUB_OUTPUT: output, HUB_REF: 'v1.3.0', HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'),
+    GITHUB_REF: 'refs/heads/main', GITHUB_RUN_ID: '555', GITHUB_OUTPUT: output, HUB_REF: 'v1.3.0', HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_GATE_ADB_WAIT_MS: '1',
   };
   const writes = [];
   const s3 = { putText(text, key) { writes.push(['put', key]); }, put(file, key) { writes.push(['put', key]); }, remove(key) { writes.push(['rm', key]); }, list: () => [] };
@@ -84,7 +84,7 @@ test('strict completion requires TestFlight for store apps even when the caller 
     ['non-store app without TestFlight', manifest({ store: false }), [], home, null, ['run', 'false', 'false']],
     ['store app with ios.store.preflight', manifest({ preflight: true }), real, home, null, ['run', 'true', 'true']],
     ['no ios.store', manifest({ store: false }), real, home, null, ['run', 'false', 'false']],
-    ['--platform android narrows TestFlight out (INCOMPLETE later)', manifest(), [...real, '--platform', 'android'], offline, null, ['skip-platform', 'false', 'false']],
+    ['--platform android in a dry run retains required targets', manifest(), ['--platform', 'android'], offline, null, ['skip-platform', 'false', 'false']],
     ['a dry run with the Mac offline still owes TestFlight', manifest(), [], offline, null, ['skip-offline', 'true', 'false']],
     ['a dry run over the metered budget still owes TestFlight', manifest(), [], metered, heavyLatest, ['skip-metered', 'true', 'false']],
     ['a real run over budget with --metered allow', manifest(), [...real, '--metered', 'allow'], metered, heavyLatest, ['run', 'true', 'false']],
@@ -104,10 +104,9 @@ test('strict completion requires TestFlight for store apps even when the caller 
 
 test('a real run whose required iOS lane would not run is refused at the gate, before plan and before anything is written', async () => {
   const cases = [
-    ['Mac offline', manifest(), real, offline, null, /HUB_GATE_REFUSED lane_unavailable: the Mac is offline \(.*\), so the iPad and TestFlight would not be delivered; bring the Mac back, or narrow with --platform android .*Nothing was spent/],
+    ['Mac offline', manifest(), real, offline, null, /HUB_GATE_REFUSED lane_unavailable: the Mac is offline \(.*\), so the iPad and TestFlight would not be delivered; bring the Mac back before deploying.*Nothing was spent/],
     ['metered over budget', manifest(), real, metered, heavyLatest, /HUB_GATE_REFUSED lane_unavailable: the Mac is on a metered link .*150 MiB budget, so the iPad and TestFlight would not be delivered; pass --metered allow/],
     ['no store app: the iPad alone', manifest({ store: false }), real, offline, null, /HUB_GATE_REFUSED lane_unavailable: the Mac is offline .*so the iPad would not be delivered/],
-    ['--platform ios with the Mac offline', manifest(), [...real, '--platform', 'ios'], offline, null, /HUB_GATE_REFUSED lane_unavailable/],
   ];
   for (const [name, app, flags, tailscale, latest, refusal] of cases) {
     const f = await fixture({ app });
@@ -121,6 +120,23 @@ test('a real run whose required iOS lane would not run is refused at the gate, b
       assert.notEqual(receipt.gate.ios_lane, 'run', 'and what the gate read');
     } finally { await f.cleanup(); }
   }
+});
+
+test('strict real platform narrowing refuses before any probe or plan; compatibility still permits it', async () => {
+  for (const platform of ['android', 'ios']) {
+    const f = await fixture();
+    try {
+      await assert.rejects(f.run([...real, '--platform', platform]), /HUB_GATE_REFUSED platform: .*Nothing was spent/);
+      assert.deepEqual(f.writes, []);
+      assert.deepEqual(f.outputs(), {});
+      assert.equal(f.receipt().outcome, 'failure');
+    } finally { await f.cleanup(); }
+  }
+  const f = await fixture({ policyText: JSON.stringify(releasedPolicy) });
+  try {
+    const result = await f.run([...real, '--platform', 'android']);
+    assert.equal(result.ios_lane, 'skip-platform');
+  } finally { await f.cleanup(); }
 });
 
 test('lane_unavailable: skip is the v1.2 rollback: the real run goes on with the iPad lane skipped', async () => {

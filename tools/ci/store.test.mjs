@@ -12,6 +12,9 @@ import { parseManifest } from './lib/manifest.mjs';
 import { loadPolicy, parsePolicy, policyFile } from './lib/policy.mjs';
 import { buildStoreIpa, storeBundleOf } from './lib/store.mjs';
 import { checkPins } from './commands/gate.mjs';
+import { hermetic } from './test-fixtures.mjs';
+
+hermetic();
 
 const sha1 = 'F8A5C5309FC1B6C7DD7662A28EA822BE3309C351';
 const team = 'YJ7W7Z36FP';
@@ -245,6 +248,27 @@ test('an unclear answer from ios.store.state fails the step (stage deliver) inst
   assert.throws(() => upload.step(), /hook ios\.store\.upload failed/);
   assert.deepEqual(upload.calls, ['ios.store.state', 'ios.store.upload'], 'assign never runs after a failed upload');
   assert.deepEqual([upload.store.status, upload.store.reason], ['failed', 'hook ios.store.upload failed (exit 1)']);
+});
+
+test('store state identities match on positive and negative answers; mismatches stop upload and assign', () => {
+  const planned = { version: '0.3.30', build: '35' };
+  for (const present of [false, true]) {
+    assert.deepEqual(parseStoreState(JSON.stringify({ present, ...planned }), planned), { present, state: null });
+    assert.deepEqual(parseStoreState(JSON.stringify({ present, ...planned, build: 35 }), planned), { present, state: null });
+    for (const identity of [
+      { version: '9.9.9', build: '999' }, { ...planned, version: '9.9.9' }, { ...planned, build: '999' },
+      { version: planned.version }, { build: planned.build }, { version: null, build: planned.build },
+      { ...planned, version: [planned.version] }, { ...planned, build: [planned.build] },
+    ]) assert.throws(() => parseStoreState(JSON.stringify({ present, ...identity }), planned), /not the planned 0\.3\.30 \(35\)/);
+    for (const dryRun of [false, true]) {
+      const rig = storeRig({ state: { present, version: '9.9.9', build: '999' }, dryRun });
+      assert.throws(rig.step, /not the planned/);
+      assert.deepEqual(rig.calls, ['ios.store.state']);
+      assert.equal(rig.store.status, 'failed');
+    }
+  }
+  assert.deepEqual(parseStoreState('{"present":false}', planned), { present: false, state: null }, 'legacy negative schema stays valid');
+  assert.throws(() => parseStoreState('{"present":true}', planned), /not the planned/);
 });
 
 test('the receipt names the policy\'s beta groups and the step says where the build went (JIMB-466)', () => {

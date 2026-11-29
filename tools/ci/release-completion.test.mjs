@@ -1,0 +1,127 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { releaseDryRun } from '../release.mjs';
+import { completionOf } from './lib/completion.mjs';
+import { loadPolicy } from './lib/policy.mjs';
+import { hermetic } from './test-fixtures.mjs';
+
+hermetic();
+const { policy: compatible } = loadPolicy();
+const policy = { ...compatible, completion: { required: { devices: 'lanes', testflight: 'store' }, lane_unavailable: 'refuse', reruns: 1 } };
+const repo = 'delorenj/tower-of-lost-things';
+const pin = policy.apps[repo];
+const run = { databaseId: 555, headSha: 'a'.repeat(40), url: `https://github.com/${repo}/actions/runs/555` };
+
+const manifestFor = (store = true) => ({
+  schema: 2, project: { slug: pin.slug, name: 'Tower' }, version: { read: 'true', bump: 'true' },
+  android: { package: pin.android.package, signer_sha256: pin.android.signer_sha256, export: 'true', artifact: 'App.apk' },
+  ios: { bundle: pin.ios.bundle, device: 'true', device_artifact: 'App.ipa', ...(store ? {
+    store: { bundle: pin.ios.store_bundle ?? pin.ios.bundle, build: 'true', artifact: 'Store.ipa', upload: 'true', assign: 'true', signer_sha1: 'A'.repeat(40) },
+  } : {}) },
+});
+
+function proofFor(store = true) {
+  return completionOf({
+    policy, repo, slug: pin.slug, store, dryRun: true, bumped: false, version: '0.3.30', androidCode: '35', iosBuild: '35', commit: run.headSha,
+    run: { id: String(run.databaseId), attempt: 1, url: run.url },
+    deliveries: [{ platform: 'android', status: 'pending' }, { platform: 'ios', status: 'pending' }], testflight: store ? { status: 'checked' } : null,
+  });
+}
+
+async function exercise({ proof = proofFor(), manifest = manifestFor(), usePolicy = policy, download = 'ok', deployStatus = 0, resultRun = run } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'hub-release-test-'));
+  const calls = [];
+  const logs = [];
+  const gh = args => {
+    calls.push(args);
+    if (args[0] === 'api') {
+      assert.equal(args.at(-1), `repos/${repo}/contents/${policy.callers.manifest}?ref=${run.headSha}`);
+      return JSON.stringify(manifest);
+    }
+    assert.deepEqual(args.slice(0, 8), ['run', 'download', String(run.databaseId), '--repo', repo, '-n', 'completion-out', '-D']);
+    if (download === 'missing') throw new Error('artifact not found');
+    writeFileSync(join(args.at(-1), 'completion.json'), download === 'malformed' ? '{' : JSON.stringify(proof));
+    return '';
+  };
+  try {
+    const result = await releaseDryRun({ policy: usePolicy, repo, hubRef: 'v1' }, {
+      gh, git: () => { throw new Error('no git calls expected'); }, log: line => logs.push(line), scratch: () => root,
+      deployImpl: async options => {
+        assert.equal(options.dryRun, true);
+        assert.equal(options.dryHandoff, true);
+        assert.equal(options.platform, 'both');
+        assert.equal(options.testflight, false, 'the gate derives mandatory TestFlight from policy and manifest');
+        return { run: resultRun, status: deployStatus };
+      },
+    });
+    if (calls.some(args => args[0] === 'run')) assert.equal(existsSync(root), false, 'artifact scratch is removed');
+    return { result, calls, logs };
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+test('strict release dry-run entrypoint accepts actual completionOf output for store and device-only iOS apps', async () => {
+  for (const store of [true, false]) {
+    const { result, calls, logs } = await exercise({ proof: proofFor(store), manifest: manifestFor(store) });
+    assert.equal(result.status, 0);
+    assert.equal(calls.length, 2);
+    assert.match(logs.at(-1), /RELEASE_COMPLETION .*required targets checked/);
+  }
+});
+
+test('strict release rejects green artifacts omitting TestFlight from required or targets independently', async () => {
+  for (const field of ['required', 'targets']) {
+    const proof = proofFor();
+    proof[field] = proof[field].filter(item => (typeof item === 'string' ? item : item.target) !== 'TestFlight');
+    const { result } = await exercise({ proof });
+    assert.equal(result.status, 1);
+    assert.match(result.error, /TestFlight was not required and checked exactly once/);
+  }
+});
+
+test('strict release fails closed on missing, malformed, vacuous, wrong-identity, bumped or non-dry proof', async () => {
+  for (const download of ['missing', 'malformed']) assert.equal((await exercise({ download })).result.status, 1);
+  const mutations = {
+    null: () => null,
+    schema: p => ({ ...p, schema: 2 }),
+    incomplete: p => ({ ...p, verdict: 'INCOMPLETE' }),
+    red: p => ({ ...p, verdict: 'RED' }),
+    wrongRun: p => ({ ...p, run: { ...p.run, id: '556' } }),
+    wrongRepo: p => ({ ...p, repo: 'elsewhere/app' }),
+    wrongSlug: p => ({ ...p, slug: 'elsewhere' }),
+    wrongCommit: p => ({ ...p, commit: 'b'.repeat(40) }),
+    unboundCommit: p => ({ ...p, commit: null }),
+    bumped: p => ({ ...p, bumped: true }),
+    missingBump: p => { delete p.bumped; return p; },
+    real: p => ({ ...p, dry_run: false }),
+    missingDry: p => { delete p.dry_run; return p; },
+    missingVersion: p => ({ ...p, version: null }),
+    failure: p => ({ ...p, failure: { job: 'ios' } }),
+    owed: p => ({ ...p, owed: [{ target: 'TestFlight' }] }),
+    narrowed: p => ({ ...p, platform: 'android' }),
+    skippedLane: p => ({ ...p, ios_lane: 'skip-offline' }),
+    vacuous: p => ({ ...p, required: [], targets: [] }),
+    assignedNotChecked: p => ({ ...p, targets: p.targets.map(t => t.target === 'TestFlight' ? { ...t, status: 'assigned' } : t) }),
+    duplicate: p => ({ ...p, targets: [...p.targets, p.targets[2]] }),
+    wrongPlatform: p => ({ ...p, targets: p.targets.map(t => t.target === 'TestFlight' ? { ...t, platform: 'ios' } : t) }),
+  };
+  for (const [name, mutate] of Object.entries(mutations)) {
+    const { result } = await exercise({ proof: mutate(proofFor()) });
+    assert.equal(result.status, 1, name);
+    assert.ok(result.error, name);
+  }
+  assert.equal((await exercise({ resultRun: null })).result.status, 1);
+});
+
+test('optional v1 compatibility does not download or require completion artifacts; non-green verdicts stay unchanged', async () => {
+  const optional = await exercise({ usePolicy: compatible, download: 'missing' });
+  assert.equal(optional.result.status, 0);
+  assert.deepEqual(optional.calls, []);
+  for (const deployStatus of [1, 3]) {
+    const { result, calls } = await exercise({ deployStatus });
+    assert.equal(result.status, deployStatus);
+    assert.deepEqual(calls, []);
+  }
+});

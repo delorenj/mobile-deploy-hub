@@ -18,13 +18,15 @@
 // target's hosts:install: the old tag's installer knows no such unit, so the service would otherwise keep running from the new
 // release. Stopping first is right either way: a target that does install the unit enables and restarts it again.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deploy, finishByHand, parseArguments, realGh, realGit, unknownStatus } from './deploy.mjs';
 import { check as checkBucketPolicy } from './bucket-policy.mjs';
 import { conformance } from './conformance.mjs';
-import { loadPolicy } from './ci/lib/policy.mjs';
+import { loadPolicy, requiredTargets, strictCompletion } from './ci/lib/policy.mjs';
+import { parseManifest } from './ci/lib/manifest.mjs';
 
 const hubRoot = fileURLToPath(new URL('..', import.meta.url));
 const workflowPath = resolve(hubRoot, '.github/workflows/mobile-deploy.yml');
@@ -132,10 +134,62 @@ export function remoteTag(name, run = git) {
   return object ? { object, commit: commit ?? object } : null;
 }
 
+// Workflow success alone is not proof when the release enables required targets. Derive
+// the expected set independently of completion-out, from policy and the dispatched manifest.
+export function validateReleaseCompletion(proof, { policy, repo, manifest, run }) {
+  const fail = why => { throw new Error(`release completion-out: ${why}`); };
+  const app = policy.apps[repo];
+  if (!app || manifest?.project?.slug !== app.slug || app.lanes.some(lane => !manifest[lane])) fail('manifest does not match the policy app');
+  const required = requiredTargets(policy, app, { store: Boolean(manifest.ios?.store) });
+  const expected = Object.entries(required).filter(([, owes]) => owes).map(([name]) => ({ android: 'S26', ios: 'iPad', testflight: 'TestFlight' }[name]));
+  if (expected.length === 0) fail('strict completion selected no targets');
+  if (!proof || proof.schema !== 1 || proof.verdict !== 'COMPLETE') fail('a schema 1 COMPLETE verdict is required');
+  if (proof.repo !== repo || proof.slug !== app.slug) fail('wrong repository or slug');
+  if (!run?.databaseId || String(proof.run?.id) !== String(run.databaseId)) fail('wrong run');
+  if (!/^[0-9a-f]{40}$/.test(run.headSha ?? '') || proof.commit !== run.headSha) fail('wrong dispatched commit');
+  if (proof.dry_run !== true || proof.bumped !== false) fail('release proof must be a dry run with no bump');
+  if (proof.failure !== null || !Array.isArray(proof.owed) || proof.owed.length !== 0) fail('the run still has failures or owed targets');
+  if (!/^\d+\.\d+\.\d+$/.test(proof.version ?? '')) fail('missing planned version');
+  if ((required.android && !['both', 'android'].includes(proof.platform)) || ((required.ios || required.testflight) && (!['both', 'ios'].includes(proof.platform) || proof.ios_lane !== 'run'))) fail('a required lane was excluded or skipped');
+  if (!Array.isArray(proof.required) || !Array.isArray(proof.targets)) fail('missing required targets');
+  for (const name of expected) {
+    const targets = proof.targets.filter(target => target?.target === name);
+    const platform = { S26: 'android', iPad: 'ios', TestFlight: 'testflight' }[name];
+    if (proof.required.filter(target => target === name).length !== 1 || targets.length !== 1 || targets[0].platform !== platform || targets[0].status !== 'checked') fail(`${name} was not required and checked exactly once`);
+  }
+  return proof;
+}
+
+export async function releaseDryRun({ policy, repo, hubRef }, {
+  deployImpl = deploy, gh = realGh, git = realGit, log = console.log,
+  scratch = () => mkdtempSync(join(tmpdir(), 'hub-release-proof-')),
+} = {}) {
+  const result = await deployImpl(parseArguments(['--dry-run', 'true', '--dry-handoff', 'true', '--repo', repo, '--hub-ref', hubRef]), { gh, git, log });
+  if (result.status !== 0 || !strictCompletion(policy)) return result;
+  let dir;
+  try {
+    const run = result.run;
+    if (!run?.databaseId || !/^[0-9a-f]{40}$/.test(run.headSha ?? '')) throw new Error('release completion-out: missing dispatched run identity');
+    const manifest = parseManifest(gh(['api', '-H', 'Accept: application/vnd.github.raw', `repos/${repo}/contents/${policy.callers.manifest}?ref=${run.headSha}`]));
+    dir = scratch();
+    gh(['run', 'download', String(run.databaseId), '--repo', repo, '-n', 'completion-out', '-D', dir]);
+    const proof = JSON.parse(readFileSync(join(dir, 'completion.json'), 'utf8'));
+    validateReleaseCompletion(proof, { policy, repo, manifest, run });
+    log(`RELEASE_COMPLETION ${repo} run ${run.databaseId}: required targets checked`);
+    return result;
+  } catch (error) {
+    const why = error.message.split('\n')[0];
+    log(`RELEASE_COMPLETION_REFUSED ${repo}: ${why}`);
+    return { ...result, status: 1, error: why };
+  } finally { if (dir) rmSync(dir, { recursive: true, force: true }); }
+}
+
 export async function release(version, { log = console.log, dryRuns = true } = {}) {
   if (!/^\d+\.\d+\.\d+$/.test(version ?? '')) throw new Error('usage: mise run release -- X.Y.Z');
   const tag = `v${version}`;
   const major = `v${version.split('.')[0]}`;
+  const releasePolicy = loadPolicy().policy;
+  if (!dryRuns && strictCompletion(releasePolicy)) throw new Error('strict completion requires release dry runs');
   if (git(['status', '--porcelain']).out !== '') throw new Error('the hub work tree is not clean; commit or stash first');
   if (git(['rev-parse', '--abbrev-ref', 'HEAD']).out !== 'main') throw new Error('release from main');
   git(['fetch', '-q', 'origin', 'main', '--tags']);
@@ -183,11 +237,11 @@ export async function release(version, { log = console.log, dryRuns = true } = {
   const runs = [];
   let red = null;
   let unknown = null;
-  for (const repo of Object.keys(loadPolicy().policy.apps)) {
+  for (const repo of Object.keys(releasePolicy.apps)) {
     log(`RELEASE_DRY_RUN ${repo} at ${major} (${tag})`);
     try {
-      const result = await deploy({ ...parseArguments(['--dry-run', 'true', '--dry-handoff', 'true', '--repo', repo, '--hub-ref', major]) }, { gh: realGh, git: realGit, log });
-      runs.push({ repo, id: result.run?.databaseId ?? null, url: result.run?.url ?? null, status: result.status });
+      const result = await releaseDryRun({ policy: releasePolicy, repo, hubRef: major }, { log });
+      runs.push({ repo, id: result.run?.databaseId ?? null, url: result.run?.url ?? null, status: result.status, ...(result.error ? { error: result.error } : {}) });
       if (result.status === unknownStatus) { unknown = { repo, id: result.run?.databaseId, url: result.run?.url }; break; }
       if (result.status !== 0) { red = repo; break; }
     } catch (error) {
