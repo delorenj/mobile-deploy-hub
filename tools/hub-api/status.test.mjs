@@ -68,7 +68,7 @@ test('the route is GET /status with the Status shape, and the document has exact
     const answer = await s.get();
     assert.equal(answer.status, 200);
     assert.equal(answer.headers['Cache-Control'], 'no-store');
-    assert.deepEqual(Object.keys(answer.body), ['format', 'contract', 'hosts', 'registry', 'stale', 'checked_at']);
+    assert.deepEqual(Object.keys(answer.body), ['format', 'contract', 'hosts', 'registry', 'stale', 'signals', 'checked_at']);
     assert.equal(answer.body.format, 1);
     assert.equal(answer.body.contract, CONTRACT_VERSION);
     assert.deepEqual(answer.body.stale, {});

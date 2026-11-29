@@ -184,20 +184,40 @@ function prepareReservation(ctx) {
 }
 
 // The live state `GET /status` needs, on `adb` (the S26) only, so s24 stays free for the `/leases/{id}` sample: a Lease, a Lease waiter, a
-// Pool request's ticket, a Reservation and an emulator record. The tickets are files of this very process (it is alive, so they are live).
-function prepareStatus(ctx) {
+// Pool request's ticket (an agent's, so `signals.starving` has an entry), a Reservation and an emulator record. The tickets are files of
+// this very process (it is alive, so they are live). Story 11.7's `signals` needs all four lists non-empty: a runtime phone is registered
+// (through the route, so the record is the real thing), the context gains a fake readings cache that serves it `absent` (away and retire)
+// and a fake pending fold with one entry (`holds` included). `afterStatus` deletes the fake cache and fold, so later routes of a
+// shared scratch are unaffected; the registered Resource stays in the Registry (rev bumped, one more served row), which is harmless:
+// its field list is the same as every other Resource's, so no later sample's shape changes.
+async function prepareStatus(ctx) {
   const now = Date.now();
   const iso = ms => new Date(ms).toISOString();
   const locks = ctx.env.HUB_LOCK_DIR;
-  return acquireLease('adb', { holder: 'contract-held', why: 'contract', forMs: 600_000, id: 'status-held', env: ctx.env, log: () => {} }).then(() => {
-    reserve('adb', { env: { ...ctx.env, GITHUB_REPOSITORY: 'acme/app', GITHUB_RUN_ID: '78' }, log: () => {} });
-    mkdirSync(join(locks, 'adb.queue'), { recursive: true });
-    const ticket = (index, fields) => writeFileSync(join(locks, 'adb.queue', `${String(now).padStart(15, '0')}-00000${index}-0000000${index}.json`), JSON.stringify(buildTicket('lease', { env: ctx.env, requested: now, holder: 'contract-wait', why: 'contract', ...fields })));
-    ticket(1, { lease_id: 'status-wait', expires_at: iso(now + 600_000) });
-    ticket(2, { lease_id: 'status-pool', request: 'status-request', pool: 'phone', expires_at: iso(now + 600_000) });
-    mkdirSync(join(locks, 'emulators'), { recursive: true });
-    writeFileSync(join(locks, 'emulators', 'e-aaaaaaaaaaaa.json'), JSON.stringify({ lease_id: 'e-aaaaaaaaaaaa', slot: 'emulator-1', profile: 'default', serial: 'emulator-5554', console_port: 5554, adb_server_port: 15170, avd: { name: 'hub-a' }, created_at: iso(now), pids: [] }));
-  });
+  await acquireLease('adb', { holder: 'contract-held', why: 'contract', forMs: 600_000, id: 'status-held', env: ctx.env, log: () => {} });
+  reserve('adb', { env: { ...ctx.env, GITHUB_REPOSITORY: 'acme/app', GITHUB_RUN_ID: '78' }, log: () => {} });
+  mkdirSync(join(locks, 'adb.queue'), { recursive: true });
+  const ticket = (index, fields) => writeFileSync(join(locks, 'adb.queue', `${String(now).padStart(15, '0')}-00000${index}-0000000${index}.json`), JSON.stringify(buildTicket('lease', { env: ctx.env, requested: now, holder: 'contract-wait', why: 'contract', ...fields })));
+  ticket(1, { lease_id: 'status-wait', expires_at: iso(now + 600_000) });
+  ticket(2, { lease_id: 'status-pool', request: 'status-request', pool: 'phone', expires_at: iso(now + 600_000), claimant_kind: 'agent' });
+  mkdirSync(join(locks, 'emulators'), { recursive: true });
+  writeFileSync(join(locks, 'emulators', 'e-aaaaaaaaaaaa.json'), JSON.stringify({ lease_id: 'e-aaaaaaaaaaaa', slot: 'emulator-1', profile: 'default', serial: 'emulator-5554', console_port: 5554, adb_server_port: 15170, avd: { name: 'hub-a' }, created_at: iso(now), pids: [] }));
+  const registered = await handle({ method: 'POST', url: '/registry/resources', body: { kind: 'phone', name: 'status-away', host: 'linux', identity: { serial: 'STATUSAWAY1', model: 'Pixel 8' }, holder: 'contract-test' } }, ctx);
+  assert.equal(registered.status, 201, JSON.stringify(registered.body));
+  const away = registered.body.resource.id;
+  ctx.readings = {
+    read: records => new Map(records.filter(record => record.id === away)
+      .map(record => [record.id, { state: 'absent', source: 'probe', checked_at: '2026-11-25T09:00:00.000Z', since: '2026-11-14T10:00:00.000Z', age_ms_at_receipt: 0, received_at: Date.parse('2026-11-25T09:00:00.000Z') }])),
+  };
+  ctx.pending = {
+    list: () => [{ host: 'linux', event_id: 'contract-host/2026-11/0', at: '2026-11-25T09:30:00.000Z', lock: 'adb', resource: 's26', repo: 'acme/app', run: '78', job: 'android', holds: [{ role: 'holder', kind: 'lease', holder: 'contract-held', lease_id: 'status-held', why: 'contract', since: '2026-11-25T09:00:00.000Z', until: '2026-11-25T09:10:00.000Z' }], holds_more: 0, blocked_by: 'contract-held' }],
+  };
+  return { ctx };
+}
+
+function afterStatus({ ctx }) {
+  delete ctx.readings;
+  delete ctx.pending;
 }
 
 // The live state `GET /history` needs so every field appears: a past `host-reachability` event that opened a range for the Mac, and a transport
@@ -240,7 +260,7 @@ const POST_SAMPLES = Object.freeze({
 // paths of POST samples called first, in order, on the same scratch). `/leases/{id}` needs a Lease the setup took.
 const GET_SAMPLES = Object.freeze({
   '/leases/{id}': { params: { id: 'contract-1' }, setup: ['/leases'] },
-  '/status': { prepare: prepareStatus },
+  '/status': { prepare: prepareStatus, after: afterStatus },
   '/history': { prepare: prepareHistory, after: afterHistory },
   // `from` long ago, so the window is never in the future whatever the clock says.
   '/utilisation': { query: 'from=2020-01-01', prepare: prepareHistory, after: afterHistory },
@@ -460,7 +480,7 @@ test('GET /status is in the route table and its live answer\'s key set is the do
   try {
     const answer = await callGet(route, s.ctx);
     assert.equal(answer.status, 200);
-    assert.deepEqual(Object.keys(answer.body), ['format', 'contract', 'hosts', 'registry', 'stale', 'checked_at']);
+    assert.deepEqual(Object.keys(answer.body), ['format', 'contract', 'hosts', 'registry', 'stale', 'signals', 'checked_at']);
     assert.deepEqual(Object.keys(answer.body.hosts), ['linux']);
     assert.deepEqual(fieldDiff(contract.shapes.Status, shapeFields('Status', answer.body)), []);
     // The sample is rich enough to pin the fields that only some rows have.

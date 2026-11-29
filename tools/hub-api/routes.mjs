@@ -20,6 +20,7 @@ import { NAMED, forwardHold, hubView, namedRecords, placeOf, transportOf, unwrap
 import { NO_READING, serve as serveReading } from '../registry/reachability.mjs';
 import { dedicatedQaIds, loadQaDevices } from '../registry/seed.mjs';
 import { retirement, visibility } from '../registry/match.mjs';
+import { signals as computeSignals } from '../registry/signals.mjs';
 import { checkEditBody, checkRegisterBody, checkRetireBody, planEdit, planRegister, planRetire } from '../registry/changes.mjs';
 import { REGISTRY_ERRORS, applySeed, readRegistry, registryState, updateRegistry } from '../registry/store.mjs';
 import { viewPools, viewRecord } from '../registry/view.mjs';
@@ -133,13 +134,15 @@ function peersOf(ctx) {
 
 // The cache's reading of each record (served form, by Resource id), except that a record on a host marked unreachable reads `offline`, stamped at the
 // failure, `source: 'host'`, and served on this clock. The cache itself is never changed, so a cleared mark shows what the host last pushed again.
-function readingsFor(ctx, records) {
-  const served = new Map(ctx.readings?.read(records) ?? []);
+// `{at, refresh}` go to the cache's `read` (`at` also stamps the host overlay): the status render pins both to its own instant and
+// forbids a probe, so it stays read-only and as of `checked_at` (Story 11.7); a caller that passes neither gets today's behaviour.
+function readingsFor(ctx, records, { at, refresh } = {}) {
+  const served = new Map(ctx.readings?.read(records, { at, refresh }) ?? []);
   const peers = peersOf(ctx);
-  const at = (ctx.now ?? Date.now)();
+  const clock = at ?? (ctx.now ?? Date.now)();
   for (const record of records) {
     const offline = peers.offlineReading(record.host);
-    if (offline !== null) served.set(record.id, serveReading({ ...offline, source: 'host' }, { now: at }));
+    if (offline !== null) served.set(record.id, serveReading({ ...offline, source: 'host' }, { now: clock }));
   }
   return served;
 }
@@ -217,7 +220,13 @@ function replicasOf(ctx) {
   return fallbackReplicas.get(ctx);
 }
 
-// GET /status: the one status document (Story 8.1, AD-41): `{format, contract, hosts: {<host key>: <view>}, registry, stale, checked_at}`. A host's
+// GET /status: the one status document (Story 8.1, AD-41): `{format, contract, hosts: {<host key>: <view>}, registry, stale, signals, checked_at}`.
+// `signals` (Story 11.7, AD-57, AD-41, AD-50) is `signals()` of tools/registry/signals.mjs computed inside this render, at the same instant
+// `checkedAt` that derives `stale`, from the composed `hosts`, the readings cache read as `GET /resources` reads it (pinned to `checkedAt`,
+// no probe started), the live Registry records, the pending fold's `list()` and `remote.stale`. It is never cached: a render carries what the
+// one pure function decides at that instant, and a change only time causes (a waiter crossing `starving_at`, a reading passing `flag_at`)
+// changes no byte of it, so the change feed's steady compare sends no frame. Host reachability is never a signal (the `source: 'host'`
+// overlay of a marked host contributes no `away`/`retire`; its waiters still starve). A host's
 // view is `claims.statusView(key, {audience: 'service', qa_ids})` embedded unchanged: the queue positions, ETAs, Pool fold and QA redaction
 // are the library's, never recomputed here. Only this host's key is in `hosts` today (Epic 9 adds the Mac's); `registry` is the one place the
 // Registry's own fields (names, Capabilities, retired and seed-missing visibility) appear, each Resource as `GET /resources` serves it but
@@ -248,12 +257,19 @@ export async function statusDocument(ctx) {
     const offline = peers.offlineReading(host);
     if (offline !== null) remote.hosts[host] = offlineView(remote.hosts[host], offline, { now: checkedAt, maxAgeS });
   }
+  const hosts = { [key]: view, ...remote.hosts };
+  // The signals of this render (Story 11.7): the stored live records (not the served rows), the cache as of `checkedAt` with no
+  // probe started, the pending fold (a bare context has none: `[]`), all at the instant `stale` was derived.
+  const liveRecords = registry.resources.filter(record => retirement(record) === null);
+  const readings = readingsFor(ctx, liveRecords, { at: checkedAt, refresh: false });
+  const signals = computeSignals(hosts, readings, liveRecords, ctx.pending?.list() ?? [], remote.stale, ctx.policy);
   return {
     format: 1,
     contract: CONTRACT_VERSION,
-    hosts: { [key]: view, ...remote.hosts },
+    hosts,
     registry: { rev: registry.rev, source: registry.source, resources: registry.resources.map(record => serve(ctx, record)).filter(resource => resource !== null) },
     stale: remote.stale,
+    signals,
     checked_at: new Date(checkedAt).toISOString(),
   };
 }
