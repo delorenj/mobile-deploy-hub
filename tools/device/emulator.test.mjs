@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { connect } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -642,8 +642,10 @@ test('release emulator never takes an empty or malformed id, and a bare `release
   const f = fixture();
   try {
     const [MINE, THEIRS] = [uid('mine'), uid('theirs')];
-    assert.equal((await f.run(['lease', 'emulator', '--for', '10m', '--why', 'mine', '--id', MINE])).code, 0);
-    assert.equal((await f.run(['lease', 'emulator', '--for', '10m', '--why', 'theirs', '--id', THEIRS])).code, 0);
+    const mine = await f.run(['lease', 'emulator', '--for', '10m', '--why', 'mine', '--id', MINE]);
+    assert.equal(mine.code, 0, mine.err.join('\n'));
+    const theirs = await f.run(['lease', 'emulator', '--for', '10m', '--why', 'theirs', '--id', THEIRS]);
+    assert.equal(theirs.code, 0, theirs.err.join('\n'));
     // `hub-device release emulator "$HUB_LEASE_ID"` in a fresh shell: the id is the empty string
     const empty = await f.run(['release', 'emulator', '']);
     assert.deepEqual([empty.code, empty.out], [2, []]);
@@ -667,6 +669,47 @@ test('release emulator never takes an empty or malformed id, and a bare `release
     assert.equal((await f.run(['release', THEIRS])).code, 0);
     f.clean();
   } finally { f.cleanup(); }
+});
+
+test('a fake adb bind collision on the second lease exposes EADDRINUSE and preserves the first lease', async () => {
+  const f = fixture();
+  const blocker = createServer();
+  let second;
+  try {
+    const firstId = uid('bind-first');
+    const secondId = uid('bind-second');
+    const first = await f.run(['lease', 'emulator', '--for', '10m', '--why', 'bind diagnostic first', '--id', firstId]);
+    assert.equal(first.code, 0, first.err.join('\n'));
+    const firstRecord = f.record(firstId);
+    // Pause only this fixture's avdmanager after claim chose its port, before its fake adb binds it.
+    const go = join(f.state, 'bind-go');
+    const ready = join(f.state, 'bind-ready');
+    const avdmanager = join(f.root, 'bin/avdmanager');
+    const barrier = `: > '${ready}'\ni=0\nwhile [ ! -f '${go}' ] && [ "$i" -lt 500 ]; do sleep 0.01; i=$((i+1)); done\n[ -f '${go}' ] || exit 97\n`;
+    writeFileSync(avdmanager, readFileSync(avdmanager, 'utf8').replace('#!/bin/sh\n', `#!/bin/sh\n${barrier}`));
+    second = f.run(['lease', 'emulator', '--for', '10m', '--why', 'bind diagnostic second', '--id', secondId]);
+    assert.equal(await waitFor(() => existsSync(ready)), true, 'second claim reached its bounded scratch barrier');
+    const port = f.record(secondId).adb_server_port;
+    await new Promise((done, fail) => {
+      blocker.once('error', fail);
+      blocker.listen(port, '127.0.0.1', done);
+    });
+    writeFileSync(go, '');
+    const failed = await second;
+    assert.equal(failed.code, 1, failed.err.join('\n'));
+    assert.match(failed.err.join('\n'), new RegExp(`FAKE_ADB_LISTEN_FAILED EADDRINUSE listen 127\\.0\\.0\\.1:${port}`));
+    assert.deepEqual(f.records(), [`${firstId}.json`], 'only the failed second lease was torn down');
+    assert.deepEqual(f.record(firstId), firstRecord);
+    for (const entry of firstRecord.pids) assert.equal(liveStart(entry.pid), entry.start);
+    const released = await f.run(['release', firstId]);
+    assert.equal(released.code, 0, released.err.join('\n'));
+    f.clean();
+  } finally {
+    writeFileSync(join(f.state, 'bind-go'), '');
+    if (second) await second;
+    if (blocker.listening) await new Promise(done => blocker.close(done));
+    f.cleanup();
+  }
 });
 
 test('a console port range reaching into 5554-5585 is refused', async () => {

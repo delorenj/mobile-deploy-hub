@@ -40,3 +40,25 @@ All seven AC received QUALITY PASS for the review gates. Worker repetition/targe
 - Earlier FAIL verdicts are historical; F1/F2/F3/Q1/Q2 were accepted only after corrections and their applicable fresh evidence.
 - Later main integration requires the delivery gate and compatibility validation described in [the implementation evidence](https://github.com/delorenj/mobile-deploy-hub/blob/mobi-7/docs/mobi-7-implementation-evidence.md).
 - The parent owns ticket links and the final landing instruction. No source or test behavior was modified while recording these verdicts.
+
+## Narrow integration review — PASS (conditional), exact 2E8E1DB
+
+Reviewed candidate: [`2e8e1dbfa5caf3fda91bf44a7094bf9b5d1f89a8`](https://github.com/delorenj/mobile-deploy-hub/commit/2e8e1dbfa5caf3fda91bf44a7094bf9b5d1f89a8), incorporating main `f1e133b8df0cf3919e5c98bff069e39eaf33e119` through merge `be1a8289dc99d2f9b9a34abfecd4a8c4cc4350e9`.
+
+Exact quoted verdict:
+
+> **PASS (conditional) — exact candidate `2e8e1dbfa5caf3fda91bf44a7094bf9b5d1f89a8`. Integration correctness verified on the changed boundary; verification remains conditional on the unresolved full-gate emulator failure (2405/2406), which is under implementer investigation and was not rerun or attributed by this review.**
+
+Report: “MOBI-7 narrow integration review — main `f1e133b` incorporation.” SHA-256 of the report read by the worker: `ec9a1aa254edae2f55283f90dbef60f34e8a401f7f1de95d9662bf52886f1b99`.
+
+The independent reviewer verified exact identity/ancestry and a clean worktree/index, all MOBI-7 production/tests/contract doc byte-identical to accepted F7C361A, and all 22 incoming paths byte-identical to main F1E133B. Source tracing found no shared-authority collision, import cycle, lifecycle change or contract break. Contract 1 grows only by Hub-only `GET /capacity`; the Host Agent remains 404. No actionable integration-correctness finding remained.
+
+Fresh independent execution on exact 2E8E1DB, hermetic Node 24.15.0:
+
+- Capacity/Registry/contract/leak/Host Agent/threshold suites: **166/166**, exit **0**, zero fail/cancelled/skipped, **1289.55524 ms**.
+- Unchanged owned snapshot/lifecycle/read-health suites: **57/57**, exit **0**, zero fail/cancelled/skipped, **6994.679974 ms**.
+- Total **223/223**. The emulator suite and full gate were deliberately excluded; no live/device/ADB/service action occurred.
+
+The reviewer explicitly did **not** attribute or override the failed 2405/2406 full gate. Conditions were implementer diagnosis, a full green gate on an exact candidate, and the parent's final landing instruction. Original SPEC and QUALITY verdicts remain F7C361A-bound. This review is not extended to later diagnostic changes or later main.
+
+The sole P3 finding was upstream README capacity wording, not a MOBI-7 defect or a correctness blocker. The worker did not edit README. Diagnostic execution and any later current-main integration are attributed separately in [the implementation evidence](https://github.com/delorenj/mobile-deploy-hub/blob/mobi-7/docs/mobi-7-implementation-evidence.md).
