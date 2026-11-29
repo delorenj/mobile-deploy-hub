@@ -535,7 +535,7 @@ test('the catch-up queues as a hub-job: it waits its turn behind the deploy, and
     await held;
     // free again: it is taken at once, as a hub-job, and the pass goes ahead
     await androidPass(host.ctx);
-    assert.deepEqual([...readEvents({ env: host.env })].filter(event => event.claimant.kind === 'hub-job').map(event => event.event), ['request', 'timeout', 'request', 'acquire', 'release']);
+    assert.deepEqual([...readEvents({ env: host.env })].filter(event => event.claimant.kind === 'hub-job').map(event => event.event), ['request', 'timeout', 'request', 'acquire', 'release', 'delivered']);
   } finally { host.cleanup(); }
 });
 
@@ -572,8 +572,8 @@ test('a busy-pending build waits past the short attempt and installs in its turn
     assert.equal(host.phone.installed(), apkText());
     assert.deepEqual([latestOf(host.s3).android.device.status, latestOf(host.s3).android.device.by], ['installed', 'catch-up']);
     const mine = hubEvents(host);
-    assert.deepEqual(mine.map(event => event.event), ['request', 'acquire', 'release']);
-    assert.deepEqual(mine.map(event => event.delivery), [deliveryOf, deliveryOf, deliveryOf]);
+    assert.deepEqual(mine.map(event => event.event), ['request', 'acquire', 'release', 'delivered']);
+    assert.deepEqual(mine.map(event => event.delivery), [deliveryOf, deliveryOf, deliveryOf, deliveryOf]);
   } finally { host.cleanup(); }
 });
 
@@ -1582,6 +1582,105 @@ test('iPad: a newer build on the iPad is refused with the Lease holder from the 
     assert.equal(mac.lines(/^HUB_IPAD_NEWER .*; installed by agent-b \(lease pad\)/).length, 1);
     await iosPass(mac.ctx);
     assert.equal(refusedOf(mac.env).length, 1, 'a later pass does not refuse it again');
+  } finally { mac.cleanup(); }
+});
+
+// Story 11.4 (AD-58, FR-20): every build the live catch-up installs or confirms on the S26 or the iPad writes one `delivered` event on
+// the device's lock, so the Event Log says a pending delivery was later delivered. A failed write never changes the install.
+const deliveredOf = env => [...readEvents({ env, log: () => {} })].filter(event => event.event === 'delivered');
+
+test('delivered: an installed S26 build writes one delivered event on adb, by catch-up, naming the build', async () => {
+  const host = linuxHost();
+  try {
+    publish(host.s3, { latest: latestDoc(), apk: apkText() });
+    host.phone.install(apkText({ version: '0.2.1', code: 3 }));
+    const out = await androidPass(host.ctx);
+    assert.equal(out.errors, 0);
+    const delivered = deliveredOf(host.env);
+    assert.equal(delivered.length, 1);
+    const [event] = delivered;
+    assert.deepEqual([event.lock, event.claimant.kind, event.by], ['adb', 'hub-job', 'catch-up']);
+    assert.deepEqual(event.delivery, deliveryOf);
+    assert.equal(host.lines(/HUB_CATCHUP_EVENT_FAILED/).length, 0);
+    // The delivered event follows the marker line's install and precedes nothing else: a later pass writes no second one.
+    await androidPass(host.ctx);
+    assert.equal(deliveredOf(host.env).length, 1);
+  } finally { host.cleanup(); }
+});
+
+test('delivered: a confirmed S26 build (the device already runs the bytes) writes one delivered event by manual', async () => {
+  const host = linuxHost();
+  try {
+    publish(host.s3, { latest: latestDoc(), apk: apkText() });
+    host.phone.install(apkText());
+    await androidPass(host.ctx);
+    const delivered = deliveredOf(host.env);
+    assert.equal(delivered.length, 1);
+    assert.deepEqual([delivered[0].lock, delivered[0].by, delivered[0].delivery], ['adb', 'manual', deliveryOf]);
+  } finally { host.cleanup(); }
+});
+
+test('delivered: a write that fails logs one HUB_CATCHUP_EVENT_FAILED line and the install is recorded as before', async () => {
+  const host = linuxHost();
+  try {
+    publish(host.s3, { latest: latestDoc(), apk: apkText() });
+    host.phone.install(apkText({ version: '0.2.1', code: 3 }));
+    // A regular file where the event dir should be: every append fails.
+    mkdirSync(join(host.root, 'state/mobile-deploy-hub'), { recursive: true });
+    writeFileSync(join(host.root, 'state/mobile-deploy-hub/events'), 'in the way');
+    const error = console.error;
+    console.error = () => {};
+    let out;
+    try { out = await androidPass(host.ctx); } finally { console.error = error; }
+    assert.equal(out.errors, 0, 'no error counted');
+    assert.equal(host.phone.installed(), apkText());
+    assert.equal(latestOf(host.s3).android.device.status, 'installed');
+    assert.equal(host.lines(/^HUB_CATCHUP_EVENT_FAILED tower-of-lost-things android 0\.2\.2 \(4\): the delivered event was not written \(.+\); the install stands$/).length, 1, host.logs.join('\n'));
+    assert.equal(host.lines(/^HUB_CATCHUP_INSTALLED /).length, 1);
+  } finally { host.cleanup(); }
+});
+
+test('delivered: watch mode, an ahead device and a failed attempt write no delivered event', async () => {
+  const watching = linuxHost({ mode: 'watch' });
+  try {
+    publish(watching.s3, { latest: latestDoc(), apk: apkText() });
+    watching.phone.install(apkText({ version: '0.2.1', code: 3 }));
+    await androidPass(watching.ctx);
+    assert.equal(deliveredOf(watching.env).length, 0);
+    assert.equal(watching.lines(/HUB_CATCHUP_EVENT_FAILED/).length, 0);
+  } finally { watching.cleanup(); }
+
+  const ahead = linuxHost();
+  try {
+    publish(ahead.s3, { latest: latestDoc(), apk: apkText() });
+    ahead.phone.install(apkText({ version: '0.2.9', code: 9 }));
+    await androidPass(ahead.ctx);
+    assert.equal(ahead.lines(/^HUB_CATCHUP_AHEAD /).length, 1);
+    assert.equal(deliveredOf(ahead.env).length, 0);
+  } finally { ahead.cleanup(); }
+
+  const failing = linuxHost();
+  try {
+    publish(failing.s3, { latest: latestDoc(), apk: apkText() });
+    failing.phone.install(apkText({ version: '0.2.1', code: 3 }));
+    failing.phone.refuse(true);
+    await androidPass(failing.ctx);
+    assert.equal(failing.lines(/^HUB_CATCHUP_PENDING /).length, 1);
+    assert.equal(deliveredOf(failing.env).length, 0);
+  } finally { failing.cleanup(); }
+});
+
+test('delivered: an iPad build installed from the outbox writes one delivered event on mac-ios in the Mac\'s own log', async () => {
+  const mac = macHost();
+  try {
+    publish(mac.linux.s3, { latest: latestDoc({ android: null, ios: iosBlock() }), ipa: ipaText() });
+    mac.ipadState.installed = { version: '0.2.1', build: '4' };
+    mac.outbox(ipaText());
+    await iosPass(mac.ctx);
+    const delivered = deliveredOf(mac.env);
+    assert.equal(delivered.length, 1);
+    assert.deepEqual([delivered[0].lock, delivered[0].claimant.kind, delivered[0].by, delivered[0].delivery], ['mac-ios', 'hub-job', 'catch-up', deliveryOf]);
+    assert.equal(deliveredOf(mac.linux.env).length, 0, 'the Mac\'s delivered event is in the Mac\'s log only');
   } finally { mac.cleanup(); }
 });
 

@@ -49,6 +49,8 @@ const seams = f => ({ env: f.env, now: () => T0, hostId: HOST_ID, log: line => f
 test('lock.mjs exports the appenders, and only lock.mjs and events.mjs name appendEvent among non-test sources', () => {
   assert.equal(typeof lockModule.noteRegistry, 'function');
   assert.equal(typeof lockModule.noteReachability, 'function');
+  assert.equal(typeof lockModule.noteDelivered, 'function');
+  assert.deepEqual([...lockModule.DELIVERED_BY], ['catch-up', 'manual']);
   assert.equal(lockModule.PRUNE_EVENTS_MAX, 20);
   assert.deepEqual([...ACTOR_VIA], ['cli', 'api', 'host-agent', 'control-surface']);
   const found = [];
@@ -167,6 +169,47 @@ test('a failed write is false and HUB_EVENT_LOG_FAILED, never a throw', () => {
     rmSync(join(f.root, 'events'));
     assert.equal(noteRegistry('edit', { resource: 'res-x', lock: 'res-x', changed: Array.from({ length: 800 }, (_, n) => `capabilities.key-${n}`) }, seams(f)), false);
     assert.match(f.logs[2], /E2BIG/);
+  } finally { f.cleanup(); }
+});
+
+// Story 11.4 (AD-58): one `delivered` event per build the catch-up installed or confirmed, beside `noteRefused`.
+test('noteDelivered writes one delivered event naming its build, the installer and the caller as a hub-job', () => {
+  const f = fixture();
+  try {
+    assert.equal(lockModule.noteDelivered('adb', { delivery: { repo: 'o/app', run: '100', version: '1.2.3' }, by: 'catch-up' }, seams(f)), true);
+    assert.equal(lockModule.noteDelivered('mac-ios', { delivery: { repo: 'o/app', run: '101', version: '1.2.4' }, by: 'manual' }, seams(f)), true);
+    const [first, second] = f.events();
+    assert.equal(first.event, 'delivered');
+    assert.equal(first.lock, 'adb');
+    assert.deepEqual(first.delivery, { repo: 'o/app', run: '100', version: '1.2.3' });
+    assert.equal(first.by, 'catch-up');
+    assert.equal(first.claimant.kind, 'hub-job');
+    assert.equal(first.ts, new Date(T0).toISOString());
+    assert.equal(first.host_id, HOST_ID);
+    assert.deepEqual([second.lock, second.by], ['mac-ios', 'manual']);
+    assert.deepEqual(f.logs, []);
+    // A name that is not Queued writes nothing and is false, never a throw.
+    assert.equal(lockModule.noteDelivered('s3-index', { delivery: { repo: 'o/app', run: '102', version: '1.2.5' }, by: 'catch-up' }, seams(f)), false);
+    assert.equal(f.events().length, 2);
+    // A failed write is false, never thrown (the Event Log is never fatal; appendEvent logs HUB_EVENT_LOG_FAILED itself).
+    rmSync(join(f.root, 'events'), { recursive: true });
+    writeFileSync(join(f.root, 'events'), 'in the way');
+    assert.equal(lockModule.noteDelivered('adb', { delivery: { repo: 'o/app', run: '103', version: '1.2.6' }, by: 'catch-up' }, seams(f)), false);
+  } finally { f.cleanup(); }
+});
+
+test('noteDelivered refuses a null delivery or a bad by with a TypeError and writes nothing', () => {
+  const f = fixture();
+  try {
+    const delivery = { repo: 'o/app', run: '100', version: '1.2.3' };
+    assert.throws(() => lockModule.noteDelivered('adb', { delivery: null, by: 'catch-up' }, seams(f)), TypeError);
+    assert.throws(() => lockModule.noteDelivered('adb', { by: 'catch-up' }, seams(f)), TypeError);
+    assert.throws(() => lockModule.noteDelivered('adb', { delivery, by: 'deploy' }, seams(f)), TypeError);
+    assert.throws(() => lockModule.noteDelivered('adb', { delivery, by: null }, seams(f)), TypeError);
+    assert.throws(() => lockModule.noteDelivered('adb', { delivery }, seams(f)), TypeError);
+    // A malformed (not null) delivery is a caller bug too.
+    assert.throws(() => lockModule.noteDelivered('adb', { delivery: { repo: 'o app', run: '100', version: '1.2.3' }, by: 'manual' }, seams(f)), /bad delivery/);
+    assert.deepEqual(f.events(), []);
   } finally { f.cleanup(); }
 });
 

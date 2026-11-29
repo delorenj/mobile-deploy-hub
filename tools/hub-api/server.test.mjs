@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadDevices } from '../ci/lib/devices.mjs';
-import { readEvents } from '../ci/lib/events.mjs';
+import { appendEvent, readEvents } from '../ci/lib/events.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { acquireLease, writeFileAtomic } from '../ci/lib/lock.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
@@ -559,5 +559,29 @@ test('a restart on the same dirs: the lock dir is byte-identical after the new i
     assert.equal(served.json().resource.id, id);
     assert.equal(JSON.parse(before[Object.keys(before).find(name => name.endsWith('owner.json'))]).lease_id, lease.lease_id, 'the Lease is still held, untouched');
     await b.stop();
+  } finally { s.cleanup(); }
+});
+
+test('startHubApi wires the pending fold (Story 11.4): ctx.pending primes from the own log at start and the feed\'s re-read closes an entry', async () => {
+  const s = scratch();
+  try {
+    const T = Date.parse('2026-11-25T10:00:00Z');
+    const write = (body, ts) => appendEvent(body, { env: s.env, now: () => ts, hostId: HOST, log: () => {} });
+    write({ event: 'timeout', lock: 'adb', reason: 'delivery-pending', resource: 's26', blocked_by: 'agent-a (the QA lease)', claimant: { kind: 'deploy', holder: null, repo: 'o/app', run: '100', attempt: '1', job: 'android' } }, T - 60_000);
+    let seen = null;
+    const probe = Object.freeze({ method: 'GET', path: '/_pending_probe', handler: ctx => { seen = ctx; return { ok: true }; } });
+    const running = await s.start({ routes: [...ROUTES, probe], hostKey: () => 'linux' });
+    const listener = s.servers[0].listener;
+    const e = exchange('GET', '/_pending_probe');
+    await listener(e.req, e.res);
+    assert.equal(e.res.head.status, 200);
+    for (let turn = 0; turn < 400 && !seen.pending.primed(); turn += 1) await new Promise(done => setTimeout(done, 5));
+    assert.equal(seen.pending.primed(), true, 'the feed primed the fold after the bind');
+    assert.deepEqual(seen.pending.list().map(entry => [entry.lock, entry.repo, entry.run, entry.host]), [['adb', 'o/app', '100', 'linux']]);
+    write({ event: 'delivered', lock: 'adb', resource: 's26', by: 'catch-up', claimant: { kind: 'hub-job', holder: null, repo: null, run: null, attempt: null, job: null }, delivery: { repo: 'o/app', run: '100', version: '1.2.3' } }, T);
+    for (let turn = 0; turn < 400 && seen.pending.list().length > 0; turn += 1) { seen.onPush(); await new Promise(done => setTimeout(done, 5)); }
+    assert.deepEqual(seen.pending.list(), [], 'the re-read advanced the fold over the delivered line');
+    assert.equal(s.err.filter(line => line.startsWith('HUB_API_PENDING_FAILED')).length, 0);
+    await running.stop();
   } finally { s.cleanup(); }
 });
