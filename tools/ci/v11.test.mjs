@@ -1026,6 +1026,32 @@ test('the v1.2.53 release notes (Epic 6) say what a reader of the tag must know:
   assert.ok(readFileSync(notesPath, 'utf8').indexOf('## v1.2.53') < readFileSync(notesPath, 'utf8').indexOf('## v1.2.52'), 'newest first');
 });
 
+test('the v1.2.65 release notes (Epic 12) say what a reader of the tag must know: the method, the low-data rule, that pinned readers ignore the route, the V1C table, MOBI-9, the rollback, the capacity smoke, the test changes', () => {
+  const text = readFileSync(notesPath, 'utf8');
+  const notes = releaseNotes(text, 'v1.2.65');
+  assert.ok(notes, 'docs/hub-releases.md has a v1.2.65 section');
+  const changes = notes.slice(notes.indexOf('### Test changes you will see'));
+  for (const word of [
+    /Epic 12/, /on top of v1\.2\.64/, /`GET \/capacity`/, /`hub-device capacity`/, /Story 12\.1/, /Story 12\.2/, /Story 12\.3/, /Story 12\.4/, /Story 12\.5/, /Story 12\.6/,
+    /bounded trace replay/, /c \+ 1/, /measured figures[^.]*always come from logged outcomes/, /always a `\{lo, hi\}` range/, /Erlang C times Allen-Cunneen/, /only where its math is valid/,
+    /low-data rule/, /replayed range and no point number/, /`model: null`/, /`queue\.eta_low_data_min_holds`/,
+    /additive to contract 1, Hub API only, and pinned readers ignore it/, /`contract` stays 1/, /no error code is added/,
+    /no deploy command imports a v1c module/i, /tools\/deploy-path\.test\.mjs/, /`V1C` table/, /MOBI-9/, /release-notes\.json/, /No unit or plist is added/,
+    /Rolling back is `hosts:install` of `v1\.2\.64`/, /--allow-downgrade/, /clean checkout at `v1\.2\.64`/, /`provenance` key/, /rolling forward, not back/,
+    /`capacityCheck`/, /`--no-capacity`/, /HUB_SMOKE capacity:/, /`hub-device capacity --pool phone --days/, /`HUB_SMOKE_OK` line is unchanged/, /`\?days=14` is a `bad-query`/, /Test changes you will see/,
+  ]) assert.match(notes, word);
+  for (const suite of [
+    'tools/ci/editions.test.mjs', 'tools/ci/play-evidence.test.mjs', 'tools/ci/release-notes.test.mjs', 'tools/ci/v11.test.mjs', 'tools/ci/v3.test.mjs', 'tools/host-agent/server.test.mjs',
+    'tools/hub-api/contract.test.mjs', 'tools/hub-api/leak.test.mjs', 'tools/thresholds.test.mjs', 'tools/hosts/smoke.test.mjs', 'tools/deploy-path.test.mjs',
+    'tools/ci/release-notes-integrity.test.mjs', 'tools/ci/release-notes-review-regressions.test.mjs', 'tools/device/capacity-cli.test.mjs', 'tools/hub-api/capacity-answer.test.mjs',
+    'tools/hub-api/capacity-fold-reader.test.mjs', 'tools/hub-api/capacity-fold-timing.test.mjs', 'tools/hub-api/capacity-fold.test.mjs', 'tools/registry/capacity.test.mjs',
+  ]) assert.ok(changes.includes(`\`${suite}\``), `the test-changes list names ${suite}`);
+  assert.doesNotMatch(notes, /`contract` (is|becomes|moves to) 2/);
+  assert.ok(notes.split('\n').every(line => !line.startsWith('## ')), 'no line of the section may look like a heading of the next release');
+  assert.ok(Buffer.byteLength(notes) < notesMaxBytes, 'the section fits a tag annotation whole');
+  assert.ok(text.indexOf('## v1.2.65') !== -1 && text.indexOf('## v1.2.65') < text.indexOf('## v1.2.64'), 'newest first');
+});
+
 test('the v1.2.64 release notes say v1.2.63 was red in an app hook, never on v1, and that its section ships whole', () => {
   const text = readFileSync(notesPath, 'utf8');
   const notes = releaseNotes(text, 'v1.2.64');

@@ -174,6 +174,7 @@ const HUB_GETS = Object.freeze({
   '/stream': ['/stream'],
   '/history': ['/history'],
   '/utilisation': ['/utilisation?from=2020-01-01'],
+  '/capacity': ['/capacity', '/capacity?pool=phone', '/capacity?resource=s24'],
   '/leases/{id}': ['/leases/qa-pixel', '/leases/qa-s24'],
 });
 const AGENT_GETS = Object.freeze({
@@ -268,7 +269,7 @@ test('the Hub API: no GET route (stream frames included) and no POST answer carr
         assertClean(`GET ${url}`, answer);
       }
     }
-    for (const url of ['/nope', '/resources/ghost', '/leases/ghost', '/history?bogus=1', '/utilisation']) assertClean(`GET ${url}`, await hub.request({ url }));
+    for (const url of ['/nope', '/resources/ghost', '/leases/ghost', '/history?bogus=1', '/utilisation', '/capacity?bogus=1']) assertClean(`GET ${url}`, await hub.request({ url }));
 
     // The sweep is not vacuous: the QA phones are in these answers, with their serials null.
     const status = (await hub.request({ url: '/status' })).json();

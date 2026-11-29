@@ -51,6 +51,9 @@ net.createServer(socket => {
       } else socket.end('FAIL' + frame('unknown request'));
     }
   });
+}).on('error', error => {
+  console.error('FAKE_ADB_LISTEN_FAILED ' + error.code + ' ' + error.syscall + ' 127.0.0.1:' + port);
+  process.exit(1);
 }).listen(port, '127.0.0.1');
 process.on('SIGTERM', () => process.exit(0));
 `;

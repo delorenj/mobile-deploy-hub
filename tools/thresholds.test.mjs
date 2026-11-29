@@ -68,6 +68,17 @@ function hiddenDefault(text, from) {
   return text.startsWith('??', index) || text.startsWith('||', index);
 }
 
+// True when the key at [index, end) is an answer field that echoes the policy value under its own name and nothing else:
+// `<key>: <identifier chain>.<block>.<key>` in object-literal key position (the previous non-space character is `{` or `,`),
+// with the chain followed only by optional blanks and then `,`, `}` or the end of the line (for example
+// `warmup_h: policy.capacity.warmup_h`, AD-55's `method.warmup_h`). The read on the right is a separate occurrence that the
+// plain-read rule still checks, hidden default included.
+function echoField(text, index, end, key, prefix) {
+  if (!/[{,]\s*$/.test(text.slice(0, index))) return false;
+  const rest = /^\s*:\s*([\w$]+(?:\.[\w$]+)*)([ \t]*(?:[,}]|$))/m.exec(text.slice(end));
+  return rest !== null && rest.index === 0 && rest[1].endsWith(`${prefix}${key}`) && /(?:^|\.)$/.test(rest[1].slice(0, -(prefix.length + key.length)));
+}
+
 // The occurrences of a v1c threshold key in raw text that are not exactly a read of the key's own block
 // (`signals.<key>` for a signalsKeys key, `capacity.<key>` for a capacityKeys key). Returns [{line, key}], one per leak.
 export function thresholdLeaks(text, keys) {
@@ -85,7 +96,7 @@ export function thresholdLeaks(text, keys) {
         && text.slice(index - prefix.length, index) === prefix // reached through the key's own block
         && !/[\w$]/.test(text[index - prefix.length - 1] ?? '') // and the block name is not part of a longer identifier
         && !hiddenDefault(text, end); // and no hidden default follows the read
-      if (!allowed) leaks.push({ line, key });
+      if (!allowed && !echoField(text, index, end, key, prefix)) leaks.push({ line, key });
     }
   }
   return leaks;
@@ -104,9 +115,18 @@ const scannedPaths = [
   ...SCAN_ROOTS.filter(dir => existsSync(join(root, dir))).flatMap(dir => files(join(root, dir))),
   ...SCAN_FILES.map(name => join(root, name)).filter(path => existsSync(path)),
 ];
+
+// The one allowance for a threshold key's name in a data file (Story 12.5): the contract freeze lists the served field `targets[].method.warmup_h`
+// (AD-55: the warm-up is echoed under its own name), so its own file holds that exact path as a list entry. Only that line of only that file is
+// blanked before the scan; the same text anywhere else, and any other threshold key in the freeze, is still a leak.
+export const FREEZE_FILE = 'tools/hub-api/contract-freeze.json';
+const FROZEN_FIELD = /^[ \t]*"targets\[\]\.method\.warmup_h",?[ \t]*$/gm;
+export const withoutFrozenField = (rel, text) => (rel === FREEZE_FILE ? text.replace(FROZEN_FIELD, '') : text);
+
 const sources = scannedPaths
   .map(path => ({ rel: relative(root, path).split('\\').join('/'), text: readFileSync(path, 'utf8') }))
-  .filter(({ rel }) => !EXEMPT.includes(rel));
+  .filter(({ rel }) => !EXEMPT.includes(rel))
+  .map(({ rel, text }) => ({ rel, text: withoutFrozenField(rel, text) }));
 
 test('the threshold key lists come from the parser, frozen, and name the AD-60 keys', () => {
   assert.throws(() => { signalsKeys.push('x'); }, TypeError);
@@ -147,6 +167,7 @@ test('thresholdLeaks passes plain reads through the key\'s own block and flags e
     'a band read': 'const [lo, hi] = policy.capacity.fidelity_band;',
     'a comment that writes the full access': '// signals.starvation_wait_min is pinned in policy.json (AD-60)\nconst a = 1;',
     'no key at all': 'const eta = policy.queue.eta_low_data_min_holds;',
+    'an answer field that echoes its own read': "const method = { name: 'btr', warmup_h: policy.capacity.warmup_h, traces: 1 };",
   };
   for (const [name, text] of Object.entries(negative)) assert.deepEqual(thresholdLeaks(text, thresholdKeys), [], name);
   const positive = {
@@ -166,8 +187,20 @@ test('thresholdLeaks passes plain reads through the key\'s own block and flags e
     'a longer block identifier': 'const t = policy.mysignals.starvation_wait_min;',
     'a different case read': 'const t = policy.Signals.starvation_wait_min;',
     'a partial-case key': 'const t = policy.signals.Starvation_Wait_Min;',
+    'an echo field with a literal': 'const method = { warmup_h: 24 };',
+    'an echo field of another key': 'const method = { warmup_h: policy.capacity.max_window_days };',
+    'a key as a ternary branch': 'const t = ok ? warmup_h : policy.capacity.warmup_h;',
+    'an echo field with more expression after the read': 'const method = { warmup_h: policy.capacity.warmup_h * 2 };',
+    'an echo field with a property after the read': 'const method = { warmup_h: policy.capacity.warmup_h.foo };',
   };
   for (const [name, text] of Object.entries(positive)) assert.equal(thresholdLeaks(text, thresholdKeys).length, 1, name);
+  // An echo field whose read is itself a leak is flagged twice: the field and the read.
+  const twice = {
+    'an echo field with a hidden default': 'const method = { warmup_h: policy.capacity.warmup_h ?? 24 };',
+    'an echo field through the wrong block': 'const method = { warmup_h: policy.signals.warmup_h };',
+    'an echo field of a longer block name': 'const method = { warmup_h: policy.mycapacity.warmup_h };',
+  };
+  for (const [name, text] of Object.entries(twice)) assert.equal(thresholdLeaks(text, thresholdKeys).length, 2, name);
 });
 
 test('thresholdLeaks reports file:line key, one entry per occurrence', () => {
@@ -191,4 +224,23 @@ test('the scan covers the hub source roots, with only the policy file and its pa
 test('no hub source mentions a v1c threshold key except through the parsed policy', () => {
   const leaks = sources.flatMap(({ rel, text }) => thresholdLeaks(text, thresholdKeys).map(({ line, key }) => `${rel}:${line} ${key}`));
   assert.deepEqual(leaks, []);
+});
+
+test('the freeze allowance is the one served warm-up field path in the contract freeze, and nothing broader', () => {
+  const entry = '      "targets[].method.warmup_h",';
+  const frozen = `{\n  "shapes": {\n    "Capacity": [\n      "targets[].method.traces",\n${entry}\n      "targets[].method.scenarios"\n    ]\n  }\n}\n`;
+  assert.deepEqual(thresholdLeaks(frozen, thresholdKeys), [{ line: 5, key: 'warmup_h' }], 'raw, the entry is a leak');
+  assert.deepEqual(thresholdLeaks(withoutFrozenField(FREEZE_FILE, frozen), thresholdKeys), [], 'in the freeze file the entry is allowed');
+  assert.equal(withoutFrozenField(FREEZE_FILE, frozen).split('\n').length, frozen.split('\n').length, 'line numbers stay');
+  assert.deepEqual(thresholdLeaks(withoutFrozenField('tools/other.json', frozen), thresholdKeys).length, 1, 'the same text in another file is a leak');
+  assert.deepEqual(withoutFrozenField('tools/other.json', frozen), frozen);
+  const last = '      "targets[].method.warmup_h"';
+  assert.deepEqual(thresholdLeaks(withoutFrozenField(FREEZE_FILE, frozen.replace(entry, last)), thresholdKeys), [], 'a last entry has no comma');
+  for (const other of ['"targets[].method.max_window_days",', '"targets[].method.warmup_h.x",', '"method.warmup_h",', '"targets[].method.warmup_h", "x",', '"targets[].warmup_h",']) {
+    assert.equal(thresholdLeaks(withoutFrozenField(FREEZE_FILE, `[\n      ${other}\n]`), thresholdKeys).length, 1, other);
+  }
+  assert.equal(thresholdLeaks(withoutFrozenField(FREEZE_FILE, `{ "a": "targets[].method.warmup_h" }`), thresholdKeys).length, 1, 'inline in a value is a leak');
+  const real = readFileSync(join(root, FREEZE_FILE), 'utf8');
+  assert.equal(real.match(FROZEN_FIELD).length, 1, 'the real freeze holds the entry once');
+  assert.deepEqual(thresholdLeaks(withoutFrozenField(FREEZE_FILE, real), thresholdKeys), []);
 });

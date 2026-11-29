@@ -33,9 +33,14 @@
 //               must both list B under `signals.starving` within 10 s, as the same entry (claimant agent `hosts:smoke`, an ISO `since`, and
 //               `starving_at` = `since` + the policy's `signals.starvation_wait_min`), and A must not be listed; the release of A grants B and
 //               both lists must drop A and B within 10 s. It touches no real device;
+//   5g. capacity (Story 12.7, default on; `--no-capacity` skips it) the hub's capacity estimate, served through both surfaces (`capacityCheck`):
+//               `GET /capacity?pool=phone` and `hub-device capacity --pool phone --days <capacity.default_window_days> --json` must give the same
+//               answer (`format`, `contract`, `window`, `partial` and `targets`; a pair that differs across a minute boundary is read again, at most 3
+//               pairs), for exactly the `phone` Pool, with `method.name` `btr`, whole non-negative sample counts, flags from the closed set and the
+//               window the policy's default length. Read-only: it takes nothing and touches no real device;
 //   6. retire   the phone is retired through the API;
 //   7. gone     a new lease is refused `HUB_RESOURCE_RETIRED`, and the `phone` members and `status` no longer list it.
-// Any failure after the register releases the lease it took (and every id the holds, stream, lanes and signals phases started, each of which releases its own ids first) and retires the phone, and each is logged. The run prints
+// Any failure after the register releases the lease it took (and every id the holds, stream, lanes and signals phases started, each of which releases its own ids first; the history and capacity phases take nothing) and retires the phone, and each is logged. The run prints
 // `HUB_SMOKE <step>: ...` lines and ends `HUB_SMOKE_OK <ref> <id> leasable after <n> ms` (exit 0) or `HUB_SMOKE_FAILED <step>: ...`
 // (exit 1). It is never part of hosts:install: names and ids are never reused (AD-28), so every run leaves one retired record in
 // registry.json, which is the price of asking for the check and not of every install.
@@ -48,6 +53,7 @@ import { loadPolicy } from '../ci/lib/policy.mjs';
 import { hostLanes, phoneWordMembers } from '../device/claims.mjs';
 import { HUB_API_CONTRACT, HUB_API_SERVICE, hubUrl } from '../hub-client.mjs';
 import { HUB_API_UNIT, releaseName } from '../hosts.mjs';
+import { CAPACITY_FLAGS } from '../registry/capacity.mjs';
 import { ID_PATTERN, RETRY_MS } from '../hub-api/stream.mjs';
 
 export const LEASABLE_WITHIN_MS = 60_000;
@@ -71,6 +77,7 @@ export const HISTORY_SHOWS_WITHIN_MS = 10_000;
 export const HISTORY_LOOKBACK_MS = 600_000;
 export const HISTORY_MAX_PAGES = 5;
 export const SIGNALS_SHOW_WITHIN_MS = 10_000;
+export const CAPACITY_PAIRS = 3;
 const HEALTH_RETRY_MS = 500;
 const MAX_WINDOWS = 3;
 const MAX_ITEMS = 500;
@@ -907,13 +914,103 @@ export async function signalsCheck({ target, tag, ref, cli, api, policy, now = D
   }
 }
 
+// ---------------------------------------------------------------------------------------------------- Story 12.7: the capacity phase
+
+const DAY_MS = 86_400_000;
+const CAPACITY_COMPARED = ['format', 'contract', 'window', 'partial', 'targets'];
+const cut = value => (JSON.stringify(value) ?? 'undefined').slice(0, 200);
+
+// The repeatable live check that the hub's capacity estimate is served the same through both surfaces (Story 12.7, FR-19, AD-50, AD-55), for the Pool
+// `pool` (default `phone`). Read-only: nothing is taken, so there is nothing to undo. One pair of reads is `GET /capacity?pool=<pool>` through `api`
+// (`apiCaller`; the hub's own default window) and `hub-device capacity --pool <pool> --days <d> --json` through `cli`, `d` being the policy's
+// `capacity.default_window_days` (a positive whole number, else a `TypeError`). Either read failing fails at once: an API answer that is not 200
+// with `format: 1` and a `targets` array names the status, code and detail (a 404 `HUB_NO_ROUTE` means the installed service predates `/capacity`);
+// a CLI exit that is not 0, or a body that is not JSON, names `brief(...)`. A pair agrees when `format`, `contract`, `window`, `partial` and
+// `targets` are deep equal (`checked_at` and `synced_through` are per call and never compared). A pair that differs (a minute boundary moves the two
+// windows apart, or a peer pushed between the reads) is read again, with no sleep between pairs, at most CAPACITY_PAIRS pairs (a bounded `for` loop,
+// AD-19); after the last it fails naming the first differing key with both values cut to 200 characters. The agreed answer is then judged: exactly
+// one target, `{kind: pool, id: <pool>}`; `method.name` `btr`; `sample.arrivals`, `holds`, `flexible`, `pinned` and `censored` non-negative integers;
+// `flags` an array of members of CAPACITY_FLAGS; and `window.to - window.from` exactly `d` days. Logs one `HUB_SMOKE capacity:` line and resolves
+// `{pool, window, c, sample, flags, pairs, ms}`; every failure throws `HUB_SMOKE_FAILED capacity: ...` (`detail` is the part after the colon).
+// `sleep` is a seam only: no sleep is made.
+export async function capacityCheck({ ref, cli, api, policy, pool = 'phone', now = Date.now, sleep = realSleep, log = () => {} } = {}) {
+  if (typeof ref !== 'string' || ref === '') throw new TypeError('capacityCheck: a release ref is required');
+  if (typeof cli !== 'function' || typeof api !== 'function') throw new TypeError('capacityCheck: a cli and an api caller are required');
+  if (typeof pool !== 'string' || pool === '') throw new TypeError('capacityCheck: a pool is required');
+  const days = isObject(policy?.capacity) ? policy.capacity.default_window_days : undefined;
+  if (!Number.isInteger(days) || days <= 0) throw new TypeError('capacityCheck: policy.capacity.default_window_days must be a positive whole number');
+  void sleep;
+  const fail = detail => Object.assign(failure('capacity', detail), { detail });
+  const run = args => Promise.resolve().then(() => cli(args)).catch(error => ({ code: 127, stdout: '', stderr: error.message }));
+
+  const readApi = async () => {
+    const result = await api({ method: 'GET', path: `/capacity?pool=${encodeURIComponent(pool)}` });
+    const body = result?.body;
+    if (result?.status !== 200 || !isObject(body) || body.format !== 1 || !Array.isArray(body.targets)) {
+      const code = isObject(body) && body.code ? ` ${body.code}` : '';
+      const detail = isObject(body) && body.detail ? `: ${String(body.detail).slice(0, 200)}` : result?.status === 200 ? ': no format 1 answer with a targets array' : '';
+      const old = isObject(body) && body.code === 'HUB_NO_ROUTE' ? ' (the installed service predates /capacity)' : '';
+      throw fail(`GET /capacity?pool=${pool} answered status ${result?.status}${code}${detail}${old}`);
+    }
+    return body;
+  };
+  const readCli = async () => {
+    const result = await run(['capacity', '--pool', pool, '--days', String(days), '--json']);
+    if (result.code !== 0) throw fail(`hub-device capacity failed (${brief(result)})`);
+    const body = parseJson(result.stdout);
+    if (!isObject(body)) throw fail(`hub-device capacity --json gave no JSON document (${brief(result)})`);
+    return body;
+  };
+
+  const start = now();
+  try {
+    let agreed = null;
+    let pairs = 0;
+    let differs = '';
+    for (let pair = 1; pair <= CAPACITY_PAIRS; pair += 1) {
+      pairs = pair;
+      const served = await readApi();
+      const printed = await readCli();
+      const key = CAPACITY_COMPARED.find(name => !isDeepStrictEqual(served[name], printed[name]));
+      if (key === undefined) { agreed = served; break; }
+      differs = `${key}: /capacity gave ${cut(served[key])}, hub-device capacity gave ${cut(printed[key])}`;
+    }
+    if (agreed === null) throw fail(`GET /capacity and hub-device capacity differ in ${differs} (${CAPACITY_PAIRS} pairs read)`);
+
+    if (agreed.targets.length !== 1) throw fail(`the answer lists ${agreed.targets.length} targets, not the one ${pool} Pool`);
+    const [target] = agreed.targets;
+    if (!isObject(target) || !isObject(target.target) || target.target.kind !== 'pool' || target.target.id !== pool) {
+      throw fail(`the target is ${cut(target?.target)}, not {"kind":"pool","id":"${pool}"}`);
+    }
+    if (target.method?.name !== 'btr') throw fail(`method.name is ${cut(target.method?.name)}, not "btr"`);
+    for (const key of ['arrivals', 'holds', 'flexible', 'pinned', 'censored']) {
+      const value = target.sample?.[key];
+      if (!Number.isInteger(value) || value < 0) throw fail(`sample.${key} is ${cut(value)}, not a non-negative integer`);
+    }
+    if (!Array.isArray(target.flags)) throw fail(`flags is ${cut(target.flags)}, not an array`);
+    const unknown = target.flags.find(flag => !CAPACITY_FLAGS.includes(flag));
+    if (unknown !== undefined) throw fail(`flags carries ${cut(unknown)}, which is not one of ${CAPACITY_FLAGS.join(', ')}`);
+    const from = agreed.window?.from;
+    const to = agreed.window?.to;
+    if (!isoTime(from) || !isoTime(to)) throw fail(`window is ${cut(agreed.window)}, not ISO from and to times`);
+    if (Date.parse(to) - Date.parse(from) !== days * DAY_MS) throw fail(`window ${from}/${to} spans ${(Date.parse(to) - Date.parse(from)) / DAY_MS} days, not the policy's ${days}`);
+
+    const ms = now() - start;
+    const { sample, flags } = target;
+    log(`HUB_SMOKE capacity: pool ${pool} over ${from}/${to}: /capacity and hub-device capacity agree (method ${target.method.name}, c ${target.c}, ${sample.arrivals} arrivals: ${sample.pinned} pinned, ${sample.flexible} flexible, ${sample.holds} held; flags ${flags.length === 0 ? 'none' : flags.join(', ')}), pair ${pairs}, in ${ms} ms`);
+    return { pool, window: { from, to }, c: target.c, sample, flags, pairs, ms };
+  } catch (error) {
+    throw error.smoke ? error : fail(`unexpected: ${error.message}`);
+  }
+}
+
 // The whole check. Seams: `cli(args)` -> `{code, stdout, stderr}` (hub-device), `fetchImpl`, `now`, `sleep`, `log`, `policy`, `members()`
 // (the `phone` word's device names), `name` (the test phone's name), `holds` (`false`, the default, skips the holds phase; `true` runs it on
 // the test phone; a device word runs it on that word), `stream` (`false`, the default, skips the stream phase: see `streamCheck`) and `restart`
 // (`false`, the default; `true` needs `stream` and restarts the service through the `restartUnit` seam, which `systemctl --user restart`s the
 // unit by default), `lanes` (`false`, the default, skips the lanes phase: see `laneCheck`; `lanesOf` is its seam) and `history` (`false`, the
 // default; `true` needs `lanes` and runs `historyCheck` on the lanes it took) and `signals` (`false`, the default; `true` runs `signalsCheck` on the
-// test phone, step 5f; the CLI turns it on by default). Resolves the line `HUB_SMOKE_OK ...`; rejects with
+// test phone, step 5f; the CLI turns it on by default) and `capacity` (`false`, the default; `true` runs `capacityCheck` on the `phone` Pool, step 5g; the CLI turns it on by default). Resolves the line `HUB_SMOKE_OK ...`; rejects with
 // `HUB_SMOKE_FAILED <step>: <detail>` (`code` HUB_SMOKE_FAILED, `step`, `smoke: true`) after cleaning up what it registered.
 export async function hubSmoke({
   ref,
@@ -933,6 +1030,7 @@ export async function hubSmoke({
   lanesOf = hostLanes,
   history = false,
   signals = false,
+  capacity = false,
 } = {}) {
   if (typeof ref !== 'string' || ref === '') throw new TypeError('hubSmoke: a release ref is required');
   if (typeof cli !== 'function') throw new TypeError('hubSmoke: a cli (hub-device runner) is required');
@@ -944,6 +1042,7 @@ export async function hubSmoke({
   if (typeof history !== 'boolean') throw new TypeError('hubSmoke: history is a boolean');
   if (history && !lanes) throw new TypeError('hubSmoke: history needs lanes');
   if (typeof signals !== 'boolean') throw new TypeError('hubSmoke: signals is a boolean');
+  if (typeof capacity !== 'boolean') throw new TypeError('hubSmoke: capacity is a boolean');
   const why = `hosts:smoke ${ref}`;
   const step = (label, text) => log(`HUB_SMOKE ${label}: ${text}`);
   const fail = (label, detail) => { const error = failure(label, detail); log(error.message); return error; };
@@ -1075,6 +1174,14 @@ export async function hubSmoke({
       } catch (error) { throw await stop('signals', error.detail ?? error.message); }
     }
 
+    // 5g. capacity: /capacity and `hub-device capacity` must serve the `phone` Pool's estimate as one answer (default off here, on in the CLI).
+    // Read-only, so nothing to clean up; a failure retires the phone like any other.
+    if (capacity) {
+      try {
+        await capacityCheck({ ref, cli, api: apiCaller(fetchImpl, policy), policy, now, sleep, log });
+      } catch (error) { throw await stop('capacity', error.detail ?? error.message); }
+    }
+
     // 6. retire
     const retired = await cli(['registry', 'retire', state.id, '--holder', HOLDER, '--why', why]);
     if (retired.code !== 0 || !/^HUB_DEVICE_RETIRED /m.test(retired.stdout ?? '')) throw await stop('retire', `registry retire was refused (${brief(retired)})`);
@@ -1110,15 +1217,15 @@ function option(argv, flag) {
   return value;
 }
 
-// The entry's arguments: `{hubDevice, ref, holds, stream, restart, lanes, history, signals}` (`ref` undefined when not given; `holds` true by default, a word for
+// The entry's arguments: `{hubDevice, ref, holds, stream, restart, lanes, history, signals, capacity}` (`ref` undefined when not given; `holds` true by default, a word for
 // `--holds-on`, false for `--no-holds`; `stream` true by default, false for `--no-stream`; `restart` false unless `--restart`; `lanes` false
-// unless `--lanes`; `history` false unless `--history`; `signals` true by default, false for `--no-signals`). Throws a usage Error for an unknown word, a flag without its value, both holds flags,
+// unless `--lanes`; `history` false unless `--history`; `signals` true by default, false for `--no-signals`; `capacity` true by default, false for `--no-capacity`). Throws a usage Error for an unknown word, a flag without its value, both holds flags,
 // `--restart` with `--no-stream`, or `--history` without `--lanes`.
 export function parseSmokeArgs(argv) {
   const valued = new Set(['--hub-device', '--ref', '--holds-on']);
-  const bare = new Set(['--no-holds', '--no-stream', '--restart', '--lanes', '--history', '--no-signals']);
+  const bare = new Set(['--no-holds', '--no-stream', '--restart', '--lanes', '--history', '--no-signals', '--no-capacity']);
   const stray = argv.filter((word, index) => !valued.has(word) && !bare.has(word) && !valued.has(argv[index - 1]));
-  if (stray.length > 0) throw new Error(`usage: mise run hosts:smoke [-- --hub-device <cmd>] [--ref <ref>] [--holds-on <word> | --no-holds] [--no-stream | --restart] [--lanes [--history]] [--no-signals] (unknown: ${stray[0]})`);
+  if (stray.length > 0) throw new Error(`usage: mise run hosts:smoke [-- --hub-device <cmd>] [--ref <ref>] [--holds-on <word> | --no-holds] [--no-stream | --restart] [--lanes [--history]] [--no-signals] [--no-capacity] (unknown: ${stray[0]})`);
   const on = option(argv, '--holds-on');
   const off = argv.includes('--no-holds');
   if (on !== undefined && off) throw new Error('--holds-on and --no-holds exclude each other');
@@ -1128,16 +1235,17 @@ export function parseSmokeArgs(argv) {
   const lanes = argv.includes('--lanes');
   const history = argv.includes('--history');
   const signals = !argv.includes('--no-signals');
+  const capacity = !argv.includes('--no-capacity');
   if (history && !lanes) throw new Error('--history needs --lanes: the history phase reads back the events the lanes phase wrote');
-  return { hubDevice: option(argv, '--hub-device') ?? 'hub-device', ref: option(argv, '--ref'), holds: off ? false : on ?? true, stream, restart, lanes, history, signals };
+  return { hubDevice: option(argv, '--hub-device') ?? 'hub-device', ref: option(argv, '--ref'), holds: off ? false : on ?? true, stream, restart, lanes, history, signals, capacity };
 }
 
-// The entry's body: parse the arguments, run the smoke with `holds`, `stream`, `restart`, `lanes`, `history` and `signals` forwarded, and resolve the exit code (0, or 1 after a
+// The entry's body: parse the arguments, run the smoke with `holds`, `stream`, `restart`, `lanes`, `history`, `signals` and `capacity` forwarded, and resolve the exit code (0, or 1 after a
 // `HUB_SMOKE_FAILED` line on stderr for a usage failure or a failure that is not the smoke's own, which logged itself).
 export async function runEntry(argv, { smoke = hubSmoke, makeCli = hubDeviceCli, defaultRef = releaseName } = {}) {
   try {
-    const { hubDevice, ref, holds, stream, restart, lanes, history, signals } = parseSmokeArgs(argv);
-    await smoke({ ref: ref ?? defaultRef(), cli: makeCli(hubDevice), holds, stream, restart, lanes, history, signals });
+    const { hubDevice, ref, holds, stream, restart, lanes, history, signals, capacity } = parseSmokeArgs(argv);
+    await smoke({ ref: ref ?? defaultRef(), cli: makeCli(hubDevice), holds, stream, restart, lanes, history, signals, capacity });
     return 0;
   } catch (error) {
     if (!error.smoke) console.error(`HUB_SMOKE_FAILED ${error.message}`);

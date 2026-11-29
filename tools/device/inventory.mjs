@@ -5,12 +5,21 @@
 import { readFileSync, readdirSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
-const read = path => { try { return readFileSync(path); } catch { return null; } };
+// Diagnostics are opt-in; returned inventory rows retain the legacy shape. A PID can
+// disappear between enumeration and any file read; only those per-PID races are normal.
+const report = (onReadError, source, error, racing = false) => {
+  if (racing && ['ENOENT', 'ESRCH'].includes(error?.code)) return;
+  onReadError?.({ source, error: error?.code ?? 'invalid-record' });
+};
+const read = (path, onReadError, source) => {
+  try { return readFileSync(path); }
+  catch (error) { report(onReadError, source, error, true); return null; }
+};
 const baseName = path => path.slice(path.lastIndexOf('/') + 1);
 
-function environOf(dir) {
+function environOf(dir, onReadError) {
   const env = {};
-  for (const entry of (read(join(dir, 'environ')) ?? Buffer.alloc(0)).toString('utf8').split('\0')) {
+  for (const entry of (read(join(dir, 'environ'), onReadError, 'inventory-ownership') ?? Buffer.alloc(0)).toString('utf8').split('\0')) {
     const at = entry.indexOf('=');
     if (at > 0) env[entry.slice(0, at)] = entry.slice(at + 1);
   }
@@ -35,30 +44,37 @@ function emulatorPorts(argv) {
   return null;
 }
 
-function managedPids(lockRoot) {
+function managedPids(lockRoot, onReadError) {
   try {
     const pids = JSON.parse(readFileSync(join(lockRoot, 'managed.json'), 'utf8')).pids;
+    if (!Array.isArray(pids) || pids.some(pid => !Number.isSafeInteger(pid))) report(onReadError, 'inventory-ownership', null);
     return new Set(Array.isArray(pids) ? pids.filter(Number.isSafeInteger) : []);
-  } catch { return new Set(); }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') report(onReadError, 'inventory-ownership', error);
+    return new Set();
+  }
 }
 
-export function inventory({ procRoot = '/proc', lockRoot, hubAdbPort = 5037 } = {}) {
-  const registered = lockRoot ? managedPids(lockRoot) : new Set();
+export function inventory({ procRoot = '/proc', lockRoot, hubAdbPort = 5037, onReadError } = {}) {
+  const registered = lockRoot ? managedPids(lockRoot, onReadError) : new Set();
   const adbServers = [];
   const emulators = [];
   const displays = [];
   let pids = [];
-  try { pids = readdirSync(procRoot).filter(entry => /^\d+$/.test(entry)); } catch { /* no /proc here */ }
+  try { pids = readdirSync(procRoot).filter(entry => /^\d+$/.test(entry)); }
+  catch (error) { report(onReadError, 'inventory', error); }
   for (const entry of pids) {
     const dir = join(procRoot, entry);
-    const argv = (read(join(dir, 'cmdline')) ?? Buffer.alloc(0)).toString('utf8').split('\0').filter(Boolean);
+    const argv = (read(join(dir, 'cmdline'), onReadError, 'inventory') ?? Buffer.alloc(0)).toString('utf8').split('\0').filter(Boolean);
     if (argv.length === 0) continue;
     const pid = Number(entry);
     const program = baseName(argv[0]);
-    const env = environOf(dir);
+    if (program !== 'adb' && !/^qemu-system-.+/.test(program) && program !== 'emulator' && !program.startsWith('emulator-') && program !== 'Xvfb') continue;
+    const env = environOf(dir, onReadError);
     const tagged = env.HUB_MANAGED === '1' || registered.has(pid);
     let cwd = null;
-    try { cwd = readlinkSync(join(dir, 'cwd')); } catch { /* not ours to read */ }
+    try { cwd = readlinkSync(join(dir, 'cwd')); }
+    catch (error) { report(onReadError, 'inventory-metadata', error, true); }
     if (program === 'adb' && (argv.includes('fork-server') || argv.includes('server'))) {
       const port = adbServerPort(argv, env);
       adbServers.push({ port, pid, managed: tagged || port === hubAdbPort, cwd });

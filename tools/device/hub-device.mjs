@@ -80,6 +80,10 @@
 //                    With the Hub API down a registry write fails plainly (HUB_API_DOWN, exit 1: nothing was sent; HUB_API_UNKNOWN, exit 1: it
 //                    was sent and may have applied); leases, runs, releases and status never call the API.
 //
+//   hub-device capacity [--pool <name>|--resource <id>] [--days n | --from <iso> --to <iso>] [--json]   (Story 12.6, AD-50: how much waiting one more device would save. One
+//                    `GET /capacity` through the Hub API client, then the served answer is printed: verbatim with --json, else as a fixed text rendering. Nothing is computed here: `--days n`
+//                    sends `to` as this clock floored to the minute and `from` n days before it; the hub judges every window, span and target. With the API down: HUB_API_DOWN, exit 1)
+//
 // Other hosts (Story 9.3, AD-25, AD-48): a Hold verb on a Resource that lives on another host is forwarded to that host's front door (door `cli`, through
 // hub-client.mjs; tools/device/forward.mjs has the rules) instead of being run here, so this host never writes another host's lock dir. `lease` forwards a
 // device word, `emulator` or `--match` whose Resources live on one other host, and `release`, `extend`, `cancel` and
@@ -125,7 +129,7 @@ export function parseDuration(text, flag = 'duration') {
   return parts.reduce((total, [, count, unit]) => total + Number(count) * { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 }[unit], 0);
 }
 
-const VALUE_FLAGS = new Set(['for', 'why', 'wait', 'id', 'pid', 'holder', 'env-serial', 'profile', 'pool', 'run', 'name', 'match', 'kind', 'model', 'serial', 'udid', 'host', 'cap', 'uncap', 'if-rev', 'override', 'resource', 'reservation']);
+const VALUE_FLAGS = new Set(['for', 'why', 'wait', 'id', 'pid', 'holder', 'env-serial', 'profile', 'pool', 'run', 'name', 'match', 'kind', 'model', 'serial', 'udid', 'host', 'cap', 'uncap', 'if-rev', 'override', 'resource', 'reservation', 'days', 'from', 'to']);
 const SWITCHES = new Set(['no-connect', 'json', 'verbose', 'any']);
 
 // Words, flags (`--flag value` or `--flag=value`), and everything after `--` as the command. `--env-serial`, `--cap` and `--uncap` repeat
@@ -152,7 +156,7 @@ export function parseArgs(argv) {
 
 const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
-const USAGE = 'usage: hub-device lease s24|s26|phone --for <dur> --why <text> [--wait <dur>] [--no-connect] [--id ID] [--pid N] [--holder WHO] [--env-serial NAME]... [--json] [--verbose] | lease ipad|mac --for <dur> --why <text> [--wait <dur>] [--no-connect] [--id ID] [--holder WHO] [--json] | lease emulator [--profile NAME] --for <dur> --why <text> [--wait <dur>] [--id ID] [--pid N] [--holder WHO] [--env-serial NAME]... [--json] | release [emulator] [<lease_id>|--any] [--resource R] [--holder WHO] | extend [<lease_id>] --for <dur> [--override <why>] [--resource R] [--holder WHO] [--json] | cancel <request_id> [--resource R] [--pool P] [--why <text>] [--holder WHO] [--json] | force-release <lease_id> --why <text> [--resource R] [--holder WHO] [--json] | force-release emulator-<n> --why <text> [--holder WHO] [--json] | force-release --reservation <run_key> --why <text> [--name adb|mac-ios] [--holder WHO] [--json] | status [--json] | discover [--json] | reservation release --run <key> [--name adb|mac-ios] [--json] | run s24|s26|phone|emulator [--profile NAME] [--for <dur>] [--why <text>] [--wait <dur>] [--holder WHO] [--env-serial NAME]... [--verbose] -- <cmd...> | lease --match <query> --for <dur> --why <text> [--wait <dur>] [--no-connect] [--id ID] [--pid N] [--holder WHO] [--env-serial NAME]... [--json] [--verbose] | run --match <query> [--for <dur>] [--why <text>] [--wait <dur>] [--holder WHO] [--env-serial NAME]... [--verbose] -- <cmd...> | registry add --kind K --name N [--model M] [--serial S] [--udid U] [--profile P] [--host H] [--cap k=v]... [--if-rev N] [--why <text>] [--holder WHO] [--json] | registry edit <id> [--name N] [--cap k=v]... [--uncap k]... [--if-rev N] [--why <text>] [--holder WHO] [--json] | registry retire <id> [--if-rev N] [--why <text>] [--holder WHO] [--json] | registry list [--json]';
+const USAGE = 'usage: hub-device lease s24|s26|phone --for <dur> --why <text> [--wait <dur>] [--no-connect] [--id ID] [--pid N] [--holder WHO] [--env-serial NAME]... [--json] [--verbose] | lease ipad|mac --for <dur> --why <text> [--wait <dur>] [--no-connect] [--id ID] [--holder WHO] [--json] | lease emulator [--profile NAME] --for <dur> --why <text> [--wait <dur>] [--id ID] [--pid N] [--holder WHO] [--env-serial NAME]... [--json] | release [emulator] [<lease_id>|--any] [--resource R] [--holder WHO] | extend [<lease_id>] --for <dur> [--override <why>] [--resource R] [--holder WHO] [--json] | cancel <request_id> [--resource R] [--pool P] [--why <text>] [--holder WHO] [--json] | force-release <lease_id> --why <text> [--resource R] [--holder WHO] [--json] | force-release emulator-<n> --why <text> [--holder WHO] [--json] | force-release --reservation <run_key> --why <text> [--name adb|mac-ios] [--holder WHO] [--json] | status [--json] | discover [--json] | reservation release --run <key> [--name adb|mac-ios] [--json] | run s24|s26|phone|emulator [--profile NAME] [--for <dur>] [--why <text>] [--wait <dur>] [--holder WHO] [--env-serial NAME]... [--verbose] -- <cmd...> | lease --match <query> --for <dur> --why <text> [--wait <dur>] [--no-connect] [--id ID] [--pid N] [--holder WHO] [--env-serial NAME]... [--json] [--verbose] | run --match <query> [--for <dur>] [--why <text>] [--wait <dur>] [--holder WHO] [--env-serial NAME]... [--verbose] -- <cmd...> | registry add --kind K --name N [--model M] [--serial S] [--udid U] [--profile P] [--host H] [--cap k=v]... [--if-rev N] [--why <text>] [--holder WHO] [--json] | registry edit <id> [--name N] [--cap k=v]... [--uncap k]... [--if-rev N] [--why <text>] [--holder WHO] [--json] | registry retire <id> [--if-rev N] [--why <text>] [--holder WHO] [--json] | registry list [--json] | capacity [--pool <name>|--resource <id>] [--days n | --from <iso> --to <iso>] [--json]';
 
 // Leases are honoured only by a hub whose lock.mjs knows them. The catch-up runs from the installed release, and an
 // older one sees a lease's short-lived pid as a dead job and reclaims the lock at once, so lease and run say so.
@@ -204,7 +208,7 @@ function report(error, parsed, context) {
   const device = labelOf(parsed);
   const code = claims.exitCodeOf(error);
   // The Hub API's answers to a verb that called it (the registry verbs today): the problem's own code, detail and reason, and its own exit. With --json the body is on stdout too.
-  if (error.api === true || error.code === 'HUB_API_DOWN' || error.code === 'HUB_API_UNKNOWN') {
+  if (error.api === true || error.code === 'HUB_API_DOWN' || error.code === 'HUB_API_UNKNOWN' || error.code === 'HUB_API_ERROR') {
     if (error.api === true) {
       stderr(`${error.code} ${parsed.words[0]} ${error.message} (reason: ${error.reason})`);
       if (parsed.flags.json) stdout(JSON.stringify(error.problem));
@@ -881,6 +885,95 @@ async function registryCommand(parsed, context) {
   return claims.EXIT_OK;
 }
 
+// ---- capacity (Story 12.6, AD-50, AD-17) ----
+
+// The flags `capacity` takes; any other is `unknown flag --X` (exit 2), like any command's.
+const CAPACITY_FLAGS = Object.freeze(['pool', 'resource', 'days', 'from', 'to', 'json']);
+const CAPACITY_DOWN = 'the Hub API is not answering; the capacity estimate is unavailable, holds still work';
+const DAY_MS = 86_400_000;
+
+// The `/capacity` path for the flags given, in the key order from, to, pool, resource. Pure: the clock is `now` (ms). `--days n` sends `to` as the
+// clock floored to the minute and `from` n days before it; the rest is sent verbatim and judged by the hub (a bad time, window, span or target).
+export function capacityQuery(parsed, { now }) {
+  const { flags } = parsed;
+  const given = [...Object.keys(flags), ...(parsed.cap.length > 0 ? ['cap'] : []), ...(parsed.uncap.length > 0 ? ['uncap'] : []), ...(parsed.envSerial.length > 0 ? ['env-serial'] : [])];
+  for (const flag of given) if (!CAPACITY_FLAGS.includes(flag)) throw usage(`unknown flag --${flag}`);
+  if (parsed.words.length > 1) throw usage(`capacity takes no further argument ("${parsed.words[1]}")`);
+  if (parsed.command !== null) throw usage('capacity takes no command after --');
+  let { from, to } = flags;
+  if (flags.days !== undefined) {
+    if (from !== undefined || to !== undefined) throw usage('--days cannot be combined with --from or --to');
+    const days = /^\d+$/.test(flags.days) ? Number(flags.days) : NaN;
+    if (!Number.isSafeInteger(days) || days < 1) throw usage(`--days takes a whole number of at least 1, not "${flags.days}"`);
+    const end = Math.floor(now / 60_000) * 60_000;
+    try { [from, to] = [new Date(end - days * DAY_MS).toISOString(), new Date(end).toISOString()]; } catch { throw usage(`--days ${flags.days}: that is further back than a date can go`); }
+  }
+  const query = new URLSearchParams();
+  for (const [key, value] of [['from', from], ['to', to], ['pool', flags.pool], ['resource', flags.resource]]) if (value !== undefined) query.append(key, value);
+  const text = query.toString();
+  return text === '' ? '/capacity' : `/capacity?${text}`;
+}
+
+// The rendering of served values: a duration in ms as minutes, a share as a percent, hours per week, any other number as served. Nothing derives a figure.
+const finite = value => typeof value === 'number' && Number.isFinite(value);
+const orDash = (value, render) => (finite(value) ? render(value) : '-');
+const asNumber = value => orDash(value, v => (Number.isInteger(v) ? String(v) : v.toFixed(2)));
+const asMinutes = value => orDash(value, v => `${(v / 60000).toFixed(1)}m`);
+const asPercent = value => orDash(value, v => `${(v * 100).toFixed(1)}%`);
+const asHours = value => orDash(value, v => v.toFixed(2));
+// A range with neither end served is one `-`, never `---`.
+const asRange = (range, render) => (isObject(range) && (finite(range.lo) || finite(range.hi)) ? `${render(range.lo)}-${render(range.hi)}` : '-');
+const asText = value => (value === null || value === undefined || value === '' ? '-' : plain(value));
+const yesNo = value => (value === true ? 'yes' : value === false ? 'no' : '-');
+
+function replayLine(label, replay) {
+  const r = isObject(replay) ? replay : {};
+  return `  ${label}  wait mean ${asRange(r.wait_mean_ms, asMinutes)}  wait p95 ${asRange(r.wait_p95_ms, asMinutes)}  abandoned ${asRange(r.abandoned, asPercent)}${r.transient === true ? '  transient' : ''}`;
+}
+
+function modelText(model) {
+  if (!isObject(model)) return '-';
+  const head = `${asText(model.name)}  offered ${asNumber(model.offered_erlangs)} erlangs  ${model.stable === true ? 'stable' : 'unstable'}  c_min ${asNumber(model.c_min)}`;
+  return `${head}  ca2 ${asNumber(model.ca2)}  cs2 ${asNumber(model.cs2)}  wq c ${asMinutes(model.wq_ms_c)}  wq c+1 ${asMinutes(model.wq_ms_c_plus_1)}`;
+}
+
+// The served answer as text: every target, in the served order. `series`, the starved and pending rows and the replay warm-up are never printed (counts only).
+function printCapacity(body, context) {
+  const { stdout } = context;
+  stdout(`CAPACITY ${asText(body.window.from)} to ${asText(body.window.to)}  checked ${asText(body.checked_at)}${body.partial === true ? '  partial' : ''}`);
+  for (const item of body.targets) {
+    const t = isObject(item) ? item : {};
+    const target = isObject(t.target) ? t.target : {};
+    const sample = isObject(t.sample) ? t.sample : {};
+    const excluded = isObject(sample.excluded) ? sample.excluded : {};
+    const method = isObject(t.method) ? t.method : {};
+    const measured = isObject(t.measured) ? t.measured : {};
+    stdout(`${asText(target.kind)} ${asText(target.id)}  host ${asText(target.host)}  c=${asNumber(t.c)}  members ${Array.isArray(t.members) && t.members.length > 0 ? t.members.map(plain).join(',') : '-'}`);
+    stdout(`  sample      arrivals ${asNumber(sample.arrivals)}  holds ${asNumber(sample.holds)}  flexible ${asNumber(sample.flexible)}  pinned ${asNumber(sample.pinned)}  censored ${asNumber(sample.censored)}  excluded hub_job=${asNumber(excluded.hub_job)} internal=${asNumber(excluded.internal)} smoke=${asNumber(excluded.smoke)} admin=${asNumber(excluded.admin)} match=${asNumber(excluded.match)}`);
+    stdout(`  method      ${asText(method.name)}  traces ${asNumber(method.traces)}  scenarios ${asNumber(method.scenarios)}  pinned share ${asPercent(t.pinned_share)}  low data ${yesNo(t.low_data)}`);
+    stdout(`  measured    arrivals/week ${asHours(measured.arrivals_per_week)}  hold mean ${asMinutes(measured.hold_mean_ms)}  wait mean ${asMinutes(measured.wait_mean_ms)}  wait p95 ${asMinutes(measured.wait_p95_ms)}  utilisation ${asPercent(measured.utilisation)}  abandoned ${asPercent(measured.abandoned_share)}`);
+    const replay = isObject(t.replay) ? t.replay : {};
+    stdout(replayLine('replay c   ', replay.c));
+    stdout(replayLine('replay c+1 ', replay.c_plus_1));
+    stdout(`  one more device saves ${asRange(t.savings_hours_per_week, asHours)} h/week  fidelity ${asNumber(t.fidelity)}`);
+    stdout(`  model       ${modelText(t.model)}`);
+    stdout(`  flags       ${Array.isArray(t.flags) && t.flags.length > 0 ? t.flags.map(plain).join(',') : 'none'}`);
+    stdout(`  starved ${Array.isArray(t.starved) ? t.starved.length : '-'}  pending ${Array.isArray(t.pending) ? t.pending.length : '-'}`);
+    stdout(`  notes       ${asText(method.notes)}`);
+  }
+}
+
+async function capacityCommand(parsed, context) {
+  const path = capacityQuery(parsed, { now: context.timing.now() });
+  const answer = await call({ method: 'GET', path }, { policy: context.policy ?? loadPolicy().policy, fetchImpl: context.fetchImpl, timeout: context.timeout, down: CAPACITY_DOWN });
+  const body = answer.body;
+  if (!isObject(body) || body.format !== 1 || !isObject(body.window) || !Array.isArray(body.targets)) {
+    throw Object.assign(new Error('the Hub API answered something that is not a capacity answer'), { code: 'HUB_API_ERROR', exit: 1 });
+  }
+  if (parsed.flags.json) context.stdout(JSON.stringify(body)); else printCapacity(body, context);
+  return claims.EXIT_OK;
+}
+
 // ---- forwarding (Story 9.3, AD-25, AD-47, AD-48) ----
 
 // A Hold verb on a Resource that lives on another host is sent to that host's front door (tools/device/forward.mjs has the rules, hub-client.mjs the
@@ -1050,7 +1143,10 @@ const FLAG_OWNERS = Object.freeze({
   uncap: ['registry'],
   'if-rev': ['registry'],
   override: ['extend'],
-  resource: ['cancel', 'release', 'extend', 'force-release'],
+  resource: ['cancel', 'release', 'extend', 'force-release', 'capacity'],
+  days: ['capacity'],
+  from: ['capacity'],
+  to: ['capacity'],
   reservation: ['force-release'],
 });
 
@@ -1119,6 +1215,7 @@ export async function main(argv, {
       case 'reservation': return reservationCommand(parsed, context);
       case 'run': return await runCommand(parsed, context);
       case 'registry': return await registryCommand(parsed, context);
+      case 'capacity': return await capacityCommand(parsed, context);
       default: throw usage(USAGE);
     }
   } catch (error) {

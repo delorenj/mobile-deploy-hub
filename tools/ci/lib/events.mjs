@@ -130,19 +130,20 @@ const toMs = value => (value === undefined || value === null ? null : typeof val
 // given. A line that is not a JSON object, or has no readable ts while a bound is set, is skipped and counted: one
 // HUB_EVENT_LOG_SKIPPED <file> malformed=<n> line per file, and `stats.skipped` when a stats object is passed. A missing
 // event dir yields nothing. Months outside the bounds are not opened.
-export function* readEvents({ env = process.env, since, until, log = console.error, stats } = {}) {
+export function* readEvents({ env = process.env, since, until, log = console.error, stats, onReadError } = {}) {
   const from = toMs(since);
   const to = toMs(until);
   if ((from !== null && !Number.isFinite(from)) || (to !== null && !Number.isFinite(to))) throw new TypeError('since and until must be dates');
   const dir = eventDir(env);
   let files = [];
-  try { files = readdirSync(dir).filter(name => /^\d{4}-\d{2}\.jsonl$/.test(name)).sort(); } catch { return; }
+  const failed = error => { if (error?.code !== 'ENOENT') onReadError?.({ source: 'events', error: error?.code ?? 'invalid-record' }); };
+  try { files = readdirSync(dir).filter(name => /^\d{4}-\d{2}\.jsonl$/.test(name)).sort(); } catch (error) { failed(error); return; }
   for (const name of files) {
     const month = name.slice(0, 7);
     if (from !== null && month < monthOf(from)) continue;
     if (to !== null && month > monthOf(to)) continue;
     let text = '';
-    try { text = readFileSync(join(dir, name), 'utf8'); } catch { continue; }
+    try { text = readFileSync(join(dir, name), 'utf8'); } catch (error) { failed(error); continue; }
     let skipped = 0;
     for (const line of text.split('\n')) {
       if (line === '') continue;
@@ -154,6 +155,7 @@ export function* readEvents({ env = process.env, since, until, log = console.err
       yield event;
     }
     if (skipped > 0) {
+      failed(null);
       if (stats) stats.skipped = (stats.skipped ?? 0) + skipped;
       try { log(`HUB_EVENT_LOG_SKIPPED ${name} malformed=${skipped}`); } catch { /* see appendEvent */ }
     }

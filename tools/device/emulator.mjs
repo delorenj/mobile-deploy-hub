@@ -63,12 +63,13 @@ export function resolveImage(profileName, { env = process.env, home = homeOf(env
 // The pool's size is the host's, in this order: $HUB_EMULATOR_POOL (the CLI only: `useEnv` false for a service, whose environment
 // carries none), else the number in <lock dir>/emulator-pool, else `registrySize` (the Registry's `pools.emulator.size`, which the
 // caller reads), else 2. Each must be 1 to 8; one that is not names where it came from. A request may only ask for fewer.
-export function hostPool(env = process.env, { useEnv = true, registrySize } = {}) {
+export function hostPool(env = process.env, { useEnv = true, registrySize, onReadError } = {}) {
   let text = useEnv ? env.HUB_EMULATOR_POOL : undefined;
   let source = 'HUB_EMULATOR_POOL';
   if (text === undefined || text === '') {
     text = undefined;
-    try { text = readFileSync(join(lockDir(env), 'emulator-pool'), 'utf8').trim(); source = join(lockDir(env), 'emulator-pool'); } catch { /* no file */ }
+    try { text = readFileSync(join(lockDir(env), 'emulator-pool'), 'utf8').trim(); source = join(lockDir(env), 'emulator-pool'); }
+    catch (error) { if (error?.code !== 'ENOENT') onReadError?.({ source: 'emulator-pool', error: error?.code ?? 'read-failed' }); }
   }
   if (text === undefined && registrySize !== undefined && registrySize !== null) {
     text = String(registrySize);
@@ -142,13 +143,16 @@ export function choosePorts({ inUse = new Set(), claimed = [], emulators = [], a
 
 // The start time of a live process (lock.mjs's processStart, the identity its leases record), or null when it is gone
 // or a zombie. A pid plus this is one process lifetime.
-export function liveStart(pid) {
+export function liveStart(pid, { procRoot = '/proc', onReadError } = {}) {
   if (!Number.isSafeInteger(pid) || pid < 1) return null;
   try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const stat = readFileSync(join(procRoot, String(pid), 'stat'), 'utf8');
     if (/^[ZX]/.test(stat.slice(stat.lastIndexOf(')') + 2))) return null;
-  } catch { return null; }
-  return processStart(pid);
+    return processStart(pid, { procRoot, onReadError: error => onReadError?.({ ...error, source: 'managed-processes' }) });
+  } catch (error) {
+    if (!['ENOENT', 'ESRCH'].includes(error?.code)) onReadError?.({ source: 'managed-processes', error: error?.code ?? 'read-failed' });
+    return null;
+  }
 }
 
 const sameProcess = entry => Boolean(entry.start) && liveStart(entry.pid) === entry.start;
@@ -211,17 +215,25 @@ function writeRecord(env, record) {
   renameSync(`${path}.${process.pid}.tmp`, path);
 }
 
-export function readRecord(env, id) {
+export function readRecord(env, id, { onReadError } = {}) {
   try {
     const record = JSON.parse(readFileSync(recordPath(env, id), 'utf8'));
-    return record?.lease_id === id && Array.isArray(record.pids) ? record : null;
-  } catch { return null; }
+    if (record?.lease_id === id && Array.isArray(record.pids)) return record;
+    onReadError?.({ source: 'managed-emulators', lock: null, error: 'invalid-record' });
+  } catch (error) {
+    if (error.code !== 'ENOENT') onReadError?.({ source: 'managed-emulators', lock: null, error: error.code ?? 'invalid-record' });
+  }
+  return null;
 }
 
-export function listRecords(env = process.env) {
+export function listRecords(env = process.env, { onReadError } = {}) {
   let files = [];
-  try { files = readdirSync(recordsDir(env)).filter(file => /^[a-z0-9][a-z0-9-]*\.json$/.test(file)).sort(); } catch { return []; }
-  return files.map(file => readRecord(env, file.slice(0, -'.json'.length))).filter(Boolean);
+  try { files = readdirSync(recordsDir(env)).filter(file => /^[a-z0-9][a-z0-9-]*\.json$/.test(file)).sort(); }
+  catch (error) {
+    if (error.code !== 'ENOENT') onReadError?.({ source: 'managed-emulators', lock: null, error: error.code ?? 'read-failed' });
+    return [];
+  }
+  return files.map(file => readRecord(env, file.slice(0, -'.json'.length), { onReadError })).filter(Boolean);
 }
 
 // What the lease record (the slot's owner.json) carries about its emulator: every pid with its start time.
@@ -405,11 +417,11 @@ export async function forceReleaseSlot(slot, { lease_id, actor, why, env = proce
 
 // The pool as status shows it: each record with whether each of its processes is still alive. `liveStart` is the reader seam (Story 8.2): a
 // service passes its host snapshot's, so a status read never reads /proc per pid on the request path.
-export function emulatorStatus(env = process.env, { liveStart: startOf = liveStart } = {}) {
-  return listRecords(env).map(record => ({
+export function emulatorStatus(env = process.env, { liveStart: startOf = liveStart, onReadError } = {}) {
+  return listRecords(env, { onReadError }).map(record => ({
     lease_id: record.lease_id, slot: record.slot, profile: record.profile, serial: record.serial, console_port: record.console_port,
     adb_server_port: record.adb_server_port, avd: record.avd?.name ?? null, created_at: record.created_at,
-    pids: record.pids.map(entry => ({ ...entry, alive: Boolean(entry.start) && startOf(entry.pid) === entry.start })),
+    pids: record.pids.map(entry => ({ ...entry, alive: Boolean(entry.start) && startOf(entry.pid, { onReadError }) === entry.start })),
   }));
 }
 
