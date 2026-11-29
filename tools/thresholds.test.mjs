@@ -68,6 +68,17 @@ function hiddenDefault(text, from) {
   return text.startsWith('??', index) || text.startsWith('||', index);
 }
 
+// True when the key at [index, end) is an answer field that echoes the policy value under its own name and nothing else:
+// `<key>: <identifier chain>.<block>.<key>` in object-literal key position (the previous non-space character is `{` or `,`),
+// with the chain followed only by optional blanks and then `,`, `}` or the end of the line (for example
+// `warmup_h: policy.capacity.warmup_h`, AD-55's `method.warmup_h`). The read on the right is a separate occurrence that the
+// plain-read rule still checks, hidden default included.
+function echoField(text, index, end, key, prefix) {
+  if (!/[{,]\s*$/.test(text.slice(0, index))) return false;
+  const rest = /^\s*:\s*([\w$]+(?:\.[\w$]+)*)([ \t]*(?:[,}]|$))/m.exec(text.slice(end));
+  return rest !== null && rest.index === 0 && rest[1].endsWith(`${prefix}${key}`) && /(?:^|\.)$/.test(rest[1].slice(0, -(prefix.length + key.length)));
+}
+
 // The occurrences of a v1c threshold key in raw text that are not exactly a read of the key's own block
 // (`signals.<key>` for a signalsKeys key, `capacity.<key>` for a capacityKeys key). Returns [{line, key}], one per leak.
 export function thresholdLeaks(text, keys) {
@@ -85,7 +96,7 @@ export function thresholdLeaks(text, keys) {
         && text.slice(index - prefix.length, index) === prefix // reached through the key's own block
         && !/[\w$]/.test(text[index - prefix.length - 1] ?? '') // and the block name is not part of a longer identifier
         && !hiddenDefault(text, end); // and no hidden default follows the read
-      if (!allowed) leaks.push({ line, key });
+      if (!allowed && !echoField(text, index, end, key, prefix)) leaks.push({ line, key });
     }
   }
   return leaks;
@@ -147,6 +158,7 @@ test('thresholdLeaks passes plain reads through the key\'s own block and flags e
     'a band read': 'const [lo, hi] = policy.capacity.fidelity_band;',
     'a comment that writes the full access': '// signals.starvation_wait_min is pinned in policy.json (AD-60)\nconst a = 1;',
     'no key at all': 'const eta = policy.queue.eta_low_data_min_holds;',
+    'an answer field that echoes its own read': "const method = { name: 'btr', warmup_h: policy.capacity.warmup_h, traces: 1 };",
   };
   for (const [name, text] of Object.entries(negative)) assert.deepEqual(thresholdLeaks(text, thresholdKeys), [], name);
   const positive = {
@@ -166,8 +178,20 @@ test('thresholdLeaks passes plain reads through the key\'s own block and flags e
     'a longer block identifier': 'const t = policy.mysignals.starvation_wait_min;',
     'a different case read': 'const t = policy.Signals.starvation_wait_min;',
     'a partial-case key': 'const t = policy.signals.Starvation_Wait_Min;',
+    'an echo field with a literal': 'const method = { warmup_h: 24 };',
+    'an echo field of another key': 'const method = { warmup_h: policy.capacity.max_window_days };',
+    'a key as a ternary branch': 'const t = ok ? warmup_h : policy.capacity.warmup_h;',
+    'an echo field with more expression after the read': 'const method = { warmup_h: policy.capacity.warmup_h * 2 };',
+    'an echo field with a property after the read': 'const method = { warmup_h: policy.capacity.warmup_h.foo };',
   };
   for (const [name, text] of Object.entries(positive)) assert.equal(thresholdLeaks(text, thresholdKeys).length, 1, name);
+  // An echo field whose read is itself a leak is flagged twice: the field and the read.
+  const twice = {
+    'an echo field with a hidden default': 'const method = { warmup_h: policy.capacity.warmup_h ?? 24 };',
+    'an echo field through the wrong block': 'const method = { warmup_h: policy.signals.warmup_h };',
+    'an echo field of a longer block name': 'const method = { warmup_h: policy.mycapacity.warmup_h };',
+  };
+  for (const [name, text] of Object.entries(twice)) assert.equal(thresholdLeaks(text, thresholdKeys).length, 2, name);
 });
 
 test('thresholdLeaks reports file:line key, one entry per occurrence', () => {

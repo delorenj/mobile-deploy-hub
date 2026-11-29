@@ -1,11 +1,12 @@
-// Story 12.3 (AD-51, AD-53): the capacity estimator, hand-traced. Every row of the spec's I/O matrix, determinism, `lo <= hi` over a
-// deterministic sweep, the generator's yields, the measured figures, fidelity, and the source scan. Hermetic: no clock, no I/O.
+// Stories 12.3 and 12.4 (AD-51, AD-53, AD-54): the capacity estimator, hand-traced. Every row of the spec's I/O matrices, determinism,
+// `lo <= hi` over a deterministic sweep, the generator's yields, the measured figures, fidelity, the modelled number and its null
+// conditions, closed-form Erlang vectors, a seeded M/M/c property test, a CPU-time fixture and the source scan. Hermetic: no clock, no I/O.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { strip } from '../ci/lib/source-scan.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
-import { CAPACITY_FLAGS, SCENARIOS, estimate, estimation, replay } from './capacity.mjs';
+import { CAPACITY_FLAGS, MODEL_NOTES, REPLAY_NOTES, SCENARIOS, erlangB, erlangC, estimate, estimation, replay } from './capacity.mjs';
 
 hermetic();
 
@@ -13,7 +14,7 @@ const MIN = 60_000;
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
 const T0 = Date.UTC(2026, 10, 1);
-const policy = { capacity: { warmup_h: 24, fidelity_band: [0.5, 2] } };
+const policy = { queue: { eta_low_data_min_holds: 20 }, capacity: { warmup_h: 24, fidelity_band: [0.5, 2], model_max_pinned_share: 0.2, abandon_flag_share: 0.1 } };
 const window1 = { from: T0, to: T0 + DAY };
 const window3 = { from: T0, to: T0 + 3 * DAY };
 let serial = 0;
@@ -173,7 +174,7 @@ test('a single Resource is all pinned: savings 0 and no-flexible-demand', () => 
   const trace = [demand('pinned', 0, { member: 'a', hold: 60, start: 0, patience: 600 }), demand('pinned', 10, { member: 'a', hold: 60, start: 60, patience: 600 })];
   const answer = ask(trace);
   assert.deepEqual(answer.savings_hours_per_week, { lo: 0, hi: 0 });
-  assert.deepEqual(answer.flags, ['no-flexible-demand']);
+  assert.deepEqual(answer.flags, ['low-data', 'no-flexible-demand']);
   assert.equal(Object.is(answer.savings_hours_per_week.lo, -0), false);
 });
 
@@ -238,7 +239,7 @@ test('lo <= hi for every range over a deterministic sweep', () => {
     const { trace, members } = sweep(seed);
     const answer = estimate(trace, { target: { id: 'p' }, members, window: window3, policy });
     for (const side of [answer.replay.c, answer.replay.c_plus_1]) {
-      for (const figure of Object.values(side)) if (figure !== null) assert.ok(figure.lo <= figure.hi, `seed ${seed}: ${JSON.stringify(figure)}`);
+      for (const [name, figure] of Object.entries(side)) if (name !== 'transient' && figure !== null) assert.ok(figure.lo <= figure.hi, `seed ${seed}: ${JSON.stringify(figure)}`);
     }
     assert.ok(answer.savings_hours_per_week.lo <= answer.savings_hours_per_week.hi, `seed ${seed}`);
     assert.deepEqual(answer.flags.filter(flag => !CAPACITY_FLAGS.includes(flag)), []);
@@ -254,7 +255,8 @@ test('same input, same answer, and the input is untouched', () => {
   assert.deepEqual(first, second);
   assert.deepEqual({ trace, options }, before);
   assert.deepEqual(first.method.notes.slice(0, 1), ['n']);
-  assert.equal(first.method.notes.length, 3);
+  assert.deepEqual(first.method.notes, ['n', ...REPLAY_NOTES, ...MODEL_NOTES]);
+  assert.equal(first.method.notes.length, 3 + MODEL_NOTES.length);
   assert.notEqual(first.members, members);
 });
 
@@ -320,16 +322,16 @@ test('fidelity outside the band raises model-mismatch; inside it does not', () =
   const out = ask(trace);
   assert.equal(out.measured.wait_mean_ms, 2.5 * MIN);
   assert.equal(out.fidelity, 10);
-  assert.deepEqual(out.flags, ['model-mismatch']);
+  assert.deepEqual(out.flags, ['low-data', 'model-mismatch']);
   const fair = ask([flex(0, 60, { patience: 600 }), flex(10, 60, { patience: 600, start: 60 })]);
   assert.equal(fair.fidelity, 1);
-  assert.deepEqual(fair.flags, []);
+  assert.deepEqual(fair.flags, ['low-data']);
 });
 
 test('flags come out in CAPACITY_FLAGS order', () => {
   const trace = [demand('pinned', 0, { member: 'a', hold: 10, start: 40, patience: 600 })];
   const answer = ask(trace);
-  assert.deepEqual(answer.flags, ['no-flexible-demand', 'model-mismatch']);
+  assert.deepEqual(answer.flags, ['low-data', 'no-flexible-demand', 'model-mismatch']);
   assert.deepEqual(answer.flags, CAPACITY_FLAGS.filter(flag => answer.flags.includes(flag)));
   assert.equal(CAPACITY_FLAGS.length, 7);
   assert.equal(Object.isFrozen(CAPACITY_FLAGS), true);
@@ -339,11 +341,17 @@ test('flags come out in CAPACITY_FLAGS order', () => {
 
 test('the output has the answer shape', () => {
   const answer = ask([flex(0, 10)]);
-  assert.deepEqual(Object.keys(answer), ['target', 'members', 'c', 'window', 'method', 'measured', 'replay', 'savings_hours_per_week', 'fidelity', 'flags']);
+  assert.deepEqual(Object.keys(answer), ['target', 'members', 'c', 'window', 'sample', 'pinned_share', 'low_data', 'method', 'measured', 'replay', 'savings_hours_per_week', 'fidelity', 'flags', 'model']);
   assert.equal(answer.c, 1);
   assert.deepEqual(Object.keys(answer.replay), ['c', 'c_plus_1']);
-  assert.deepEqual(Object.keys(answer.replay.c), ['wait_mean_ms', 'wait_p95_ms', 'abandoned']);
-  assert.equal(answer.replay.c.wait_mean_ms.transient, false);
+  assert.deepEqual(Object.keys(answer.replay.c), ['wait_mean_ms', 'wait_p95_ms', 'abandoned', 'transient']);
+  assert.deepEqual(Object.keys(answer.replay.c.wait_mean_ms), ['lo', 'hi']);
+  assert.equal(answer.replay.c.transient, false);
+  assert.deepEqual(Object.keys(answer.method), ['name', 'warmup_h', 'traces', 'scenarios', 'notes']);
+  assert.equal(answer.method.name, 'btr');
+  assert.equal(answer.method.warmup_h, 24);
+  assert.deepEqual(Object.keys(answer.sample), ['arrivals', 'holds', 'flexible', 'pinned', 'censored', 'excluded']);
+  assert.equal(typeof answer.measured.utilisation, 'number');
 });
 
 test('source: pure, imports only the ETA percentile', () => {
@@ -355,7 +363,7 @@ test('source: pure, imports only the ETA percentile', () => {
   }
 });
 
-test('smoke: 6 000 requests over 30 days on one target', () => {
+test('smoke: 6 000 requests over 30 days on one target, under 200 ms of CPU', () => {
   let state = 1;
   const next = () => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state / 2 ** 32; };
   const members = ['a', 'b', 'c'];
@@ -368,10 +376,238 @@ test('smoke: 6 000 requests over 30 days on one target', () => {
     else trace.push(demand('flexible', at, { hold, start: at + waits, patience: 30, key: `s${i}` }));
   }
   for (let i = 0; i < 40; i += 1) trace.push(block(members[i % 3], i * 17 * 60, i * 17 * 60 + 90));
-  const started = process.hrtime.bigint();
-  const answer = estimate(trace, { target: { id: 'p' }, members, window: { from: T0, to: T0 + 30 * DAY }, policy });
-  const ms = Number(process.hrtime.bigint() - started) / 1e6;
-  console.log(`capacity smoke: 6000 requests, ${answer.method.traces} traces in ${ms.toFixed(0)} ms`);
+  let best = Infinity;
+  let answer;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const before = process.cpuUsage();
+    answer = estimate(trace, { target: { id: 'p' }, members, window: { from: T0, to: T0 + 30 * DAY }, policy });
+    const used = process.cpuUsage(before);
+    best = Math.min(best, (used.user + used.system) / 1000);
+  }
+  console.log(`capacity smoke: 6000 requests, ${answer.method.traces} traces in ${best.toFixed(0)} ms of CPU (best of 3)`);
   assert.equal(answer.method.traces, 31);
   assert.ok(answer.savings_hours_per_week.lo <= answer.savings_hours_per_week.hi);
+  assert.ok(best < 200, `${best} ms of CPU`);
+});
+
+// --- Story 12.4: the modelled number ---
+
+test('Erlang closed forms: E = 1.2 on 2 members and E = 0.5 on 1', () => {
+  assert.ok(Math.abs(erlangC(1.2, 2) - 0.45) < 1e-12);
+  assert.ok(Math.abs((erlangC(1.2, 2) / (2 - 1.2)) - 0.5625) < 1e-12, 'Wq at factor 1 is 0.5625 h');
+  assert.ok(Math.abs(erlangC(0.5, 1) - 0.5) < 1e-12);
+  assert.ok(Math.abs(erlangC(0.5, 1) / (1 - 0.5) - 1) < 1e-12, 'Wq is h');
+  assert.equal(erlangB(3, 0), 1);
+  assert.ok(Math.abs(erlangB(1, 1) - 0.5) < 1e-12);
+  assert.equal(erlangC(0, 1), 0);
+});
+
+test('Erlang C is null for an unstable queue or a bad count', () => {
+  assert.equal(erlangC(2, 2), null);
+  assert.equal(erlangC(3, 2), null);
+  assert.equal(erlangC(1, 0), null);
+  assert.equal(erlangC(-1, 2), null);
+  assert.equal(erlangC(1, 1.5), null);
+  assert.equal(erlangC(NaN, 2), null);
+  assert.equal(erlangC(Infinity, 2), null);
+  assert.equal(erlangB(-1, 2), null);
+});
+
+// A flexible trace: `n` served arrivals `gap` minutes apart, holds from the list (minutes), cycling.
+const stream = (n, gap, holds, options = {}) => Array.from({ length: n }, (_, i) => flex(i * gap, holds[i % holds.length], options));
+const flexOnly = (n, gap, holds, extra = {}) => ask(stream(n, gap, holds), extra);
+
+test('low data: 19 served holds under a minimum of 20 gives no model and the flag', () => {
+  const answer = flexOnly(19, 30, [10, 20]);
+  assert.equal(answer.sample.holds, 19);
+  assert.equal(answer.low_data, true);
+  assert.equal(answer.model, null);
+  assert.ok(answer.flags.includes('low-data'));
+  const enough = flexOnly(20, 30, [10, 20]);
+  assert.equal(enough.low_data, false);
+  assert.notEqual(enough.model, null);
+  assert.equal(enough.flags.includes('low-data'), false);
+});
+
+test('pinned share at the cap gives no model, under it does', () => {
+  const flexible = stream(20, 30, [10, 20]);
+  const pinned = n => Array.from({ length: n }, (_, i) => demand('pinned', 700 + i * 30, { member: 'a', hold: 5, start: 700 + i * 30 }));
+  const capped = ask([...flexible, ...pinned(5)]);
+  assert.equal(capped.sample.arrivals, 25);
+  assert.equal(capped.pinned_share, 0.2);
+  assert.equal(capped.model, null);
+  assert.equal(capped.low_data, false);
+  const under = ask([...flexible, ...pinned(4)]);
+  assert.equal(under.pinned_share, 0.1667);
+  assert.notEqual(under.model, null);
+});
+
+test('fewer than 3 flexible arrivals gives no model even with enough holds', () => {
+  const pinned = Array.from({ length: 30 }, (_, i) => demand('pinned', i * 30, { member: 'a', hold: 5, start: i * 30 }));
+  const answer = ask([...pinned, flex(1, 10), flex(2, 10)], { policy: { ...policy, capacity: { ...policy.capacity, model_max_pinned_share: 0.99 } } });
+  assert.equal(answer.sample.flexible, 2);
+  assert.equal(answer.low_data, false);
+  assert.equal(answer.model, null);
+});
+
+test('a stable model carries every number, and the hand values of ca2 and cs2', () => {
+  // 20 flexible arrivals over a day, alternating gaps of 30 and 90 minutes; holds alternate 10 and 30 minutes.
+  const times = [];
+  let at = 0;
+  for (let i = 0; i < 20; i += 1) { times.push(at); at += i % 2 === 0 ? 30 : 90; }
+  const trace = times.map((time, i) => flex(time, i % 2 === 0 ? 10 : 30, { patience: 600 }));
+  const answer = ask(trace, { window: { from: T0, to: T0 + 3 * DAY } });
+  const { model } = answer;
+  assert.equal(model.name, 'erlang-c-allen-cunneen');
+  assert.equal(model.stable, true);
+  // h = 20 min; sample variance of 10/30 over 20 values = 100 * 20 / 19; cs2 = that / 400.
+  const cs2 = (100 * 20 / 19) / 400;
+  // 19 gaps: ten of 30 and nine of 90; mean 58.421...
+  const gaps = Array.from({ length: 19 }, (_, i) => (i % 2 === 0 ? 30 : 90));
+  const gap = gaps.reduce((a, b) => a + b) / 19;
+  const ca2 = gaps.reduce((a, b) => a + (b - gap) ** 2, 0) / 18 / (gap * gap);
+  assert.equal(model.cs2, Math.round(cs2 * 1e4) / 1e4);
+  assert.equal(model.ca2, Math.round(ca2 * 1e4) / 1e4);
+  const E = (20 / (3 * 24 * 60)) * 20;
+  assert.equal(model.offered_erlangs, Math.round(E * 1e4) / 1e4);
+  assert.equal(model.c_min, 1);
+  const wq = (k) => erlangC(E, k) * 20 * MIN / (k - E) * (ca2 + cs2) / 2;
+  assert.equal(model.wq_ms_c, Math.round(wq(1)));
+  assert.equal(model.wq_ms_c_plus_1, Math.round(wq(2)));
+  assert.ok(model.wq_ms_c > model.wq_ms_c_plus_1);
+  assert.equal(answer.replay.c.transient, false);
+  assert.equal(answer.replay.c_plus_1.transient, false);
+  assert.equal(answer.flags.includes('transient'), false);
+});
+
+test('an unstable model: E = 2.5 on 2 members', () => {
+  // 20 arrivals 30 min apart with 75-min holds over a 600-min window offer E = 2.5 erlangs to 2 members.
+  const trace = stream(20, 30, [75], { patience: 5 });
+  const answer = ask(trace, { members: ['a', 'b'], window: { from: T0, to: T0 + 600 * MIN } });
+  assert.deepEqual(answer.model, { name: 'erlang-c-allen-cunneen', offered_erlangs: 2.5, stable: false, c_min: 3, ca2: null, cs2: null, wq_ms_c: null, wq_ms_c_plus_1: null });
+  assert.equal(answer.replay.c.transient, true);
+  assert.equal(answer.replay.c_plus_1.transient, false);
+  assert.ok(answer.flags.includes('transient'));
+  const worse = ask(stream(20, 30, [105], { patience: 5 }), { members: ['a', 'b'], window: { from: T0, to: T0 + 600 * MIN } });
+  assert.equal(worse.model.offered_erlangs, 3.5);
+  assert.equal(worse.replay.c_plus_1.transient, true);
+});
+
+test('the boundaries: E = c is unstable and E = c + 1 is transient on both sides', () => {
+  const window = { from: T0, to: T0 + 400 * MIN };
+  // 20 arrivals 20 min apart over 400 min with 40-min holds: E = 2 exactly in floating point, on 2 members.
+  const atC = ask(stream(20, 20, [40], { patience: 5 }), { members: ['a', 'b'], window });
+  assert.equal(atC.model.offered_erlangs, 2);
+  assert.equal(atC.model.stable, false);
+  assert.equal(atC.model.c_min, 3);
+  assert.equal(atC.model.wq_ms_c, null);
+  assert.equal(atC.model.wq_ms_c_plus_1, null);
+  assert.equal(atC.replay.c.transient, true);
+  assert.equal(atC.replay.c_plus_1.transient, false);
+  assert.ok(atC.flags.includes('transient'));
+  // 60-min holds: E = 3 exactly, so the c + 1 side is transient too.
+  const atPlus = ask(stream(20, 20, [60], { patience: 5 }), { members: ['a', 'b'], window });
+  assert.equal(atPlus.model.offered_erlangs, 3);
+  assert.equal(atPlus.model.stable, false);
+  assert.equal(atPlus.model.c_min, 4);
+  assert.equal(atPlus.replay.c.transient, true);
+  assert.equal(atPlus.replay.c_plus_1.transient, true);
+});
+
+test('degenerate flexible samples give no model', () => {
+  // no served flexible hold at all
+  const none = stream(25, 30, [10]).map(record => ({ ...record, hold_ms: null, start_ms: null, end_ms: null, outcome: 'timeout' }));
+  const pad = Array.from({ length: 20 }, (_, i) => demand('pinned', 800 + i, { member: 'a', hold: 1, start: 800 + i }));
+  const wide = { policy: { ...policy, capacity: { ...policy.capacity, model_max_pinned_share: 0.99 } } };
+  assert.equal(ask([...none, ...pad], wide).model, null);
+  // zero mean gap (all flexible arrivals at one instant) with E < c
+  const same = Array.from({ length: 25 }, () => flex(10, 1));
+  assert.equal(ask(same, { members: ['a', 'b', 'c'] }).model, null);
+  // h = 0
+  const zero = Array.from({ length: 25 }, (_, i) => flex(i * 10, 0));
+  assert.equal(ask(zero).model, null);
+});
+
+test('high abandonment: a measured share over the policy raises the flag', () => {
+  const trace = [...stream(15, 30, [10]), ...Array.from({ length: 5 }, (_, i) => demand('flexible', 600 + i * 30, { patience: 5 }))];
+  const answer = ask(trace, { members: ['a', 'b'] });
+  assert.equal(answer.measured.abandoned_share, 0.25);
+  assert.ok(answer.flags.includes('high-abandonment'));
+  // exactly the policy share (2 of 20 = 0.1) is not over it
+  const edge = ask([...stream(18, 30, [10]), ...Array.from({ length: 2 }, (_, i) => demand('flexible', 600 + i * 30, { patience: 5 }))], { members: ['a', 'b'] });
+  assert.equal(edge.measured.abandoned_share, 0.1);
+  assert.equal(edge.flags.includes('high-abandonment'), false);
+  const calm = ask(stream(20, 30, [10]), { members: ['a', 'b'] });
+  assert.equal(calm.flags.includes('high-abandonment'), false);
+});
+
+test('an empty trace: sample all 0, no pinned share, low data, no model', () => {
+  const answer = ask([]);
+  assert.deepEqual(answer.sample, { arrivals: 0, holds: 0, flexible: 0, pinned: 0, censored: 0, excluded: { hub_job: 0, internal: 0, smoke: 0, admin: 0, match: 0 } });
+  assert.equal(answer.pinned_share, null);
+  assert.equal(answer.low_data, true);
+  assert.equal(answer.model, null);
+  assert.deepEqual(answer.flags, ['low-data', 'no-flexible-demand']);
+});
+
+test('sample counts the window only, and censored arrivals are counted', () => {
+  const trace = [flex(-60, 10), flex(10, 10), demand('pinned', 20, { member: 'a', hold: 5, start: 20 }), demand('flexible', 23 * 60, { patience: 600, outcome: 'censored' }), demand('flexible', 25 * 60)];
+  const { sample, pinned_share } = ask(trace);
+  assert.deepEqual({ ...sample, excluded: undefined }, { arrivals: 3, holds: 2, flexible: 2, pinned: 1, censored: 1, excluded: undefined });
+  assert.equal(pinned_share, 0.3333);
+});
+
+test('excluded passes the fold counts through, and defaults to 0', () => {
+  const answer = ask([flex(0, 5)], { excluded: { hub_job: 3, internal: 2, smoke: 1, admin: 4, match: 7, extra: 9 } });
+  assert.deepEqual(answer.sample.excluded, { hub_job: 3, internal: 2, smoke: 1, admin: 4, match: 7 });
+  assert.deepEqual(Object.keys(answer.sample.excluded), ['hub_job', 'internal', 'smoke', 'admin', 'match']);
+  assert.deepEqual(ask([flex(0, 5)], { excluded: { internal: 5, smoke: 'x', match: 1.5 } }).sample.excluded, { hub_job: 0, internal: 5, smoke: 0, admin: 0, match: 0 });
+  assert.throws(() => ask([], { excluded: [] }), TypeError);
+});
+
+test('estimation policy: a missing or bad key throws from estimate, replay is unaffected', () => {
+  const without = (block, key) => ({ ...policy, [block]: Object.fromEntries(Object.entries(policy[block]).filter(([name]) => name !== key)) });
+  const bad = changed => () => estimate([], { target: null, members: ['a'], window: window1, policy: changed });
+  assert.throws(bad(without('queue', 'eta_low_data_min_holds')), TypeError);
+  assert.throws(bad({ ...policy, queue: { eta_low_data_min_holds: 0 } }), TypeError);
+  assert.throws(bad({ ...policy, queue: { eta_low_data_min_holds: 2.5 } }), TypeError);
+  assert.throws(bad(without('capacity', 'model_max_pinned_share')), TypeError);
+  assert.throws(bad(without('capacity', 'abandon_flag_share')), TypeError);
+  for (const key of ['model_max_pinned_share', 'abandon_flag_share']) {
+    for (const value of [0, 1, -0.1, 1.5, '0.5', NaN]) assert.throws(bad({ ...policy, capacity: { ...policy.capacity, [key]: value } }), TypeError, `${key} ${value}`);
+  }
+  const minimal = { capacity: { warmup_h: 24, fidelity_band: [0.5, 2] } };
+  assert.equal(replay([flex(0, 5)], { members: ['a'], window: window1, policy: minimal, scenario: 'mid' }).arrivals, 1);
+});
+
+// mulberry32, seed 1: the one random generator, and it lives here.
+const mulberry32 = seed => () => {
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+
+test('M/M/c property: the replayed mean wait matches Erlang C within tolerance', () => {
+  const H = 10 * MIN;
+  for (const [E, c, tolerance] of [[1.2, 2, 0.05], [0.5, 1, 0.05], [2.4, 3, 0.08]]) {
+    const random = mulberry32(1);
+    const exponential = mean => -mean * Math.log(1 - random());
+    const lambda = E / H; // per ms
+    const N = 400_000;
+    const trace = [];
+    let at = 0;
+    for (let i = 0; i < N; i += 1) {
+      at += exponential(1 / lambda);
+      const hold = exponential(H);
+      trace.push({ host: 'linux', key: `2026-11:${String(i).padStart(7, '0')}`, class: 'flexible', member: null, arrival_ms: Math.round(at), deadline_ms: null, start_ms: Math.round(at), end_ms: Math.round(at + hold), outcome: 'acquire', hold_ms: Math.round(hold) });
+    }
+    const members = Array.from({ length: c }, (_, i) => `m${i}`);
+    const out = replay(trace, { members, window: { from: 0, to: at + 1 }, policy: { capacity: { warmup_h: 0, fidelity_band: [0.5, 2] } }, scenario: 'mid' });
+    const expected = erlangC(E, c) * H / (c - E);
+    const error = Math.abs(out.wait_mean_ms - expected) / expected;
+    console.log(`M/M/${c} E=${E}: replay ${out.wait_mean_ms} ms, Wq ${expected.toFixed(0)} ms, error ${(error * 100).toFixed(2)} %`);
+    assert.equal(out.arrivals, N);
+    assert.ok(error < tolerance, `E=${E} c=${c}: error ${error}`);
+  }
 });
