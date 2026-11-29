@@ -211,17 +211,25 @@ function writeRecord(env, record) {
   renameSync(`${path}.${process.pid}.tmp`, path);
 }
 
-export function readRecord(env, id) {
+export function readRecord(env, id, { onReadError } = {}) {
   try {
     const record = JSON.parse(readFileSync(recordPath(env, id), 'utf8'));
-    return record?.lease_id === id && Array.isArray(record.pids) ? record : null;
-  } catch { return null; }
+    if (record?.lease_id === id && Array.isArray(record.pids)) return record;
+    onReadError?.({ source: 'managed-emulators', lock: null, error: 'invalid-record' });
+  } catch (error) {
+    if (error.code !== 'ENOENT') onReadError?.({ source: 'managed-emulators', lock: null, error: error.code ?? 'invalid-record' });
+  }
+  return null;
 }
 
-export function listRecords(env = process.env) {
+export function listRecords(env = process.env, { onReadError } = {}) {
   let files = [];
-  try { files = readdirSync(recordsDir(env)).filter(file => /^[a-z0-9][a-z0-9-]*\.json$/.test(file)).sort(); } catch { return []; }
-  return files.map(file => readRecord(env, file.slice(0, -'.json'.length))).filter(Boolean);
+  try { files = readdirSync(recordsDir(env)).filter(file => /^[a-z0-9][a-z0-9-]*\.json$/.test(file)).sort(); }
+  catch (error) {
+    if (error.code !== 'ENOENT') onReadError?.({ source: 'managed-emulators', lock: null, error: error.code ?? 'read-failed' });
+    return [];
+  }
+  return files.map(file => readRecord(env, file.slice(0, -'.json'.length), { onReadError })).filter(Boolean);
 }
 
 // What the lease record (the slot's owner.json) carries about its emulator: every pid with its start time.
@@ -405,8 +413,8 @@ export async function forceReleaseSlot(slot, { lease_id, actor, why, env = proce
 
 // The pool as status shows it: each record with whether each of its processes is still alive. `liveStart` is the reader seam (Story 8.2): a
 // service passes its host snapshot's, so a status read never reads /proc per pid on the request path.
-export function emulatorStatus(env = process.env, { liveStart: startOf = liveStart } = {}) {
-  return listRecords(env).map(record => ({
+export function emulatorStatus(env = process.env, { liveStart: startOf = liveStart, onReadError } = {}) {
+  return listRecords(env, { onReadError }).map(record => ({
     lease_id: record.lease_id, slot: record.slot, profile: record.profile, serial: record.serial, console_port: record.console_port,
     adb_server_port: record.adb_server_port, avd: record.avd?.name ?? null, created_at: record.created_at,
     pids: record.pids.map(entry => ({ ...entry, alive: Boolean(entry.start) && startOf(entry.pid) === entry.start })),

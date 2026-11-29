@@ -1702,12 +1702,12 @@ const AUDIENCES = Object.freeze(['local', 'service']);
 // does not know which host it is) reads nothing. `audience` is `local` or `service`; a service sees the `qa_ids` Resources' serials,
 // UDIDs and adb ids as null.
 export async function statusView(key, options, ctx) {
-  const { audience, qa_ids: qaIds = [] } = options ?? {};
+  const { audience, qa_ids: qaIds = [], onReadError } = options ?? {};
   if (!AUDIENCES.includes(audience)) throw usage(`status audience is one of ${AUDIENCES.join(', ')}, not "${audience}"`);
   const { env, timing, fleet } = ctx;
   const nowMs = timing.now();
   const startOf = ctx.processStart ? { processStart: ctx.processStart } : {};
-  const listed = listLocks({ env, now: timing.now, ...startOf });
+  const listed = listLocks({ env, now: timing.now, ...startOf, onReadError });
   const locks = listed.map(entry => {
     const owner = entry.owner ?? {};
     const lease = isLease(owner);
@@ -1738,7 +1738,7 @@ export async function statusView(key, options, ctx) {
     try { history = policyOf() ? etaHistory({ env, now: nowMs, policy: policyOf() }) : false; } catch { history = false; }
   };
   for (const name of walkSet(fleet, env, locks.map(entry => entry.lock))) {
-    const view = queueView(name, { env, includeStale: true, now: timing.now, ...startOf });
+    const view = queueView(name, { env, includeStale: true, now: timing.now, ...startOf, onReadError });
     const device = nameOf(fleet, name);
     // A run's Reservation holds a place but is no waiter: it has its own section, and the tickets are numbered without it.
     const tickets = view.filter(entry => entry.kind !== 'reservation');
@@ -1799,7 +1799,7 @@ export async function statusView(key, options, ctx) {
     };
   });
   // The pool's own processes are managed and carry their lease id: a pid counts only while it is still the recorded process.
-  const emulators = emulatorStatus(env, ctx.liveStart ? { liveStart: ctx.liveStart } : {});
+  const emulators = emulatorStatus(env, { ...(ctx.liveStart ? { liveStart: ctx.liveStart } : {}), onReadError });
   const owners = new Map(emulators.flatMap(entry => entry.pids.filter(pid => pid.alive).map(pid => [pid.pid, entry.lease_id])));
   for (const list of [found.adb_servers, found.emulators, found.xvfb]) {
     for (const item of list) if (owners.has(item.pid)) Object.assign(item, { managed: true, lease_id: owners.get(item.pid) });

@@ -1,6 +1,6 @@
 # MOBI-7 implementation review checkpoint
 
-Status: **ready for independent specification review, then independent quality review; not accepted or landed**. The parent PM owns those reviews, ticket evidence links and final landing. This checkpoint does not close MOBI-7 or claim live Holocene/Bloodbank integration.
+Status: **F1/F2 corrections ready for fresh independent specification review, then independent quality review; not accepted or landed**. Independent SPEC review failed original candidate `6c97b577e5aa28e64d99b6e102df60fd7e535f94` for healthy-empty unreadable state (F1/P1) and iPad identity borrowing (F2/P2). The corrections and new verification below supersede the original handoff, not that review verdict. The parent PM owns renewed reviews, ticket evidence links and final landing. This checkpoint does not close MOBI-7 or claim live Holocene/Bloodbank integration.
 
 Ticket: https://plane.delo.sh/33god/browse/MOBI-7/
 
@@ -18,6 +18,7 @@ Ticket: https://plane.delo.sh/33god/browse/MOBI-7/
   - `tools/device/farm-snapshot.test.mjs`
   - `docs/device-farm-snapshot.md`
   - `docs/mobi-7-implementation-evidence.md`
+  - Narrow authority-source additions authorized by the correction request: `tools/ci/lib/lock.mjs`, `tools/device/claims.mjs`, `tools/device/emulator.mjs` (optional diagnostics only; existing result contracts unchanged).
 
 This is one read projection for any local snapshot consumer, with Holocene as its intended follow-on consumer (`belsky-doctrine`). It reuses Registry views, Claims status, locks/queues and emulator inventory. It adds no device authority, HTTP route, broker, deployed consumer, schedule, release or policy change. The only signaled processes are disposable reader children created by the query itself and test-created sentinels during their own cleanup; discovered managed/foreign processes are never signaled.
 
@@ -34,35 +35,42 @@ The prerequisite was assessed from owner acceptance **and artifacts**, not the P
   `/home/delorenj/code/mobile-deploy-hub-mobi-7/.worktrees/PJAN-166-setup-proof/_bmad/render/bmad-build/pjan-166-setup-proof-97581853f432/7468746b37b7184d05f9/workflow.md` (4218 bytes). Its successful render is owner evidence; this worker did not rerun a writing renderer in the protected worktree.
 - The old proof workflow retains historical g33 instructions. Current recovery config has the tracked g33 retirement from main; its regenerated workflow has no obsolete preflight. No cross-repo setup repair was attempted.
 
+## Confirmed SPEC findings and corrections
+
+- **F1/P1:** Existing lock/Queue/Reservation and managed-emulator readers now accept an optional `onReadError` observer, propagated by `statusView`. Normal `ENOENT` absence/races stay empty; non-ENOENT read failures, bad JSON and invalid record shapes emit bounded source/error/lock diagnostics. No second parser/store was added. Snapshot aggregation reports `degraded: true`, `sources.status: unknown/partial-read-failure`, and unknown/unavailable dependent Resources, while retaining readable declarations, capacity and running inventory. Regression fixtures exercise ENOTDIR directories, EISDIR records, malformed JSON/array records and malformed lock/Reservation data; optional versus default status returns are deep-equal and nonempty scratch bytes/modes unchanged.
+- **F2/P2:** The current iPad mapper applies only when the Resource id/lock/host/kind and UDID/model match the canonical seeded iPad. A second lane, same-identity alias or changed identity stays visible but unknown/unavailable with `unsupported-identity` and no observation timestamp. No fallback borrows status lock reachability after a failed/missing direct iPad read. The regression uses real `laneReachability` with an injected devicectl returning only the seeded iPad, not a fake mapper.
+- No changes to `docs/hub-api-contract.md`, frozen routes/fields, `hub-device.mjs`, policy, deploy or release paths. Narrow diagnostics are opt-in and preserve default source return values.
+
 ## Seven acceptance criteria: implementation evidence
 
 | AC | Evidence | Status at handoff |
 |---|---|---|
 | 1 — Pure read surface | `readFarmSnapshot` and `hub-farm-snapshot.mjs [--json]` have parity tests. Existing read-only `statusView`, Registry view/store and emulator inventory are reused; no mutating CLI verb is accepted. Scratch Registry/lock/queue/emulator/Event Log bytes and modes are hashed before/after. Existing CLI/status and Hub API compatibility suites pass unchanged. | Implemented; independent review pending. |
-| 2 — Versioned inventory | `format: 1`; documented illustrative response and fixture tests for Android phones, a registered Android tablet with capability limits, existing `ios-lane`, Leases/job Holds/waiters/Reservations, declared emulator profiles/configured capacity versus managed records and running managed/foreign instances. Dedicated-QA identity redaction uses the service audience. | Implemented; independent review pending. |
-| 3 — Honest availability | Fixtures cover reachable/free, held, unauthorized, offline, absent, unknown and stale. Availability requires current reachable/free, no live waiter (including folded Pool member positions), and no blocking Reservation. Registry missing/unreadable, policy failure, ADB failure and timeouts are explicit degradation. Documentation maps observation time to `reachability.checked_at`, age and stale without changing `/status`. iPad capability remains a declaration; Mac observation is devicectl only, other-host observation unknown. | Implemented; independent review pending. |
+| 2 — Versioned inventory | `format: 1`; documented illustrative response and fixture tests for Android phones, a registered Android tablet with capability limits, existing `ios-lane`, Leases/job Holds/waiters/Reservations, declared emulator profiles/configured capacity versus managed records and running managed/foreign instances. Dedicated-QA identity redaction uses the service audience. Real mapper regression keeps unobserved lanes, aliases and mismatched seeded identities unknown (F2). | Corrected; fresh independent review pending. |
+| 3 — Honest availability | Fixtures cover reachable/free, held, unauthorized, offline, absent, unknown and stale. Availability requires current reachable/free, no live waiter (including folded Pool member positions), and no blocking Reservation. Registry, policy, ADB, deadline and real lower-level lock/Queue/Reservation/managed-state failures are explicit degradation (F1). Readable Registry/capacity and unaffected Resources remain represented. The iPad observation is bound to the current mapper's exact identity (F2); unsupported/other-host observations are unknown. | Corrected; fresh independent review pending. |
 | 4 — Bounded and isolated reads | Maximum production query deadline is 6000 ms; disposable child/process-group containment also bounds synchronous filesystem hangs. Tests block Registry and Claims reads using scratch FIFOs, check real CLI self-exit, and preserve readable Registry/capacity on later Claims timeout. Stale lease/device/ADB and Node preload exports are removed before reads; injected-source tests verify isolation. | Implemented; independent review pending. |
-| 5 — Existing implementation reused | `claims.statusView`, `phonesOf`, `viewRecord`, `viewPools`, `readRegistry`, `hostPool`, `PROFILES` and existing process inventory remain authorities. No existing implementation file or frozen contract is changed. Contract documentation states local-host-only live observation and unchanged Hub API/Host Agent transport; contract tests retain `/capacity` as reserved, not a new route. | Implemented; independent review pending. |
+| 5 — Existing implementation reused | `claims.statusView`, `phonesOf`, `viewRecord`, `viewPools`, `readRegistry`, `hostPool`, `PROFILES` and existing process inventory remain authorities. Narrow opt-in reader diagnostics preserve existing return contracts; default/diagnosed status parity and frozen Hub API/Host Agent tests pass. Contract documentation states local-host-only live observation and unchanged transport; `/capacity` remains reserved, not a new route. | Corrected; fresh independent review pending. |
 | 6 — Bloodbank contract only | `docs/device-farm-snapshot.md` defines non-routable request/result/failure payloads, payload request correlation, canonical CloudEvents metadata, `correlationid`/`causationid`, degraded/failure behavior and owner registration gates after reading Bloodbank naming and schemas. No locally invented publishable event type, subscription, direct interservice call or recurring schedule. | Implemented; schema/routing registration deliberately deferred to owner before activation. |
 | 7 — Evidence and review | Node 24 hermetic tests use injected observations, fake ADB trap, managed/foreign process inventory, nonempty scratch state digests, a live unrelated sentinel, and real blocked-reader/CLI deadline checks. Relevant suites and the complete gate passed below. Branch publication is authorized; parent must attach exact-candidate independent spec and then quality verdicts to the ticket before landing. | Verification complete; **reviews/ticket links/landing still pending**. |
 
 ## Actual verification
 
-Executed in `/home/delorenj/code/mobile-deploy-hub-mobi-7` on the final implementation based on `0829191c86aed800c5c5dc417efeb450949e6cb4`:
+Executed in `/home/delorenj/code/mobile-deploy-hub-mobi-7` on the F1/F2-corrected tree, based on `0829191c86aed800c5c5dc417efeb450949e6cb4` (no main advancement during corrections):
 
 1. `mise x node@24 -- node --test tools/device/farm-snapshot.test.mjs tools/device/status-view.test.mjs tools/registry/view.test.mjs tools/hub-api/contract.test.mjs`
-   - Exit **0**; **100 tests, 100 passed, 0 failed, 0 cancelled, 0 skipped**; duration **6903.804218 ms**.
-   - Includes 17 new snapshot tests, existing status behavior, Registry visibility/redaction and frozen Hub API/Host Agent contract coverage.
-   - The partial Claims FIFO test returned degraded while retaining revision 1, four declarations and configured capacity 2 (504.454894 ms). The blocked Registry/real CLI case passed (6242.612472 ms including both queries); CLI exited code 0 with no forced signal and explicit `farm-worker: timeout`.
+   - Exit **0**; **112 tests, 112 passed, 0 failed, 0 cancelled, 0 skipped**; duration **6922.224925 ms**.
+   - Includes 29 snapshot tests (12 added for F1/F2), existing status behavior, Registry visibility/redaction and frozen Hub API/Host Agent contract coverage.
+   - The partial Claims FIFO test retained readable Registry/capacity (504.694443 ms). The blocked Registry/real CLI case passed (6245.802647 ms including both queries); CLI exited code 0 with no forced signal and explicit `farm-worker: timeout`.
+   - Initial correction-targeted run exited 1 (101 pass, 11 fail): new direct status compatibility fixtures omitted required `ctx.fleet`. The fixture was completed using canonical `phonesOf` and parsed policy; the command above was rerun successfully. F1/F2 behavior assertions had already passed before those fixture-only failures.
 2. `heavy mise run check`
-   - Exit **0**; Node **v24.15.0**; actionlint passed; **2236 tests, 2236 passed, 0 failed, 0 cancelled, 0 skipped**; duration **153172.831718 ms**.
-   - Full runtime output, deliberately not tracked: `/home/delorenj/.hermes/profiles/mobile-deploy-hub-pm/cache/terminal-output/out-1795928732-494440-43e0.log`.
+   - Exit **0**; Node **v24.15.0**; actionlint passed; **2248 tests, 2248 passed, 0 failed, 0 cancelled, 0 skipped**; duration **153116.864667 ms**.
+   - Full runtime output, deliberately not tracked: `/home/delorenj/.hermes/profiles/mobile-deploy-hub-pm/cache/terminal-output/out-1795930635-494440-3100.log`.
 3. `git diff --check`
    - Exit **0**, no whitespace errors (also repeated after exact-path staging before commit).
-4. `stat --format='%n %s bytes' <current-recovery-workflow> <owner-fresh-proof-workflow>`
+4. Historical bootstrap `stat --format='%n %s bytes' <current-recovery-workflow> <owner-fresh-proof-workflow>`
    - Exit **0**; respectively **3980** and **4218** bytes as listed above.
 
-Earlier green gates on older implementation/base revisions are superseded by these final runs. This evidence document was added afterward; no implementation or test behavior changed after the final gate.
+Original 100-test targeted and 2236-test full runs on `6c97b577e5aa28e64d99b6e102df60fd7e535f94` did not cover F1/F2 and are superseded by these corrected-tree runs. Only documentation was updated after the new full gate; no implementation or test behavior changed afterward.
 
 ## Review handoff and remaining boundaries
 

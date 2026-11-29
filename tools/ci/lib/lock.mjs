@@ -92,12 +92,20 @@ const alive = pid => {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
 };
 
+// Optional observer diagnostics never alter legacy return shapes. ENOENT is normal absent/racing state;
+// other read failures and malformed records are not evidence that the authority is empty.
+const reportReadError = (onReadError, source, lock, error) => {
+  if (error?.code !== 'ENOENT') onReadError?.({ source, lock, error: error?.code ?? 'invalid-record' });
+};
+
 // A record from before leases (pid, host, repo, run, started_at) still parses; anything that is not an object is no owner.
-export function readOwner(path) {
+export function readOwner(path, { onReadError, lock = null } = {}) {
   try {
     const owner = JSON.parse(readFileSync(join(path, 'owner.json'), 'utf8'));
-    return owner && typeof owner === 'object' && !Array.isArray(owner) ? owner : null;
-  } catch { return null; }
+    if (owner && typeof owner === 'object' && !Array.isArray(owner)) return owner;
+    reportReadError(onReadError, 'locks', lock, null);
+  } catch (error) { reportReadError(onReadError, 'locks', lock, error); }
+  return null;
 }
 
 export const isLease = owner => owner?.kind === 'lease';
@@ -737,10 +745,11 @@ export function ticketStaleness(ticket, { now = Date.now, host = hostname(), hos
 // no event). A call writes at most PRUNE_EVENTS_MAX events however many tickets it removes: the first PRUNE_EVENTS_MAX - 1 each
 // (`count` 1) and one more for the rest (`reason: folded`, the sum in `count`), so a reader adds `count`. The removals never wait on
 // the log: a failed write is logged and the removal stands.
-export function listWaiters(name, { env = process.env, prune = false, now = Date.now, host, hostId, processStart: startOf, isAlive } = {}) {
+export function listWaiters(name, { env = process.env, prune = false, now = Date.now, host, hostId, processStart: startOf, isAlive, onReadError } = {}) {
   const dir = queuePath(name, env);
   let files = [];
-  try { files = readdirSync(dir).filter(file => file.endsWith('.json')).sort(); } catch { return []; }
+  try { files = readdirSync(dir).filter(file => file.endsWith('.json')).sort(); }
+  catch (error) { reportReadError(onReadError, 'queue', name, error); return []; }
   const seams = { now, ...(host === undefined ? {} : { host }), ...(hostId === undefined ? {} : { hostId }), ...(startOf ? { processStart: startOf } : {}), ...(isAlive ? { isAlive } : {}) };
   const waiters = [];
   const pruned = [];
@@ -753,10 +762,15 @@ export function listWaiters(name, { env = process.env, prune = false, now = Date
   try {
     for (const file of files) {
       let ticket = null;
-      try { ticket = JSON.parse(readFileSync(join(dir, file), 'utf8')); } catch { /* being written, or junk */ }
+      let reported = false;
+      try { ticket = JSON.parse(readFileSync(join(dir, file), 'utf8')); }
+      catch (error) { reportReadError(onReadError, 'queue', name, error); reported = true; }
       if (ticket && typeof ticket === 'object' && !Array.isArray(ticket)) {
         let mtimeMs = null;
-        if (!Number.isFinite(Date.parse(ticket.enqueued_at))) { try { mtimeMs = statSync(join(dir, file)).mtimeMs; } catch { continue; } }
+        if (!Number.isFinite(Date.parse(ticket.enqueued_at))) {
+          try { mtimeMs = statSync(join(dir, file)).mtimeMs; }
+          catch (error) { reportReadError(onReadError, 'queue', name, error); continue; }
+        }
         const why = ticketStaleness(ticket, { ...seams, mtimeMs });
         if (why) {
           if (prune) remove(file, ticket, why, now());
@@ -766,8 +780,10 @@ export function listWaiters(name, { env = process.env, prune = false, now = Date
         waiters.push({ ...ticket, file, stale: false });
         continue;
       }
+      if (!reported) reportReadError(onReadError, 'queue', name, null);
       let age = 0;
-      try { age = now() - statSync(join(dir, file)).mtimeMs; } catch { continue; }
+      try { age = now() - statSync(join(dir, file)).mtimeMs; }
+      catch (error) { reportReadError(onReadError, 'queue', name, error); continue; }
       if (prune && age > 60_000) remove(file, null, 'unreadable', now());
     }
     if (prune) pruneOrphanNotes(dir, now);
@@ -837,36 +853,41 @@ export function runKey(env = process.env) {
   return `${parts[0]}--${parts[1]}--${run}`;
 }
 
-const readJsonObject = path => {
+const readJsonObject = (path, onError) => {
   try {
     const value = JSON.parse(readFileSync(path, 'utf8'));
-    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
-  } catch { return null; }
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+    onError?.(null);
+  } catch (error) { onError?.(error); }
+  return null;
 };
 
 // One Reservation directory as { key, record, reserved_ms, expires_ms, grace_started_ms }, or null when it holds no readable
 // reservation.json (a record being written, or junk). grace_started_ms is null until grace.json exists; a grace.json that does
 // not parse yet (being written) counts from its file time.
-function readReservation(dir, key) {
-  const record = readJsonObject(join(dir, 'reservation.json'));
+function readReservation(dir, key, { onReadError, lock = null } = {}) {
+  const report = error => reportReadError(onReadError, 'reservations', lock, error);
+  const record = readJsonObject(join(dir, 'reservation.json'), report);
   const reserved = Date.parse(record?.reserved_at);
   const expires = Date.parse(record?.expires_at);
-  if (!record || typeof record.repo !== 'string' || record.run === undefined || record.run === null || !Number.isFinite(reserved) || !Number.isFinite(expires) || !Number.isFinite(record.grace_ms) || record.grace_ms < 0) return null;
+  if (!record) return null;
+  if (typeof record.repo !== 'string' || record.run === undefined || record.run === null || !Number.isFinite(reserved) || !Number.isFinite(expires) || !Number.isFinite(record.grace_ms) || record.grace_ms < 0) { report(null); return null; }
   let graceAt = null;
   try {
     const mtime = statSync(join(dir, 'grace.json')).mtimeMs;
-    const stamped = Date.parse(readJsonObject(join(dir, 'grace.json'))?.grace_started_at);
+    const stamped = Date.parse(readJsonObject(join(dir, 'grace.json'), report)?.grace_started_at);
     graceAt = Number.isFinite(stamped) ? stamped : mtime;
-  } catch { /* no grace yet */ }
+  } catch (error) { report(error); }
   return { key, record, reserved_ms: reserved, expires_ms: expires, grace_started_ms: graceAt };
 }
 
 // Every readable Reservation of a name, in line order (reserved_at, then the key), expired ones included.
-function readReservations(name, env) {
+function readReservations(name, env, { onReadError } = {}) {
   const base = reservationsPath(name, env);
   let keys = [];
-  try { keys = readdirSync(base).filter(entry => !entry.startsWith('.')).sort(); } catch { return []; }
-  return keys.map(key => readReservation(join(base, key), key)).filter(Boolean).sort((a, b) => a.reserved_ms - b.reserved_ms || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  try { keys = readdirSync(base).filter(entry => !entry.startsWith('.')).sort(); }
+  catch (error) { reportReadError(onReadError, 'reservations', name, error); return []; }
+  return keys.map(key => readReservation(join(base, key), key, { onReadError, lock: name })).filter(Boolean).sort((a, b) => a.reserved_ms - b.reserved_ms || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 }
 
 const askingKey = (repo, run) => `${repo}\u0000${run}`;
@@ -1016,10 +1037,10 @@ function reservationEntry(found, at) {
 // The Reservation entries of a view. Past expires_at a Reservation is stale: an acquirer's prune retires it (the winner appends
 // `expiry`), and an observer sees it only with includeStale. A Reservation whose run has a live ticket is hidden (`asking`): that
 // ticket stands at its place. Only the first Reservation in line blocks, and only until its grace is over.
-function reservationEntries(name, { env, now, prune, hostId, asking, includeStale, afterRename }) {
+function reservationEntries(name, { env, now, prune, hostId, asking, includeStale, afterRename, onReadError }) {
   const at = now();
   const entries = [];
-  for (const found of readReservations(name, env)) {
+  for (const found of readReservations(name, env, { onReadError })) {
     if (at >= found.expires_ms) {
       if (prune) retireReservation(name, found, { as: 'expiry', reason: 'ceiling', env, now, hostId, afterRename });
       else if (includeStale) entries.push(reservationEntry(found, at));
@@ -1069,14 +1090,14 @@ function startGrace(name, view, { env, now, hostId, own = null }) {
 const sortKey = entry => entry.file;
 const inOrder = (a, b) => (sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
 
-export function queueView(name, { env = process.env, now = Date.now, policy = null, includeStale = false, prune = false, host, hostId, processStart: startOf, isAlive, afterRename } = {}) {
+export function queueView(name, { env = process.env, now = Date.now, policy = null, includeStale = false, prune = false, host, hostId, processStart: startOf, isAlive, afterRename, onReadError } = {}) {
   void policy;
-  const tickets = listWaiters(name, { env, prune, now, host, hostId, processStart: startOf, isAlive });
+  const tickets = listWaiters(name, { env, prune, now, host, hostId, processStart: startOf, isAlive, onReadError });
   const asking = new Set(tickets.filter(ticket => !ticket.stale && ticket.repo && ticket.run !== undefined && ticket.run !== null).map(ticket => askingKey(ticket.repo, String(ticket.run))));
   const entries = tickets
     .filter(ticket => includeStale || !ticket.stale)
     .map(ticket => ({ ...ticket, kind: ticketKind(ticket), blocking: !ticket.stale }));
-  return [...entries, ...reservationEntries(name, { env, now, prune, hostId, asking, includeStale, afterRename })]
+  return [...entries, ...reservationEntries(name, { env, now, prune, hostId, asking, includeStale, afterRename, onReadError })]
     .sort(inOrder)
     .map((entry, index) => ({ ...entry, place: index + 1 }));
 }
@@ -2183,13 +2204,14 @@ export function noteDelivered(name, { delivery, by }, { env = process.env, now =
 }
 
 // Every lock in the directory, read only: leases and jobs' locks, each with whether it is stale now.
-export function listLocks({ env = process.env, now = Date.now, staleMs = 4 * 3600_000, host, hostId, processStart: startOf } = {}) {
+export function listLocks({ env = process.env, now = Date.now, staleMs = 4 * 3600_000, host, hostId, processStart: startOf, onReadError } = {}) {
   const dir = lockDir(env);
   let entries = [];
-  try { entries = readdirSync(dir).filter(entry => entry.endsWith('.lock')).sort(); } catch { return []; }
+  try { entries = readdirSync(dir).filter(entry => entry.endsWith('.lock')).sort(); }
+  catch (error) { reportReadError(onReadError, 'locks', null, error); return []; }
   return entries.map(entry => {
     const path = join(dir, entry);
-    const owner = readOwner(path);
+    const owner = readOwner(path, { onReadError, lock: entry.slice(0, -'.lock'.length) });
     return { name: entry.slice(0, -'.lock'.length), kind: isLease(owner) ? 'lease' : 'lock', owner, stale: stale(path, owner, { now, staleMs, ...(host === undefined ? {} : { host }), ...(hostId === undefined ? {} : { hostId }), ...(startOf ? { startOf } : {}) }), describe: describe(owner) };
   });
 }

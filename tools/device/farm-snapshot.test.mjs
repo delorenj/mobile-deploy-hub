@@ -12,6 +12,7 @@ import { loadPolicy } from '../ci/lib/policy.mjs';
 import { loadDevices } from '../ci/lib/devices.mjs';
 import { buildTicket } from '../ci/lib/lock.mjs';
 import { inventory } from './inventory.mjs';
+import { createContext, phonesOf, statusView } from './claims.mjs';
 import { seed } from '../registry/seed.mjs';
 import { readFarmSnapshot, FARM_FORMAT, FARM_TIMEOUT_MS } from './farm-snapshot.mjs';
 import { main } from './hub-farm-snapshot.mjs';
@@ -300,4 +301,122 @@ test('production query and real CLI exit within the bound with registry blocked 
       assert.deepEqual(JSON.parse(out).errors, [{ source: 'farm-worker', error: 'timeout' }]);
     } finally { clearTimeout(timeout); }
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+function readerFixture(resources = listed.resources) {
+  const root = mkdtempSync(join(tmpdir(), 'farm-read-health-'));
+  const locks = join(root, 'locks'), events = join(root, 'events');
+  mkdirSync(locks); mkdirSync(events);
+  writeFileSync(join(locks, 'registry.json'), JSON.stringify({ format: 1, rev: 9, resources, pools: [{ name: 'emulator', gate: 'emulator', size: 3 }] }));
+  writeFileSync(join(events, 'proof.jsonl'), 'unchanged\n');
+  const env = { HOME: root, HUB_LOCK_DIR: locks, HUB_EVENT_DIR: events, PATH: '', TMPDIR: root };
+  const context = {
+    fleet: phonesOf(resources), policy: loadPolicy().policy,
+    inventory: () => ({ adb_servers: [], emulators: [{ pid: 7102, avd: 'foreign-proof', managed: false }], xvfb: [] }),
+    adbQuery: async () => ({ note: null, listed: resources.filter(row => row.kind === 'phone').map(row => ({ id: row.identity.serial, state: 'device' })), serials: new Map() }),
+    liveStart: () => null, processStart: () => null,
+  };
+  return { root, locks, env, context, options: { env, now: () => at, sources: { hostKey: () => 'linux', context } } };
+}
+
+for (const [label, source, corrupt] of [
+  ['unreadable queue directory', 'queue', f => writeFileSync(join(f.locks, 's24.queue'), 'not a directory')],
+  ['malformed queue ticket JSON', 'queue', f => { mkdirSync(join(f.locks, 's24.queue')); writeFileSync(join(f.locks, 's24.queue', 'broken.json'), '{'); }],
+  ['invalid queue ticket shape', 'queue', f => { mkdirSync(join(f.locks, 's24.queue')); writeFileSync(join(f.locks, 's24.queue', 'broken.json'), '[]'); }],
+  ['unreadable queue ticket', 'queue', f => mkdirSync(join(f.locks, 's24.queue', 'broken.json'), { recursive: true })],
+  ['unreadable Reservations directory', 'reservations', f => writeFileSync(join(f.locks, 's24.reservations'), 'not a directory')],
+  ['malformed Reservation record', 'reservations', f => { mkdirSync(join(f.locks, 's24.reservations', 'proof'), { recursive: true }); writeFileSync(join(f.locks, 's24.reservations', 'proof', 'reservation.json'), '{'); }],
+  ['malformed lock owner', 'locks', f => { mkdirSync(join(f.locks, 's24.lock')); writeFileSync(join(f.locks, 's24.lock', 'owner.json'), '{'); }],
+]) test(`real readers report ${label} without changing legacy status or state`, async () => {
+  const f = readerFixture();
+  try {
+    const baseline = await readFarmSnapshot(f.options);
+    assert.equal(baseline.degraded, false, 'missing queue/Reservation/emulator paths are normal absence');
+    assert.equal(baseline.registry.resources.find(row => row.id === 's24').availability.available, true);
+    corrupt(f);
+    const before = treeDigest(f.root);
+    const result = await readFarmSnapshot(f.options);
+    assert.equal(result.degraded, true);
+    assert.ok(result.errors.some(error => error.source === source && error.lock === 's24'));
+    assert.equal(result.sources.status.state, 'unknown');
+    assert.equal(result.sources.status.error, 'partial-read-failure');
+    const affected = result.registry.resources.find(row => row.id === 's24').availability;
+    assert.equal(affected.available, false);
+    assert.equal(affected.held, 'unknown');
+    assert.equal(affected.observation.state, 'unknown');
+    assert.equal(affected.observation.source, source);
+    assert.equal(result.registry.resources.find(row => row.id === 's26').availability.available, true, 'readable unrelated phone remains represented');
+    assert.equal(result.registry.revision, 9);
+    assert.equal(result.emulator.capacity.configured, 3);
+    assert.equal(JSON.stringify(result).includes(f.root), false, 'no private paths in diagnostics');
+    const ctx = createContext({ env: f.env, now: () => at, ...f.context });
+    const diagnostics = [];
+    const legacy = await statusView('linux', { audience: 'service' }, ctx);
+    const diagnosed = await statusView('linux', { audience: 'service', onReadError: error => diagnostics.push(error) }, ctx);
+    assert.ok(diagnostics.some(error => error.source === source));
+    assert.deepEqual(diagnosed, legacy, 'opt-in diagnostics do not add fields or change legacy return values');
+    assert.equal(treeDigest(f.root), before);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+for (const [label, corrupt] of [
+  ['unreadable managed directory', f => writeFileSync(join(f.locks, 'emulators'), 'not a directory')],
+  ['malformed managed record JSON', f => { mkdirSync(join(f.locks, 'emulators')); writeFileSync(join(f.locks, 'emulators', 'e-bbbbbbbbbbbb.json'), '{'); }],
+  ['invalid managed record shape', f => { mkdirSync(join(f.locks, 'emulators')); writeFileSync(join(f.locks, 'emulators', 'e-bbbbbbbbbbbb.json'), '{"lease_id":"wrong","pids":[]}'); }],
+  ['unreadable managed record', f => mkdirSync(join(f.locks, 'emulators', 'e-bbbbbbbbbbbb.json'), { recursive: true })],
+]) test(`real readers degrade ${label} and preserve running inventory`, async () => {
+  const f = readerFixture();
+  try {
+    corrupt(f);
+    const before = treeDigest(f.root);
+    const result = await readFarmSnapshot(f.options);
+    assert.equal(result.degraded, true);
+    assert.ok(result.errors.some(error => error.source === 'managed-emulators'));
+    assert.equal(result.sources.status.state, 'unknown');
+    assert.equal(result.registry.resources.find(row => row.id === 'emulator').availability.observation.state, 'unknown');
+    assert.equal(result.emulator.running[0].avd, 'foreign-proof');
+    assert.equal(result.registry.revision, 9);
+    assert.equal(result.emulator.capacity.configured, 3);
+    const ctx = createContext({ env: f.env, now: () => at, ...f.context });
+    const diagnostics = [];
+    assert.deepEqual(await statusView('linux', { audience: 'service', onReadError: error => diagnostics.push(error) }, ctx), await statusView('linux', { audience: 'service' }, ctx));
+    assert.ok(diagnostics.some(error => error.source === 'managed-emulators'));
+    assert.equal(treeDigest(f.root), before);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('real iPad mapper only observes its exact seeded identity, not another declared lane or alias', async () => {
+  const ipad = listed.resources.find(row => row.id === 'ios-lane');
+  const other = { ...ipad, id: 'res-other-ipad', lock: 'res-other-ipad', name: 'other-ipad', seeded: false, identity: { udid: 'not-observed', model: 'OtherTablet' } };
+  const alias = { ...ipad, id: 'res-ipad-alias', lock: 'res-ipad-alias', name: 'ipad-alias', seeded: false };
+  const f = readerFixture([ipad, other, alias]);
+  const calls = [];
+  f.options.sources.hostKey = () => 'mac';
+  f.context.devicectl = async args => {
+    calls.push(args);
+    return { result: { devices: [{ identifier: 'seeded-ipad', hardwareProperties: { udid: ipad.identity.udid, productType: ipad.identity.model, reality: 'physical' }, connectionProperties: { pairingState: 'paired' }, deviceProperties: { bootState: 'booted', developerModeStatus: 'enabled' } }] } };
+  };
+  try {
+    const before = treeDigest(f.root);
+    const view = await readFarmSnapshot(f.options);
+    assert.equal(view.registry.resources.find(row => row.id === 'ios-lane').availability.available, true);
+    for (const id of [other.id, alias.id]) {
+      const availability = view.registry.resources.find(row => row.id === id).availability;
+      assert.equal(availability.available, false);
+      assert.equal(availability.held, 'unknown');
+      assert.equal(availability.observation.state, 'unknown');
+      assert.equal(availability.observation.observed_at, null);
+      assert.equal(availability.observation.error, 'unsupported-identity');
+    }
+    assert.deepEqual(calls, [['list', 'devices']]);
+    assert.equal(treeDigest(f.root), before);
+    // A changed identity at the seeded lock must not fall back to statusView's seeded lock reading.
+    const changed = { ...ipad, identity: other.identity };
+    writeFileSync(join(f.locks, 'registry.json'), JSON.stringify({ format: 1, rev: 10, resources: [changed], pools: [] }));
+    mkdirSync(join(f.locks, 'mac-ios.lock'));
+    writeFileSync(join(f.locks, 'mac-ios.lock', 'owner.json'), JSON.stringify({ kind: 'lease', lease_id: 'l-ipad-proof', expires_at: new Date(at + 60000).toISOString() }));
+    const mismatch = await readFarmSnapshot(f.options);
+    assert.equal(mismatch.registry.resources[0].availability.observation.state, 'unknown');
+    assert.equal(mismatch.registry.resources[0].availability.observation.error, 'unsupported-identity');
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
