@@ -14,6 +14,10 @@ import { fileURLToPath } from 'node:url';
 export const DEPLOY_PATH = Object.freeze(['tools/ci/commands', 'tools/catchup', 'tools/ci/hub.mjs', 'tools/ci/macwatch.mjs', 'tools/deploy.mjs']);
 // What the deploy path must never reach: a file, or a directory (trailing slash) with everything under it.
 export const FORBIDDEN = Object.freeze(['tools/device/claims.mjs', 'tools/device/forward.mjs', 'tools/registry/', 'tools/hub-api/', 'tools/host-agent/', 'tools/hub-client.mjs']);
+// The v1c modules (Epics 11 and 12), by file: the signals judgement, the capacity estimate and its fold, answer and pending ledger. They are
+// covered by the directory entries above too, and named here so that moving one elsewhere (out of tools/registry/ or tools/hub-api/) cannot
+// take it out of the deploy path's reach unnoticed (Story 12.7).
+export const V1C = Object.freeze(['tools/registry/signals.mjs', 'tools/registry/capacity.mjs', 'tools/hub-api/capacity-fold.mjs', 'tools/hub-api/capacity-answer.mjs', 'tools/hub-api/pending.mjs']);
 
 const repoRoot = resolve(fileURLToPath(new URL('../', import.meta.url)));
 
@@ -69,6 +73,22 @@ test('the live deploy path imports nothing forbidden, directly or transitively',
   assert.ok(DEPLOY_PATH.every(dir => existsSync(join(root, dir))), 'every scanned directory exists');
   assert.ok(DEPLOY_PATH.flatMap(dir => entriesOf(root, dir)).length > 5, 'the scan sees the deploy commands');
   assert.deepEqual(violations(root), []);
+});
+
+test('no deploy entry reaches a v1c module: each exists, is covered by FORBIDDEN, and the scan with the V1C table finds nothing', () => {
+  assert.ok(Object.isFrozen(V1C));
+  assert.deepEqual([...V1C], ['tools/registry/signals.mjs', 'tools/registry/capacity.mjs', 'tools/hub-api/capacity-fold.mjs', 'tools/hub-api/capacity-answer.mjs', 'tools/hub-api/pending.mjs']);
+  for (const file of V1C) {
+    assert.ok(isFile(join(repoRoot, file)), `${file} exists`);
+    assert.ok(forbiddenHit(repoRoot, join(repoRoot, file), FORBIDDEN) !== null, `${file} is covered by FORBIDDEN`);
+  }
+  assert.deepEqual(violations(repoRoot, { forbidden: V1C }), []);
+  // The check can fail: a deploy command that imports a v1c module is caught by the table alone.
+  const root = fixture({ 'tools/ci/commands/a.mjs': "import '../../registry/capacity.mjs';\n", 'tools/registry/capacity.mjs': 'export const c = 1;\n' });
+  try {
+    assert.equal(violations(root, { forbidden: V1C }).length, 1);
+    assert.deepEqual(violations(root, { forbidden: [] }), []);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('importsOf reads static, re-export, side-effect and literal dynamic imports, relative only', () => {
