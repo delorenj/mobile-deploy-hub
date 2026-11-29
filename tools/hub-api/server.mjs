@@ -235,7 +235,8 @@ export async function startHubApi({ policy, env: given = process.env, log = defa
   const faked = observe !== undefined || inventory !== undefined || adbWire !== undefined || injected !== undefined || adbQuery !== undefined;
   const keyOf = hostKey ?? realHostKey;
   // The pending fold (Story 11.4, tools/hub-api/pending.mjs): the open `delivery-pending` timeouts, primed from the own
-  // log and advanced by the change feed before each render; in memory only, lost on restart. Story 11.7 serves it.
+  // log and advanced by the change feed before each render; in memory only, lost on restart. Story 11.7 serves it as
+  // `/status`'s `signals.pending`: `statusDocument` folds it into every render.
   const pending = createPending({ env, policy: resolved, now, hostId, host: () => keyOf({ env }), log: log.err });
   const records = () => {
     const key = keyOf({ env });
