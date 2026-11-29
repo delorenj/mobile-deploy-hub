@@ -557,10 +557,14 @@ test('a start replicates the Mac\'s Event Log to the Hub API\'s replica, and /ag
     await until(() => sha256(replica) === sha256(source), 'the replica to settle byte-for-byte');
     assert.deepEqual(s.err, [], JSON.stringify(s.err));
     // The Hub API hands the agent its replica sizes: the route answers the push result and the settled sizes.
-    const e = exchange('POST', '/agent/sync', { replica: { '2031-06': Buffer.byteLength(lines.join('')) } });
+    // The agent's lane readings cache wrote the iPad's `reachability` event (Story 11.5) after the two lines above, and it replicated too.
+    const size = readFileSync(source).length;
+    assert.ok(size > Buffer.byteLength(lines.join('')), 'the Mac\'s own log gained the lane\'s reachability event');
+    assert.ok(readFileSync(source, 'utf8').split('\n').some(line => line.includes('"event":"reachability"') && line.includes('"resource":"ios-lane"')));
+    const e = exchange('POST', '/agent/sync', { replica: { '2031-06': size } });
     await s.servers[0].listener(e.req, e.res);
     assert.equal(e.res.head.status, 200, e.res.text);
-    assert.deepEqual(e.json(), { pushed: true, synced: true, replica: { '2031-06': Buffer.byteLength(lines.join('')) } });
+    assert.deepEqual(e.json(), { pushed: true, synced: true, replica: { '2031-06': size } });
     await running.stop();
   } finally {
     rmSync(hubRoot, { recursive: true, force: true });
