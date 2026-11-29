@@ -17,7 +17,7 @@ import { attempt } from './exec.mjs';
 import { compareBuild, compareSemver, latestKey, pageKey, parseLatest, publicUrl, serializeLatest } from './latest.mjs';
 import { withLock } from './lock.mjs';
 import { appPage, indexData, indexPage } from './pages.mjs';
-import { notesKey, validateNotes } from './release-notes.mjs';
+import { assertNotesRevision, notesKey, validateNotes } from './release-notes.mjs';
 import { signedHeaders } from './sigv4.mjs';
 
 // DeLoSecrets item "MinIO builds writer (mobile-deploy-hub)", by UUID (titles are not unique in the vault).
@@ -209,11 +209,17 @@ export function historyOf(listing, policy, slug) {
 export async function publishPages({ s3, policy, slug, latest, currentNotes = null, fetchImpl = fetch, env = process.env, credentials = undefined }) {
   const read = key => readObject(policy, key, { fetchImpl, credentials, env });
   const history = historyOf(s3.list(`${slug}/`), policy, slug);
-  const versions = [...new Set([latest.version, ...history.map(item => item.version)])];
+  const versions = [...new Set([latest.version, latest.android?.version, latest.ios?.version, ...history.map(item => item.version)].filter(Boolean))];
   const releaseNotes = {};
   for (const version of versions) {
-    const raw = version === latest.version && currentNotes ? JSON.stringify(currentNotes) : await read(notesKey(slug, version));
-    if (raw) releaseNotes[version] = validateNotes(JSON.parse(raw), { current: version });
+    const raw = version === currentNotes?.version ? JSON.stringify(currentNotes) : await read(notesKey(slug, version));
+    if (raw) {
+      const document = validateNotes(JSON.parse(raw), { current: version });
+      // History without a pointer has no authoritative revision; never invent one.
+      // Currently offered builds and the top-level pointer do have one.
+      assertNotesRevision(latest, version, document.commit);
+      releaseNotes[version] = document;
+    }
   }
   s3.putText(appPage({ latest, history, releaseNotes, access: accessFor(policy, slug) }), pageKey(slug));
   await withLock('s3-index', async () => {

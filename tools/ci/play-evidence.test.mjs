@@ -362,13 +362,16 @@ async function releaseFixture({ ghPrivate = 'true' } = {}) {
   };
   await writeFile(join(f.out, 'android/hub-receipt-android-play.json'), JSON.stringify(playReceipt));
   const noLatest = async () => ({ ok: false, status: 404, json: async () => ({}), text: async () => '' });
-  return { f, sha256, name, env: { ...f.env, GH_TOKEN: 'token', GH_PRIVATE: ghPrivate }, fetchImpl: noLatest };
+  const buildSha = 'a'.repeat(40);
+  await mkdir(join(f.out, 'receipts'), { recursive: true });
+  await writeFile(join(f.out, 'receipts/hub-receipt-plan.json'), JSON.stringify({ lane: 'plan', version: '0.3.0', sha: buildSha }));
+  return { f, sha256, name, env: { ...f.env, GITHUB_SHA: buildSha, GH_TOKEN: 'token', GH_PRIVATE: ghPrivate }, fetchImpl: noLatest };
 }
 
 test('the release lane attaches the exact uploaded AAB and its .sha256 to the private Release, and says so in the notes and receipt', async () => {
   const { f, sha256, name, env, fetchImpl } = await releaseFixture();
   try {
-    const result = await release(f.configure('release', ['--dry-run', 'false']), { env, fetchImpl });
+    const result = await release(f.configure('release', ['--dry-run', 'false']), { env, fetchImpl, s3Factory: async () => ({ putText() {} }) });
     assert.equal(result.play_bundle.name, name);
     assert.equal(result.play_bundle.sha256, sha256);
     assert.equal(result.play_bundle.retained, 'release');
@@ -391,7 +394,7 @@ test('the release lane attaches the exact uploaded AAB and its .sha256 to the pr
 test('a public repo holds the retained AAB off the Release: the play-bundle run artifact keeps it, the notes say so', async () => {
   const { f, sha256, name, env, fetchImpl } = await releaseFixture({ ghPrivate: 'false' });
   try {
-    const result = await release(f.configure('release', ['--dry-run', 'false']), { env, fetchImpl });
+    const result = await release(f.configure('release', ['--dry-run', 'false']), { env, fetchImpl, s3Factory: async () => ({ putText() {} }) });
     assert.equal(result.play_bundle, null);
     assert.equal(result.play_bundle_held, true);
     const log = await f.ghLog();
@@ -418,7 +421,7 @@ test('a play receipt that names a retained bundle whose file no longer matches f
   try {
     await writeFile(join(f.out, `android/${name}`), 'tampered');
     await assert.rejects(
-      release(f.configure('release', ['--dry-run', 'false']), { env, fetchImpl }),
+      release(f.configure('release', ['--dry-run', 'false']), { env, fetchImpl, s3Factory: async () => ({ putText() {} }) }),
       new RegExp(`^Error: the retained Play bundle ${name.replaceAll('.', '\\.')} has sha256=[0-9a-f]{64}, the play receipt says`));
     assert.equal((await f.ghLog()).includes('release create'), false, 'no Release was made');
   } finally { await f.cleanup(); }

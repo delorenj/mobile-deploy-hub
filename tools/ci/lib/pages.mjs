@@ -103,12 +103,12 @@ function deviceItems(latest) {
 
 const short = sha => String(sha ?? '').slice(0, 7);
 
-function noteSections(note) {
-  if (!note) return '<p class="muted">No author-written release notes were published for this older build.</p>';
-  const provenance = `<p class="muted">Source <code>${html(note.previous_commit ?? 'unknown')}..${html(note.commit)}</code>; ${html(note.previous_version ?? 'first published build')} → ${html(note.version)}</p>`;
+function noteSections(note, { current = false } = {}) {
+  if (!note) return `<p class="muted">No author-written release notes were published for this ${current ? 'build' : 'older build'}.</p>`;
+  const provenance = `<p class="muted">Source <code>${html(note.previous_commit ?? 'unknown')}..${html(note.commit)}</code>; ${html(note.previous_version ?? (['legacy', 'unknown'].includes(note.provenance) ? 'previous published build unknown' : 'first published build'))} → ${html(note.version)}</p>`;
   const missingCurrent = !note.entries.some(entry => entry.version === note.version) ? '<p>No author-written release notes were supplied for this build. Earlier authored entries in the published range follow.</p>' : '';
   if (note.status === 'missing') return `${provenance}<p>No author-written release notes were supplied for this build.</p>`;
-  const sections = note.entries.map(entry => `<div><h3>${html(entry.version)} · ${entry.kind === 'app' ? 'App-visible' : 'Backend / maintenance'}</h3>${[['whats_new', "What's new"], ['try', 'What to try'], ['limitations', 'Known limitations']].map(([field, label]) => entry[field].length ? `<h4>${label}</h4><ul>${entry[field].map(line => `<li>${html(line)}</li>`).join('')}</ul>` : '').join('')}</div>`).join('');
+  const sections = note.entries.map(entry => `<div><h3>${html(entry.version)} · ${entry.kind === 'app' ? 'App-visible' : 'Backend / maintenance'}</h3>${[['whats_new', "What's new"], ['try', 'What to try'], ['limitations', 'Known limitations']].map(([field, label]) => `<h4>${label}</h4>${entry[field].length ? `<ul>${entry[field].map(line => `<li>${html(line)}</li>`).join('')}</ul>` : '<p class="muted">None specified.</p>'}`).join('')}</div>`).join('');
   return `${provenance}${missingCurrent}${sections}<p class="muted">Explicitly authored entries in this range; unannotated changes may also exist.</p>`;
 }
 
@@ -121,10 +121,12 @@ export function appPage({ latest, history = [], releaseNotes = {}, access = null
     latest.android ? `APK ${megabytes(latest.android.bytes)}` : null,
     latest.ios?.bytes ? `IPA ${megabytes(latest.ios.bytes)}` : null,
   ].filter(Boolean).join(', ');
-  const olderItems = history.filter(item => item.version !== latest.version);
+  const olderItems = history.filter(item => item.version !== latest.version && item.version !== latest.ios?.version && item.version !== latest.android?.version);
   const older = olderItems.length > 0
     ? `<h2>Build history</h2>\n${olderItems.map(item => `<details><summary>${html(item.version)} (${html(item.code)})${item.bytes ? ` · ${megabytes(item.bytes)}` : ''}</summary>${noteSections(releaseNotes[item.version])}${apkLinks ? `<a href="${attr(item.url)}">Download retained APK</a>` : ''}</details>`).join('\n')}`
     : '';
+  const offeredVersions = [...new Set([latest.android?.version, latest.ios?.version].filter(version => version && version !== latest.version))];
+  const offered = offeredVersions.map(version => `<section class="card"><h2>Release notes · ${html(version)}</h2>${noteSections(releaseNotes[version])}</section>`).join('\n');
   const body = `<h1>${html(latest.name)}</h1>
 <p class="muted">Newest deploy ${html(latest.version)}, commit <code>${html(short(latest.commit))}</code>, ${runLink}${latest.hub_ref ? `, hub ${html(latest.hub_ref)}` : ''}</p>
 <div class="card">
@@ -135,7 +137,8 @@ ${deviceItems(latest)}
 ${latest.android && !apkLinks ? '<p class="muted">The Android build is private: it installs on the owner\'s phone through the deploy, and a download link arrives in the deploy notification.</p>' : ''}
 ${sizes ? `<p class="muted">${html(sizes)}</p>` : ''}
 </div>
-<section class="card"><h2>Release notes · ${html(latest.version)}</h2>${noteSections(releaseNotes[latest.version])}</section>
+<section class="card"><h2>Release notes · ${html(latest.version)}</h2>${noteSections(releaseNotes[latest.version], { current: true })}</section>
+${offered}
 ${older}
 <p class="muted">Updated ${html(latest.updated_at)}. Builds older than the newest five APKs, and every IPA but the newest, are removed.</p>`;
   return page(`${latest.name} builds`, body);

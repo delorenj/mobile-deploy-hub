@@ -99,6 +99,13 @@ export function readReceipts(dir) {
   return found;
 }
 
+export function readPlanReceipt(config, env) {
+  // Local end-to-end runs keep the plan's output beside their lanes. In split jobs
+  // it arrives under receipts/; neither missing location licenses invented notes.
+  return readReceipts(env.HUB_RECEIPTS || join(config.out, 'receipts')).plan
+    ?? readReceipts(join(config.out, 'plan')).plan;
+}
+
 export function parseNeeds(text) {
   if (!text) return {};
   try { const needs = JSON.parse(text); return needs && typeof needs === 'object' ? needs : {}; } catch { throw new Error('HUB_NEEDS is not JSON (the workflow passes toJSON(needs))'); }
