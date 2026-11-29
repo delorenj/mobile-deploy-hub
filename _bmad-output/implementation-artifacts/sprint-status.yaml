@@ -143,7 +143,7 @@ development_status:
   11-3-a-timeout-event-names-the-holds-that-blocked-it: done
   11-4-the-catch-up-writes-delivered-and-the-pending-fold-keeps-the: done
   11-5-every-reachability-reading-says-how-long-its-state-has-held: done
-  11-6-one-pure-function-decides-starving-away-and-retire: backlog
+  11-6-one-pure-function-decides-starving-away-and-retire: done
   11-7-status-carries-signals-computed-once-per-render: backlog
   11-8-hub-device-status-shows-the-signals-section: backlog
   11-9-the-reservation-force-release-forwards-by-name: backlog
