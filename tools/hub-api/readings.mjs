@@ -2,9 +2,13 @@
 // host's own probe, so the Hub API passes the adb one (claims.phoneReadings) and the Host Agent (Epic 7) passes its devicectl one and
 // gets the same behaviour.
 //
-// `read(records)` is synchronous and never waits for a probe: it answers every record from the cache (the served form, `serve`) and,
-// when an own-host phone's reading is missing or stale, starts ONE async refresh (at most one in flight). The only thing that starts
-// a refresh is a read: there is no timer here (tools/clock.test.mjs). A refresh stores what the probe said and writes one `reachability`
+// `read(records, {at, refresh})` is synchronous and never waits for a probe: it answers every record from the cache (the served form,
+// `serve`) and, when an own-host phone's reading is missing or stale, starts ONE async refresh (at most one in flight). `at` (ms)
+// replaces the cache's own `now()` for that read: a live track reading is stamped at it and every served age is computed at it, so a
+// caller pinning a render to one instant (Story 11.7's `/status`) reads the cache as of that instant. `refresh: false` serves the
+// cache without starting a background probe (the status render is read-only: a probe would write `reachability` events). The only
+// thing that starts a refresh is a read: there is no timer here (tools/clock.test.mjs). A refresh stores what the probe said and
+// writes one `reachability`
 // event per state that differs from the last this cache logged (the Event Log's one appender is lock.mjs's `noteReachability`). A
 // probe or note that throws is one `HUB_API_REACHABILITY_FAILED` line on `log` and never reaches a request.
 //
@@ -136,8 +140,8 @@ export function createReadings({ env = process.env, policy, now = Date.now, host
     }
   }
 
-  function read(records = []) {
-    const at = now();
+  // `refresh` is renamed in the destructure: the probe runner below is the module's own `refresh`.
+  function read(records = [], { at = now(), refresh: mayProbe = true } = {}) {
     const maxAgeS = policy?.registry?.reachability_max_age_s;
     const key = hostKeyOrNull();
     const served = new Map();
@@ -159,7 +163,7 @@ export function createReadings({ env = process.env, policy, now = Date.now, host
         if (!isLive && present(reading, { now: at, maxAgeS }).stale) needed = true;
       } else served.set(record.id, row);
     }
-    if (needed && inflight === null) {
+    if (mayProbe && needed && inflight === null) {
       inflight = refresh(own).catch(failed).finally(() => { inflight = null; });
     }
     return served;

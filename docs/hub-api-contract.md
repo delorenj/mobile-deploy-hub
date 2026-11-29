@@ -12,6 +12,8 @@ Additive note, 2026-11-28 (Story 11.5, AD-59): every Reachability reading gains 
 
 Additive note, 2026-11-28 (Story 11.4, AD-58): the catch-up writes one new Event Log event, `delivered`, on the device's lock (`adb`, `mac-ios`) for every build its live pass installs or confirms, with `claimant.kind: hub-job`, `delivery {repo, run, version}` (the build) and `by` (`catch-up` for an install, `manual` when the device already ran the exact bytes). A failed write never changes the install. `contract` stays 1 and old readers ignore the event: it adds no route, shape field or error code. The Hub API keeps an in-memory pending fold over its own log (`tools/hub-api/pending.mjs`, not served until Story 11.7): a `timeout` event with `reason: delivery-pending` opens an entry, and only a `delivered` of the same repo and lock whose run is at least the entry's, a same-repo `refused` on the lock, or a same-repo deploy `acquire` on the lock closes it; a `hub-job` acquire, time and `latest.json` never do.
 
+Additive note, 2026-11-28 (Story 11.7, AD-57, AD-41, AD-50): `GET /status` gains `signals`, the hub's v1c judgements, computed once per render at the same instant as `stale` and `checked_at` and never cached, so every answer and every `ready`, `status` and `reset` stream frame is self-consistent. It holds four lists: `starving` (every waiter whose Claimant kind is `deploy`, `agent` or `person` — never a `hub-job`, never one of unknown kind — with `starving_at` the waiter's `since` plus `signals.starvation_wait_min` minutes), `pending` (the open deliveries of the pending fold, the 2026-11-28 Story 11.4 note), `away` (a live Resource whose reading is `offline` or `absent` from a source other than `host`, with `flag_at` the reading's `since` plus `signals.away_flag_min` minutes) and `retire` (a runtime, `seeded: false`, Resource reading `absent`, with `suggest_at` the reading's `since` plus `signals.retire_suggest_absent_days` days). Each entry carries absolute times only, so a change only time causes (a waiter crossing `starving_at`, a reading passing `flag_at`) changes no byte of the document and the change feed sends no frame; a reader flags when its own `now` reaches the served time. Host reachability is never a signal: a host marked unreachable (see Forwarding) contributes no `away` or `retire` entry (its Resources' readings are the `source: host` overlay), its waiters stay listed under `starving`, and `stale.<host>` stays the one place the mark is read. `away[].view_at` and `retire[].view_at` are the reading's `checked_at` — for a track-live reading, the render's own instant. The Host Agent's `GET /status` (a `HostView`) carries no `signals`. `contract` stays 1 and old readers ignore the key.
+
 The Hub API is the one writer of the Registry (design v1.1, AD-42). Holocene's page and every other client code against this document. `tools/hub-api/contract.test.mjs` parses it and fails when a route or a field exists in only one of this document and `tools/hub-api/routes.mjs`, so a route-adding story updates both.
 
 ## Base URL
@@ -173,6 +175,40 @@ The age rule: a reader on the service's host computes `age_ms = age_ms_at_receip
 - `contract` the contract version of this document
 - `checked_at` an ISO time, the service's clock when it built the document
 - `stale.*` the views the service shows from an earlier push, keyed by host key, each `{since, unreachable}`: `since` an ISO time, when this service received the view (`null` when the host has no view), `unreachable` `null` or `{since, reason}` (an ISO time and one word, `refused`, `timeout` or `ssh-error`) while the Hub API holds the host marked unreachable. A host has a key when its pushed view is more than `registry.reachability_max_age_s` (60 s) old, judged on this service's clock when the document is built (exactly the limit is still current), or when it is marked unreachable (a marked host that never pushed has the key with `since: null` and no `hosts` entry); a host that has not pushed and is not marked has no key, and this host's own view is read fresh, so it never has one. `stale` is derived on every answer and never pushed or stored, and no frame is sent when a view turns stale (time alone causes no frame)
+- `signals.starving[].host` the host key whose view the waiter queues on
+- `signals.starving[].resource` the Resource id of the lock, or `null`
+- `signals.starving[].pool` the Pool a Pool request waits on, or `null`
+- `signals.starving[].lock` the lock the waiter queues on, or `null`
+- `signals.starving[].lease_id` the waiter's request id, or `null`
+- `signals.starving[].request` a Pool request's id, or `null`
+- `signals.starving[].claimant.kind` the Claimant's kind: `deploy`, `agent` or `person` (a `hub-job` or a waiter of unknown kind is never listed)
+- `signals.starving[].claimant.holder` who waits, or `null`
+- `signals.starving[].claimant.repo` the Claimant's repo, or `null`
+- `signals.starving[].claimant.run` the Claimant's run, or `null`
+- `signals.starving[].since` an ISO time, when the waiter took its place
+- `signals.starving[].starving_at` an ISO time, `since` plus `signals.starvation_wait_min` (15) minutes: the waiter is starving when a reader's `now` reaches it (no hub timer flips a flag)
+- `signals.pending[].host` the host key whose own Event Log the entry was folded from, or `null`
+- `signals.pending[].event_id` the opening `timeout` event's id, or `null`
+- `signals.pending[].at` the opening event's `ts` (ISO), or `null`
+- `signals.pending[].lock` the lock the delivery waits on
+- `signals.pending[].resource` the Resource id, or `null`
+- `signals.pending[].repo` the repo the delivery is owed to
+- `signals.pending[].run` the run that timed out
+- `signals.pending[].job` the job name, or `null`
+- `signals.pending[].holds.*` the Holds that blocked the timeout, as the 2026-11-28 Story 11.3 note lists them, or `null`
+- `signals.pending[].holds_more` the count of blocking Holds cut from `holds` (`0` when none were)
+- `signals.pending[].blocked_by` the timeout's `blocked_by`, or `null`
+- `signals.away[].host` the host key the Resource lives on
+- `signals.away[].resource` the Resource id
+- `signals.away[].state` `offline` or `absent`
+- `signals.away[].since` an ISO time, when the state began to hold
+- `signals.away[].flag_at` an ISO time, `since` plus `signals.away_flag_min` (30) minutes: the Resource is away when a reader's `now` reaches it
+- `signals.away[].view_at` an ISO time, when the reading was taken (the render's own instant for a track-live reading), or `null`
+- `signals.retire[].host` the host key the Resource lives on
+- `signals.retire[].resource` the Resource id
+- `signals.retire[].absent_since` an ISO time, when the `absent` state began to hold
+- `signals.retire[].suggest_at` an ISO time, `absent_since` plus `signals.retire_suggest_absent_days` (14) days: retiring the Resource is suggested when a reader's `now` reaches it
+- `signals.retire[].view_at` as for `signals.away[].view_at`
 - `hosts.{host}.phones[].device` the word a Claimant says for the phone
 - `hosts.{host}.phones[].lock` the lock a Hold takes
 - `hosts.{host}.phones[].deploy` `true` for the phone deploys install to
