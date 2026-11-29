@@ -300,3 +300,19 @@ source_spec: `spec-12-5-get-capacity-is-one-additive-route-of-contract-1.md`
 severity: medium
 reason: The verification-gap layer removed the `contact:` and `failure:` lines in `capacityRoute`, and all 137 covering tests still passed. No `/capacity` test asserts a `host-reachability` mark after a failing peer call. `/history` and `/utilisation` share the same untested route-level wiring, so the gap predates this story.
 status: open
+
+### DW-28: The proven terminal invocation of mobile-deploy-hub-health (one run whose textfile write is verified) has not happened; the job is registered paused.
+origin: spec-deferred 4e713d6ed326
+location: .candybars/mobile-deploy-hub-health.candybar.toml
+source_spec: `spec-13-2-the-probe-runs-as-a-candybar-job.md`
+severity: medium
+reason: The installed tree (~/.local/share/mobile-deploy-hub/current -> releases/v1.2.65) predates tools/probe/, so any run now fails with module-not-found. Story 13.3's AC owns "the Candybar job is registered, read back through the API, and proven by one run whose textfile is present and current" after the release and hosts:install; at that point run `candybar resume mobile-deploy-hub-health`, then `candybar run mobile-deploy-hub-health --wait` and check ~/.local/state/node-exporter-textfile/mobile-deploy-hub.prom.
+status: open
+
+### DW-29: The AGENTS.md recurring-work pitfall bullet now carries the health job's operational detail and may drift from the desk README.
+origin: spec-deferred aa2f25b608f8
+location: AGENTS.md:35
+source_spec: `spec-13-2-the-probe-runs-as-a-candybar-job.md`
+severity: low
+reason: AGENTS.md:35 restates "runs the installed release and is resumed only after a release containing the probe is installed", which the desk README owns; trimming it to a pointer edits an agent-context file, so it is deferred rather than patched.
+status: open

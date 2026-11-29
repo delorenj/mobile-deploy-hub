@@ -1,0 +1,20 @@
+# The hub health probe's clock (Epic 13, AD-19, AD-68). Candybar on big-chungus is the only schedule: no .timer, cron or
+# interval loop. It runs the INSTALLED release (hosts:install maintains ~/.local/share/mobile-deploy-hub/current), never a
+# checkout, so a probe change reaches production only with a hub release. Every path is absolute, so registering from any
+# checkout or worktree yields the same row.
+# Desk: .candybars/mobile-deploy-hub-health/ (README.md).
+[candybar]
+description = "Probe the Hub API and write the mobile_deploy_hub_* series into the node-exporter textfile (installed release)"
+tags = ["mobile-deploy-hub", "linux"]
+schedule = "*/2 * * * *"
+timezone = "America/New_York"
+# Created paused: it is resumed only after a release that contains the probe is installed (desk README); until then the
+# installed tree has no probe and every fire would fail.
+enabled = false
+
+[candybar.runner]
+kind = "exec"
+argv = ["/home/delorenj/.local/share/mise/installs/node/24/bin/node", "/home/delorenj/.local/share/mobile-deploy-hub/current/tools/probe/health-probe.mjs", "/home/delorenj/.local/state/node-exporter-textfile"]
+workdir = "/home/delorenj/.local/share/mobile-deploy-hub/current"
+# Above the probe's worst case (about 32 s of Hub API calls), below the 120 s period.
+timeout_s = 90
