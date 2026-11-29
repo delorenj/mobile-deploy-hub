@@ -6,7 +6,7 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 ## v1.2.64
 
-v1.2.63 (Epic 11: the Signals) with no hub change. v1.2.63 was tagged and rolled back, never on `v1`: Tower and Green-in-Between were green, then Gruvato's release dry run went red in its own hooks (`android.export` and `ios.device`), because Gruvato's Open source licences files were stale against its `build.gradle.kts` (its `notices-check`; fixed in Gruvato `2d70ac71` by `mise run licences`). Nothing in the hub caused it. Everything in the v1.2.63 section below ships in this pin, including its install steps, the signals smoke and its rollback to `v1.2.62` (`mise run hosts:install -- --allow-downgrade` from a clean checkout at `v1.2.62`).
+v1.2.63 (Epic 11: the Signals) with no hub change beyond one test: `tools/hub-api/changes.test.mjs` now waits (bounded) for the status frame a re-read owes instead of a fixed number of flush rounds, which raced the loaded release host once (`no frame before 250 ms of a burst`, 0 frames). v1.2.63 was tagged and rolled back, never on `v1`: Tower and Green-in-Between were green, then Gruvato's release dry run went red in its own hooks (`android.export` and `ios.device`), because Gruvato's Open source licences files were stale against its `build.gradle.kts` (its `notices-check`; fixed in Gruvato `2d70ac71` by `mise run licences`). Nothing in the hub caused it. Everything in the v1.2.63 section below ships in this pin, including its install steps, the signals smoke and its rollback to `v1.2.62` (`mise run hosts:install -- --allow-downgrade` from a clean checkout at `v1.2.62`).
 
 ## v1.2.63
 
