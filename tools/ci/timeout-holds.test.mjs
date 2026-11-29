@@ -148,6 +148,7 @@ test('fit step 1: oversized holds lose only their whys and all 8 entries stay', 
     assert.ok(event.holds.every(hold => hold.why === null), 'every why is null');
     assert.deepEqual(event.holds.map(hold => hold.holder), holds.map(hold => hold.holder), 'the rest of each entry is intact');
     assert.ok(!('holds_more' in event), 'nothing was dropped, so no count');
+    assert.ok(holds.every(hold => hold.why === 'w'.repeat(1024)), "the caller's entries are not mutated");
   } finally { f.cleanup(); }
 });
 
@@ -161,6 +162,7 @@ test('fit step 2: trailing entries drop into holds_more (added to any prior valu
     assert.equal(event.holds_more, 2 + (40 - event.holds.length), 'each dropped entry counts into the prior holds_more');
     assert.deepEqual(event.holds.map(hold => hold.holder), holds.slice(0, event.holds.length).map(hold => hold.holder), 'the head of the line is kept, in order');
     assert.ok(event.holds.every(hold => hold.why === null), 'step 1 ran first');
+    assert.equal(holds.length, 40, "the caller's array is not shortened");
   } finally { f.cleanup(); }
 });
 

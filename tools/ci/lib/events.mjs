@@ -55,7 +55,8 @@ const lineOf = record => `${JSON.stringify(record)}\n`;
 function fitHolds(out) {
   if (!Array.isArray(out.holds)) return false;
   const over = () => bytes(lineOf(out)) > EVENT_MAX_BYTES;
-  for (const entry of out.holds) if (entry !== null && typeof entry === 'object') entry.why = null;
+  // A new array of new entries: the caller's record, its `holds` and their entries are never mutated.
+  out.holds = out.holds.map(entry => (entry !== null && typeof entry === 'object' && !Array.isArray(entry) ? { ...entry, why: null } : entry));
   if (!over()) return true;
   let more = typeof out.holds_more === 'number' ? out.holds_more : 0;
   while (out.holds.length > 0 && over()) {
