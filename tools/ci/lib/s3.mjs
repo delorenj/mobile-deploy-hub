@@ -240,9 +240,10 @@ export async function publishPages({ s3, policy, slug, latest, currentNotes = nu
   }, { env, timeoutMs: 10 * 60_000 });
 }
 
-// Retention (C2): the newest keep_apk APK versions per app and the newest keep_ipa IPAs (1: only the one latest.json
-// names, so an older IPA URL is a 404 and OTA can never offer a downgrade). Version folders outside that set go
-// entirely. Whatever latest.json names is never removed.
+// Retention (C2): binary limits are unchanged. Canonical notes are the immutable
+// authority even while a Release awaits (or fails) delivery; pruning them would
+// let a later attempt bind different words to an already published version.
+// Keep only that exact metadata key, not its version folder or extra APKs/IPAs.
 export function pruneVersions({ s3, policy, slug, latest, listing = null }) {
   const objects = listing ?? s3.list(`${slug}/`);
   const folderOf = key => key.split('/')[1];
@@ -257,7 +258,7 @@ export function pruneVersions({ s3, policy, slug, latest, listing = null }) {
   const removed = [];
   for (const { key } of objects) {
     const folder = folderOf(key);
-    if (!semverFolder.test(folder ?? '') || named.has(key)) continue;
+    if (!semverFolder.test(folder ?? '') || named.has(key) || key === notesKey(slug, folder)) continue;
     if (!keep.has(folder) || (key.endsWith('.ipa') && !keepIpas.has(key))) { s3.remove(key); removed.push(key); }
   }
   return removed;

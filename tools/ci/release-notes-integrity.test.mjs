@@ -22,7 +22,7 @@ const previous = 'c'.repeat(40);
 const note = (words = 'Authored words', commit = sha, version = '0.2.2') => ({ schema: 1, version, commit, previous_version: '0.2.1', previous_commit: previous, status: 'authored', entries: [{ version, kind: 'app', whats_new: [words], try: ['Try the screen'], limitations: ['No offline mode'] }] });
 const manifest = { schema: 2, project: { slug, name: 'Tower of Lost Things' }, version: { read: 'true', bump: 'true' }, android: { package: policy.apps[repo].android.package, export: 'true', artifact: 'artifacts/App.apk', signer_sha256: policy.apps[repo].android.signer_sha256 }, ios: { bundle: policy.apps[repo].ios.bundle, device: 'true', device_artifact: 'App.xcarchive' } };
 
-function fixture(t, { version = '0.2.2', commit = sha, plan = note(), latest = null, saved = null } = {}) {
+function fixture(t, { version = '0.2.2', commit = sha, plan = note(), latest = null, saved = null, objects = new Map() } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'mobi9-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const cwd = join(root, 'app');
@@ -32,7 +32,6 @@ function fixture(t, { version = '0.2.2', commit = sha, plan = note(), latest = n
   writeFileSync(join(cwd, 'mobile-deploy.json'), JSON.stringify(manifest));
   if (plan !== null) writeFileSync(join(out, 'receipts/hub-receipt-plan.json'), JSON.stringify({ lane: 'plan', version, sha: commit, ...(plan === false ? {} : { release_notes: plan }) }));
   writeFileSync(join(out, 'receipts/hub-receipt-ios.json'), JSON.stringify({ lane: 'ios', outcome: 'success', version, ipa: { verified: true, sha256: 'd'.repeat(64), bytes: 9, build: '5', sent: false, staged_name: null }, delivery: { platform: 'ios', status: 'installed' } }));
-  const objects = new Map();
   if (latest) objects.set(`${slug}/latest.json`, JSON.stringify(latest));
   if (saved) objects.set(notesKey(slug, version), saved);
   const writes = [];
@@ -81,7 +80,7 @@ test('missing plan transport refuses freezing; recovered authored plan and saved
   assert.deepEqual(JSON.parse(f.objects.get(notesKey(slug, '0.2.2'))), note());
   const bytes = f.objects.get(notesKey(slug, '0.2.2'));
   f.objects.set(`${slug}/latest.json`, JSON.stringify(sampleLatest()));
-  writeFileSync(join(f.out, 'receipts/hub-receipt-plan.json'), JSON.stringify({ lane: 'plan', version: '0.2.2', sha, release_notes: { ...note('Changed words'), previous_version: '0.1.0' } }));
+  writeFileSync(join(f.out, 'receipts/hub-receipt-plan.json'), JSON.stringify({ lane: 'plan', version: '0.2.2', sha, release_notes: { ...note('Changed words'), previous_version: '0.1.0', previous_commit: 'e'.repeat(40) } }));
   await f.run();
   assert.equal(f.objects.get(notesKey(slug, '0.2.2')), bytes);
   rmSync(join(f.out, 'receipts/hub-receipt-plan.json'));
@@ -211,5 +210,9 @@ test('pages show explicit empty sections, legacy absence, escaping and public ed
   assert.match(appPage({ latest: sampleLatest(), history: [{ version: '0.1.0', code: 1, bytes: 1, url: 'javascript:alert(1)' }], access: { devicePublic: true } }), /<details><summary>0.1.0/);
   assert.doesNotMatch(appPage({ latest: sampleLatest(), history: [{ version: '0.1.0', code: 1, url: 'javascript:alert(1)' }], access: { devicePublic: true } }), /href="javascript:/);
   const pointer = { app: 'Tower', title: 'Free', version: '0.2.2', code: 5, package: 'io.example.free', key: `${slug}/editions/free/0.2.2/free.apk`, url: 'https://example.invalid/free.apk', bytes: 1, sha256: 'a'.repeat(64), sha256_url: 'https://example.invalid/free.apk.sha256', signer_sha256: 'c'.repeat(64), commit: sha, updated_at: '2026-11-29T00:00:00Z' };
-  assert.doesNotMatch(editionPage(pointer), /release-notes.json|Authored words/);
+  const publicPage = editionPage(pointer, { releaseNotes: note() });
+  assert.match(publicPage, /href="\.\.\/\.\.\/0.2.2\/release-notes.json"/);
+  assert.match(publicPage, /Access requires the app/);
+  assert.doesNotMatch(publicPage, /Authored words/);
+  assert.throws(() => editionPage(pointer, { releaseNotes: note('Foreign', 'a'.repeat(40)) }), /match/);
 });

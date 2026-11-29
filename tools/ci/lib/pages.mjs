@@ -3,6 +3,7 @@
 // builds/index.html lists every app; builds/<slug>/index.html is one app's page: Install APK, Install on iPad, each
 // device's state, sizes, commit, run and the APK history. builds/index.json carries the same as data.
 import { isBusyPending } from './latest.mjs';
+import { notesRange, validateNotes } from './release-notes.mjs';
 
 const html = text => String(text ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 const attr = url => html(safeUrl(url));
@@ -105,7 +106,7 @@ const short = sha => String(sha ?? '').slice(0, 7);
 
 function noteSections(note, { current = false } = {}) {
   if (!note) return `<p class="muted">No author-written release notes were published for this ${current ? 'build' : 'older build'}.</p>`;
-  const provenance = `<p class="muted">Source <code>${html(note.previous_commit ?? 'unknown')}..${html(note.commit)}</code>; ${html(note.previous_version ?? (['legacy', 'unknown'].includes(note.provenance) ? 'previous published build unknown' : 'first published build'))} → ${html(note.version)}</p>`;
+  const provenance = `<p class="muted">Source <code>${html(note.previous_commit ?? 'unknown')}..${html(note.commit)}</code>; ${html(notesRange(note))}</p>`;
   const missingCurrent = !note.entries.some(entry => entry.version === note.version) ? '<p>No author-written release notes were supplied for this build. Earlier authored entries in the published range follow.</p>' : '';
   if (note.status === 'missing') return `${provenance}<p>No author-written release notes were supplied for this build.</p>`;
   const sections = note.entries.map(entry => `<div><h3>${html(entry.version)} · ${entry.kind === 'app' ? 'App-visible' : 'Backend / maintenance'}</h3>${[['whats_new', "What's new"], ['try', 'What to try'], ['limitations', 'Known limitations']].map(([field, label]) => `<h4>${label}</h4>${entry[field].length ? `<ul>${entry[field].map(line => `<li>${html(line)}</li>`).join('')}</ul>` : '<p class="muted">None specified.</p>'}`).join('')}</div>`).join('');
@@ -178,7 +179,13 @@ ${deviceItems(latest)}
 // MOBI-14: a public edition's page, builds/<slug>/editions/<edition>/index.html. It carries exactly one APK link (the
 // current build, its version in the file name), so Obtainium's HTML source finds it and reads the version from it; the
 // checksum file and latest.json sit beside it. It never lists the device edition or any other edition.
-export function editionPage(pointer) {
+export function editionPage(pointer, { releaseNotes = null } = {}) {
+  if (releaseNotes) validateNotes(releaseNotes, { current: pointer.version, commit: pointer.commit });
+  // Reference the exact immutable object, never copy private app notes into an
+  // anonymous edition page or mint a presigned grant. A reference is not access.
+  const notes = releaseNotes
+    ? `<p><a href="../../${attr(releaseNotes.version)}/release-notes.json">Canonical release notes · ${html(releaseNotes.version)}</a> — What&#39;s new, What to try, and Known limitations.</p><p class="muted">Bound to commit <code>${html(releaseNotes.commit)}</code>. Access requires the app's existing permissions; this public edition page does not grant access.</p>`
+    : '<p class="muted">Canonical release notes were not published for this older build.</p>';
   const name = pointer.key.split('/').pop();
   const body = `<h1>${html(pointer.app)} · ${html(pointer.title)}</h1>
 <p class="muted">Version <span class="version">${html(pointer.version)}</span> (${html(pointer.code)}), package <code>${html(pointer.package)}</code></p>
@@ -187,6 +194,7 @@ export function editionPage(pointer) {
 <p>SHA-256 <code>${html(pointer.sha256)}</code> · <a href="${attr(pointer.sha256_url)}">checksum file</a></p>
 <p class="muted">Signing certificate SHA-256 <code>${html(pointer.signer_sha256)}</code></p>
 </div>
+<section class="card"><h2>Release notes · ${html(pointer.version)}</h2>${notes}</section>
 <p class="muted">Commit <code>${html(short(pointer.commit))}</code>. Updated ${html(pointer.updated_at)}. The current version as data: <a href="latest.json">latest.json</a>.</p>`;
   return page(`${pointer.app} ${pointer.title}`, body);
 }

@@ -233,8 +233,11 @@ export async function deliver(config, { env = process.env, home = homedir(), fet
           const text = await readObject(policy, editionLatestKey(slug, edition.name), { fetchImpl, env });
           const current = text ? parseEditionPointer(text, { slug, edition: edition.name }) : null;
           const verdict = mayReplaceEdition(current, edition.candidate);
+          const saved = await readObject(policy, notesKey(slug, config.version), { fetchImpl, env });
+          assertNotesRevision(merged.latest, config.version, commit);
+          const canonical = plannedNotes(planReceipt, saved, { current: config.version, commit });
           serializeEditionPointer(edition.candidate);
-          editionPage(edition.candidate);
+          editionPage(edition.candidate, { releaseNotes: canonical });
           edition.pointer = verdict.replace ? 'would replace' : 'kept';
           log(`HUB_EDITION_DRY_RUN ${edition.name} would publish ${verdict.replace ? `${edition.candidate.key}, its checksum, receipt, ${editionLatestKey(slug, edition.name)} and ${editionPageKey(slug, edition.name)}` : `nothing (${verdict.reason})`}; nothing was written`);
         } catch (error) { failEdition(edition, error, notes, log); }
@@ -293,7 +296,7 @@ export async function deliver(config, { env = process.env, home = homedir(), fet
       // 7. each public edition, in its own folder with its own pointer, after everything the device needs: a failure here
       // is that edition's alone.
       for (const edition of editions.filter(item => item.candidate)) {
-        try { await publishEdition({ s3, policy, slug, edition, receipts, run, correlation, env, fetchImpl, log, notes }); } catch (error) { failEdition(edition, error, notes, log); }
+        try { await publishEdition({ s3, policy, slug, edition, receipts, planReceipt, latest: merged.latest, run, correlation, env, fetchImpl, log, notes }); } catch (error) { failEdition(edition, error, notes, log); }
       }
     }, { env, timeoutMs: 30 * 60_000 });
 
@@ -388,17 +391,24 @@ async function editionCandidate({ entry, name, spec, pin, open, manifest, slug, 
 
 // Inside the s3-<slug> lock: the bytes (APK, checksum, receipt) first, then the pointer, then the page, then retention.
 // The pointer moves forward only; an older or foreign build of the same release leaves it alone.
-async function publishEdition({ s3, policy, slug, edition, receipts, run, correlation, env, fetchImpl, log, notes }) {
+async function publishEdition({ s3, policy, slug, edition, receipts, planReceipt, latest, run, correlation, env, fetchImpl, log, notes }) {
   const text = await readObject(policy, editionLatestKey(slug, edition.name), { fetchImpl, env });
   const current = text ? parseEditionPointer(text, { slug, edition: edition.name }) : null;
   const verdict = mayReplaceEdition(current, edition.candidate);
   if (!verdict.replace) { edition.pointer = 'kept'; log(`HUB_EDITION_POINTER ${edition.name} ${verdict.reason}`); return; }
   const next = edition.candidate;
+  if (current?.version === next.version && current.commit !== next.commit) throw new Error('the edition build has a different revision than its release notes');
+  assertNotesRevision(latest, next.version, next.commit);
+  const key = notesKey(slug, next.version);
+  const saved = await readObject(policy, key, { fetchImpl, env });
+  const canonical = plannedNotes(planReceipt, saved, { current: next.version, commit: next.commit });
+  const page = editionPage(next, { releaseNotes: canonical });
+  if (!saved) s3.putText(`${JSON.stringify(canonical, null, 2)}\n`, key);
   s3.put(edition.file, next.key);
   s3.putText(checksumLine(next.sha256, next.key.split('/').pop()), `${next.key}.sha256`);
   s3.putText(`${JSON.stringify(publicCopy({ run, correlation, hub_ref: env.HUB_REF || null, receipt: receipts[editionLane(edition.name)] }), null, 2)}\n`, editionReceiptKey(slug, edition.name, next.version));
   s3.putText(serializeEditionPointer(next), editionLatestKey(slug, edition.name));
-  s3.putText(editionPage(next), editionPageKey(slug, edition.name));
+  s3.putText(page, editionPageKey(slug, edition.name));
   const removed = pruneEdition({ s3, policy, slug, edition: edition.name, pointer: next });
   if (removed.length > 0) notes.push(`pruned ${removed.length} old ${edition.name} edition objects`);
   edition.pointer = 'replaced';
