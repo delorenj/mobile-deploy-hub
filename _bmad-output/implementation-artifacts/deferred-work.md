@@ -244,3 +244,11 @@ source_spec: `spec-11-1-v1c-tuning-lives-in-two-strict-policy-blocks.md`
 severity: low
 reason: tools/catchup/catchup.mjs:298 has `pendingLookbackMs = 6 * 3600_000`, which finds the delivery-pending event on the catch-up refusal path. It predates this story and is a different concept from the Epic 11 pending fold's first-snapshot look-back, so it does not violate AD-60 today. Two "pending look-back" values (6 h and 30 d) now exist side by side, and the key-name scan cannot catch a copied bare number. Story 11.4 (the pending fold) should name which one it uses and whether the catch-up's window belongs in policy.
 status: open
+
+### DW-21: A Lease holder whose `why` is several KiB makes `blocked_by` (describe(owner), not truncatable) push a queuedLock timeout line over 4 KiB, so the whole event is skipped.
+origin: spec-deferred cdd58896f052
+location: tools/ci/lib/events.mjs:15
+source_spec: `spec-11-3-a-timeout-event-names-the-holds-that-blocked-it.md`
+severity: low
+reason: `describe(owner)` (tools/ci/lib/lock.mjs:114) embeds the holder's full `why` in `blocked_by`. `blocked_by` is not in `TRUNCATABLE` (tools/ci/lib/events.mjs:15), and `checkWhy` in tools/device/claims.mjs sets no length limit. With a `why` over ~4 KiB, `fit` returns null even after `fitHolds` deletes `holds`, and `appendEvent` logs HUB_EVENT_LOG_FAILED E2BIG. The same thing happened before this story, because `blocked_by` was already uncut. The spec requires `blocked_by` to keep its value, so the fix (cut `blocked_by` in `fit`, or bound a Lease `why` at take time) is a separate decision. Story 11.4's pending fold would miss such a `delivery-pending` timeout.
+status: open
