@@ -4,6 +4,10 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.64
+
+v1.2.63 (Epic 11: the Signals) with no hub change. v1.2.63 was tagged and rolled back, never on `v1`: Tower and Green-in-Between were green, then Gruvato's release dry run went red in its own hooks (`android.export` and `ios.device`), because Gruvato's Open source licences files were stale against its `build.gradle.kts` (its `notices-check`; fixed in Gruvato `2d70ac71` by `mise run licences`). Nothing in the hub caused it. Everything in the v1.2.63 section below ships in this pin, including its install steps, the signals smoke and its rollback to `v1.2.62` (`mise run hosts:install -- --allow-downgrade` from a clean checkout at `v1.2.62`).
+
 ## v1.2.63
 
 Epic 11 (see who is starving, what went pending, and what has been away too long), on top of v1.2.62. The hub now computes every v1c judgement except capacity once, and serves it as figures and absolute times: `/status` carries a `signals` key, a `timeout` event names the Holds that blocked it, every Reachability reading says how long its state has held, and `hub-device status` shows the same Signals section the Holocene page will later render. The one rule: the hub decides, and a consumer only compares a served absolute time with its own `now`. This is the first half of v1c; Epic 12 adds `GET /capacity` (the Capacity Estimate) and the Holocene page comes after it.

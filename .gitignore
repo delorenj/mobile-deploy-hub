@@ -12,3 +12,6 @@
 .bmad-loop/policy.toml
 _bmad/render/
 .bmad-loop/profiles/
+
+# Krebs PM runtime state (decisions log, driver locks)
+/runtime/
