@@ -11,6 +11,10 @@ import { hermetic } from '../ci/test-fixtures.mjs';
 import { capacitySample, createCapacityFold } from './capacity-fold.mjs';
 import { createHistory } from './history.mjs';
 
+// The budgets run in the check's own timing pass (`mise run check`'s last step: `TIMING_PASS=1`, one file at a time, after the suite), never
+// inside the parallel suite, whose own load starved them (v1.2.66's release checks). Read before hermetic(), which clears job variables.
+const TIMING = process.env.TIMING_PASS === '1' ? {} : { skip: 'a timing budget: it runs in the isolated timing pass of mise run check (TIMING_PASS=1)' };
+
 hermetic();
 
 const policy = loadPolicy().policy;
@@ -108,7 +112,7 @@ const within = (t, { ms, cpu }, budget, label) => {
   assert.fail(numbers);
 };
 
-test('a 30 000-request one-target answer is built cold in under 1 s', async t => {
+test('a 30 000-request one-target answer is built cold in under 1 s', TIMING, async t => {
   const s = scratch();
   try {
     generate(s.env.HUB_EVENT_DIR, 'linux', 30_000, [['adb', null]], 1);
@@ -121,7 +125,7 @@ test('a 30 000-request one-target answer is built cold in under 1 s', async t =>
   } finally { s.cleanup(); }
 });
 
-test('a realistic fixture (about 6 000 requests over 30 days) answers unfiltered under 1 s and one target under 200 ms, both cold', async t => {
+test('a realistic fixture (about 6 000 requests over 30 days) answers unfiltered under 1 s and one target under 200 ms, both cold', TIMING, async t => {
   const s = scratch();
   try {
     generate(s.env.HUB_EVENT_DIR, 'linux', 2_400, [['adb', null], ['s24', null], ['s24', 'phone'], ['adb', 'phone']], 2);

@@ -79,8 +79,9 @@ tools = { actionlint = "1.7.12", node = "24" }
 # second leg), and the first line says which Node a log was made with. The glob is node's own (quoted), so
 # tools/catchup/*.test.mjs runs here too. The suite runs half the host's cores wide, never all of them: big-chungus is
 # shared with every agent, and a 31-wide pool on a busy box starved the timing-sensitive emulator and fold tests
-# (v1.2.66's first release check, load 33 on 32 threads, six red that pass alone).
-run = ["node --version", "actionlint .github/workflows/*.yml", "node --test --test-concurrency=$(node -p 'Math.max(1, Math.floor(require(\"node:os\").availableParallelism() / 2))') 'tools/**/*.test.mjs'"]
+# (v1.2.66's first release check, load 33 on 32 threads, six red that pass alone). A wall-time budget test is named
+# *-timing.test.mjs: it skips inside the suite and runs in the last step, alone, once the suite's own load is gone.
+run = ["node --version", "actionlint .github/workflows/*.yml", "node --test --test-concurrency=$(node -p 'Math.max(1, Math.floor(require(\"node:os\").availableParallelism() / 2))') 'tools/**/*.test.mjs'", "TIMING_PASS=1 node --test --test-concurrency=1 'tools/**/*-timing.test.mjs'"]
 
 # ---- mobile-deploy-hub v1.1 (docs/design-hub-v1.1.md) ----
 # The usage specs own --dry-run and friends, so `mise run deploy:train --dry-run false` reaches the front door
