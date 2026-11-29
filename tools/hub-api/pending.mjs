@@ -11,38 +11,20 @@
 // service starts, over `signals.pending_lookback_days` of the log up to the change feed's tail position, and then the
 // feed's re-read advances it over the same new own-log lines it sends as `event` frames, before the status render
 // (changes.mjs). The state lives in memory only; a restart re-primes from the log.
+//
+// The open/close rules themselves are owned by tools/registry/signals.mjs (Story 11.6, AD-58): one rule for the fold,
+// `pendingOpen` and Epic 12's capacity fold, and `registry/` never imports `hub-api/`. This module imports them and
+// re-exports both names, so every existing importer keeps working.
 import { eventDir } from '../ci/lib/events.mjs';
+import { closesPending, opensPending } from '../registry/signals.mjs';
 import { openReader } from './history.mjs';
+
+export { closesPending, opensPending };
 
 const DAY_MS = 24 * 3600_000;
 const oneLine = value => String(value?.message ?? value).replace(/\s+/g, ' ').trim();
-const digits = value => typeof value === 'string' && /^\d+$/.test(value);
 // One open entry per (lock, repo, run); JSON keeps the parts apart, so `o/app1` + `00` is never `o/app` + `100`.
 const keyOf = (lock, repo, run) => JSON.stringify([lock, repo, run]);
-
-// True when an event opens a pending entry: a `timeout` with `reason: delivery-pending` on a named lock, whose claimant
-// names a repo and a digit run (the same keys `deliveryPendingEvent` matches on). An `ios-lane-contention` timeout, a
-// `deadline` or `catchup-idle` one, and a Lease's timeout never open one.
-export function opensPending(event) {
-  return event?.event === 'timeout' && event?.reason === 'delivery-pending'
-    && typeof event?.lock === 'string'
-    && typeof event?.claimant?.repo === 'string'
-    && digits(event?.claimant?.run);
-}
-
-// True when an event closes the entry, judged against every open entry on the event's lock by the caller: a `delivered`
-// of the same repo whose run (digits, compared as BigInt) is at least the entry's, a `refused` of the same repo, or a
-// deploy `acquire` of the same repo. A `hub-job` acquire never closes one.
-export function closesPending(entry, event) {
-  if (event?.lock !== entry.lock) return false;
-  if (event.event === 'delivered') {
-    return event.delivery?.repo === entry.repo && digits(event.delivery?.run) && digits(entry.run)
-      && BigInt(event.delivery.run) >= BigInt(entry.run);
-  }
-  if (event.event === 'refused') return event.delivery?.repo === entry.repo;
-  if (event.event === 'acquire') return event.claimant?.kind === 'deploy' && event.claimant?.repo === entry.repo;
-  return false;
-}
 
 // Folds one log line (`{id, event}`) into `open` (a Map, mutated), in log order. A second opener with an open key keeps
 // the first entry. `host` is the Hub API's host key, or null when it cannot be read; `id` is the opener's event id
