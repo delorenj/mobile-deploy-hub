@@ -42,18 +42,35 @@ async function until(check, timeout = 1800) {
   do { if (check()) return; await pause(10); } while (performance.now() < end);
   assert.fail('test-owned process condition did not settle within the bound');
 }
-async function ownedReaders(caller, count) {
-  let supervisors = [], readers = [];
+function procText(pid, name) {
+  try { return readFileSync(`/proc/${pid}/${name}`, 'utf8'); }
+  catch (error) { if (['ENOENT', 'ESRCH'].includes(error.code)) return null; throw error; }
+}
+async function ownedReaders(caller, count, records) {
+  const remember = (pid, parent) => {
+    const record = identity(pid);
+    // A fork may not have completed setsid/exec yet. Retain only lifetime-checked private groups.
+    if (!record || record.ppid !== parent || record.group !== pid) return null;
+    if (!records.some(saved => saved.pid === pid && saved.start === record.start)) records.push(record);
+    return record;
+  };
   await until(() => {
     // Only the caller this test just spawned and its direct query-owned descendants.
-    supervisors = children(caller.pid).filter(pid => readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('farm-snapshot-supervisor.mjs'));
-    readers = supervisors.flatMap(children);
-    return supervisors.length === count && readers.length === count && readers.every(pid => {
-      assert.match(readFileSync(`/proc/${pid}/cmdline`, 'utf8'), /farm-snapshot-worker\.mjs/);
-      return readFileSync(`/proc/${pid}/wchan`, 'utf8').includes('wait_for_partner');
-    });
+    const supervisors = children(caller.pid).map(pid => remember(pid, caller.pid)).filter(Boolean);
+    const readers = supervisors.flatMap(supervisor => children(supervisor.pid)
+      .map(pid => remember(pid, supervisor.pid)).filter(Boolean));
+    const ready = (record, command) => {
+      const cmdline = procText(record.pid, 'cmdline');
+      const worker = command === 'farm-snapshot-worker.mjs';
+      const wait = worker ? procText(record.pid, 'wchan') : null;
+      const current = identity(record.pid);
+      return cmdline?.includes(command) && (!worker || wait?.includes('wait_for_partner')) &&
+        current?.start === record.start && current.ppid === record.ppid && current.group === record.pid;
+    };
+    return supervisors.length === count && readers.length === count &&
+      supervisors.every(record => ready(record, 'farm-snapshot-supervisor.mjs')) &&
+      readers.every(record => ready(record, 'farm-snapshot-worker.mjs'));
   });
-  const records = [...supervisors, ...readers].map(identity);
   for (const record of records) assert.equal(record.group, record.pid, 'each query-owned process has a private group');
   return records;
 }
@@ -78,9 +95,9 @@ for (const signal of ['SIGTERM', 'SIGINT']) test(`real CLI ${signal} cleans its 
   const before = f.unchanged();
   const sentinel = launch(['-e', 'process.stdout.write("ready"); setInterval(() => {}, 1000)'], f.env);
   const caller = launch([cliPath, '--json'], f.env);
-  let records = [];
+  const records = [];
   try {
-    records = await ownedReaders(caller, 1);
+    await ownedReaders(caller, 1, records);
     const sentAt = performance.now();
     caller.kill(signal);
     const [code, actualSignal] = await caller.closed;
@@ -117,9 +134,9 @@ test('library explicit exit cleans three concurrent blocked reads and preserves 
   const f = fixture();
   const before = f.unchanged();
   const caller = launch(['--input-type=module', '-e', handlerScript], f.env);
-  let records = [];
+  const records = [];
   try {
-    records = await ownedReaders(caller, 3);
+    await ownedReaders(caller, 3, records);
     caller.kill('SIGTERM');
     await until(() => caller.output.includes('handled\n'));
     assert.equal(caller.exitCode, null, 'caller custom signal handler retains control');
@@ -140,9 +157,9 @@ test('supervisor deadline remains effective when the library caller event loop i
     process.stdin.on('data', () => { const end = Date.now() + 2600; while (Date.now() < end) {} });
     process.stdout.write(JSON.stringify(await pending));`;
   const caller = launch(['--input-type=module', '-e', script], f.env);
-  let records = [];
+  const records = [];
   try {
-    records = await ownedReaders(caller, 1);
+    await ownedReaders(caller, 1, records);
     caller.stdin.write('block');
     await until(() => records.every(record => !live(record)), 2000);
     assert.equal(caller.exitCode, null, 'caller event loop is still blocked after query cleanup');
@@ -169,9 +186,9 @@ test('an early query-owned reader exit still reports WORKER_EXIT and cleans the 
   const f = fixture();
   const caller = launch(['--input-type=module', '-e', `import { readFarmSnapshot } from ${JSON.stringify(moduleUrl)};
     process.stdout.write(JSON.stringify(await readFarmSnapshot()));`], f.env);
-  let records = [];
+  const records = [];
   try {
-    records = await ownedReaders(caller, 1);
+    await ownedReaders(caller, 1, records);
     const reader = records.find(record => record.ppid !== caller.pid);
     assert.ok(live(reader));
     process.kill(-reader.group, 'SIGKILL');
