@@ -190,7 +190,7 @@ export async function collectFarmSnapshot({ env = process.env, now = Date.now, s
   } finally { clearTimeout(timer); }
 }
 
-// The public entrypoint contains blocking Registry, lock and /proc reads in a disposable child.
+// The public entrypoint delegates blocking reads to a query-owned supervised process group.
 // Function-valued source seams run inline for hermetic tests only; production always uses the child.
 export async function readFarmSnapshot(options = {}) {
   const { env = process.env, timeoutMs = FARM_TIMEOUT_MS, sources } = options;
@@ -203,7 +203,7 @@ export async function readFarmSnapshot(options = {}) {
   const failed = error => partial ? { ...partial, degraded: true, errors: [...partial.errors, { source: 'farm-worker', error }], sources: { ...partial.sources, status: observation('unknown', null, 'claims.statusView', error) } } : unavailable(error);
   try {
     const clean = noExports(env);
-    child = fork(new URL('./farm-snapshot-worker.mjs', import.meta.url), [String(timeoutMs)], {
+    child = fork(new URL('./farm-snapshot-supervisor.mjs', import.meta.url), [String(deadline)], {
       env: clean, execArgv: [], detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     });
     const result = await Promise.race([
@@ -211,6 +211,7 @@ export async function readFarmSnapshot(options = {}) {
         child.on('message', message => {
           if (message.partial) partial = message.partial;
           else if (message.snapshot) resolve(message.snapshot);
+          else if (message.error) reject(Object.assign(new Error('reader failed'), { code: message.error }));
         });
         child.once('error', reject);
         child.once('exit', () => reject(Object.assign(new Error('reader exited without a snapshot'), { code: 'WORKER_EXIT' })));
@@ -222,8 +223,8 @@ export async function readFarmSnapshot(options = {}) {
   finally {
     clearTimeout(timer);
     if (child) {
-      // Only the disposable reader's new group: never a discovered/foreign/device process.
-      try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+      // Closing IPC also runs when the caller exits. The unblocked supervisor owns
+      // reader-group cleanup; killing the supervisor here could abandon that reader.
       if (child.connected) child.disconnect();
       child.unref();
     }
