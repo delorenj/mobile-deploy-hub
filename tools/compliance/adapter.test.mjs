@@ -103,7 +103,8 @@ test('license hold cannot be overridden by environment or runtime options; every
   const r = await advisory({ repo: 'delorenj/shortwave', platform: 'android', checkout: root });
   assert.equal(r.reason, 'license_hold'); assert.equal(r.status, 'unknown'); assert.equal(r.execution.exit_code, null);
   assert.deepEqual(r.effect, { blocks_build: false, uploads: false, versions: false, compliance_state_changed: false });
-  assert.equal(r.inventory.coverage, 'native_candidate');
+  assert.equal(r.inventory.coverage, 'uninspected');
+  assert.ok(r.inventory.gaps.includes('missing_configuration'));
 });
 
 test('all policy lanes produce a nonblocking license-held receipt without upstream execution', async () => {

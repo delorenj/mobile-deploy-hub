@@ -1,29 +1,37 @@
-# Candidate verification
+# Corrected source-preparation candidate verification
 
-## Scope
+## Scope and independent status
 
-Source preparation only. No upstream scanner/helper execution, vendoring, installer, license acceptance, hook installation, deploy workflow/policy change, app writes, Plane writes, publishing, upload, version or rollout.
+Both independent reviews **REQUEST_CHANGES** on `fd2bd6d3c59252a208c8edbcfd39dae65acc32c5`; see [review-corrections.md](review-corrections.md) for reproduced defects and corrections. The checks below cover the repaired source/test tree, not the rejected revision. New independent acceptance of the new exact commit remains **pending**.
 
-## Adapter checks
+Source preparation only. `license_hold: true` and upstream pin/hashes are unchanged. No upstream scanner/helper execution, vendoring, installer, acceptance, hook installation, deploy workflow/policy change, app writes, Plane writes, publishing, upload, version or rollout.
 
-`mise x node@24 -- node --test tools/compliance/adapter.test.mjs` ran on Node **v24.15.0** with actual exit **0**, **15 pass, 0 fail, 0 cancelled, 0 skipped**, duration **312.668267 ms**.
+## Node 24 targeted checks
 
-The 15 original hub-owned tests cover policy enumeration and all ten nonblocking lane receipts; web/Godot/Tauri/Expo false native coverage; pruned builds, missing iOS and omitted `.mm`; unreadable/oversized/symlink/excluded inputs; native critical and advisory protocol findings; missing/fail/stale unrelated readiness remaining unknown; malformed/duplicate/inconsistent/failed output; missing/changed upstream helpers and hashes; override sanitation and source-level license hold; stdout/stderr routing; no hook/mise/action trigger; real OS isolation; unavailable dependencies; timeout and output limit.
+`mise x node@24 -- node --test tools/compliance/*.test.mjs` ran on **v24.15.0** with actual exit **0**, **25 pass, 0 fail, 0 cancelled, 0 skipped, 0 todo**, duration **375.270177 ms**.
 
-The bwrap tests used a separately successful minimal availability probe and then real original fixture processes. They verified an empty HOME, absent GH/AWS/runtime overrides, no host credential paths, no host-network connection to a listening loopback server, blocked snapshot writes, unchanged host source hash, separate stream routing, actual kill on timeout and bounded output. They **did not skip** on this host. These are adapter/sandbox proofs, **not** upstream guard executions or an upstream test-suite pass.
+This includes the existing 15 original adapter tests and 10 new review regressions: deterministic pre-open/pinned-root/pinned-ancestor directory swaps including the held advisory entrypoint, initial symlink/multi-link refusal, captured Gradle SDK/billing and project layout, missing/excluded config, Podfile/Expo capture, platform-specific nonempty implementations, actual pinned dotted IDs through bwrap, malformed raw protocol before redaction, raw binary hash distinction, and chunk-safe UTF-8 decoding. Existing OS probes also passed without skips: empty HOME, absent credential/override variables, no host network, read-only source mounts, separate streams, real timeout and bounded output. These are original hub-owned fixture/sandbox proofs, **not upstream guard executions or an upstream-suite pass**.
 
-## Hub check
+Targeted log SHA-256: `ae82a8ce17e9020870b8228876b119bd6477039d73e402e64c1de682bcb385f9`.
 
-Final source/test tree: `heavy mise run check` ran on Node **v24.15.0** with actual exit **0**, actionlint completed, **2165 pass, 0 fail, 0 cancelled, 0 skipped, 0 todo**, duration **152849.406601 ms**. The complete log includes all 15 adapter regressions and the real OS probes. The actual exit file was read as `0`, then the log's summary counts were read independently; no wrapper notification was used as gate proof.
+## Heavy full hub check
 
-Reproducible wrapper (replace `SCRATCH` with a private scratch path): `export TMPDIR="$SCRATCH"; heavy mise run check > "$SCRATCH/mobi22-exact-check.log" 2>&1; gate_exit=$?; printf '%s\n' "$gate_exit" > "$SCRATCH/mobi22-exact-check.exit"; exit "$gate_exit"`. Runtime logs remain outside the repository; only this bounded verification document is retained. Final documentation additions do not change the tested source tree. The full log's SHA-256 is `da9b644eba741eabf6c32f007faef942a85cef404455d5490b1595060be8b56a`.
+`heavy mise run check` ran on **v24.15.0** with actual exit **0**; actionlint completed; **2175 pass, 0 fail, 0 cancelled, 0 skipped, 0 todo**, duration **152916.355723 ms**. All corrected sources/tests were unchanged during this gate. Only documentation/evidence edits followed.
 
-## Provenance and baseline
+The worker separately read `mobi22-repair-check.exit` as `0` and the log's complete test summary. A wrapper completion notification was not used as proof. No test failure or cancellation occurred in this worker's repaired-candidate full run. The parent's report of a prior independent emulator-fixture failure and successful reruns concerns the rejected candidate, not this gate.
 
-`verify-upstream` returned `status: verified` for all nine selected files against immutable Git blob hashes at `ad76746e6304a7f623ecd50dbf9da91117a7d6f7`. No new dependency or Python source was added to the hub.
+Reproduce: `export TMPDIR="$SCRATCH"; heavy mise run check > "$SCRATCH/mobi22-repair-check.log" 2>&1; gate_exit=$?; printf '%s\n' "$gate_exit" > "$SCRATCH/mobi22-repair-check.exit"; exit "$gate_exit"`, where `SCRATCH` is private profile scratch.
 
-`baseline.mjs` was actually exercised against the registered real app/source roots, with Node 24 and the verified scratch upstream checkout. Ten receipts are retained in `baseline-2026-11-29.json`, all **unknown/license_hold**, nine uninspected and one native candidate (Shortwave). The scanner and readiness/store applicability remain uninspected/unknown. Missing exports were not fabricated or generated.
+Full log SHA-256: `3c0c7f914c0f8ba4d0cfaf920d2dbd09fa484dcad967b884a119a5bd1a5621c6`. Runtime logs remain outside the repository; this bounded document retains the evidence.
 
-## Review and integration handoff
+## Provenance and refreshed real baseline
 
-The worker inspected its entire owned code diff, checked whitespace, and confined changes to `tools/compliance/` and `docs/compliance/`; no test-discovery or mise edit was necessary. Independent SPEC plus quality/security review must refer to the exact local candidate SHA supplied with this handoff. These reviews are **pending**, not claimed passed. Do not land, push, release, deploy, distribute upstream, or lift the license hold from this verification document.
+`verify-upstream` again returned **verified** for all nine selected files at immutable revision `ad76746e6304a7f623ecd50dbf9da91117a7d6f7`; the guard/helper was not run. No dependency or Python source was added.
+
+`baseline.mjs` was exercised against real registered sources through corrected descriptor-anchored capture. `baseline-2026-11-29.json` now retains ten **unknown/license_hold and uninspected** lanes, with contextual source revisions and matching mapping/policy/upstream manifest hashes. The baseline invariant probe verified all ten joins. Earshot/Shortwave build scripts are included; missing catalogs and excluded build properties remain explicit. Shortwave's previous positive candidate is superseded. Missing exports were not fabricated, generated or unpacked.
+
+## Delivery boundary
+
+The worker inspected owned source/test and documentation diffs, checked whitespace, and confined repository edits to `tools/compliance/` and `docs/compliance/`. No discovery, mise, policy or workflow change was necessary. The local repair commit is supplied to the parent for new exact-revision SPEC and quality/security review. No push/merge is authorized before that acceptance.
+
+Full AC5 upstream behavioral verification and AC6 real scanner baseline remain unmet under the unchanged license hold. Green preparation tests do not complete MOBI-22, establish legal eligibility, prove store applicability or authorize a rollout.

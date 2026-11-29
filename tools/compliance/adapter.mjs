@@ -28,7 +28,7 @@ export function sourceRevision(checkout) {
   catch { return null; }
 }
 
-export async function advisory({ repo, platform, checkout, upstreamDir = null, timeoutMs = 30000 }) {
+export async function advisory({ repo, platform, checkout, upstreamDir = null, timeoutMs = 30000 }, captureOptions = {}) {
   const declaration = declarations().find(d => d.repo === repo && d.platform === platform);
   if (!declaration) throw new Error('not_a_policy_lane');
   const receipt = {
@@ -41,7 +41,7 @@ export async function advisory({ repo, platform, checkout, upstreamDir = null, t
   };
   const scratch = mkdtempSync(join(tmpdir(), 'compliance-advisory-'));
   try {
-    receipt.inventory = inventoryLane(checkout, declaration, join(scratch, 'sources'));
+    receipt.inventory = inventoryLane(checkout, declaration, join(scratch, 'sources'), captureOptions);
     // A source change, not an env/CLI override, and independent legal/security review are required to lift this hold.
     if (upstream.license_hold) return receipt;
     if (receipt.upstream.verification.status !== 'verified') { receipt.reason = receipt.upstream.verification.reason; return receipt; }
