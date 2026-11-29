@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hermetic } from '../ci/test-fixtures.mjs';
-import { HISTORY_MAX_PAGES, HISTORY_SHOWS_WITHIN_MS, HOLD_EXTEND_MS, SIGNALS_SHOW_WITHIN_MS, LANE_SHOWS_WITHIN_MS, LEASABLE_WITHIN_MS, RESTART_WITHIN_MS, STATUS_WITHIN_MS, TRY_EVERY_MS, WAITER_SHOWS_WITHIN_MS, apiCaller, holdParity, hubDeviceCli, hubSmoke, laneCheck, historyCheck, parseSmokeArgs, runEntry, signalsCheck, sseReader, streamCheck } from './smoke.mjs';
+import { CAPACITY_PAIRS, HISTORY_MAX_PAGES, HISTORY_SHOWS_WITHIN_MS, HOLD_EXTEND_MS, SIGNALS_SHOW_WITHIN_MS, LANE_SHOWS_WITHIN_MS, LEASABLE_WITHIN_MS, RESTART_WITHIN_MS, STATUS_WITHIN_MS, TRY_EVERY_MS, WAITER_SHOWS_WITHIN_MS, apiCaller, capacityCheck, holdParity, hubDeviceCli, hubSmoke, laneCheck, historyCheck, parseSmokeArgs, runEntry, signalsCheck, sseReader, streamCheck } from './smoke.mjs';
 import { ID_PATTERN, createStream } from '../hub-api/stream.mjs';
 import { phoneWordMembers } from '../device/claims.mjs';
 import { loadDevices } from '../ci/lib/devices.mjs';
@@ -547,10 +547,10 @@ test('apiCaller: posts JSON to the policy port, answers {status, body}, never re
 });
 
 test('the CLI arguments: --holds-on takes a word, --no-holds turns the phase off, the default is on, a bad combination is a usage failure', () => {
-  assert.deepEqual(parseSmokeArgs([]), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: false, lanes: false, history: false, signals: true });
+  assert.deepEqual(parseSmokeArgs([]), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true });
   assert.equal(parseSmokeArgs(['--holds-on', 's24']).holds, 's24');
   assert.equal(parseSmokeArgs(['--no-holds']).holds, false);
-  assert.deepEqual(parseSmokeArgs(['--hub-device', 'node x.mjs', '--ref', 'v1.2.56', '--no-holds']), { hubDevice: 'node x.mjs', ref: 'v1.2.56', holds: false, stream: true, restart: false, lanes: false, history: false, signals: true });
+  assert.deepEqual(parseSmokeArgs(['--hub-device', 'node x.mjs', '--ref', 'v1.2.56', '--no-holds']), { hubDevice: 'node x.mjs', ref: 'v1.2.56', holds: false, stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true });
   assert.throws(() => parseSmokeArgs(['--holds-on']), /--holds-on takes a value/);
   assert.throws(() => parseSmokeArgs(['--holds-on', '--no-holds']), /--holds-on takes a value/);
   assert.throws(() => parseSmokeArgs(['--holds-on', 's24', '--no-holds']), /exclude each other/);
@@ -582,9 +582,9 @@ test('runEntry forwards holds (true by default, a word, false), the ref and the 
   assert.equal(await runEntry(['--holds-on', 's24', '--ref', 'v1.2.56', '--hub-device', 'node x.mjs'], seams()), 0);
   assert.equal(await runEntry(['--no-holds'], seams()), 0);
   assert.deepEqual(calls, [
-    { ref: 'v-default', cli: 'cli:hub-device', holds: true, stream: true, restart: false, lanes: false, history: false, signals: true },
-    { ref: 'v1.2.56', cli: 'cli:node x.mjs', holds: 's24', stream: true, restart: false, lanes: false, history: false, signals: true },
-    { ref: 'v-default', cli: 'cli:hub-device', holds: false, stream: true, restart: false, lanes: false, history: false, signals: true },
+    { ref: 'v-default', cli: 'cli:hub-device', holds: true, stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true },
+    { ref: 'v1.2.56', cli: 'cli:node x.mjs', holds: 's24', stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true },
+    { ref: 'v-default', cli: 'cli:hub-device', holds: false, stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true },
   ]);
   assert.deepEqual(makes, ['hub-device', 'node x.mjs', 'hub-device']);
   const before = calls.length;
@@ -910,9 +910,9 @@ test('stream, arguments: restart needs stream, both are booleans; the default se
 });
 
 test('the CLI arguments: the stream phase is on by default, --no-stream skips it, --restart turns the restart on, both together are a usage failure', () => {
-  assert.deepEqual(parseSmokeArgs(['--no-stream']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: false, restart: false, lanes: false, history: false, signals: true });
-  assert.deepEqual(parseSmokeArgs(['--restart']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: true, lanes: false, history: false, signals: true });
-  assert.deepEqual(parseSmokeArgs(['--no-holds', '--restart', '--ref', 'v1.2.57']), { hubDevice: 'hub-device', ref: 'v1.2.57', holds: false, stream: true, restart: true, lanes: false, history: false, signals: true });
+  assert.deepEqual(parseSmokeArgs(['--no-stream']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: false, restart: false, lanes: false, history: false, signals: true, capacity: true });
+  assert.deepEqual(parseSmokeArgs(['--restart']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: true, lanes: false, history: false, signals: true, capacity: true });
+  assert.deepEqual(parseSmokeArgs(['--no-holds', '--restart', '--ref', 'v1.2.57']), { hubDevice: 'hub-device', ref: 'v1.2.57', holds: false, stream: true, restart: true, lanes: false, history: false, signals: true, capacity: true });
   assert.throws(() => parseSmokeArgs(['--restart', '--no-stream']), /--restart and --no-stream exclude each other/);
   assert.throws(() => parseSmokeArgs(['--no-stream', '--restart']), /exclude each other/);
   assert.throws(() => parseSmokeArgs(['--stream']), /unknown: --stream/);
@@ -1196,8 +1196,8 @@ test('lanes, arguments are checked: laneCheck wants a tag, a ref, a cli and a la
 test('the CLI arguments: --lanes turns the lanes phase on, the default is off, and it combines with the other flags', () => {
   assert.equal(parseSmokeArgs([]).lanes, false);
   assert.equal(parseSmokeArgs(['--lanes']).lanes, true);
-  assert.deepEqual(parseSmokeArgs(['--lanes', '--restart', '--no-holds', '--ref', 'v1.2.58']), { hubDevice: 'hub-device', ref: 'v1.2.58', holds: false, stream: true, restart: true, lanes: true, history: false, signals: true });
-  assert.throws(() => parseSmokeArgs(['--lane']), /\[--lanes \[--history\]\] \[--no-signals\] \(unknown: --lane\)/);
+  assert.deepEqual(parseSmokeArgs(['--lanes', '--restart', '--no-holds', '--ref', 'v1.2.58']), { hubDevice: 'hub-device', ref: 'v1.2.58', holds: false, stream: true, restart: true, lanes: true, history: false, signals: true, capacity: true });
+  assert.throws(() => parseSmokeArgs(['--lane']), /\[--lanes \[--history\]\] \[--no-signals\] \[--no-capacity\] \(unknown: --lane\)/);
 });
 
 test('runEntry forwards lanes to hubSmoke (false by default)', async () => {
@@ -1481,8 +1481,8 @@ test('history, a lanes failure never reaches history, and history needs lanes: a
 test('the CLI arguments: --history turns the history phase on and needs --lanes; the default is off', () => {
   assert.equal(parseSmokeArgs([]).history, false);
   assert.equal(parseSmokeArgs(['--lanes']).history, false);
-  assert.deepEqual(parseSmokeArgs(['--lanes', '--history']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: false, lanes: true, history: true, signals: true });
-  assert.deepEqual(parseSmokeArgs(['--history', '--lanes', '--restart', '--ref', 'v1.2.60']), { hubDevice: 'hub-device', ref: 'v1.2.60', holds: true, stream: true, restart: true, lanes: true, history: true, signals: true });
+  assert.deepEqual(parseSmokeArgs(['--lanes', '--history']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: false, lanes: true, history: true, signals: true, capacity: true });
+  assert.deepEqual(parseSmokeArgs(['--history', '--lanes', '--restart', '--ref', 'v1.2.60']), { hubDevice: 'hub-device', ref: 'v1.2.60', holds: true, stream: true, restart: true, lanes: true, history: true, signals: true, capacity: true });
   assert.throws(() => parseSmokeArgs(['--history']), /^Error: --history needs --lanes/);
   assert.throws(() => parseSmokeArgs(['--history', '--no-holds']), /--history needs --lanes/);
 });
@@ -1784,9 +1784,9 @@ test('signals, arguments are checked: a target, a tag, a ref, a cli and an api, 
 test('the CLI arguments: the signals phase is on by default and --no-signals skips it, with the other flags', () => {
   assert.equal(parseSmokeArgs([]).signals, true);
   assert.equal(parseSmokeArgs(['--no-signals']).signals, false);
-  assert.deepEqual(parseSmokeArgs(['--no-signals', '--lanes', '--history', '--no-holds', '--ref', 'v1.2.63']), { hubDevice: 'hub-device', ref: 'v1.2.63', holds: false, stream: true, restart: false, lanes: true, history: true, signals: false });
-  assert.deepEqual(parseSmokeArgs(['--ref', 'v1.2.63', '--no-signals']), { hubDevice: 'hub-device', ref: 'v1.2.63', holds: true, stream: true, restart: false, lanes: false, history: false, signals: false });
-  assert.throws(() => parseSmokeArgs(['--signals']), /\[--no-signals\] \(unknown: --signals\)/);
+  assert.deepEqual(parseSmokeArgs(['--no-signals', '--lanes', '--history', '--no-holds', '--ref', 'v1.2.63']), { hubDevice: 'hub-device', ref: 'v1.2.63', holds: false, stream: true, restart: false, lanes: true, history: true, signals: false, capacity: true });
+  assert.deepEqual(parseSmokeArgs(['--ref', 'v1.2.63', '--no-signals']), { hubDevice: 'hub-device', ref: 'v1.2.63', holds: true, stream: true, restart: false, lanes: false, history: false, signals: false, capacity: true });
+  assert.throws(() => parseSmokeArgs(['--signals']), /\[--no-signals\] \[--no-capacity\] \(unknown: --signals\)/);
 });
 
 test('runEntry forwards signals (true by default, false for --no-signals)', async () => {
@@ -1795,4 +1795,208 @@ test('runEntry forwards signals (true by default, false for --no-signals)', asyn
   assert.equal(await runEntry([], seams), 0);
   assert.equal(await runEntry(['--no-signals'], seams), 0);
   assert.deepEqual(calls.map(({ signals }) => signals), [true, false]);
+});
+
+// ---------------------------------------------------------------------------------------------------- Story 12.7: the capacity phase
+
+const capPolicy = { api: { hub_api_port: 8794, stream_keepalive_s: 15 }, capacity: { default_window_days: 14 } };
+const CAP_TO = Date.parse('2026-11-29T20:00:00.000Z');
+const DAY = 86_400_000;
+const capTarget = (extra = {}) => ({
+  target: { kind: 'pool', id: 'phone', host: 'linux' }, members: ['res-s24', 'res-s26'], c: 2,
+  sample: { arrivals: 41, holds: 38, flexible: 11, pinned: 30, censored: 0, excluded: { hub_job: 0, internal: 0, smoke: 0, admin: 0, match: 0 } },
+  pinned_share: 0.73, low_data: true, method: { name: 'btr', warmup_h: 24, traces: 15, scenarios: 3, notes: 'x' }, flags: ['low-data'], model: null, ...extra,
+});
+const capBody = (extra = {}) => ({ format: 1, contract: 1, window: { from: iso(CAP_TO - 14 * DAY), to: iso(CAP_TO) }, checked_at: iso(CAP_TO + 5000), partial: false, synced_through: { linux: iso(CAP_TO + 5000) }, targets: [capTarget()], ...extra });
+
+// A world with `GET /capacity` and `hub-device capacity`: each read is the base answer passed through `tweak(body, side, pair)` (`side` is 'api' or 'cli',
+// `pair` is 1, 2, ... counted per side). `apiAnswer` and `cliAnswer` replace a side's raw answer.
+function capacityWorld({ tweak = body => body, apiAnswer = null, cliAnswer = null, ...base } = {}) {
+  const w = world(base);
+  w.fetchLog = [];
+  w.cliLog = [];
+  const counts = { api: 0, cli: 0 };
+  const innerCli = w.cli;
+  w.fetch = async (url, init = {}) => {
+    const path = `${new URL(url).pathname}${new URL(url).search}`;
+    if (path === '/health') return health()();
+    w.fetchLog.push({ method: init.method, path });
+    if (apiAnswer) return { status: apiAnswer.status, text: async () => JSON.stringify(apiAnswer.body) };
+    counts.api += 1;
+    return { status: 200, text: async () => JSON.stringify(tweak(capBody(), 'api', counts.api)) };
+  };
+  w.cli = async args => {
+    if (args[0] !== 'capacity') return innerCli(args);
+    w.log.push(args);
+    w.cliLog.push(args);
+    if (cliAnswer) return cliAnswer;
+    counts.cli += 1;
+    return out(0, JSON.stringify(tweak(capBody(), 'cli', counts.cli)));
+  };
+  w.capacity = (extra = {}) => capacityCheck({ ref: 'v1.2.65', cli: w.cli, api: apiCaller(w.fetch, capPolicy), policy: capPolicy, now: w.now, sleep: w.sleep, log: line => w.lines.push(line), ...extra });
+  w.runCapacity = (extra = {}) => w.run({ fetchImpl: w.fetch, policy: capPolicy, capacity: true, holds: false, stream: false, ...extra });
+  return w;
+}
+const capLines = w => w.lines.filter(line => line.startsWith('HUB_SMOKE capacity:'));
+const only = (side, change) => (body, at) => (at === side ? change(body) : body);
+
+test('capacity, happy: GET /capacity and hub-device capacity serve one btr answer for the phone pool; the line, the result, pair 1', async () => {
+  const w = capacityWorld({ tweak: (body, side) => ({ ...body, checked_at: iso(CAP_TO + (side === 'api' ? 5000 : 9000)), synced_through: { linux: side } }) });
+  const result = await w.capacity();
+  assert.deepEqual(result, { pool: 'phone', window: { from: iso(CAP_TO - 14 * DAY), to: iso(CAP_TO) }, c: 2, sample: capTarget().sample, flags: ['low-data'], pairs: 1, ms: 0 });
+  assert.deepEqual(capLines(w), [`HUB_SMOKE capacity: pool phone over ${iso(CAP_TO - 14 * DAY)}/${iso(CAP_TO)}: /capacity and hub-device capacity agree (method btr, c 2, 41 arrivals: 30 pinned, 11 flexible, 38 held; flags low-data), pair 1, in 0 ms`]);
+  assert.deepEqual(w.fetchLog, [{ method: 'GET', path: '/capacity?pool=phone' }]);
+  assert.deepEqual(w.cliLog, [['capacity', '--pool', 'phone', '--days', '14', '--json']]);
+});
+
+test('capacity, no flags prints "flags none"; a policy of 30 days asks for 30 and judges 30', async () => {
+  const w = capacityWorld({ tweak: body => ({ ...body, targets: [capTarget({ flags: [] })] }) });
+  await w.capacity();
+  assert.match(capLines(w)[0], /; flags none\), pair 1,/);
+  const policy30 = { ...capPolicy, capacity: { default_window_days: 30 } };
+  const v = capacityWorld({ tweak: body => ({ ...body, window: { from: iso(CAP_TO - 30 * DAY), to: iso(CAP_TO) } }) });
+  await v.capacity({ api: apiCaller(v.fetch, policy30), policy: policy30 });
+  assert.deepEqual(v.cliLog, [['capacity', '--pool', 'phone', '--days', '30', '--json']]);
+  const bad = capacityWorld();
+  await assert.rejects(bad.capacity({ policy: policy30 }), /window .* spans 14 days, not the policy's 30/);
+});
+
+test('capacity, in the smoke: step 5g runs after release and before retire; the OK line is unchanged; capacity is read-only', async () => {
+  const w = capacityWorld();
+  const line = await w.runCapacity();
+  assert.equal(line, 'HUB_SMOKE_OK v1.2.53 res-smoke-x leasable after 0 ms');
+  assert.equal(w.lines.at(-1), line);
+  const at = text => w.lines.findIndex(entry => entry.startsWith(text));
+  assert.ok(at('HUB_SMOKE release:') < at('HUB_SMOKE capacity:') && at('HUB_SMOKE capacity:') < at('HUB_SMOKE retire:'));
+  assert.deepEqual(verbs(w), ['registry list', 'registry add', 'lease', 'status', 'release', 'capacity', 'registry retire', 'lease', 'status']);
+  assert.ok(w.retired);
+});
+
+test('capacity: false (the hubSmoke default) is the exact existing call list: no /capacity and no capacity call', async () => {
+  const w = capacityWorld();
+  await w.run({ fetchImpl: w.fetch, policy: capPolicy });
+  assert.deepEqual(verbs(w), ['registry list', 'registry add', 'lease', 'status', 'release', 'registry retire', 'lease', 'status']);
+  assert.deepEqual(w.fetchLog, []);
+  const v = capacityWorld();
+  await v.run({ fetchImpl: v.fetch, policy: capPolicy, capacity: false });
+  assert.deepEqual(verbs(v), verbs(w));
+  assert.deepEqual(capLines(v), []);
+});
+
+test('capacity, a minute boundary: pair 1 differs in window, pair 2 agrees; passes with pairs 2 and no sleep', async () => {
+  const w = capacityWorld({ tweak: (body, side, pair) => (side === 'cli' && pair === 1 ? { ...body, window: { from: iso(CAP_TO - 14 * DAY - 60_000), to: iso(CAP_TO - 60_000) } } : body) });
+  let slept = 0;
+  const result = await w.capacity({ sleep: async () => { slept += 1; } });
+  assert.equal(result.pairs, 2);
+  assert.equal(slept, 0);
+  assert.equal(w.fetchLog.length, 2);
+  assert.equal(w.cliLog.length, 2);
+  assert.match(capLines(w)[0], /, pair 2, in 0 ms$/);
+  const last = capacityWorld({ tweak: (body, side, pair) => (pair < CAPACITY_PAIRS && side === 'api' ? { ...body, partial: true } : body) });
+  assert.equal((await last.capacity()).pairs, CAPACITY_PAIRS);
+});
+
+test('capacity, never agree: every pair differs in targets; fails naming the key and both values cut to 200 characters', async () => {
+  const long = 'x'.repeat(400);
+  const w = capacityWorld({ tweak: (body, side) => ({ ...body, targets: [capTarget({ members: [side === 'api' ? long : 'y'.repeat(400)] })] }) });
+  await assert.rejects(w.runCapacity(), error => {
+    assert.equal(error.step, 'capacity');
+    assert.match(error.message, /^HUB_SMOKE_FAILED capacity: GET \/capacity and hub-device capacity differ in targets: \/capacity gave \[\{.*, hub-device capacity gave \[\{.* \(3 pairs read\)$/);
+    const [, one, two] = /\/capacity gave (.*), hub-device capacity gave (.*) \(3 pairs read\)$/.exec(error.message);
+    assert.ok(one.length <= 200 && two.length <= 200, 'both values are cut to 200 characters');
+    return true;
+  });
+  assert.equal(w.fetchLog.length, CAPACITY_PAIRS);
+  assert.equal(w.cliLog.length, CAPACITY_PAIRS);
+  assert.ok(w.retired, 'the phone is retired');
+  assert.equal(w.lines.at(-1).startsWith('HUB_SMOKE cleanup: retired'), true);
+});
+
+test('capacity, the per-call keys are never compared: checked_at and synced_through differ and the pair still agrees', async () => {
+  const w = capacityWorld({ tweak: (body, side) => (side === 'cli' ? { ...body, checked_at: 'later', synced_through: { linux: null, mac: 'x' } } : body) });
+  assert.equal((await w.capacity()).pairs, 1);
+});
+
+test('capacity, an old service: 404 HUB_NO_ROUTE fails at once naming status and code; the CLI is never asked', async () => {
+  const w = capacityWorld({ apiAnswer: { status: 404, body: { code: 'HUB_NO_ROUTE', detail: 'no such route' } } });
+  await assert.rejects(w.runCapacity(), error => error.step === 'capacity' && /^HUB_SMOKE_FAILED capacity: GET \/capacity\?pool=phone answered status 404 HUB_NO_ROUTE: no such route \(the installed service predates \/capacity\)$/.test(error.message));
+  assert.equal(w.cliLog.length, 0);
+  assert.equal(w.fetchLog.length, 1);
+  assert.ok(w.retired);
+  const down = capacityWorld({ apiAnswer: { status: 503, body: { code: 'HUB_API_RESTARTING', detail: 'restarting' } } });
+  await assert.rejects(down.capacity(), /answered status 503 HUB_API_RESTARTING: restarting$/);
+  const odd = capacityWorld({ apiAnswer: { status: 200, body: { format: 2, targets: [] } } });
+  await assert.rejects(odd.capacity(), /answered status 200: no format 1 answer with a targets array/);
+  const none = capacityWorld({ apiAnswer: { status: 200, body: { format: 1, contract: 1 } } });
+  await assert.rejects(none.capacity(), /no format 1 answer with a targets array/);
+});
+
+test('capacity, the CLI is down or prints no JSON: fails at once naming the exit', async () => {
+  const w = capacityWorld({ cliAnswer: out(1, '', 'HUB_API_DOWN the Hub API is not answering') });
+  await assert.rejects(w.runCapacity(), error => error.step === 'capacity' && /^HUB_SMOKE_FAILED capacity: hub-device capacity failed \(exit 1: HUB_API_DOWN the Hub API is not answering\)$/.test(error.message));
+  assert.equal(w.fetchLog.length, 1, 'no second pair');
+  assert.ok(w.retired);
+  const text = capacityWorld({ cliAnswer: out(0, 'capacity: nothing') });
+  await assert.rejects(text.capacity(), /^Error: HUB_SMOKE_FAILED capacity: hub-device capacity --json gave no JSON document \(exit 0: capacity: nothing\)$/);
+  const array = capacityWorld({ cliAnswer: out(0, '[]') });
+  await assert.rejects(array.capacity(), /gave no JSON document/);
+});
+
+test('capacity, a wrong method, target, flag, sample or span fails naming it', async () => {
+  const wrong = [
+    ['method', body => ({ ...body, targets: [capTarget({ method: { name: 'x' } })] }), /^method\.name is "x", not "btr"$/],
+    ['two targets', body => ({ ...body, targets: [capTarget(), capTarget()] }), /^the answer lists 2 targets, not the one phone Pool$/],
+    ['no target', body => ({ ...body, targets: [] }), /^the answer lists 0 targets/],
+    ['a resource', body => ({ ...body, targets: [capTarget({ target: { kind: 'resource', id: 'phone', host: 'linux' } })] }), /^the target is \{.*"kind":"resource".*\}, not \{"kind":"pool","id":"phone"\}$/],
+    ['another pool', body => ({ ...body, targets: [capTarget({ target: { kind: 'pool', id: 'emulator', host: 'linux' } })] }), /^the target is .*"emulator".*, not/],
+    ['a flag', body => ({ ...body, targets: [capTarget({ flags: ['low-data', 'weird'] })] }), /^flags carries "weird", which is not one of low-data, no-flexible-demand,/],
+    ['flags', body => ({ ...body, targets: [capTarget({ flags: 'low-data' })] }), /^flags is "low-data", not an array$/],
+    ['a negative count', body => ({ ...body, targets: [capTarget({ sample: { ...capTarget().sample, holds: -1 } })] }), /^sample\.holds is -1, not a non-negative integer$/],
+    ['a fraction', body => ({ ...body, targets: [capTarget({ sample: { ...capTarget().sample, arrivals: 4.5 } })] }), /^sample\.arrivals is 4\.5, not a non-negative integer$/],
+    ['no sample', body => ({ ...body, targets: [capTarget({ sample: undefined })] }), /^sample\.arrivals is undefined, not a non-negative integer$/],
+    ['a 7-day span', body => ({ ...body, window: { from: iso(CAP_TO - 7 * DAY), to: iso(CAP_TO) } }), /^window .* spans 7 days, not the policy's 14$/],
+    ['no window', body => ({ ...body, window: null }), /^window is null, not ISO from and to times$/],
+  ];
+  for (const [label, change, pattern] of wrong) {
+    const w = capacityWorld({ tweak: change });
+    await assert.rejects(w.runCapacity(), error => error.step === 'capacity' && pattern.test(error.message.replace(/^HUB_SMOKE_FAILED capacity: /, '')), label);
+    assert.ok(w.retired, label);
+  }
+});
+
+test('capacity, a seam that throws still fails at capacity', async () => {
+  const w = capacityWorld();
+  await assert.rejects(w.capacity({ cli: async () => { throw new Error('cli exploded'); } }), error => error.step === 'capacity' && /hub-device capacity failed \(exit 127: cli exploded\)/.test(error.message));
+  const v = capacityWorld();
+  await assert.rejects(v.capacity({ api: async () => { throw new Error('api exploded'); } }), error => error.step === 'capacity' && /unexpected: api exploded/.test(error.message));
+});
+
+test('capacity, arguments are checked: a ref, a cli, an api, a pool, and a positive whole default_window_days', async () => {
+  const base = { ref: 'v1', cli: async () => out(0), api: async () => ({}), policy: capPolicy };
+  for (const missing of ['ref', 'cli', 'api']) await assert.rejects(capacityCheck({ ...base, [missing]: undefined }), TypeError, missing);
+  await assert.rejects(capacityCheck({ ...base, pool: '' }), TypeError);
+  for (const bad of [undefined, null, 0, -1, 1.5, NaN, Infinity, '14']) {
+    await assert.rejects(capacityCheck({ ...base, policy: { capacity: { default_window_days: bad } } }), error => error instanceof TypeError && /default_window_days must be a positive whole number/.test(error.message), String(bad));
+  }
+  await assert.rejects(capacityCheck({ ...base, policy: {} }), TypeError);
+  await assert.rejects(capacityCheck({ ...base, policy: undefined }), TypeError);
+  const bare = world();
+  await assert.rejects(bare.run({ capacity: 'yes' }), error => error instanceof TypeError && /capacity is a boolean/.test(error.message));
+  await assert.rejects(bare.run({ capacity: 1 }), TypeError);
+  assert.deepEqual(bare.log, [], 'nothing was registered');
+});
+
+test('the CLI arguments: the capacity phase is on by default and --no-capacity skips it, with the other flags', () => {
+  assert.equal(parseSmokeArgs([]).capacity, true);
+  assert.equal(parseSmokeArgs(['--no-capacity']).capacity, false);
+  assert.deepEqual(parseSmokeArgs(['--no-capacity', '--no-signals', '--lanes', '--ref', 'v1.2.65']), { hubDevice: 'hub-device', ref: 'v1.2.65', holds: true, stream: true, restart: false, lanes: true, history: false, signals: false, capacity: false });
+  assert.throws(() => parseSmokeArgs(['--capacity']), /\[--no-signals\] \[--no-capacity\] \(unknown: --capacity\)/);
+});
+
+test('runEntry forwards capacity (true by default, false for --no-capacity)', async () => {
+  const calls = [];
+  const seams = { smoke: async options => { calls.push(options); }, makeCli: command => `cli:${command}`, defaultRef: () => 'v-default' };
+  assert.equal(await runEntry([], seams), 0);
+  assert.equal(await runEntry(['--no-capacity'], seams), 0);
+  assert.deepEqual(calls.map(({ capacity }) => capacity), [true, false]);
 });
