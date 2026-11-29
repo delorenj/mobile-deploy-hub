@@ -907,8 +907,8 @@ test('a real run end to end: bump pushed, APK installed in place and read back, 
     // The saved release notes are read through the injected fetch, never the live bucket (MOBI-17 made them private,
     // so an un-injected read answered 403 here and ECONNREFUSED on a host without MinIO).
     const reads = [];
-    await quiet(() => release(host.configure('release', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: { ...host.env, GH_TOKEN: 'token' }, fetchImpl: async url => { reads.push(String(url)); return noLatest(); } }));
-    assert.deepEqual(reads, ['http://127.0.0.1:9012/builds/example-app/0.2.2/release-notes.json']);
+    await quiet(() => release(host.configure('release', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: { ...host.env, GH_TOKEN: 'token' }, fetchImpl: async url => { reads.push(String(url)); return noLatest(); }, s3Factory: async () => host.s3 }));
+    assert.deepEqual(reads, ['http://127.0.0.1:9012/builds/example-app/latest.json', 'http://127.0.0.1:9012/builds/example-app/0.2.2/release-notes.json']);
     assert.match(host.calls("gh.log"), /gh release create v0\.2\.2 [^\n]* --target [0-9a-f]{40} [\s\S]*--verify-tag\n/);
     const needs = JSON.stringify({ gate: { result: 'success' }, plan: { result: 'success', outputs: out }, android: { result: 'success' }, deliver: { result: 'success' } });
     await rm(join(f.root, 'bb-emit.log'), { force: true });
@@ -978,7 +978,7 @@ test('Re-run failed jobs finishes a deploy: same build verified without reinstal
     assert.match(host.adbCalls(), /install -r /);
     assert.equal(readFileSync(join(host.state, 'installed.apk'), 'utf8'), 'io.example.app 0.2.2 5 attempt-2');
     // The Release an earlier attempt published gets this attempt's assets.
-    await quiet(() => release(host.configure('release', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: { ...host.env, GH_TOKEN: 'token', FAKE_RELEASE_EXISTS: '0' }, fetchImpl: noLatest }));
+    await quiet(() => release(host.configure('release', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: { ...host.env, GH_TOKEN: 'token', FAKE_RELEASE_EXISTS: '0' }, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
     assert.match(host.calls('gh.log'), /gh release upload v0\.2\.2 .* --clobber/);
     // A phone ahead of the plan is never downgraded.
     await host.installApk('io.example.app 0.2.9 9');
@@ -1539,7 +1539,7 @@ test('a real run whose S26 stays busy goes green: pending "S26 busy", the blocke
     assert.ok(logs.some(line => /^HUB_RESERVATION_RELEASED adb /.test(line)));
     assert.match(summaryMarkdown(receipt), /- contention on adb \(delivery-pending\): holder job delorenj\/other#1/);
     // The run goes on: the Release step publishes a pending build, and deliver's latest.json block says only "S26 busy".
-    await quiet(() => release(as('release', 'release', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: { ...jobEnv('release'), GH_TOKEN: 'token' }, fetchImpl: noLatest }));
+    await quiet(() => release(as('release', 'release', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: { ...jobEnv('release'), GH_TOKEN: 'token' }, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
     assert.match(host.calls('gh.log'), /gh release create v0\.2\.2 /, 'the Release of a contention-pending build is published');
     const stamp = '2026-11-24T10:00:00Z';
     const device = deviceOf(loadDevices(host.env).android, receipt, { stamp });

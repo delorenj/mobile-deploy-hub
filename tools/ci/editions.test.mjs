@@ -310,7 +310,7 @@ test('a real run installs only the device edition on the S26 and in Quickdrop; t
     assert.equal(readFileSync(join(h.state, 'installed.apk'), 'utf8'), 'io.example.app 0.2.2 5 ');
     assert.doesNotMatch(h.adbCalls(), /io\.example\.beta/, 'the S26 is never even asked about the beta package');
     assert.deepEqual(readdirSync(join(h.root, 'quickdrop/builds')), ['example-app-0.2.2-5.apk'], 'Quickdrop holds the device edition only');
-    await quiet(() => release(h.configure('release', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: { ...h.env, GH_TOKEN: 'token' }, fetchImpl: notFound }));
+    await quiet(() => release(h.configure('release', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: { ...h.env, GH_TOKEN: 'token' }, fetchImpl: notFound, s3Factory: async () => h.s3 }));
     const created = readFileSync(join(h.root, 'gh.log'), 'utf8').split('\n').find(line => line.startsWith('gh release create'));
     assert.match(created, /android\/App\.apk .*hub-receipt-android\.json .*editions\/beta\/example-app-beta-0\.2\.2-5\.apk .*hub-receipt-android-edition-beta\.json/);
   } finally { await h.cleanup(); }
@@ -355,6 +355,7 @@ async function deliverHost({ policyPublic = true, manifestPublic = true, betaByt
   const sha = text => execFileSync('sha256sum', [], { input: text }).toString().slice(0, 64);
   const receipts = join(out, 'receipts');
   await mkdir(receipts, { recursive: true });
+  await writeFile(join(receipts, 'hub-receipt-plan.json'), JSON.stringify({ lane: 'plan', version: '0.2.2', sha: 'b'.repeat(40) }));
   await writeFile(join(receipts, 'hub-receipt-android.json'), JSON.stringify({ lane: 'android', outcome: deviceOutcome, version: '0.2.2', staged: { name: 'example-app-0.2.2-5.apk', bytes: deviceBytes.length, sha256: sha(deviceBytes) }, quickdrop: { status: 'skipped' }, delivery: { platform: 'android', status: 'pending', reason: "not on big-chungus's adb", sha256: sha(deviceBytes) },
     // The android lane's own receipt names every edition it built (android.mjs), private ones included.
     editions: [{ edition: 'beta', package: 'io.example.beta', staged: { name: 'example-app-beta-0.2.2-5.apk', bytes: betaBytes.length, sha256: sha(betaBytes) }, public: manifestPublic }] }));
@@ -530,7 +531,7 @@ test('a private edition rides the Release only when GitHub says the repository i
     const planned = await quiet(() => plan(h.configure('plan', ['--dry-run', 'false']), { env: h.env, home: h.root, fetchImpl: notFound, s3Factory: async () => h.s3 }));
     git(h.app, ['checkout', '-q', planned.build_sha], h.env);
     await quiet(() => android(h.configure('android', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: h.env, home: h.root, quickdropLink: async () => ({ onLan: true, reason: 'test' }) }));
-    await quiet(() => release(h.configure('release', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: { ...h.env, GH_TOKEN: 'token', GH_PRIVATE: 'false' }, fetchImpl: notFound }));
+    await quiet(() => release(h.configure('release', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: { ...h.env, GH_TOKEN: 'token', GH_PRIVATE: 'false' }, fetchImpl: notFound, s3Factory: async () => h.s3 }));
     const created = readFileSync(join(h.root, 'gh.log'), 'utf8').split('\n').find(line => line.startsWith('gh release create'));
     assert.doesNotMatch(created, /beta/, 'a public repository\'s Release carries no private edition');
     // MOBI-17: nor the private device edition (the policy does not publish it), nor its receipts

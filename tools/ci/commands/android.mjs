@@ -31,9 +31,10 @@ import { bundleFileName, digestOf, playHookEnv, uploadBundle } from '../lib/play
 import { playTargetOf } from '../lib/policy.mjs';
 import { dropApk, s26OnLan } from '../lib/quickdrop.mjs';
 import { buildReceipt, setOutputs, sha256File, writeReceipt } from '../lib/receipt.mjs';
-import { notesKey, notesText, validateNotes } from '../lib/release-notes.mjs';
-import { readObject } from '../lib/s3.mjs';
-import { applyBump, checkAppReceipt, exists, guarded, policyBanner, readReceipts, requirePlan, semver, stagingDir } from './common.mjs';
+import { notesKey, notesText, plannedNotes, assertNotesRevision } from '../lib/release-notes.mjs';
+import { jobWriter, readObject } from '../lib/s3.mjs';
+import { latestKey, parseLatest } from '../lib/latest.mjs';
+import { applyBump, checkAppReceipt, exists, guarded, policyBanner, readPlanReceipt, readReceipts, requirePlan, semver, stagingDir } from './common.mjs';
 
 // Away is the code findPhone attaches, never its wording: the message names the reason (absent, unauthorized, offline).
 const notOnAdb = error => error?.code === 'HUB_PHONE_AWAY';
@@ -334,17 +335,17 @@ export function releaseArguments({ tag, repo, sha, title, notes, assets, verifyT
 // fetchImpl reaches the build directory (the saved release notes), like plan, deliver and announce: the one read here
 // that a test must be able to answer, since an un-injected read gets whatever the live bucket says (403 for a private
 // object since MOBI-17, ECONNREFUSED on a host with no MinIO).
-export function release(config, { env = process.env, fetchImpl = fetch } = {}) {
+export function release(config, { env = process.env, fetchImpl = fetch, s3Factory = null } = {}) {
   return guarded('android-release', join(config.out, 'android'), config, env, async track => {
     track.stage = 'deliver';
-    const done = await releaseLane(config, { env, fetchImpl });
+    const done = await releaseLane(config, { env, fetchImpl, s3Factory });
     const playBundle = done.play_bundle ? { ...done.play_bundle, tag: done.tag } : undefined;
     await writeReceipt(join(config.out, 'android'), buildReceipt({ lane: 'android-release', config, env, version: config.version, androidCode: config.androidCode, notes: [`${done.updated ? 'updated' : 'published'} the private Release ${done.tag}${playBundle ? `; the exact uploaded Play bundle ${playBundle.name} rides it` : ''}`], ...(playBundle ? { play_bundle: playBundle } : {}) }), env);
     return done;
   });
 }
 
-async function releaseLane(config, { env, fetchImpl }) {
+async function releaseLane(config, { env, fetchImpl, s3Factory }) {
   if (config.dryRun) throw new Error('refusing to publish a release on a dry run');
   const manifest = await loadManifest(config.cwd, config.manifest);
   if (!semver.test(config.version)) throw new Error('release needs the plan version');
@@ -413,11 +414,24 @@ async function releaseLane(config, { env, fetchImpl }) {
   // The commit the APK was built from: the bump commit, never the commit before it.
   const sha = config.buildSha || env.GITHUB_SHA || 'HEAD';
   const digest = await sha256File(join(out, basename(spec.artifact)));
-  const buildLine = `\n\nBuild: ${basename(spec.artifact)} sha256 ${digest}.`;
-  const planNotes = readReceipts(env.HUB_RECEIPTS || join(config.out, 'receipts')).plan?.release_notes;
+  const buildLine = deviceOpen ? `\n\nBuild: ${basename(spec.artifact)} sha256 ${digest}.` : '\n\nThe Android artifact is not attached to this public Release.';
+  const planReceipt = readPlanReceipt(config, env);
   const policy = loadPolicy().policy;
-  const saved = await readObject(policy, notesKey(manifest.project.slug, config.version), { env, fetchImpl });
-  const canonical = saved ? validateNotes(JSON.parse(saved), { current: config.version, commit: sha }) : planNotes ? validateNotes(planNotes, { current: config.version, commit: sha }) : null;
+  let canonical;
+  // The Release can precede device delivery. Freeze the very same versioned snapshot
+  // under the shared app lock before gh publishes its body, so a rerun cannot change
+  // words or the previous range while delivery is pending.
+  await withLock(`s3-${manifest.project.slug}`, async () => {
+    const latestText = await readObject(policy, latestKey(manifest.project.slug), { env, fetchImpl });
+    if (latestText) assertNotesRevision(parseLatest(latestText, { slug: manifest.project.slug }), config.version, sha);
+    const key = notesKey(manifest.project.slug, config.version);
+    const saved = await readObject(policy, key, { env, fetchImpl });
+    canonical = plannedNotes(planReceipt, saved, { current: config.version, commit: sha });
+    if (!saved) {
+      const s3 = s3Factory ? await s3Factory() : await jobWriter(policy, env);
+      s3.putText(`${JSON.stringify(canonical, null, 2)}\n`, key);
+    }
+  }, { env, timeoutMs: 30 * 60_000 });
   // MOBI-17: the Release text is read by anyone who can see the repo's Releases; a private page's URL would only answer 403.
   const pageLine = accessFor(policy, manifest.project.slug).pageOpen ? `\nBuild page: https://s3.delo.sh/builds/${manifest.project.slug}/index.html` : '';
   const notes = `${canonical ? `${notesText(canonical)}${buildLine}` : `No author-written release notes were supplied for this build.\nCommit ${sha}; run ${env.GITHUB_RUN_ID ?? 'local'}.`}${playBundleNote}${pageLine}`;

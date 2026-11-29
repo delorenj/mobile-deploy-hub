@@ -38,14 +38,21 @@ export function authoredNotes(cwd, { current, previous = null, previousCommit = 
   const included = Object.keys(entries).filter(v => compareSemver(v, current) <= 0 && (!prior || compareSemver(v, prior) > 0)).sort(compareSemver);
   // A stale latest pointer can be ahead of a candidate; the plan's own downgrade guard decides whether
   // that candidate is legal. Do not make notes generation a second version authority.
-  return validateNotes({ schema: 1, version: current, commit, previous_version: prior, previous_commit: prior ? previousCommit : null, status: included.length ? 'authored' : 'missing', entries: included.map(v => ({ version: v, ...entries[v] })) });
+  return validateNotes({ schema: 1, version: current, commit, previous_version: prior, previous_commit: prior ? previousCommit : null, ...(prior ? {} : { provenance: previous ? 'unknown' : 'first' }), status: included.length ? 'authored' : 'missing', entries: included.map(v => ({ version: v, ...entries[v] })) }, { strict: true });
 }
 
-export function validateNotes(doc, { current, commit } = {}) {
-  keys(doc, ['schema', 'version', 'commit', 'previous_version', 'previous_commit', 'status', 'entries'], 'release notes');
+export function validateNotes(doc, { current, commit, strict = false } = {}) {
+  keys(doc, ['schema', 'version', 'commit', 'previous_version', 'previous_commit', 'provenance', 'status', 'entries'], 'release notes');
+  if (doc.provenance !== undefined && !['first', 'legacy', 'unknown'].includes(doc.provenance)) throw new Error('release notes provenance marker is invalid');
   if (doc.schema !== 1 || !version(doc.version) || !revision(doc.commit) || (doc.previous_version !== null && !version(doc.previous_version)) || (doc.previous_commit !== null && !revision(doc.previous_commit))) throw new Error('release notes have invalid provenance');
   if ((current && doc.version !== current) || (commit && doc.commit !== commit)) throw new Error('release notes do not match the build version and revision');
   if (!['authored', 'missing'].includes(doc.status) || !Array.isArray(doc.entries) || doc.entries.length > 100 || (doc.status === 'missing') !== (doc.entries.length === 0)) throw new Error('release notes status disagrees with entries');
+  if (doc.provenance === 'legacy' && (doc.previous_version !== null || doc.previous_commit !== null || doc.status !== 'missing')) throw new Error('legacy notes cannot claim a known previous build or authored entries');
+  if (['first', 'unknown'].includes(doc.provenance) && (doc.previous_version !== null || doc.previous_commit !== null)) throw new Error('notes with unknown or first provenance cannot name a previous build');
+  // Persisted schema-1 objects may predate exact previous revisions. Read those
+  // immutably and label the missing endpoint unknown; new plans must be complete.
+  if (strict && doc.previous_version && !doc.previous_commit) throw new Error('release notes previous version needs its exact revision');
+  if (!doc.previous_version && doc.previous_commit) throw new Error('release notes previous revision needs its version');
   if (doc.previous_version && compareSemver(doc.previous_version, doc.version) >= 0) throw new Error('release notes previous version must precede this build');
   let last = doc.previous_version;
   for (const entry of doc.entries) {
@@ -65,16 +72,47 @@ export function persistedNotes(saved, candidate, { current, commit }) {
   return saved ? validateNotes(JSON.parse(saved), { current, commit }) : validateNotes(candidate, { current, commit });
 }
 
+export function plannedNotes(plan, saved, { current, commit }) {
+  // A missing artifact is not a legacy plan. A saved snapshot can rescue a rerun, but
+  // otherwise transport loss must not freeze invented absence as canonical history.
+  const prior = saved ? validateNotes(JSON.parse(saved), { current, commit }) : null;
+  if (!plan) {
+    if (prior) return prior;
+    throw new Error(`the plan receipt for ${current} is missing; restore the plan artifact before publishing release notes or the build`);
+  }
+  if (plan.version !== current || plan.sha !== commit) throw new Error('the plan receipt does not match the build version and revision');
+  // A present field is never legacy, even when its value is null or false.
+  const supplied = Object.hasOwn(plan, 'release_notes')
+    ? validateNotes(plan.release_notes, { current, commit, strict: true })
+    : null;
+  if (prior) return prior; // Saved words/range win, but malformed current transport is still refused.
+  return supplied ?? validateNotes({ schema: 1, version: current, commit, previous_version: null, previous_commit: null, provenance: 'legacy', status: 'missing', entries: [] });
+}
+
+export function assertNotesRevision(latest, version, commit) {
+  for (const platform of ['android', 'ios']) {
+    const block = latest?.[platform];
+    if (block?.version === version && block.commit !== commit) throw new Error(`the ${platform} build for ${version} has a different revision than its release notes`);
+  }
+  if (latest?.version === version && latest.commit !== commit) throw new Error(`the latest pointer for ${version} has a different revision than its release notes`);
+}
+
+export function notesRange(doc) {
+  return doc.previous_version
+    ? `${doc.previous_version}${doc.previous_commit ? '' : ' (previous revision unknown)'} → ${doc.version}`
+    : `${doc.provenance === 'first' ? 'first published build' : 'previous published build unknown'} → ${doc.version}`;
+}
+
 export function notesText(doc) {
   validateNotes(doc);
-  const range = doc.previous_version ? `${doc.previous_version} → ${doc.version}` : `first published build → ${doc.version}`;
+  const range = notesRange(doc);
   const lines = [`Release notes for ${doc.version}`, `Source ${doc.previous_commit ?? 'unknown'}..${doc.commit} (${range})`, ''];
   if (doc.entries.length && !doc.entries.some(entry => entry.version === doc.version)) lines.push('No author-written release notes were supplied for this build. Earlier authored entries in the published range follow.');
   if (doc.status === 'missing') lines.push('No author-written release notes were supplied for this build. See the source range and run for details.');
   else {
     for (const entry of doc.entries) {
       lines.push(`${entry.version} — ${entry.kind === 'app' ? 'App-visible' : 'Backend / maintenance'}`);
-      for (const [field, title] of [['whats_new', "What's new"], ['try', 'What to try'], ['limitations', 'Known limitations']]) if (entry[field].length) lines.push(`${title}:`, ...entry[field].map(line => `- ${line}`));
+      for (const [field, title] of [['whats_new', "What's new"], ['try', 'What to try'], ['limitations', 'Known limitations']]) lines.push(`${title}:`, ...(entry[field].length ? entry[field].map(line => `- ${line}`) : ['None specified.']));
       lines.push('');
     }
     lines.push('These are explicitly authored entries in the published range; unannotated changes may also exist.');

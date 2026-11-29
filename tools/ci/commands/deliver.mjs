@@ -32,9 +32,9 @@ import { manifestPlist, resizeIcon } from '../lib/ota.mjs';
 import { appPage, editionPage, indexPage } from '../lib/pages.mjs';
 import { appFor, editionPinOf } from '../lib/policy.mjs';
 import { buildReceipt, publicReason, sha256File, writeReceipt } from '../lib/receipt.mjs';
-import { notesKey, persistedNotes, validateNotes } from '../lib/release-notes.mjs';
+import { assertNotesRevision, notesKey, plannedNotes } from '../lib/release-notes.mjs';
 import { jobWriter, publishPages, pruneVersions, readObject } from '../lib/s3.mjs';
-import { catchupNote, firstLine, guarded, installCurrent, isoNow, parseNeeds, policyBanner, publicCopy, pruneStaging, readReceipts, requirePlan, runOf, stagingDir } from './common.mjs';
+import { catchupNote, firstLine, guarded, installCurrent, isoNow, parseNeeds, policyBanner, publicCopy, pruneStaging, readPlanReceipt, readReceipts, requirePlan, runOf, stagingDir } from './common.mjs';
 
 // A device's state in latest.json, from its lane's own receipt: a lane that failed (the build, the device's checks, the
 // install or the readback) is failed; a lane that finished keeps the delivery it recorded (installed, pending), even
@@ -108,19 +108,17 @@ export async function deliver(config, { env = process.env, home = homedir(), fet
     const base = policy.delivery.s3.public;
     const needs = parseNeeds(env.HUB_NEEDS);
     const receipts = readReceipts(env.HUB_RECEIPTS || join(config.out, 'receipts'));
+    const planReceipt = readPlanReceipt(config, env);
     const staging = stagingDir(env, devices, home);
     const run = runOf(env);
     const correlation = correlationFor(env);
     const stamp = isoNow(now());
-    const commit = config.buildSha || receipts.plan?.sha || env.GITHUB_SHA;
+    const commit = config.buildSha || planReceipt?.sha || env.GITHUB_SHA;
     if (!/^[0-9a-f]{7,40}$/.test(commit ?? '')) throw new Error('deliver cannot name the commit the build came from');
     const catchup = receipts.gate?.gate?.catchup ?? {};
     const uploads = [];
     const candidates = { android: null, ios: null };
     const notes = [];
-    const releaseNotes = receipts.plan?.release_notes
-      ? validateNotes(receipts.plan.release_notes, { current: config.version, commit })
-      : validateNotes({ schema: 1, version: config.version, commit, previous_version: null, previous_commit: null, status: 'missing', entries: [] }); // old plan receipts
 
     // A lane that succeeded always leaves a receipt for this version; one this job cannot read (an artifact that did
     // not download, or expired before a rerun) would publish nothing and still look green.
@@ -219,6 +217,11 @@ export async function deliver(config, { env = process.env, home = homedir(), fet
       const currentText = await readObject(policy, latestKey(slug), { fetchImpl, env });
       const current = currentText ? parseLatest(currentText, { slug }) : null;
       const merged = mergeLatest({ current, candidates, top, stamp, log });
+      if (merged.moved) {
+        assertNotesRevision(current, config.version, commit);
+        const saved = await readObject(policy, notesKey(slug, config.version), { fetchImpl, env });
+        plannedNotes(planReceipt, saved, { current: config.version, commit });
+      }
       if (merged.latest) {
         serializeLatest(merged.latest);
         appPage({ latest: merged.latest });
@@ -230,8 +233,11 @@ export async function deliver(config, { env = process.env, home = homedir(), fet
           const text = await readObject(policy, editionLatestKey(slug, edition.name), { fetchImpl, env });
           const current = text ? parseEditionPointer(text, { slug, edition: edition.name }) : null;
           const verdict = mayReplaceEdition(current, edition.candidate);
+          const saved = await readObject(policy, notesKey(slug, config.version), { fetchImpl, env });
+          assertNotesRevision(merged.latest, config.version, commit);
+          const canonical = plannedNotes(planReceipt, saved, { current: config.version, commit });
           serializeEditionPointer(edition.candidate);
-          editionPage(edition.candidate);
+          editionPage(edition.candidate, { releaseNotes: canonical });
           edition.pointer = verdict.replace ? 'would replace' : 'kept';
           log(`HUB_EDITION_DRY_RUN ${edition.name} would publish ${verdict.replace ? `${edition.candidate.key}, its checksum, receipt, ${editionLatestKey(slug, edition.name)} and ${editionPageKey(slug, edition.name)}` : `nothing (${verdict.reason})`}; nothing was written`);
         } catch (error) { failEdition(edition, error, notes, log); }
@@ -252,12 +258,14 @@ export async function deliver(config, { env = process.env, home = homedir(), fet
       const merged = mergeLatest({ current, candidates, top, stamp, log });
       pointer = merged.pointer;
       if (merged.latest && merged.moved) {
+        assertNotesRevision(current, config.version, commit);
+        assertNotesRevision(merged.latest, config.version, commit);
         const key = notesKey(slug, config.version);
-        const saved = merged.latest.version === config.version ? await readObject(policy, key, { fetchImpl, env }) : null;
-        // A version already published (including the other platform's earlier delivery) owns its notes.
-        // An old release without notes stays missing; never silently rewrite its record from newer sources.
-        const canonical = persistedNotes(saved, releaseNotes, { current: config.version, commit });
-        if (!saved && merged.latest.version === config.version) s3.putText(`${JSON.stringify(canonical, null, 2)}\n`, key);
+        const saved = await readObject(policy, key, { fetchImpl, env });
+        // Decide the delivered version's snapshot before writing any build bytes or pointers.
+        // A missing plan artifact is transport loss, not evidence of legacy missing notes.
+        const canonical = plannedNotes(planReceipt, saved, { current: config.version, commit });
+        if (!saved) s3.putText(`${JSON.stringify(canonical, null, 2)}\n`, key);
         // 1. versioned objects, for the blocks this run moves (an older run's bytes are not uploaded over a newer pointer)
         for (const upload of uploads) if (pointer[upload.platform] === 'replaced') s3.put(upload.file, upload.key);
         // The device edition's receipt file names no extra edition: a private one is not even mentioned publicly.
@@ -288,7 +296,7 @@ export async function deliver(config, { env = process.env, home = homedir(), fet
       // 7. each public edition, in its own folder with its own pointer, after everything the device needs: a failure here
       // is that edition's alone.
       for (const edition of editions.filter(item => item.candidate)) {
-        try { await publishEdition({ s3, policy, slug, edition, receipts, run, correlation, env, fetchImpl, log, notes }); } catch (error) { failEdition(edition, error, notes, log); }
+        try { await publishEdition({ s3, policy, slug, edition, receipts, planReceipt, latest: merged.latest, run, correlation, env, fetchImpl, log, notes }); } catch (error) { failEdition(edition, error, notes, log); }
       }
     }, { env, timeoutMs: 30 * 60_000 });
 
@@ -383,17 +391,24 @@ async function editionCandidate({ entry, name, spec, pin, open, manifest, slug, 
 
 // Inside the s3-<slug> lock: the bytes (APK, checksum, receipt) first, then the pointer, then the page, then retention.
 // The pointer moves forward only; an older or foreign build of the same release leaves it alone.
-async function publishEdition({ s3, policy, slug, edition, receipts, run, correlation, env, fetchImpl, log, notes }) {
+async function publishEdition({ s3, policy, slug, edition, receipts, planReceipt, latest, run, correlation, env, fetchImpl, log, notes }) {
   const text = await readObject(policy, editionLatestKey(slug, edition.name), { fetchImpl, env });
   const current = text ? parseEditionPointer(text, { slug, edition: edition.name }) : null;
   const verdict = mayReplaceEdition(current, edition.candidate);
   if (!verdict.replace) { edition.pointer = 'kept'; log(`HUB_EDITION_POINTER ${edition.name} ${verdict.reason}`); return; }
   const next = edition.candidate;
+  if (current?.version === next.version && current.commit !== next.commit) throw new Error('the edition build has a different revision than its release notes');
+  assertNotesRevision(latest, next.version, next.commit);
+  const key = notesKey(slug, next.version);
+  const saved = await readObject(policy, key, { fetchImpl, env });
+  const canonical = plannedNotes(planReceipt, saved, { current: next.version, commit: next.commit });
+  const page = editionPage(next, { releaseNotes: canonical });
+  if (!saved) s3.putText(`${JSON.stringify(canonical, null, 2)}\n`, key);
   s3.put(edition.file, next.key);
   s3.putText(checksumLine(next.sha256, next.key.split('/').pop()), `${next.key}.sha256`);
   s3.putText(`${JSON.stringify(publicCopy({ run, correlation, hub_ref: env.HUB_REF || null, receipt: receipts[editionLane(edition.name)] }), null, 2)}\n`, editionReceiptKey(slug, edition.name, next.version));
   s3.putText(serializeEditionPointer(next), editionLatestKey(slug, edition.name));
-  s3.putText(editionPage(next), editionPageKey(slug, edition.name));
+  s3.putText(page, editionPageKey(slug, edition.name));
   const removed = pruneEdition({ s3, policy, slug, edition: edition.name, pointer: next });
   if (removed.length > 0) notes.push(`pruned ${removed.length} old ${edition.name} edition objects`);
   edition.pointer = 'replaced';

@@ -29,8 +29,8 @@ test('authored input covers the full published range without inventing missing v
     assert.deepEqual(one.entries.map(entry => entry.version), ['1.1.0', '1.2.0']);
     assert.equal(one.previous_commit, prev);
     assert.match(notesText(one), /Backend \/ maintenance/);
-    assert.deepEqual(authoredNotes(other, { current: '1.2.0', previous: '1.0.0', commit: sha }).entries, []);
-    assert.equal(authoredNotes(other, { current: '1.2.0', previous: '1.0.0', commit: sha }).status, 'missing');
+    assert.deepEqual(authoredNotes(other, { current: '1.2.0', previous: '1.0.0', previousCommit: prev, commit: sha }).entries, []);
+    assert.equal(authoredNotes(other, { current: '1.2.0', previous: '1.0.0', previousCommit: prev, commit: sha }).status, 'missing');
   } finally { rmSync(root, { recursive: true, force: true }); rmSync(other, { recursive: true, force: true }); }
 });
 
@@ -94,8 +94,8 @@ test('page regeneration reads immutable versioned notes, including retained hist
   const policy = loadPolicy().policy;
   const latest = sampleLatest();
   const slug = latest.slug;
-  const canonical = { ...full(), version: latest.version, previous_version: null, entries: [note(latest.version)] };
-  const objects = new Map([[notesKey(slug, latest.version), JSON.stringify(canonical)], [notesKey(slug, '0.0.1'), JSON.stringify({ ...full(), version: '0.0.1', previous_version: null, entries: [note('0.0.1')] })]]);
+  const canonical = { ...full(), version: latest.version, commit: latest.commit, previous_version: null, previous_commit: null, entries: [note(latest.version)] };
+  const objects = new Map([[notesKey(slug, latest.version), JSON.stringify(canonical)], [notesKey(slug, '0.0.1'), JSON.stringify({ ...full(), version: '0.0.1', previous_version: null, previous_commit: null, entries: [note('0.0.1')] })]]);
   const writes = [];
   const s3 = { list: () => [{ key: `${slug}/0.0.1/${slug}-0.0.1-1.apk`, size: 500 }], putText: (text, key) => writes.push({ text, key }) };
   const urls = [];

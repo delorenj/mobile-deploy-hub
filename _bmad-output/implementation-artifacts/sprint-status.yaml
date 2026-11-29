@@ -151,7 +151,7 @@ development_status:
   epic-11-retrospective: optional
 
   epic-12: backlog
-  12-1-the-demand-sample-is-defined-once: backlog
+  12-1-the-demand-sample-is-defined-once: done
   12-2-the-fold-advances-on-request-and-never-blocks-the-loop: backlog
   12-3-the-replay-is-bounded-deterministic-and-honest-about-its-ran: backlog
   12-4-the-modelled-number-appears-only-where-it-is-valid: backlog
