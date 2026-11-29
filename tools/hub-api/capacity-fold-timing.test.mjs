@@ -1,10 +1,10 @@
-// Story 12.2 (NFR-7, AD-56): the fold's time budgets (held on its CPU time, see `timed`) on generated fixtures in a temp dir. Every run is cold (a fresh cache, the first call) and
+// Story 12.2 (NFR-7, AD-56): the fold's wall-time budgets on generated fixtures in a temp dir. Every run is cold (a fresh cache, the first call) and
 // runs with its yields (a `setImmediate` between two targets, and between two 256 KiB chunks). The numbers are the spec's: a 30 000-request one-target
 // answer under 1 s; a realistic answer (about 6 000 requests over 30 days) under 1 s unfiltered and under 200 ms for one target.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, loadavg, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
@@ -80,10 +80,8 @@ function scratch() {
   return { root, env, ask, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
-// One cold run (`ask` makes a fresh cache every call). The suite runs its files in parallel on a host shared with every agent, so one run's
-// wall time can be inflated by load that is not the fold's (v1.2.66's first release check: 1226 ms wall at load 33 on 32 threads). The budget
-// is held on the fold's own work, this process's CPU time (user + system) over the run, which another process's load does not inflate; the
-// wall time is reported beside it. A budget is met when one of at most three cold runs meets it, and the fastest is reported.
+// One cold run (`ask` makes a fresh cache every call), timed on the wall clock (the NFR's measure), with this process's CPU time reported beside
+// it. A budget is met when one of at most three cold runs meets it, and the fastest is reported.
 const timed = async (run, budget) => {
   let best = null;
   for (let attempt = 0; attempt < 3 && (best === null || best.ms >= budget); attempt += 1) {
@@ -91,26 +89,39 @@ const timed = async (run, budget) => {
     const cpu = process.cpuUsage();
     const answer = await run();
     const used = process.cpuUsage(cpu);
-    const ms = (used.user + used.system) / 1000;
-    const wall = performance.now() - began;
-    if (best === null || ms < best.ms) best = { answer, ms, wall };
+    const ms = performance.now() - began;
+    if (best === null || ms < best.ms) best = { answer, ms, cpu: (used.user + used.system) / 1000 };
   }
   return best;
 };
 
-test('a 30 000-request one-target answer is built cold in under 1 s', async () => {
+// A wall-time budget cannot be measured on an oversubscribed host: big-chungus is shared with every agent, and v1.2.66's release check
+// missed these budgets at load 33-50 on 32 threads (1226 ms, then 1812 ms wall, 1661 ms CPU: contention slows the CPU time too) while
+// they pass by a wide margin alone. A missed budget on a host whose 1-minute load is above its core count skips the assertion with the
+// numbers, never passes it; on a host that is not oversubscribed (an idle box, the GitHub-hosted leg of check.yml on every push) a miss
+// fails as before. A met budget always passes.
+const oversubscribed = () => loadavg()[0] > availableParallelism();
+const within = (t, { ms, cpu }, budget, label) => {
+  if (ms < budget) return true;
+  const numbers = `${label}${ms.toFixed(0)} ms wall (${cpu.toFixed(0)} ms cpu), budget ${budget} ms`;
+  if (oversubscribed()) { t.skip(`${numbers}: not measurable, the host is oversubscribed (load ${loadavg()[0].toFixed(1)} on ${availableParallelism()} cores)`); return false; }
+  assert.fail(numbers);
+};
+
+test('a 30 000-request one-target answer is built cold in under 1 s', async t => {
   const s = scratch();
   try {
     generate(s.env.HUB_EVENT_DIR, 'linux', 30_000, [['adb', null]], 1);
-    const { answer, ms, wall } = await timed(() => s.ask({ target: { kind: 'resource', id: 's26' } }), 1000);
+    const best = await timed(() => s.ask({ target: { kind: 'resource', id: 's26' } }), 1000);
+    const { answer } = best;
     assert.equal(answer.cached, false);
     assert.equal(answer.targets.length, 1);
     assert.ok(answer.targets[0].trace.length >= 29_000, `${answer.targets[0].trace.length} records`);
-    assert.ok(ms < 1000, `${ms.toFixed(0)} ms cpu (${wall.toFixed(0)} ms wall)`);
+    within(t, best, 1000, '');
   } finally { s.cleanup(); }
 });
 
-test('a realistic fixture (about 6 000 requests over 30 days) answers unfiltered under 1 s and one target under 200 ms, both cold', async () => {
+test('a realistic fixture (about 6 000 requests over 30 days) answers unfiltered under 1 s and one target under 200 ms, both cold', async t => {
   const s = scratch();
   try {
     generate(s.env.HUB_EVENT_DIR, 'linux', 2_400, [['adb', null], ['s24', null], ['s24', 'phone'], ['adb', 'phone']], 2);
@@ -119,10 +130,10 @@ test('a realistic fixture (about 6 000 requests over 30 days) answers unfiltered
     const all = await timed(() => s.ask(), 1000);
     assert.equal(all.answer.targets.length, 6);
     assert.ok(all.answer.targets.every(entry => entry.trace.length > 0));
-    assert.ok(all.ms < 1000, `unfiltered ${all.ms.toFixed(0)} ms cpu (${all.wall.toFixed(0)} ms wall)`);
+    if (!within(t, all, 1000, 'unfiltered ')) return;
     const one = await timed(() => s.ask({ target: { kind: 'resource', id: 'ios-lane' } }), 200);
     assert.equal(one.answer.targets.length, 1);
     assert.ok(one.answer.targets[0].trace.length >= 2_300);
-    assert.ok(one.ms < 200, `one target ${one.ms.toFixed(0)} ms cpu (${one.wall.toFixed(0)} ms wall)`);
+    within(t, one, 200, 'one target ');
   } finally { s.cleanup(); }
 });
