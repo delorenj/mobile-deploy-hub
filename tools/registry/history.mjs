@@ -63,7 +63,7 @@ export function decodeCursor(text) {
 
 // ---- the query ----
 
-function timeOf(text, key) {
+export function timeOf(text, key) {
   const ms = TIME.test(text) ? Date.parse(text) : NaN;
   if (!Number.isFinite(ms)) throw usage('bad-range', `${key} must be an ISO time (2026-11-01T00:00:00Z)`);
   return ms;

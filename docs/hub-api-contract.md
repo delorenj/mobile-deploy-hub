@@ -4,6 +4,8 @@ Status: contract 1, 2026-11-25
 
 Behaviour note, 2026-11-28 (Story 11.9, AD-64, FR-11): the Hub API's `POST /reservations/{run_key}/force-release` is forwarded by its body's `name`. A `name` that resolves to a Resource of another host (`mac-ios`, the iPad lane on the Mac) is sent to that host's Host Agent as the door `api` with the body as received (`why`, `holder`, `actor`, `name`, the `actor` defaulted to `{holder, via: 'api'}` when the body has none) and no `resource` record, and the Mac's answer, success or problem, is relayed as it came; a `name` of this host's lock, an absent `name` and a name that resolves to nothing run here as before. A Mac that does not answer is `HUB_DEVICE_AWAY` (503, exit 75, `reason: host-unreachable`) and, once marked unreachable, fails before any call. The Host Agent's public route stays gated (`HUB_WRONG_HOST` for another host's lock) and `hub-device force-release --reservation` still acts on its own host. `control-surface` is documented as an actor `via` (the page's). No route, shape field, error code or body key changed, so `contract` stays 1.
 
+Additive note, 2026-11-29 (Story 12.5, AD-55, FR-19, FR-21): `GET /capacity?from&to[&pool|&resource]` is a Hub API route of contract 1 (see `Capacity`), the capacity estimate that was reserved for v1c. It answers, for every Pool and live Resource or for the one named, how much waiting one more device would save over a window, replayed from the Event Log: measured figures, a replayed range at one more Resource, a modelled point only where the math is valid, and the sample, method and flags that say how far to trust it. The Host Agent has no such route and answers 404 `HUB_NO_ROUTE`. `HUB_USAGE` gains the reasons `bad-window` and `bad-target`, and `HUB_HOST_UNKNOWN` covers the route like `/utilisation`; no error code was added, no existing route or field changed, and `contract` stays 1.
+
 Additive note, 2026-11-26 (Story 10.4): contract 1 is frozen in `tools/hub-api/contract-freeze.json`, which `contract.test.mjs` holds as a floor (a route, shape field, error code or problem extension member listed there can never leave this document; additions pass). Every route row gained a `Calls` cell, a route name is reserved for v1c (see Reserved), and a `Lease` on a `dedicated_qa` Resource serves `env.ANDROID_SERIAL` as `null`. No route or shape changed, and the `null` is AD-30's existing redaction rule (keys stay, values `null`) applied to the Lease, so `contract` stays 1.
 
 Additive note, 2026-11-28 (Story 11.2): every waiter row of the `Status` and `HostView` shapes gains `claimant_kind`, the ticket's value as written (`null` when it has none). `contract` stays 1 and old readers ignore the field. A reader builds the Claimant of a row as `{kind, holder, repo, run}` where `holder`, `repo` and `run` are the row's (`null` when missing) and `kind` is: the row's `claimant_kind` when it is a non-empty string; else `hub-job` for a `hub-job` row and `deploy` for any other non-Lease row; else `null` for a Lease row (a missing, `null` or empty `kind` counts as a Lease). `claimantOf` in `tools/registry/signals.mjs` is the hub's own implementation of this rule.
@@ -46,6 +48,7 @@ The Hub API is the one writer of the Registry (design v1.1, AD-42). Holocene's p
 | GET | `/stream` | StreamFrame | 8.4 | `claims.statusView` |
 | GET | `/history` | History | 10.2 | `events.readEventsFrom` |
 | GET | `/utilisation` | Utilisation | 10.3 | `events.readEventsFrom` |
+| GET | `/capacity` | Capacity | 12.5 | `capacity.estimate` |
 | POST | `/agent/push` | AgentPushAck | 9.5 | `replica.createReplicas` |
 | POST | `/registry/resources` | Resource | 6.6 | `store.updateRegistry` |
 | POST | `/registry/resources/{id}` | Resource | 6.7 | `store.updateRegistry` |
@@ -58,15 +61,11 @@ The Hub API is the one writer of the Registry (design v1.1, AD-42). Holocene's p
 | POST | `/requests/{id}/cancel` | Cancel | 7.5 | `claims.cancel` |
 | POST | `/reservations/{run_key}/force-release` | ReservationForceRelease | 7.7 | `claims.forceReleaseReservation` |
 
-`Calls` names the one library export a route runs, as `<module>.<export>`, so a client reads what a route does from the code that does it. The modules are `claims` (`tools/device/claims.mjs`), `store` (`tools/registry/store.mjs`), `events` (`tools/ci/lib/events.mjs`), `replica` (`tools/hub-api/replica.mjs`) and `receipt` (`tools/ci/lib/receipt.mjs`). `contract.test.mjs` checks each cell equals the route's `calls`, that the export is a function and that a service module imports it.
+`Calls` names the one library export a route runs, as `<module>.<export>`, so a client reads what a route does from the code that does it. The modules are `claims` (`tools/device/claims.mjs`), `store` (`tools/registry/store.mjs`), `events` (`tools/ci/lib/events.mjs`), `replica` (`tools/hub-api/replica.mjs`), `receipt` (`tools/ci/lib/receipt.mjs`) and `capacity` (`tools/registry/capacity.mjs`). `contract.test.mjs` checks each cell equals the route's `calls`, that the export is a function and that a service module imports it.
 
 ## Reserved
 
-Names a later release will add, recorded here so v1c can claim them and nothing else uses them. They are not routes of contract 1: the services answer them 404 `HUB_NO_ROUTE`, and no code mentions them.
-
-| Reserved | For | Release |
-|----------|-----|---------|
-| `GET /capacity` | the Capacity Estimate (how many Leases a Pool can take now) | v1c |
+No name is reserved. `GET /capacity`, which this section held for v1c, became a route of contract 1 in Story 12.5 (see Routes and `Capacity`). A later release that reserves a name lists it here, so nothing else uses it until the release adds it.
 
 ## Shapes
 
@@ -449,6 +448,112 @@ The Resources are the Registry's live ones, plus any retired at or after `from`,
 - `synced_through.*` by host key, as for `History`: an ISO time, or `null`; this host's own is the request's receipt time
 - `checked_at` an ISO time, the service's clock when it received the request
 
+### Capacity
+
+`GET /capacity?from&to[&pool|&resource]` (Story 12.5, FR-19, FR-21, AD-55): how much waiting one more device would save. For every Pool and live Resource (or the one named) over the window `[from, to)`, the hub replays the target's logged demand, as pinned and flexible requests with their waits and holds, at its current device count `c` and at `c + 1`, and serves the figures it measured, the range the replay gives, and a modelled point where the math is valid. Every number is computed in the hub; a client renders. Hub API only: the Host Agent answers 404 `HUB_NO_ROUTE`. It writes nothing of its own (only a peer call's mark and the replica writer's pushes, as `/history`).
+
+Query. Every key is optional and no key may repeat and no value may be empty or longer than 256 characters; any other key is 400 `HUB_USAGE` `bad-query`. `from` and `to` are ISO times as for `/history`, floored to the minute; a bad time, or `from` not before the effective `to`, is `bad-range`. `to` defaults to the request's receipt time floored to the minute and is never later than it (a later `to` is clipped to it); `from` defaults to `to` less the policy's `capacity.default_window_days` (14) days. A window longer than the policy's `capacity.max_window_days` (30) days is `bad-window` (one of exactly that length passes). `pool` names one Pool and `resource` one Resource by id; both together is `bad-target`, and so is a name that is no Pool, or no Resource, of the Registry as of `to` (a Resource that did not exist yet at `to`, or was retired by then, is unknown). Every refusal is raised before the Event Log is read. With neither, the answer lists every Pool, then every Resource, in the Registry's order. A `to` before a Resource's `created_at` gives the estimate the hub gave before that Resource was added: nothing at or after `to` is read, and membership is the Registry as of `to` (a Resource created at exactly `to` is included).
+
+Meaning of a target. `c` is the target's device count: a Pool's members, a single Resource's 1, an emulator target's slots. A request is pinned (it asked for one device) or flexible (any member could serve it); a single Resource is all pinned, so its saving is 0 and it carries `no-flexible-demand`. The measured figures (`measured`) come from the window's logged outcomes and never from a replay. `replay` is the hub's replay at `c` and at `c + 1`, each figure a `{lo, hi}` range (`lo <= hi`) and never a lone point: the optimistic scenario's minimum and the pessimistic scenario's maximum over the full window and every leave-one-day-out window. `savings_hours_per_week` is the range of the paired difference of replayed total waiting at `c` and at `c + 1`, in hours per week. `model` is Erlang C times Allen-Cunneen over the flexible demand, and is `null` on low data, on a pinned share at or over the policy's cap, or on fewer than 3 flexible arrivals; at an offered load of `c` or more it is an unstable object with no figure and the replay is `transient`. No Erlang A figure is ever served. `method.notes` says how membership is read (current Registry attributes, since a `registry-*` event names only the keys that changed) and that a no-wait try on a busy lock writes no event, so arrivals are undercounted while the device is busy.
+
+Flags, from a closed set, in this order: `low-data` (fewer served holds than the one ETA low-data threshold), `no-flexible-demand`, `high-abandonment` (the measured abandoned share is over the policy's `capacity.abandon_flag_share`), `model-mismatch` (`fidelity`, the mid-scenario replayed wait over the measured wait, is outside the policy's `capacity.fidelity_band`), `transient`, `partial` (the answer is partial: a peer host's log may lack the window) and `ios-contention-revisit` (the policy's `capacity.contention_revisit_count` or more `ios-lane-contention` timeouts on the target's own locks within less than `capacity.contention_revisit_days` days of each other). The thresholds themselves are never served.
+
+The answer is built from the capacity fold, which the service keeps in memory (never on disk, no timer): it reads each host's Event Log months once and afterwards only the bytes appended, memoizes finished targets by window, positions and Registry revision, and gives the event loop a turn between targets. A repeat of the same window over an unchanged log is a memo hit (a default `to` moves with the receipt minute); `partial` and `synced_through` are computed on every call and never memoized. Gaps are as for `/history`: a peer whose replica may lack the window is asked to push first, and a window the replica cannot be shown to cover answers `partial: true`. Each served answer logs one `HUB_CAPACITY target=<all|pool:<id>|resource:<id>> window=<from>/<to> ms=<n> cached=<true|false>` line.
+
+- `format` always `1`
+- `contract` the contract version of this document
+- `window.from` an ISO time, the window's start (floored to the minute)
+- `window.to` an ISO time, the window's end (floored, and never later than the request's receipt time)
+- `checked_at` an ISO time, the service's clock when it received the request
+- `partial` `true` when some peer's `synced_through` is `null` or before `to`
+- `synced_through.*` by host key, as for `History`: an ISO time, or `null`; this host's own is the request's receipt time
+- `targets[].target.kind` `pool` or `resource`
+- `targets[].target.id` the Pool's name, or the Resource's id
+- `targets[].target.host` the host key the target lives on, or `null` (a Pool with no match)
+- `targets[].members` the Resource ids of the target (an emulator target's is the emulator Resource: its devices are slots)
+- `targets[].c` the device count, the replay's baseline
+- `targets[].sample.arrivals` the window's pinned and flexible arrivals
+- `targets[].sample.holds` how many of them were served a Hold
+- `targets[].sample.flexible` how many were flexible
+- `targets[].sample.pinned` how many were pinned
+- `targets[].sample.censored` how many were still waiting at the window's end
+- `targets[].sample.excluded.hub_job` arrivals left out of the sample: a Hub job's
+- `targets[].sample.excluded.internal` arrivals left out: the emulator gate's own lock
+- `targets[].sample.excluded.smoke` arrivals left out: a smoke test's
+- `targets[].sample.excluded.admin` arrivals left out: an administrative Hold's
+- `targets[].sample.excluded.match` arrivals left out: a `match` request that is neither this target's nor wholly another's
+- `targets[].pinned_share` the pinned share of the arrivals, or `null` with none
+- `targets[].low_data` `true` when the served holds are under the one ETA low-data threshold
+- `targets[].method.name` the method (`btr`)
+- `targets[].method.warmup_h` the replay's warm-up in hours (the policy's)
+- `targets[].method.traces` how many traces were replayed (the full window and each leave-one-day-out window)
+- `targets[].method.scenarios` how many scenarios ran over each trace
+- `targets[].method.notes` the method's notes, as text
+- `targets[].measured.arrivals_per_week` the window's arrivals per week
+- `targets[].measured.hold_mean_ms` the served holds' mean, or `null`
+- `targets[].measured.hold_var_ms2` the served holds' sample variance, or `null` under two
+- `targets[].measured.wait_mean_ms` the measured wait's mean, or `null`
+- `targets[].measured.wait_p95_ms` the measured wait's 95th percentile, or `null`
+- `targets[].measured.utilisation` the share of the window the target's devices were busy, or `null` with no device
+- `targets[].measured.abandoned_share` the share of arrivals that timed out, or `null` with none
+- `targets[].replay.c.wait_mean_ms.lo` the replayed mean wait at `c`: the range's low, in ms
+- `targets[].replay.c.wait_mean_ms.hi` the range's high
+- `targets[].replay.c.wait_p95_ms.lo` the replayed 95th percentile wait at `c`: the range's low
+- `targets[].replay.c.wait_p95_ms.hi` the range's high
+- `targets[].replay.c.abandoned.lo` the replayed abandoned share at `c`: the range's low
+- `targets[].replay.c.abandoned.hi` the range's high
+- `targets[].replay.c.transient` `true` when the model says the queue at `c` has no steady state
+- `targets[].replay.c_plus_1.wait_mean_ms.lo` as for `replay.c`, at `c + 1`
+- `targets[].replay.c_plus_1.wait_mean_ms.hi` as above
+- `targets[].replay.c_plus_1.wait_p95_ms.lo` as above
+- `targets[].replay.c_plus_1.wait_p95_ms.hi` as above
+- `targets[].replay.c_plus_1.abandoned.lo` as above
+- `targets[].replay.c_plus_1.abandoned.hi` as above
+- `targets[].replay.c_plus_1.transient` as above
+- `targets[].savings_hours_per_week.lo` the saving of one more device, in hours of waiting per week: the range's low
+- `targets[].savings_hours_per_week.hi` the range's high
+- `targets[].fidelity` the mid-scenario replayed mean wait over the measured one, or `null`
+- `targets[].flags` the flags that apply, from the closed set above, in that order
+- `targets[].model.name` the model (`erlang-c-allen-cunneen`); `model` is `null` where the math is not valid
+- `targets[].model.offered_erlangs` the offered load, in erlangs
+- `targets[].model.stable` `false` at an offered load of `c` or more (the figures below are then `null`)
+- `targets[].model.c_min` the least device count with a steady state
+- `targets[].model.ca2` the squared variation of the flexible arrivals' gaps, or `null`
+- `targets[].model.cs2` the squared variation of the flexible holds, or `null`
+- `targets[].model.wq_ms_c` the modelled mean wait at `c`, in ms, or `null`
+- `targets[].model.wq_ms_c_plus_1` the modelled mean wait at `c + 1`, or `null`
+- `targets[].series[].start` an ISO time, the start of a bucket (UTC-aligned)
+- `targets[].series[].arrivals` the window's arrivals in the bucket
+- `targets[].series[].wait_mean_ms` their measured mean wait, or `null` with none
+- `targets[].series[].wait_p95_ms` their measured 95th percentile wait, or `null`
+- `targets[].series[].starved` the starved entries whose `starving_at` falls in the bucket
+- `targets[].bucket_ms` the bucket size: 3 600 000 (an hour) for a window of a day or less, else 86 400 000 (a day)
+- `targets[].starved[].host` the host key the starving request queued on
+- `targets[].starved[].resource` the Resource id of the lock, or `null`
+- `targets[].starved[].pool` the Pool a Pool request waited on, or `null`
+- `targets[].starved[].lock` the lock, or `null`
+- `targets[].starved[].lease_id` the request's id, or `null`
+- `targets[].starved[].request` a Pool request's id, or `null`
+- `targets[].starved[].claimant.kind` the Claimant's kind: `deploy`, `agent` or `person`
+- `targets[].starved[].claimant.holder` who waited, or `null`
+- `targets[].starved[].claimant.repo` the Claimant's repo, or `null`
+- `targets[].starved[].claimant.run` the Claimant's run, or `null`
+- `targets[].starved[].since` an ISO time, when the request took its place
+- `targets[].starved[].starving_at` an ISO time, `since` plus the policy's `signals.starvation_wait_min` minutes
+- `targets[].starved[].ended_at` an ISO time, when the wait ended, or `null` while it goes on at `to`
+- `targets[].pending[].host` the host key whose Event Log the entry was folded from
+- `targets[].pending[].event_id` the opening `timeout` event's id, or `null`
+- `targets[].pending[].at` the opening event's `ts` (ISO), or `null`
+- `targets[].pending[].lock` the lock the delivery waited on
+- `targets[].pending[].resource` the Resource id, or `null`
+- `targets[].pending[].repo` the repo the delivery is owed to
+- `targets[].pending[].run` the run that timed out
+- `targets[].pending[].job` the job name, or `null`
+- `targets[].pending[].holds.*` the Holds that blocked the timeout, as for `Status`, or `null`
+- `targets[].pending[].holds_more` the count of blocking Holds cut from `holds` (`0` when none were)
+- `targets[].pending[].blocked_by` the timeout's `blocked_by`, or `null`
+- `targets[].pending[].closed_at` an ISO time, when a delivery, refusal or newer deploy closed the entry, or `null` while it is open at `to`
+
 ### Lease
 
 `POST /leases`: status 200, the Lease that was taken (after a wait, when the body asked for one). For a phone it is the Lease `hub-device lease <word> --no-connect --json` would take; for an emulator (7.4) it is the Lease `hub-device lease emulator --json` would take, answered once the emulator is booted. It is the one view every service route that answers with a Lease uses (`leaseView` in `tools/device/claims.mjs`).
@@ -690,7 +795,7 @@ Refusals: `HUB_USAGE` 400 with `bad-body` (not an object, a key outside the list
 | `HUB_RESOURCE_NOT_FOUND` | 404 | 2 | No Resource has this id (`reason: unknown`), or on a read it is retired and idle (`reason: retired`). The write routes (`/registry/resources/{id}` and `/retire`) answer only `unknown`. |
 | `HUB_RESOURCE_RETIRED` | 409 | 2 | An edit of a Resource that is retired (`reason: retired`) or no longer in `devices.json` (`reason: seed-missing`). Also what `POST /leases` refuses a take of one with, with the same reasons, and what the Host Agent answers a forwarded take whose carried `retired_at` is set (`reason: retired`). |
 | `HUB_REGISTRY_SEEDED` | 409 | 2 | A retire (`reason: retire`), an edit of `id`, `lock`, `kind`, `host` or `identity` (`reason` is that key) or a different name (`reason: name`) of a seeded Resource: a hub release changes those. |
-| `HUB_USAGE` | 400, 413 | 2 | The request body is not valid JSON (`bad-json`) or is over 1 MiB (`too-large`), or a write body is wrong (`bad-body`, `bad-kind`, `bad-host`, `bad-identity`, `no-model`, `bad-capabilities`, `bad-if-rev`, `no-if-rev`, `bad-why`, `bad-actor`, `no-holder`, `no-change`), or an edit names a key a runtime Resource keeps for good (`immutable`). An extend body is wrong with `bad-body`, `bad-for`, `bad-actor`, `bad-override`, `bad-resource` or `no-holder`, a release body with `bad-body`, `bad-actor`, `bad-resource` or `no-holder`, a cancel body with `bad-body`, `no-resource`, `bad-resource`, `bad-pool`, `bad-host`, `bad-why`, `bad-actor` or `no-holder`, a force-release body with `bad-body`, `no-why`, `bad-why`, `bad-actor`, `bad-resource` or `no-holder` (`reason: emulator` for an emulator lease id, which is the slot's to force-release, and `bad-slot` for `emulator-<n>` outside 1 to 8), a Reservation force-release body with `bad-body`, `no-why`, `bad-why`, `bad-actor`, `no-holder` or `bad-name`, and a run key that is not `owner--repo--run` with `bad-run-key`. `GET /history` refuses its query with `bad-query` (an unknown, repeated or empty key), `bad-range` (a bad `from` or `to`, or `from` after `to`), `bad-cursor` or `bad-limit`, before anything is read. `GET /utilisation` refuses its query with `bad-query` (an unknown, repeated, empty or missing key) or `bad-range` (a bad `from` or `to`, or `from` not before the effective `to`), before anything is read. A lease body is wrong with `bad-body`, `bad-target`, `bad-for`, `bad-wait`, `bad-claimant-kind`, `bad-reachable`, `bad-id`, `no-id`, `bad-actor`, `no-holder` or `bad-why`; a request that is not a valid forward has `bad-forward` (the `X-Hub-Forwarded` header is not `cli`, `api` or `host-agent`) or `bad-resource` (a carried `resource` that is not `{id, lock, host, rev, retired_at}`, or an object `resource` with no header), and a forwarded record the Host Agent's seed does not have, sent with `rev: 0`, has `unseeded`; a lease request the library refuses (an unknown word, a bad `profile` clause, a taken `id`, a `for_ms` over a cap) has `reason: hub_usage` and a `detail` that says why. |
+| `HUB_USAGE` | 400, 413 | 2 | The request body is not valid JSON (`bad-json`) or is over 1 MiB (`too-large`), or a write body is wrong (`bad-body`, `bad-kind`, `bad-host`, `bad-identity`, `no-model`, `bad-capabilities`, `bad-if-rev`, `no-if-rev`, `bad-why`, `bad-actor`, `no-holder`, `no-change`), or an edit names a key a runtime Resource keeps for good (`immutable`). An extend body is wrong with `bad-body`, `bad-for`, `bad-actor`, `bad-override`, `bad-resource` or `no-holder`, a release body with `bad-body`, `bad-actor`, `bad-resource` or `no-holder`, a cancel body with `bad-body`, `no-resource`, `bad-resource`, `bad-pool`, `bad-host`, `bad-why`, `bad-actor` or `no-holder`, a force-release body with `bad-body`, `no-why`, `bad-why`, `bad-actor`, `bad-resource` or `no-holder` (`reason: emulator` for an emulator lease id, which is the slot's to force-release, and `bad-slot` for `emulator-<n>` outside 1 to 8), a Reservation force-release body with `bad-body`, `no-why`, `bad-why`, `bad-actor`, `no-holder` or `bad-name`, and a run key that is not `owner--repo--run` with `bad-run-key`. `GET /history` refuses its query with `bad-query` (an unknown, repeated or empty key), `bad-range` (a bad `from` or `to`, or `from` after `to`), `bad-cursor` or `bad-limit`, before anything is read. `GET /utilisation` refuses its query with `bad-query` (an unknown, repeated, empty or missing key) or `bad-range` (a bad `from` or `to`, or `from` not before the effective `to`), before anything is read. `GET /capacity` refuses its query with `bad-query` (an unknown or repeated key, or an empty or over-long value), `bad-range` (a bad `from` or `to`, or `from` not before the effective `to`), `bad-window` (a window longer than the policy's `capacity.max_window_days` days) or `bad-target` (both `pool` and `resource`, or a name that is no Pool, or no Resource, of the Registry as of `to`), before anything is read. A lease body is wrong with `bad-body`, `bad-target`, `bad-for`, `bad-wait`, `bad-claimant-kind`, `bad-reachable`, `bad-id`, `no-id`, `bad-actor`, `no-holder` or `bad-why`; a request that is not a valid forward has `bad-forward` (the `X-Hub-Forwarded` header is not `cli`, `api` or `host-agent`) or `bad-resource` (a carried `resource` that is not `{id, lock, host, rev, retired_at}`, or an object `resource` with no header), and a forwarded record the Host Agent's seed does not have, sent with `rev: 0`, has `unseeded`; a lease request the library refuses (an unknown word, a bad `profile` clause, a taken `id`, a `for_ms` over a cap) has `reason: hub_usage` and a `detail` that says why. |
 | `HUB_LOCK_TIMEOUT` | 409 | 76 | `POST /leases`: the lock is held or someone waits (`reason: busy`), or a wait ran out of time; `POST /leases/emulator-<n>/force-release` while another teardown holds the `emulator-reaper` lock for 2 min (nothing was written). `detail` keeps the library's wording, `host lock <name> is held …` (for a Pool, once per held member; a full emulator Pool says `the emulator pool is full …`); a try writes no event, a wait ends with its `timeout` event. |
 | `HUB_DEVICE_AWAY` | 503 | 75 | `POST /leases` with a `match` whose every member the service's cache knows is away: `absent`, `offline` or `unauthorized` (`reason: away`); or a single-Resource take with `require_reachable: true` whose device does not read `reachable` (`reason` is the reading: `offline`, `absent`, `unauthorized` or `unknown`). |
 | `HUB_NO_MATCH` | 404 | 2 | `POST /leases` with a `match` nothing can serve, or an emulator profile that is unknown or whose image is not installed (`reason: no-match`); `detail` says what excluded each Resource, or names the image. |
@@ -712,7 +817,7 @@ Refusals: `HUB_USAGE` 400 with `bad-body` (not an object, a key outside the list
 | `HUB_REGISTRY_NAME` | 400, 409 | 2 | A register's or edit's name is not a slug (`not-slug`) or is too long (`too-long`) with 400; reserved (`reserved`), already used (`taken`) or out of `-<n>` suffixes (`exhausted`) with 409. |
 | `HUB_REGISTRY_DUPLICATE` | 409 | 2 | A live Resource already has the serial (`reason: serial`) or UDID (`reason: udid`); `holder` names it. |
 | `HUB_REGISTRY_CONFLICT` | 409 | 1 | `if_rev` is not the Registry's revision; `rev` is the current one. |
-| `HUB_HOST_UNKNOWN` | 503 | 1 | `GET /discovery`, `GET /status`, `GET /history` or `GET /utilisation` on a host that does not know which host it is (`reason: host-unknown`): `~/.config/mobile-deploy-hub/host-key` is missing, empty, unknown or for another platform. `mise run hosts:install` writes it. |
+| `HUB_HOST_UNKNOWN` | 503 | 1 | `GET /discovery`, `GET /status`, `GET /history`, `GET /utilisation` or `GET /capacity` on a host that does not know which host it is (`reason: host-unknown`): `~/.config/mobile-deploy-hub/host-key` is missing, empty, unknown or for another platform. `mise run hosts:install` writes it. |
 | `HUB_REGISTRY_FORMAT` | 409 | 1 | `registry.json` exists and cannot be read, or is a format this service does not know. It is never written. |
 | `HUB_API_ERROR` | 500 | 1 | A bug in the service. The detail is one line; the journal has the same line. |
 | `HUB_API_ALREADY_RUNNING` | none | 1 | Start only: the port is taken. Never an HTTP answer. |

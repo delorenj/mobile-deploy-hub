@@ -26,6 +26,7 @@ import { createChangeFeed, hubPaths } from './changes.mjs';
 import { createReadings, deviceCtx } from './readings.mjs';
 import { createHistory } from './history.mjs';
 import { createPending } from './pending.mjs';
+import { createCapacityFold } from './capacity-fold.mjs';
 import { createUtilisation } from './utilisation.mjs';
 import { createPeers } from './peers.mjs';
 import { createRemotes } from './remotes.mjs';
@@ -251,7 +252,7 @@ export async function startHubApi({ policy, env: given = process.env, log = defa
   // (Story 10.1, tools/hub-api/replica.mjs); the change feed's watch on the event dir is non-recursive, so replica writes do not churn it. `history` holds /history's in-memory sync proofs
   // (Story 10.2, tools/hub-api/history.mjs), lost on restart. `utilisation` holds /utilisation's folded timelines, one per host source (Story 10.3,
   // tools/hub-api/utilisation.mjs): in memory, advanced over the bytes appended since the last request, lost on restart.
-  const ctx = { policy: resolved, now, hostId, devices, qaDevices, readings, snapshot, stream, remotes: createRemotes(), replicas: createReplicas({ env }), history: createHistory(), utilisation: createUtilisation(), pending, peers: createPeers({ env, now, hostId, policy: resolved, log: log.err }), onPush: () => feed.poke(), onPeerChange: () => feed.poke(), onRequest: () => track.ensure(), ...(sshImpl ? { sshImpl } : {}), ...(timers ? { timers } : {}), ...device };
+  const ctx = { policy: resolved, now, hostId, devices, qaDevices, readings, snapshot, stream, remotes: createRemotes(), replicas: createReplicas({ env }), history: createHistory(), utilisation: createUtilisation(), capacity: createCapacityFold(), pending, peers: createPeers({ env, now, hostId, policy: resolved, log: log.err }), onPush: () => feed.poke(), onPeerChange: () => feed.poke(), onRequest: () => track.ensure(), ...(sshImpl ? { sshImpl } : {}), ...(timers ? { timers } : {}), ...device };
   // The change feed (Story 8.5, tools/hub-api/changes.mjs): `fs.watch` on the lock dir, `emulators/`, every `<name>.lock|.queue|.reservations`
   // and the event dir, so a change by any process (hub-device, a deploy job, this service) is one trailing re-read: the new Event Log lines
   // as `event` frames and, when the document changed for a reason other than time, one `status` frame. Real `fs.watch` unless a test faked
