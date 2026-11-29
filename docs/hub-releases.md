@@ -4,6 +4,47 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.66
+
+Epic 13 (the hub is watched without opening a port), on top of v1.2.65, plus MOBI-7's read-only farm snapshot. A probe now reads the Hub API's own answers and writes them as Prometheus gauges into a node-exporter textfile, and a Candybar job fires it every 2 minutes on the one clock. The hub itself opens no port and writes no metrics file: the probe is the only writer. Nothing alerts on the Mac (NFR-8): a sleeping Mac is normal, so its view age and unreachable state are exposed as series only, and the probe never reads the Mac directly. The Prometheus rules that alert on these series land with the v1c close-out (Epic 17, `33GOD/monitoring`), not in this release.
+
+### What changed
+
+- **The probe reads the Hub API and writes the textfile (Story 13.1).** `tools/probe/health-probe.mjs` reads `GET /status` through `tools/hub-client.mjs` and writes `mobile-deploy-hub.prom` into `~/.local/state/node-exporter-textfile` (a temp name that does not end in `.prom`, mode 0644 because node-exporter reads as `nobody`, then a rename). It logs `HUB_PROBE service=hub-api up=<0|1>`. When the Hub API is down it writes `up 0` and the timestamp, no peer or signal samples, and exits 0: the alerting decision belongs to Prometheus. A failed write is `HUB_PROBE_FAILED` on stderr and exit 1.
+- **The probe runs as a Candybar job (Story 13.2).** `.candybars/mobile-deploy-hub-health.candybar.toml` is an exec job, `*/2 * * * *` America/New_York, whose argv is the mise Node 24 binary and `tools/probe/health-probe.mjs` in the installed release tree (`~/.local/share/mobile-deploy-hub/current`, which `hosts:install` maintains), never a working checkout, so a probe change reaches production only with a hub release. It is created paused (`enabled = false`), and its desk is `.candybars/mobile-deploy-hub-health/README.md`. `tools/candybars.test.mjs` holds every hub candybar manifest to one shape: a 5-field schedule, `exec`, Node 24 `argv[0]`, a `timeout_s`, created paused and a desk README. No `.timer`, cron or launchd interval is added.
+- **A read-only farm snapshot (MOBI-7).** `tools/device/hub-farm-snapshot.mjs --json` prints one bounded JSON document of the device farm (`docs/device-farm-snapshot.md`). It is a local CLI, not a route: the Hub API gains none. The shared readers (`tools/ci/lib/lock.mjs`, `tools/ci/lib/events.mjs`) gain an optional `onReadError` diagnostic, and every return shape is unchanged, so a caller that passes nothing sees no difference.
+
+### The series
+
+Exactly these, with labels bounded to the host keys (`linux`, `mac`) and four kinds (`starving`, `pending`, `away`, `retire`); a lease id, holder, run, request or event id never becomes a label:
+
+- `mobile_deploy_hub_service_up{service="hub-api"}`: 1 when the Hub API answered, else 0.
+- `mobile_deploy_hub_probe_timestamp_seconds`: the probe's own clock when it wrote the file.
+- `mobile_deploy_hub_peer_view_age_seconds{host}`: for each spoke host, seconds since the hub received its pushed view (0 when current; no sample when the hub reports no `since`).
+- `mobile_deploy_hub_peer_unreachable{host}`: 1 while the hub holds the spoke marked unreachable, else 0.
+- `mobile_deploy_hub_signals{host,kind}`: the `/status.signals` entries due at the probe's clock, by host and kind (`pending` counts every open delivery).
+
+### The job is created paused, then resumed and proven
+
+The installed `current` is `v1.2.65`, which has no `tools/probe/`, so the job is registered paused and stays paused until this release is installed. After `mise run hosts:install` on big-chungus, resume it (`candybar resume mobile-deploy-hub-health`), read it back through the Candybar API, and prove it with one run (`candybar run mobile-deploy-hub-health --wait`) whose textfile is present and current. Resuming earlier would fail every 2 minutes.
+
+### The probe smoke phase
+
+`mise run hosts:smoke` gains a default-on, read-only phase, step 5h (`probeCheck`; `--no-probe` skips it), after the capacity phase and before the retire. It never runs the probe (that would rewrite the file and hide a paused job); it reads the job's own output, `~/.local/state/node-exporter-textfile/mobile-deploy-hub.prom`, and requires it to be present, world-readable (node-exporter reads as `nobody`), current (written under 6 minutes ago, three fires, and not more than 60 s in the future) and to say `up 1`. It must carry only the five series above, with bounded labels, a `peer_unreachable` sample of 0 or 1 for each spoke host, and a non-negative integer `signals` sample for every host and kind. It logs `HUB_SMOKE probe: <path> written <n> s ago (mode 644): up 1, peer mac unreachable 0 ..., signals ...`. A missing file names `candybar resume mobile-deploy-hub-health`. The `HUB_SMOKE_OK` line is unchanged, and a failure retires the smoke phone like any other. Run the smoke after the job has fired at least once.
+
+### Additive to contract 1
+
+`contract` stays 1. No route, response key or error code is added, and no unit or plist is added, so `hosts:install` restarts the Hub API and the Host Agent onto this release as before. The Mac needs nothing from this release. The deploy path is unchanged: `tools/deploy-path.test.mjs` now also forbids a deploy command from importing `tools/probe/`, and its `V1C` table names `tools/probe/health-probe.mjs`.
+
+### Rolling back
+
+Pause the job first: `candybar pause mobile-deploy-hub-health`. The tag's `Roll back:` line now names `candybar pause <name> on big-chungus` for every project candybar a release adds that its rollback target lacks (no installer resumes or pauses a job, so a resumed job would otherwise keep firing at a tree with no probe). After that, rolling back is `hosts:install` of `v1.2.65`: move `v1` back to `v1.2.65`, then run `mise run hosts:install -- --allow-downgrade` from a clean checkout at `v1.2.65` (the installer refuses to move `current` back to an ancestor of the installed commit, and `v1.2.65` is one). No unit or plist is added, so there is no `systemctl disable` or `launchctl bootout` step. The textfile is left where it is; delete `mobile-deploy-hub.prom` from the node-exporter directory if it should stop being scraped.
+
+### Test changes you will see
+
+- Changed suites since `v1.2.65`: `tools/device/emulator.test.mjs`, `tools/ci/v11.test.mjs` (the v1.2.66 notes test and the rollback candybar rows), `tools/hosts/smoke.test.mjs` (the probe phase and `--no-probe`) and `tools/deploy-path.test.mjs` (`tools/probe/` forbidden, and the probe in the `V1C` table).
+- New suites: `tools/candybars.test.mjs`, `tools/device/farm-lifecycle.test.mjs`, `tools/device/farm-read-health.test.mjs`, `tools/device/farm-snapshot.test.mjs` and `tools/probe/health-probe.test.mjs`.
+
 ## v1.2.65
 
 Epic 12 (ask how much waiting one more device would save), on top of v1.2.64, plus MOBI-9's release-notes integrity. The hub now answers, for any Pool or Resource and any window, "how much waiting would one more device save?" from its own Event Log, and serves the answer over one new route, `GET /capacity`, which `hub-device capacity` prints. Every number is computed in the hub; a client (the Holocene page, later) only renders. This is the second half of v1c; Epic 13's health probe, then the Holocene relay, module and page (Epics 14 to 16), come after this release.

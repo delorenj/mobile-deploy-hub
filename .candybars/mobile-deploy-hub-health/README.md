@@ -38,10 +38,15 @@ candybar resume mobile-deploy-hub-health           # only after the release is i
 reads the Hub API). Then check the textfile: its mtime is within the last 2 minutes and `mobile_deploy_hub_probe_timestamp_seconds`
 in `~/.local/state/node-exporter-textfile/mobile-deploy-hub.prom` is current.
 
+`mise run hosts:smoke` does that check for you: its probe phase (step 5h, on by default, `--no-probe` skips it) reads the
+textfile and requires it to be present, world-readable, under 6 minutes old and `up 1`, with only the bounded series.
+It never runs the probe, so a paused job shows as a missing or stale file. Run it after the job has fired at least once.
+
 ## Rollback
 
 Pause first, so no fire runs against a half-rolled-back tree, then roll back with the `Roll back:` line of the release
-tag's notes:
+tag's notes (since v1.2.66 that line also names `candybar pause <name> on big-chungus` for every project candybar the
+release adds that its rollback target lacks):
 
 ```sh
 candybar pause mobile-deploy-hub-health

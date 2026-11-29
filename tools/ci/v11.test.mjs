@@ -3,7 +3,7 @@
 // Quickdrop and the front door. Everything runs against fakes: no MinIO, no adb, no Mac.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -724,7 +724,7 @@ test('the train dispatches Tower, then Green In Between, then Gruvato, and stops
 // ---------------------------------------------------------------------------------------------------- conformance and release
 
 import { checkApp, miseTasks, scriptsOf } from '../conformance.mjs';
-import { flipInnerRefs, notesMaxBytes, notesPath, pinTag, releaseNotes, remoteTag, rollbackFor, rollbackLine, stopUnitsOf, tagArgs, tagMessage, unitsIn } from '../release.mjs';
+import { flipInnerRefs, notesMaxBytes, notesPath, pauseCandybarsOf, pinTag, releaseNotes, remoteTag, rollbackFor, rollbackLine, stopUnitsOf, tagArgs, tagMessage, unitsIn } from '../release.mjs';
 
 test('conformance: the template caller and a clean app pass; uploads, bumps, tags and announcements outside the hub fail', () => {
   const app = { slug: 'gruvato', lanes: ['android', 'ios'] };
@@ -934,6 +934,60 @@ test('rollback: rollbackFor reads .service and .plist at HEAD against the target
   assert.equal(rollbackFor({ major: 'v1', previous: null, run: () => assert.fail('no lookup for a new major') }), 'Roll back: none: v1 is new with this release.');
 });
 
+// Story 13.3: a release that adds a project candybar says to pause it, first, before the rollback target's hosts:install.
+test('rollback: pauseCandybars puts `candybar pause <name>` first in the stops, and none is byte-identical to before', () => {
+  const previous = { object: 'a'.repeat(40), commit: 'b'.repeat(40) };
+  const before = rollbackLine({ major: 'v1', previous, previousTag: 'v1.2.65' });
+  assert.equal(rollbackLine({ major: 'v1', previous, previousTag: 'v1.2.65', pauseCandybars: [] }), before);
+  assert.equal(rollbackLine({ major: 'v1', previous, previousTag: 'v1.2.65', pauseCandybars: undefined }), before);
+  assert.equal(rollbackLine({ major: 'v1', previous, previousTag: 'v1.2.65', pauseCandybars: ['mobile-deploy-hub-health'] }),
+    "Roll back: move v1 back to v1.2.65 (git tag -f v1 'v1.2.65^{commit}' && git push -f origin refs/tags/v1), then stop what this release added and v1.2.65 does not install (candybar pause mobile-deploy-hub-health on big-chungus), then run mise run hosts:install on big-chungus from a clean checkout at v1.2.65 (it installs the Mac through hub-mac).");
+  const label = 'sh.delo.mobile-deploy-hub.host-agent';
+  const all = rollbackLine({ major: 'v1', previous, previousTag: 'v1.2.65', pauseCandybars: ['a', 'b'], stopUnits: ['x.service'], stopAgents: [`${label}.plist`] });
+  assert.ok(all.includes('(candybar pause a on big-chungus; candybar pause b on big-chungus; systemctl --user disable --now x.service on big-chungus; on the Mac, run ssh hub-mac'), all);
+  assert.equal(rollbackLine({ major: 'v1', previous: null, pauseCandybars: ['a'] }), 'Roll back: none: v1 is new with this release.');
+});
+
+test('rollback: pauseCandybarsOf is the candybars at HEAD minus those at the target; a failed lookup of either names nothing', () => {
+  const lookups = answers => (args, options) => { assert.deepEqual([args[0], args[1], args[3], options], ['ls-tree', '--name-only', '.candybars/', { allowFail: true }]); return answers[args[2]] ?? { ok: false, out: '' }; };
+  const listing = (...names) => ({ ok: true, out: names.map(name => `.candybars/${name}`).join('\n') });
+  const head = listing('a.candybar.toml', 'a', 'b.candybar.toml', 'b', 'README.md');
+  assert.deepEqual(pauseCandybarsOf('HEAD', 'prev', lookups({ HEAD: head, prev: listing('b.candybar.toml', 'b') })), ['a']);
+  assert.deepEqual(pauseCandybarsOf('HEAD', 'prev', lookups({ HEAD: head, prev: head })), [], 'nothing added');
+  assert.deepEqual(pauseCandybarsOf('HEAD', 'prev', lookups({ HEAD: head, prev: { ok: true, out: '' } })), ['a', 'b'], 'the target has no candybars: every job at HEAD is added');
+  assert.deepEqual(pauseCandybarsOf('HEAD', 'prev', lookups({ HEAD: head })), [], 'a failed target lookup names nothing: pausing a job the target also runs would stop it');
+  assert.deepEqual(pauseCandybarsOf('HEAD', 'prev', lookups({ prev: head })), [], 'nothing to name when HEAD cannot be read');
+  assert.deepEqual(pauseCandybarsOf('HEAD', 'prev', lookups({ HEAD: listing('z.candybar.toml', 'a.candybar.toml'), prev: listing() })), ['a', 'z'], 'sorted');
+  assert.deepEqual(pauseCandybarsOf('HEAD', 'prev', lookups({ HEAD: { ok: true, out: '.candybars/x.candybar.toml.bak\n.candybars/x.toml' }, prev: listing() })), [], 'only .candybar.toml names count');
+});
+
+test('rollback: rollbackFor names the candybar HEAD adds, first in the stops', () => {
+  const previous = { object: 'a'.repeat(40), commit: 'prev' };
+  const files = (...names) => ({ ok: true, out: names.join('\n') });
+  const run = answers => args => answers[`${args[2]} ${args[3]}`] ?? { ok: false, out: '' };
+  const answers = {
+    'HEAD .candybars/': files('.candybars/a.candybar.toml', '.candybars/b.candybar.toml'), 'prev .candybars/': files('.candybars/b.candybar.toml'),
+    'HEAD tools/hosts/units/': files('tools/hosts/units/x.service'), 'prev tools/hosts/units/': files(),
+  };
+  const line = rollbackFor({ major: 'v1', previous, previousTag: 'v1.2.65', run: run(answers) });
+  assert.ok(line.includes('(candybar pause a on big-chungus; systemctl --user disable --now x.service on big-chungus), then run mise run hosts:install'), line);
+  assert.ok(line.indexOf('candybar pause a on big-chungus') < line.indexOf('then run mise run hosts:install'));
+  const none = rollbackFor({ major: 'v1', previous, previousTag: 'v1.2.65', run: run({ ...answers, 'prev .candybars/': answers['HEAD .candybars/'], 'prev tools/hosts/units/': answers['HEAD tools/hosts/units/'] }) });
+  assert.equal(none, rollbackLine({ major: 'v1', previous, previousTag: 'v1.2.65' }));
+  const lost = rollbackFor({ major: 'v1', previous, previousTag: 'v1.2.65', run: run({ ...answers, 'prev .candybars/': undefined }) });
+  assert.ok(!lost.includes('candybar pause'), 'a failed lookup of the target names no pause');
+});
+
+test('rollback: HEAD against v1.2.65 names the health candybar before hosts:install', t => {
+  try { execFileSync('git', ['rev-parse', '--verify', '-q', 'v1.2.65^{commit}'], { cwd: repoRoot, stdio: 'ignore' }); } catch { t.skip('v1.2.65 is not fetched here'); return; }
+  const previous = { object: 'a'.repeat(40), commit: execFileSync('git', ['rev-parse', 'v1.2.65^{commit}'], { cwd: repoRoot, encoding: 'utf8' }).trim() };
+  const run = args => { const result = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8' }); return { ok: result.status === 0, out: (result.stdout ?? '').trim() }; };
+  assert.deepEqual(pauseCandybarsOf('HEAD', previous.commit, run).includes('mobile-deploy-hub-health'), true);
+  const line = rollbackFor({ major: 'v1', previous, previousTag: 'v1.2.65', run });
+  assert.ok(line.includes('candybar pause mobile-deploy-hub-health on big-chungus'), line);
+  assert.ok(line.indexOf('candybar pause mobile-deploy-hub-health on big-chungus') < line.indexOf('then run mise run hosts:install'));
+});
+
 test('rollback: the real units directory holds exactly the Host Agent LaunchAgent as a .plist (and the Hub API unit as a .service)', () => {
   const names = readdirSync(join(repoRoot, 'tools/hosts/units')).join('\n');
   assert.deepEqual(unitsIn(names, '.plist'), ['sh.delo.mobile-deploy-hub.host-agent.plist']);
@@ -1024,6 +1078,30 @@ test('the v1.2.53 release notes (Epic 6) say what a reader of the tag must know:
   for (const word of [/HUB_SMOKE_OK/, /HUB_API_DOWN/, /registry\.json/, /Test changes you will see/, /reservation\.test\.mjs/, /emulator\.test\.mjs/, /hub-device\.test\.mjs/, /hostkey\.test\.mjs/, /test-fixtures\.mjs/, /Roll back:/, /HUB_DEVICE_REGISTERED/, /HUB_RESOURCE_RETIRED/]) assert.match(notes, word);
   assert.ok(notes.split('\n').every(line => !line.startsWith('## ')), 'no line of the section may look like a heading of the next release');
   assert.ok(readFileSync(notesPath, 'utf8').indexOf('## v1.2.53') < readFileSync(notesPath, 'utf8').indexOf('## v1.2.52'), 'newest first');
+});
+
+test('the v1.2.66 release notes (Epic 13) say what a reader of the tag must know: no port and no metrics file in the hub, nothing alerts on the Mac, the rules arrive with Epic 17, the paused job, the probe smoke, the rollback, the test changes', () => {
+  const text = readFileSync(notesPath, 'utf8');
+  const notes = releaseNotes(text, 'v1.2.66');
+  assert.ok(notes, 'docs/hub-releases.md has a v1.2.66 section');
+  const changes = notes.slice(notes.indexOf('### Test changes you will see'));
+  for (const word of [
+    /Epic 13/, /on top of v1\.2\.65/, /Story 13\.1/, /Story 13\.2/, /MOBI-7/, /farm snapshot/, /local CLI, not a route/, /`onReadError`/, /every return shape is unchanged/,
+    /opens no port and writes no metrics file/, /the probe is the only writer/, /Nothing alerts on the Mac \(NFR-8\)/, /Prometheus rules[^.]*Epic 17/, /`33GOD\/monitoring`/,
+    /`mobile_deploy_hub_service_up\{service="hub-api"\}`/, /`mobile_deploy_hub_probe_timestamp_seconds`/, /`mobile_deploy_hub_peer_view_age_seconds\{host\}`/, /`mobile_deploy_hub_peer_unreachable\{host\}`/, /`mobile_deploy_hub_signals\{host,kind\}`/,
+    /bounded to the host keys/, /`starving`, `pending`, `away`, `retire`/, /created paused/, /`candybar resume mobile-deploy-hub-health`/, /read it back through the Candybar API/, /`candybar run mobile-deploy-hub-health --wait`/,
+    /`probeCheck`/, /`--no-probe`/, /HUB_SMOKE probe:/, /`HUB_SMOKE_OK` line is unchanged/, /world-readable/, /`up 1`/,
+    /`contract` stays 1/, /No route, response key or error code is added/, /no unit or plist is added/, /The Mac needs nothing/, /`tools\/probe\/`/, /`V1C` table/,
+    /Pause the job first: `candybar pause mobile-deploy-hub-health`/, /`candybar pause <name> on big-chungus`/, /`Roll back:`/, /rolling back is `hosts:install` of `v1\.2\.65`/, /--allow-downgrade/, /clean checkout at `v1\.2\.65`/,
+  ]) assert.match(notes, word);
+  for (const suite of [
+    'tools/device/emulator.test.mjs', 'tools/ci/v11.test.mjs', 'tools/hosts/smoke.test.mjs', 'tools/deploy-path.test.mjs',
+    'tools/candybars.test.mjs', 'tools/device/farm-lifecycle.test.mjs', 'tools/device/farm-read-health.test.mjs', 'tools/device/farm-snapshot.test.mjs', 'tools/probe/health-probe.test.mjs',
+  ]) assert.ok(changes.includes(`\`${suite}\``), `the test-changes list names ${suite}`);
+  assert.doesNotMatch(notes, /`contract` (is|becomes|moves to) 2/);
+  assert.ok(notes.split('\n').every(line => !line.startsWith('## ')), 'no line of the section may look like a heading of the next release');
+  assert.ok(Buffer.byteLength(notes) < notesMaxBytes, 'the section fits a tag annotation whole');
+  assert.ok(text.indexOf('## v1.2.66') !== -1 && text.indexOf('## v1.2.66') < text.indexOf('## v1.2.65'), 'newest first');
 });
 
 test('the v1.2.65 release notes (Epic 12) say what a reader of the tag must know: the method, the low-data rule, that pinned readers ignore the route, the V1C table, MOBI-9, the rollback, the capacity smoke, the test changes', () => {

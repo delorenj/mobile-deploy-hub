@@ -38,9 +38,13 @@
 //               answer (`format`, `contract`, `window`, `partial` and `targets`; a pair that differs across a minute boundary is read again, at most 3
 //               pairs), for exactly the `phone` Pool, with `method.name` `btr`, whole non-negative sample counts, flags from the closed set and the
 //               window the policy's default length. Read-only: it takes nothing and touches no real device;
+//   5h. probe   (Story 13.3, default on; `--no-probe` skips it) the hub's health probe, read through its own output (`probeCheck`): the node-exporter
+//               textfile the Candybar job `mobile-deploy-hub-health` writes must be present, world-readable, current (under 6 minutes old), say
+//               `up 1`, carry only the bounded series (labels `service`, `host`, `kind`) and carry the spoke host's `peer_unreachable` and every
+//               `signals{host,kind}` sample. Read-only: it never runs the probe, so a paused job shows as a missing or stale file;
 //   6. retire   the phone is retired through the API;
 //   7. gone     a new lease is refused `HUB_RESOURCE_RETIRED`, and the `phone` members and `status` no longer list it.
-// Any failure after the register releases the lease it took (and every id the holds, stream, lanes and signals phases started, each of which releases its own ids first; the history and capacity phases take nothing) and retires the phone, and each is logged. The run prints
+// Any failure after the register releases the lease it took (and every id the holds, stream, lanes and signals phases started, each of which releases its own ids first; the history, capacity and probe phases take nothing) and retires the phone, and each is logged. The run prints
 // `HUB_SMOKE <step>: ...` lines and ends `HUB_SMOKE_OK <ref> <id> leasable after <n> ms` (exit 0) or `HUB_SMOKE_FAILED <step>: ...`
 // (exit 1). It is never part of hosts:install: names and ids are never reused (AD-28), so every run leaves one retired record in
 // registry.json, which is the price of asking for the check and not of every install.
@@ -48,10 +52,12 @@ import { execFile } from 'node:child_process';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import * as nodeFs from 'node:fs';
 import { sleep as realSleep } from '../ci/lib/pause.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { hostLanes, phoneWordMembers } from '../device/claims.mjs';
-import { HUB_API_CONTRACT, HUB_API_SERVICE, hubUrl } from '../hub-client.mjs';
+import { HOST_KEYS, HUB_API_CONTRACT, HUB_API_SERVICE, hubUrl } from '../hub-client.mjs';
+import { DEFAULT_DIR, KINDS, TEXTFILE_NAME } from '../probe/health-probe.mjs';
 import { HUB_API_UNIT, releaseName } from '../hosts.mjs';
 import { CAPACITY_FLAGS } from '../registry/capacity.mjs';
 import { ID_PATTERN, RETRY_MS } from '../hub-api/stream.mjs';
@@ -78,6 +84,8 @@ export const HISTORY_LOOKBACK_MS = 600_000;
 export const HISTORY_MAX_PAGES = 5;
 export const SIGNALS_SHOW_WITHIN_MS = 10_000;
 export const CAPACITY_PAIRS = 3;
+export const PROBE_FRESH_MS = 360_000;
+const PROBE_FUTURE_MS = 60_000;
 const HEALTH_RETRY_MS = 500;
 const MAX_WINDOWS = 3;
 const MAX_ITEMS = 500;
@@ -1004,13 +1012,115 @@ export async function capacityCheck({ ref, cli, api, policy, pool = 'phone', now
   }
 }
 
+// ---------------------------------------------------------------------------------------------------- Story 13.3: the probe phase
+
+const PROBE_FAMILIES = Object.freeze(['mobile_deploy_hub_service_up', 'mobile_deploy_hub_probe_timestamp_seconds', 'mobile_deploy_hub_peer_view_age_seconds', 'mobile_deploy_hub_peer_unreachable', 'mobile_deploy_hub_signals']);
+const PROBE_LABELS = Object.freeze(['service', 'host', 'kind']);
+
+// One exposition sample line as `{name, labels, value}`, or null when it does not parse.
+function probeSample(line) {
+  const found = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^{}]*)\})?\s+(\S+)$/.exec(line);
+  if (found === null) return null;
+  const labels = {};
+  if (found[2] !== undefined && found[2].trim() !== '') {
+    for (const part of found[2].split(',')) {
+      const pair = /^\s*([a-zA-Z_][a-zA-Z0-9_]*)="([^"]*)"\s*$/.exec(part);
+      if (pair === null) return null;
+      labels[pair[1]] = pair[2];
+    }
+  }
+  const value = Number(found[3]);
+  return Number.isFinite(value) ? { name: found[1], labels, value } : null;
+}
+
+// The repeatable live check that the Candybar job `mobile-deploy-hub-health` is writing the hub's health series (Story 13.3, Epic 13, AD-68). Read-only
+// and takes nothing: it reads `<dir>/<TEXTFILE_NAME>` (the probe's own output; it never runs the probe, which would rewrite the file and hide a paused
+// job). It fails at once, naming the reason, when the file is missing or not a regular file (naming `candybar resume mobile-deploy-hub-health`); its mode
+// lacks other-read (node-exporter reads as `nobody`); a sample line does not parse or its family is not one of the five probe families; a sample carries
+// a label other than `service`, `host` or `kind`, a `host` outside HOST_KEYS or a `kind` outside KINDS; the timestamp is missing, not finite, older
+// than PROBE_FRESH_MS or more than 60 s ahead of `now`; `service_up{service="hub-api"}` is not 1 (the health step has just shown the API answers, so
+// the last probe run saw it down); a spoke host (a HOST_KEYS member other than `serving`) has no `peer_unreachable` sample of 0 or 1; or a
+// `signals{host,kind}` sample is missing for a HOST_KEYS x KINDS pair or is not a non-negative integer. Comment and blank lines are skipped.
+// Logs one `HUB_SMOKE probe:` line and resolves `{path, ageS, peers, signals}`; every failure throws `HUB_SMOKE_FAILED probe: ...` (`detail` is the part after the colon).
+export async function probeCheck({ ref, dir = DEFAULT_DIR, fs = nodeFs, serving = 'linux', now = Date.now, log = () => {} } = {}) {
+  if (typeof ref !== 'string' || ref === '') throw new TypeError('probeCheck: a release ref is required');
+  if (typeof dir !== 'string' || dir === '') throw new TypeError('probeCheck: a textfile directory is required');
+  if (!HOST_KEYS.includes(serving)) throw new TypeError(`probeCheck: serving is one of ${HOST_KEYS.join(', ')}`);
+  const fail = detail => Object.assign(failure('probe', detail), { detail });
+  const path = `${dir.replace(/\/+$/, '')}/${TEXTFILE_NAME}`;
+  const resume = 'candybar resume mobile-deploy-hub-health';
+
+  let stat;
+  try { stat = fs.statSync(path); } catch (error) {
+    throw fail(`${path} is not there (${error?.code ?? error?.message ?? error}): the Candybar job has not written it, so resume it with \`${resume}\` after hosts:install and prove one run`);
+  }
+  if (typeof stat?.isFile !== 'function' || !stat.isFile()) throw fail(`${path} is not a regular file: the Candybar job writes it, so resume it with \`${resume}\``);
+  const mode = stat.mode & 0o777;
+  if ((mode & 0o004) === 0) throw fail(`${path} has mode ${mode.toString(8)}, which lacks other-read: node-exporter reads it as nobody`);
+
+  let text;
+  try { text = String(fs.readFileSync(path, 'utf8')); } catch (error) { throw fail(`${path} could not be read (${error?.code ?? error?.message ?? error})`); }
+  const samples = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    const sample = probeSample(line);
+    if (sample === null) throw fail(`${path} has a line that is not a sample: ${cut(line)}`);
+    if (!PROBE_FAMILIES.includes(sample.name)) throw fail(`${path} carries the family ${sample.name}, which is not one of the probe's ${PROBE_FAMILIES.join(', ')}`);
+    for (const [label, value] of Object.entries(sample.labels)) {
+      if (!PROBE_LABELS.includes(label)) throw fail(`${sample.name} carries the label ${label}, not one of ${PROBE_LABELS.join(', ')}`);
+      if (label === 'host' && !HOST_KEYS.includes(value)) throw fail(`${sample.name} carries host="${value}", not one of ${HOST_KEYS.join(', ')}`);
+      if (label === 'kind' && !KINDS.includes(value)) throw fail(`${sample.name} carries kind="${value}", not one of ${KINDS.join(', ')}`);
+    }
+    samples.push(sample);
+  }
+  const named = name => samples.filter(sample => sample.name === name);
+
+  const stamp = named('mobile_deploy_hub_probe_timestamp_seconds')[0];
+  if (stamp === undefined) throw fail(`${path} has no mobile_deploy_hub_probe_timestamp_seconds sample`);
+  const ageMs = now() - stamp.value * 1000;
+  if (ageMs > PROBE_FRESH_MS) throw fail(`${path} was written ${Math.round(ageMs / 1000)} s ago, older than the ${PROBE_FRESH_MS / 1000} s bound (three 2-minute fires): the Candybar job is not firing (paused? \`${resume}\`), so check \`candybar history mobile-deploy-hub-health\``);
+  if (ageMs < -PROBE_FUTURE_MS) throw fail(`${path} is stamped ${Math.round(-ageMs / 1000)} s in the future (more than ${PROBE_FUTURE_MS / 1000} s): the probe's clock and this host's disagree`);
+  const ageS = Math.max(0, Math.round(ageMs / 1000));
+
+  const up = named('mobile_deploy_hub_service_up').find(sample => sample.labels.service === 'hub-api');
+  if (up === undefined) throw fail(`${path} has no mobile_deploy_hub_service_up{service="hub-api"} sample`);
+  if (up.value !== 1) throw fail(`${path} says mobile_deploy_hub_service_up is ${up.value}: the last probe run saw the Hub API down, though the health step has just seen it answer; rerun the smoke after the next fire`);
+
+  const peers = [];
+  for (const host of HOST_KEYS.filter(key => key !== serving)) {
+    const unreachable = named('mobile_deploy_hub_peer_unreachable').find(sample => sample.labels.host === host);
+    if (unreachable === undefined || (unreachable.value !== 0 && unreachable.value !== 1)) {
+      throw fail(`${path} has no mobile_deploy_hub_peer_unreachable{host="${host}"} sample of 0 or 1${unreachable === undefined ? '' : ` (it is ${unreachable.value})`}`);
+    }
+    const age = named('mobile_deploy_hub_peer_view_age_seconds').find(sample => sample.labels.host === host);
+    peers.push({ host, unreachable: unreachable.value, viewAgeS: age?.value ?? null });
+  }
+
+  const counts = {};
+  let total = 0;
+  for (const host of HOST_KEYS) {
+    for (const kind of KINDS) {
+      const found = named('mobile_deploy_hub_signals').find(sample => sample.labels.host === host && sample.labels.kind === kind);
+      if (found === undefined) throw fail(`${path} has no mobile_deploy_hub_signals{host="${host}",kind="${kind}"} sample`);
+      if (!Number.isInteger(found.value) || found.value < 0) throw fail(`mobile_deploy_hub_signals{host="${host}",kind="${kind}"} is ${found.value}, not a non-negative integer`);
+      counts[kind] = (counts[kind] ?? 0) + found.value;
+      total += found.value;
+    }
+  }
+
+  const peerText = peers.map(peer => `peer ${peer.host} unreachable ${peer.unreachable}${peer.viewAgeS === null ? '' : ` view age ${peer.viewAgeS} s`}`).join(', ');
+  log(`HUB_SMOKE probe: ${path} written ${ageS} s ago (mode ${mode.toString(8)}): up 1${peerText === '' ? '' : `, ${peerText}`}, signals ${total} (starving ${counts.starving}, pending ${counts.pending}, away ${counts.away}, retire ${counts.retire})`);
+  return { path, ageS, peers, signals: { total, ...counts } };
+}
+
 // The whole check. Seams: `cli(args)` -> `{code, stdout, stderr}` (hub-device), `fetchImpl`, `now`, `sleep`, `log`, `policy`, `members()`
 // (the `phone` word's device names), `name` (the test phone's name), `holds` (`false`, the default, skips the holds phase; `true` runs it on
 // the test phone; a device word runs it on that word), `stream` (`false`, the default, skips the stream phase: see `streamCheck`) and `restart`
 // (`false`, the default; `true` needs `stream` and restarts the service through the `restartUnit` seam, which `systemctl --user restart`s the
 // unit by default), `lanes` (`false`, the default, skips the lanes phase: see `laneCheck`; `lanesOf` is its seam) and `history` (`false`, the
 // default; `true` needs `lanes` and runs `historyCheck` on the lanes it took) and `signals` (`false`, the default; `true` runs `signalsCheck` on the
-// test phone, step 5f; the CLI turns it on by default) and `capacity` (`false`, the default; `true` runs `capacityCheck` on the `phone` Pool, step 5g; the CLI turns it on by default). Resolves the line `HUB_SMOKE_OK ...`; rejects with
+// test phone, step 5f; the CLI turns it on by default) and `capacity` (`false`, the default; `true` runs `capacityCheck` on the `phone` Pool, step 5g; the CLI turns it on by default) and `probe` (`false`, the default; `true` runs `probeCheck` on the node-exporter textfile, step 5h; the CLI turns it on by default; `probeDir` and `probeFs` are its seams). Resolves the line `HUB_SMOKE_OK ...`; rejects with
 // `HUB_SMOKE_FAILED <step>: <detail>` (`code` HUB_SMOKE_FAILED, `step`, `smoke: true`) after cleaning up what it registered.
 export async function hubSmoke({
   ref,
@@ -1031,6 +1141,9 @@ export async function hubSmoke({
   history = false,
   signals = false,
   capacity = false,
+  probe = false,
+  probeDir = DEFAULT_DIR,
+  probeFs = nodeFs,
 } = {}) {
   if (typeof ref !== 'string' || ref === '') throw new TypeError('hubSmoke: a release ref is required');
   if (typeof cli !== 'function') throw new TypeError('hubSmoke: a cli (hub-device runner) is required');
@@ -1043,6 +1156,7 @@ export async function hubSmoke({
   if (history && !lanes) throw new TypeError('hubSmoke: history needs lanes');
   if (typeof signals !== 'boolean') throw new TypeError('hubSmoke: signals is a boolean');
   if (typeof capacity !== 'boolean') throw new TypeError('hubSmoke: capacity is a boolean');
+  if (typeof probe !== 'boolean') throw new TypeError('hubSmoke: probe is a boolean');
   const why = `hosts:smoke ${ref}`;
   const step = (label, text) => log(`HUB_SMOKE ${label}: ${text}`);
   const fail = (label, detail) => { const error = failure(label, detail); log(error.message); return error; };
@@ -1182,6 +1296,14 @@ export async function hubSmoke({
       } catch (error) { throw await stop('capacity', error.detail ?? error.message); }
     }
 
+    // 5h. probe: the health job's textfile must be current and say `up 1` (default off here, on in the CLI). Read-only, so nothing to clean up;
+    // a failure retires the phone like any other.
+    if (probe) {
+      try {
+        await probeCheck({ ref, dir: probeDir, fs: probeFs, now, log });
+      } catch (error) { throw await stop('probe', error.detail ?? error.message); }
+    }
+
     // 6. retire
     const retired = await cli(['registry', 'retire', state.id, '--holder', HOLDER, '--why', why]);
     if (retired.code !== 0 || !/^HUB_DEVICE_RETIRED /m.test(retired.stdout ?? '')) throw await stop('retire', `registry retire was refused (${brief(retired)})`);
@@ -1217,15 +1339,15 @@ function option(argv, flag) {
   return value;
 }
 
-// The entry's arguments: `{hubDevice, ref, holds, stream, restart, lanes, history, signals, capacity}` (`ref` undefined when not given; `holds` true by default, a word for
+// The entry's arguments: `{hubDevice, ref, holds, stream, restart, lanes, history, signals, capacity, probe}` (`ref` undefined when not given; `holds` true by default, a word for
 // `--holds-on`, false for `--no-holds`; `stream` true by default, false for `--no-stream`; `restart` false unless `--restart`; `lanes` false
-// unless `--lanes`; `history` false unless `--history`; `signals` true by default, false for `--no-signals`; `capacity` true by default, false for `--no-capacity`). Throws a usage Error for an unknown word, a flag without its value, both holds flags,
+// unless `--lanes`; `history` false unless `--history`; `signals` true by default, false for `--no-signals`; `capacity` true by default, false for `--no-capacity`; `probe` true by default, false for `--no-probe`). Throws a usage Error for an unknown word, a flag without its value, both holds flags,
 // `--restart` with `--no-stream`, or `--history` without `--lanes`.
 export function parseSmokeArgs(argv) {
   const valued = new Set(['--hub-device', '--ref', '--holds-on']);
-  const bare = new Set(['--no-holds', '--no-stream', '--restart', '--lanes', '--history', '--no-signals', '--no-capacity']);
+  const bare = new Set(['--no-holds', '--no-stream', '--restart', '--lanes', '--history', '--no-signals', '--no-capacity', '--no-probe']);
   const stray = argv.filter((word, index) => !valued.has(word) && !bare.has(word) && !valued.has(argv[index - 1]));
-  if (stray.length > 0) throw new Error(`usage: mise run hosts:smoke [-- --hub-device <cmd>] [--ref <ref>] [--holds-on <word> | --no-holds] [--no-stream | --restart] [--lanes [--history]] [--no-signals] [--no-capacity] (unknown: ${stray[0]})`);
+  if (stray.length > 0) throw new Error(`usage: mise run hosts:smoke [-- --hub-device <cmd>] [--ref <ref>] [--holds-on <word> | --no-holds] [--no-stream | --restart] [--lanes [--history]] [--no-signals] [--no-capacity] [--no-probe] (unknown: ${stray[0]})`);
   const on = option(argv, '--holds-on');
   const off = argv.includes('--no-holds');
   if (on !== undefined && off) throw new Error('--holds-on and --no-holds exclude each other');
@@ -1236,16 +1358,17 @@ export function parseSmokeArgs(argv) {
   const history = argv.includes('--history');
   const signals = !argv.includes('--no-signals');
   const capacity = !argv.includes('--no-capacity');
+  const probe = !argv.includes('--no-probe');
   if (history && !lanes) throw new Error('--history needs --lanes: the history phase reads back the events the lanes phase wrote');
-  return { hubDevice: option(argv, '--hub-device') ?? 'hub-device', ref: option(argv, '--ref'), holds: off ? false : on ?? true, stream, restart, lanes, history, signals, capacity };
+  return { hubDevice: option(argv, '--hub-device') ?? 'hub-device', ref: option(argv, '--ref'), holds: off ? false : on ?? true, stream, restart, lanes, history, signals, capacity, probe };
 }
 
-// The entry's body: parse the arguments, run the smoke with `holds`, `stream`, `restart`, `lanes`, `history`, `signals` and `capacity` forwarded, and resolve the exit code (0, or 1 after a
+// The entry's body: parse the arguments, run the smoke with `holds`, `stream`, `restart`, `lanes`, `history`, `signals`, `capacity` and `probe` forwarded, and resolve the exit code (0, or 1 after a
 // `HUB_SMOKE_FAILED` line on stderr for a usage failure or a failure that is not the smoke's own, which logged itself).
 export async function runEntry(argv, { smoke = hubSmoke, makeCli = hubDeviceCli, defaultRef = releaseName } = {}) {
   try {
-    const { hubDevice, ref, holds, stream, restart, lanes, history, signals, capacity } = parseSmokeArgs(argv);
-    await smoke({ ref: ref ?? defaultRef(), cli: makeCli(hubDevice), holds, stream, restart, lanes, history, signals, capacity });
+    const { hubDevice, ref, holds, stream, restart, lanes, history, signals, capacity, probe } = parseSmokeArgs(argv);
+    await smoke({ ref: ref ?? defaultRef(), cli: makeCli(hubDevice), holds, stream, restart, lanes, history, signals, capacity, probe });
     return 0;
   } catch (error) {
     if (!error.smoke) console.error(`HUB_SMOKE_FAILED ${error.message}`);
