@@ -1,8 +1,7 @@
 {
   "inherit_global": true,
   "skills": [
-    "mobile-devex",
-    "g33-33god-integration"
+    "mobile-devex"
   ],
   "exclude": [
     "bmad-advanced-elicitation",
