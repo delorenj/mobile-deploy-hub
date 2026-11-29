@@ -254,6 +254,25 @@ remains unproven and must be resolved separately from the passing polling proof;
 do not conceal the failed gates with isolated results. Production activation,
 main merge and release remain held.
 
+### Final green source review (2026-11-29)
+
+The subsequent exact candidate `c05fe5ebe9bad1d7204b52ad388a4b7bb5783b5d`
+passed `heavy mise run --tool node@24.15.0 check`: **2285/2285**, exit 0,
+actionlint clean, 150906.71028 ms (`mobi54-c05fe5e-check.log`). Focused
+AAOS/phone CLI/snapshot/event-loop/runtime-QA coverage passed **117/117**, exit 0
+(`mobi54-c05fe5e-focused.log`); both original abort probes passed, and all six
+enabled apps passed conformance (`mobi54-c05fe5e-conformance.log`). Real CLI
+SIGINT/SIGTERM exited 130/143 in 5/4 ms with Resource cleanup in that full run.
+
+Independent review of that exact candidate found no actionable source blockers;
+the parent accepted the source evidence and directed ordinary reviewed
+integration. This supersedes the earlier full-green/source-landing hold and AC5
+source-check status above, without erasing the historical red gates. This
+append-only documentation follow-up does not change the reviewed executable
+source. Production activation, Holocene adoption/APK/target verification,
+post-adoption conformance and release/deploy acceptance remain separate holds;
+this is not completed onboarding or permission for a release/install.
+
 | Acceptance criterion | Candidate status |
 | --- | --- |
 | AC1 verified policy onboarding | Partial: repo/package and public AAB signer evidence recorded; strict optional target policy tests preserve existing apps. Production slug/APK signer/target activation held on actual adoption and target verification. |
