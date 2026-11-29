@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hermetic } from '../ci/test-fixtures.mjs';
-import { HISTORY_MAX_PAGES, HISTORY_SHOWS_WITHIN_MS, HOLD_EXTEND_MS, LANE_SHOWS_WITHIN_MS, LEASABLE_WITHIN_MS, RESTART_WITHIN_MS, STATUS_WITHIN_MS, TRY_EVERY_MS, WAITER_SHOWS_WITHIN_MS, apiCaller, holdParity, hubDeviceCli, hubSmoke, laneCheck, historyCheck, parseSmokeArgs, runEntry, sseReader, streamCheck } from './smoke.mjs';
+import { HISTORY_MAX_PAGES, HISTORY_SHOWS_WITHIN_MS, HOLD_EXTEND_MS, SIGNALS_SHOW_WITHIN_MS, LANE_SHOWS_WITHIN_MS, LEASABLE_WITHIN_MS, RESTART_WITHIN_MS, STATUS_WITHIN_MS, TRY_EVERY_MS, WAITER_SHOWS_WITHIN_MS, apiCaller, holdParity, hubDeviceCli, hubSmoke, laneCheck, historyCheck, parseSmokeArgs, runEntry, signalsCheck, sseReader, streamCheck } from './smoke.mjs';
 import { ID_PATTERN, createStream } from '../hub-api/stream.mjs';
 import { phoneWordMembers } from '../device/claims.mjs';
 import { loadDevices } from '../ci/lib/devices.mjs';
@@ -547,10 +547,10 @@ test('apiCaller: posts JSON to the policy port, answers {status, body}, never re
 });
 
 test('the CLI arguments: --holds-on takes a word, --no-holds turns the phase off, the default is on, a bad combination is a usage failure', () => {
-  assert.deepEqual(parseSmokeArgs([]), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: false, lanes: false, history: false });
+  assert.deepEqual(parseSmokeArgs([]), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: false, lanes: false, history: false, signals: true });
   assert.equal(parseSmokeArgs(['--holds-on', 's24']).holds, 's24');
   assert.equal(parseSmokeArgs(['--no-holds']).holds, false);
-  assert.deepEqual(parseSmokeArgs(['--hub-device', 'node x.mjs', '--ref', 'v1.2.56', '--no-holds']), { hubDevice: 'node x.mjs', ref: 'v1.2.56', holds: false, stream: true, restart: false, lanes: false, history: false });
+  assert.deepEqual(parseSmokeArgs(['--hub-device', 'node x.mjs', '--ref', 'v1.2.56', '--no-holds']), { hubDevice: 'node x.mjs', ref: 'v1.2.56', holds: false, stream: true, restart: false, lanes: false, history: false, signals: true });
   assert.throws(() => parseSmokeArgs(['--holds-on']), /--holds-on takes a value/);
   assert.throws(() => parseSmokeArgs(['--holds-on', '--no-holds']), /--holds-on takes a value/);
   assert.throws(() => parseSmokeArgs(['--holds-on', 's24', '--no-holds']), /exclude each other/);
@@ -582,9 +582,9 @@ test('runEntry forwards holds (true by default, a word, false), the ref and the 
   assert.equal(await runEntry(['--holds-on', 's24', '--ref', 'v1.2.56', '--hub-device', 'node x.mjs'], seams()), 0);
   assert.equal(await runEntry(['--no-holds'], seams()), 0);
   assert.deepEqual(calls, [
-    { ref: 'v-default', cli: 'cli:hub-device', holds: true, stream: true, restart: false, lanes: false, history: false },
-    { ref: 'v1.2.56', cli: 'cli:node x.mjs', holds: 's24', stream: true, restart: false, lanes: false, history: false },
-    { ref: 'v-default', cli: 'cli:hub-device', holds: false, stream: true, restart: false, lanes: false, history: false },
+    { ref: 'v-default', cli: 'cli:hub-device', holds: true, stream: true, restart: false, lanes: false, history: false, signals: true },
+    { ref: 'v1.2.56', cli: 'cli:node x.mjs', holds: 's24', stream: true, restart: false, lanes: false, history: false, signals: true },
+    { ref: 'v-default', cli: 'cli:hub-device', holds: false, stream: true, restart: false, lanes: false, history: false, signals: true },
   ]);
   assert.deepEqual(makes, ['hub-device', 'node x.mjs', 'hub-device']);
   const before = calls.length;
@@ -910,9 +910,9 @@ test('stream, arguments: restart needs stream, both are booleans; the default se
 });
 
 test('the CLI arguments: the stream phase is on by default, --no-stream skips it, --restart turns the restart on, both together are a usage failure', () => {
-  assert.deepEqual(parseSmokeArgs(['--no-stream']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: false, restart: false, lanes: false, history: false });
-  assert.deepEqual(parseSmokeArgs(['--restart']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: true, lanes: false, history: false });
-  assert.deepEqual(parseSmokeArgs(['--no-holds', '--restart', '--ref', 'v1.2.57']), { hubDevice: 'hub-device', ref: 'v1.2.57', holds: false, stream: true, restart: true, lanes: false, history: false });
+  assert.deepEqual(parseSmokeArgs(['--no-stream']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: false, restart: false, lanes: false, history: false, signals: true });
+  assert.deepEqual(parseSmokeArgs(['--restart']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: true, lanes: false, history: false, signals: true });
+  assert.deepEqual(parseSmokeArgs(['--no-holds', '--restart', '--ref', 'v1.2.57']), { hubDevice: 'hub-device', ref: 'v1.2.57', holds: false, stream: true, restart: true, lanes: false, history: false, signals: true });
   assert.throws(() => parseSmokeArgs(['--restart', '--no-stream']), /--restart and --no-stream exclude each other/);
   assert.throws(() => parseSmokeArgs(['--no-stream', '--restart']), /exclude each other/);
   assert.throws(() => parseSmokeArgs(['--stream']), /unknown: --stream/);
@@ -1196,8 +1196,8 @@ test('lanes, arguments are checked: laneCheck wants a tag, a ref, a cli and a la
 test('the CLI arguments: --lanes turns the lanes phase on, the default is off, and it combines with the other flags', () => {
   assert.equal(parseSmokeArgs([]).lanes, false);
   assert.equal(parseSmokeArgs(['--lanes']).lanes, true);
-  assert.deepEqual(parseSmokeArgs(['--lanes', '--restart', '--no-holds', '--ref', 'v1.2.58']), { hubDevice: 'hub-device', ref: 'v1.2.58', holds: false, stream: true, restart: true, lanes: true, history: false });
-  assert.throws(() => parseSmokeArgs(['--lane']), /\[--lanes \[--history\]\] \(unknown: --lane\)/);
+  assert.deepEqual(parseSmokeArgs(['--lanes', '--restart', '--no-holds', '--ref', 'v1.2.58']), { hubDevice: 'hub-device', ref: 'v1.2.58', holds: false, stream: true, restart: true, lanes: true, history: false, signals: true });
+  assert.throws(() => parseSmokeArgs(['--lane']), /\[--lanes \[--history\]\] \[--no-signals\] \(unknown: --lane\)/);
 });
 
 test('runEntry forwards lanes to hubSmoke (false by default)', async () => {
@@ -1481,8 +1481,8 @@ test('history, a lanes failure never reaches history, and history needs lanes: a
 test('the CLI arguments: --history turns the history phase on and needs --lanes; the default is off', () => {
   assert.equal(parseSmokeArgs([]).history, false);
   assert.equal(parseSmokeArgs(['--lanes']).history, false);
-  assert.deepEqual(parseSmokeArgs(['--lanes', '--history']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: false, lanes: true, history: true });
-  assert.deepEqual(parseSmokeArgs(['--history', '--lanes', '--restart', '--ref', 'v1.2.60']), { hubDevice: 'hub-device', ref: 'v1.2.60', holds: true, stream: true, restart: true, lanes: true, history: true });
+  assert.deepEqual(parseSmokeArgs(['--lanes', '--history']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: false, lanes: true, history: true, signals: true });
+  assert.deepEqual(parseSmokeArgs(['--history', '--lanes', '--restart', '--ref', 'v1.2.60']), { hubDevice: 'hub-device', ref: 'v1.2.60', holds: true, stream: true, restart: true, lanes: true, history: true, signals: true });
   assert.throws(() => parseSmokeArgs(['--history']), /^Error: --history needs --lanes/);
   assert.throws(() => parseSmokeArgs(['--history', '--no-holds']), /--history needs --lanes/);
 });
@@ -1495,4 +1495,304 @@ test('runEntry forwards history (false by default); --history alone is a usage f
   assert.deepEqual(calls.map(({ lanes, history }) => [lanes, history]), [[false, false], [true, true]]);
   assert.equal(await runEntry(['--history'], seams), 1);
   assert.equal(calls.length, 2);
+});
+
+// ---------------------------------------------------------------------------------------------------- Story 11.10: the signals phase
+
+const sigPolicy = { api: { hub_api_port: 8794, stream_keepalive_s: 15 }, signals: { starvation_wait_min: 15 } };
+const T0 = Date.parse('2026-11-28T20:00:00.400Z');
+const iso = ms => new Date(ms).toISOString();
+const A_SIG = `${NAME}-a-sig`;
+const B_SIG = `${NAME}-b-sig`;
+
+// The Hold world plus the signals both surfaces serve: `GET /status` answers `{signals: {starving}}` and `hub-device status --json` carries the same
+// list. A waiter is listed (agent kind, `starving_at` = since + 15 min) `showAfterMs` after it asked, and for `lingerMs` after it left the queue
+// (`neverCleared` keeps it). Knobs bend one surface (`tweakApi`, `tweakCli`), add entries (`listHolder`), or change what is served.
+function signalsWorld({ showAfterMs = 0, lingerMs = 0, neverCleared = false, neverListed = false, listHolder = false, tweakApi = entry => entry, tweakCli = entry => entry,
+  apiAnswer = null, cliSignals = undefined, earlyB = false, minutes = 15, ...hold } = {}) {
+  const w = holdsWorld(hold);
+  w.clock = T0;
+  w.apiReads = [];
+  const joined = new Map();
+  const gone = new Map();
+  const entries = tweak => {
+    const listed = [];
+    const ids = new Set([...joined.keys()]);
+    for (const id of ids) {
+      const queued = w.hold.queue.some(item => item.id === id);
+      if (!queued && !gone.has(id)) gone.set(id, w.clock);
+      if (queued && gone.has(id)) gone.delete(id);
+      const lingering = !queued && (neverCleared || w.clock < gone.get(id) + lingerMs);
+      if (neverListed || !(queued || lingering) || w.clock < joined.get(id) + showAfterMs) continue;
+      const since = iso(joined.get(id));
+      listed.push(tweak({ host: 'linux', resource: NAME, pool: null, lock: NAME, lease_id: id, request: null, claimant: { kind: 'agent', holder: 'hosts:smoke', repo: null, run: null }, since, starving_at: iso(Date.parse(since) + minutes * 60_000) }));
+    }
+    if (listHolder && w.hold.lease === A_SIG) listed.push({ host: 'linux', lease_id: A_SIG, claimant: { kind: 'agent', holder: 'hosts:smoke' }, since: iso(T0), starving_at: iso(T0 + 900_000) });
+    return listed;
+  };
+  const innerFetch = w.fetch;
+  w.fetch = async (url, init = {}) => {
+    const path = new URL(url).pathname;
+    if (path === '/status') {
+      w.apiReads.push(w.clock);
+      if (apiAnswer) return { status: apiAnswer.status, text: async () => JSON.stringify(apiAnswer.body) };
+      return { status: 200, text: async () => JSON.stringify({ hosts: {}, stale: {}, signals: { starving: entries(tweakApi), pending: [], away: [], retire: [] }, checked_at: iso(w.clock) }) };
+    }
+    if (path === '/leases' && init.body) {
+      const body = JSON.parse(init.body);
+      if (body.wait_ms > 0) {
+        joined.set(body.id, w.clock);
+        if (earlyB) return { status: 409, text: async () => JSON.stringify({ code: 'HUB_LOCK_TIMEOUT', reason: 'busy', detail: 'it gave up' }) };
+      }
+    }
+    return innerFetch(url, init);
+  };
+  const innerCli = w.cli;
+  w.cli = async args => {
+    const answer = await innerCli(args);
+    if (args[0] === 'status' && args.includes('--json') && answer.code === 0) {
+      const body = JSON.parse(answer.stdout);
+      return out(0, JSON.stringify({ ...body, signals: cliSignals === undefined ? { starving: entries(tweakCli), pending: [], away: [], retire: [] } : cliSignals }));
+    }
+    return answer;
+  };
+  w.signals = (extra = {}) => signalsCheck({ target: NAME, tag: NAME, ref: 'v1.2.63', cli: w.cli, api: apiCaller(w.fetch, sigPolicy), policy: sigPolicy, now: w.now, sleep: w.sleep, log: line => w.lines.push(line), ...extra });
+  w.runSignals = (extra = {}) => w.run({ fetchImpl: w.fetch, policy: sigPolicy, signals: true, holds: false, stream: false, ...extra });
+  return w;
+}
+const sigLines = w => w.lines.filter(line => line.startsWith('HUB_SMOKE signals:'));
+const idle = w => { assert.ok(w.hold.lease === null && w.hold.queue.length === 0, 'nothing is left held or waiting'); };
+
+test('signals, happy: B behind A is listed by /status and hub-device status as one entry, cleared after the release; the line, the result, then retire and the unchanged OK line', async () => {
+  const w = signalsWorld({ showAfterMs: 520, lingerMs: 480 });
+  w.registered = true;
+  const result = await w.signals();
+  assert.deepEqual(result, { target: NAME, id: B_SIG, host: 'linux', since: iso(T0), starvingAt: iso(T0 + 900_000), shownMs: 1000, clearedMs: 500 });
+  assert.deepEqual(sigLines(w), [`HUB_SMOKE signals: ${B_SIG} waiting on ${NAME} listed under signals.starving by /status and hub-device status (host linux, since ${iso(T0)}, starving_at ${iso(T0 + 900_000)}, +15 min), in 1000 ms; cleared 500 ms after the release`]);
+  assert.deepEqual(w.fetchLog.map(call => `${call.method} ${call.path}`).filter(call => !call.endsWith('/status')), ['POST /leases', 'POST /leases', `POST /leases/${A_SIG}/release`, `POST /leases/${B_SIG}/release`]);
+  assert.deepEqual(w.fetchLog[0].body, { resource: NAME, for_ms: 120_000, holder: 'hosts:smoke', why: 'hosts:smoke v1.2.63 signals', id: A_SIG });
+  assert.deepEqual(w.fetchLog[1].body, { resource: NAME, for_ms: 120_000, holder: 'hosts:smoke', why: 'hosts:smoke v1.2.63 signals', id: B_SIG, wait_ms: 30_000 });
+  assert.deepEqual(w.fetchLog.find(call => call.path === `/leases/${A_SIG}/release`).body, { holder: 'hosts:smoke' });
+  assert.ok(w.fetchLog.filter(call => call.method === 'GET').every(call => call.path === '/status'));
+  idle(w);
+});
+
+test('signals, in the smoke: step 5f runs after release and before retire; the OK line is unchanged', async () => {
+  const w = signalsWorld();
+  const line = await w.runSignals();
+  assert.equal(line, 'HUB_SMOKE_OK v1.2.53 res-smoke-x leasable after 0 ms');
+  assert.equal(w.lines.at(-1), line);
+  const at = text => w.lines.findIndex(entry => entry.startsWith(text));
+  assert.ok(at('HUB_SMOKE release:') < at('HUB_SMOKE signals:') && at('HUB_SMOKE signals:') < at('HUB_SMOKE retire:'));
+  assert.match(sigLines(w)[0], new RegExp(`^HUB_SMOKE signals: ${B_SIG} waiting on ${NAME} listed under signals\\.starving by /status and hub-device status \\(host linux, since \\S+, starving_at \\S+, \\+15 min\\), in \\d+ ms; cleared \\d+ ms after the release$`));
+  assert.ok(w.retired);
+  idle(w);
+});
+
+test('signals: false (the hubSmoke default) is the 6.12 world: the exact call list, no /status and no /leases', async () => {
+  const w = signalsWorld();
+  await w.run({ fetchImpl: w.fetch, policy: sigPolicy });
+  assert.deepEqual(verbs(w), ['registry list', 'registry add', 'lease', 'status', 'release', 'registry retire', 'lease', 'status']);
+  assert.deepEqual(w.fetchLog, []);
+  assert.deepEqual(w.apiReads, []);
+  const v = signalsWorld();
+  await v.run({ fetchImpl: v.fetch, policy: sigPolicy, signals: false });
+  assert.deepEqual(verbs(v), verbs(w));
+  assert.deepEqual(sigLines(v), []);
+});
+
+test('signals, shows late: the first reads lack B, a later pair has it; shownMs is the time to the passing pair', async () => {
+  const w = signalsWorld({ showAfterMs: 2000 });
+  w.registered = true;
+  const result = await w.signals();
+  assert.equal(result.shownMs, 2000);
+  assert.ok(w.apiReads.length >= 5, 'one pair per 500 ms');
+  idle(w);
+});
+
+test('signals, never listed: B is not in signals.starving for 10 s by the fake clock; no read after the deadline, B then A released, the phone retired', async () => {
+  const w = signalsWorld({ neverListed: true });
+  const start = w.clock;
+  await assert.rejects(w.runSignals(), error => error.step === 'signals' && /^HUB_SMOKE_FAILED signals: smoke-x-b-sig waiting on smoke-x was not listed under signals\.starving within 10 s \(/.test(error.message));
+  assert.ok(Math.max(...w.apiReads) - w.apiReads[0] < SIGNALS_SHOW_WITHIN_MS, 'no read at or after the deadline');
+  assert.ok(w.apiReads.every(at => at < w.apiReads[0] + SIGNALS_SHOW_WITHIN_MS) && w.clock >= start);
+  const cleanup = w.lines.filter(text => text.startsWith('HUB_SMOKE cleanup:'));
+  assert.deepEqual(cleanup.slice(0, 2), [`HUB_SMOKE cleanup: released ${B_SIG}`, `HUB_SMOKE cleanup: released ${A_SIG}`]);
+  assert.ok(w.retired && !w.lines.some(text => text.startsWith('HUB_SMOKE_OK')));
+  idle(w);
+});
+
+test('signals, listed by one surface only: both must list B, so it is never listed', async () => {
+  const cliOnly = signalsWorld({ cliSignals: { starving: [] } });
+  cliOnly.registered = true;
+  await assert.rejects(cliOnly.signals(), /not listed under signals\.starving within 10 s \(\/status lists 1, hub-device status lists 0\)/);
+  idle(cliOnly);
+});
+
+test('signals, a clock that never advances still ends (bounded reads)', async () => {
+  const w = signalsWorld({ neverListed: true });
+  w.registered = true;
+  await assert.rejects(w.signals({ sleep: async () => {} }), /not listed under signals\.starving within 10 s/);
+  assert.ok(w.apiReads.length < 40);
+  idle(w);
+});
+
+test('signals, the surfaces disagree: the CLI entry differs from the API entry; fails at once naming both, released, retired', async () => {
+  const w = signalsWorld({ tweakCli: entry => ({ ...entry, starving_at: iso(Date.parse(entry.starving_at) + 1000) }) });
+  await assert.rejects(w.runSignals(), error => error.step === 'signals' && /^HUB_SMOKE_FAILED signals: \/status and hub-device status list smoke-x-b-sig differently: \/status \{.*"starving_at":"2026-11-28T20:15:00\.400Z".*\}, hub-device status \{.*"starving_at":"2026-11-28T20:15:01\.400Z".*\}$/.test(error.message));
+  assert.equal(w.apiReads.length, 1, 'at once: one pair');
+  assert.ok(w.retired);
+  idle(w);
+});
+
+test('signals, a wrong threshold: starving_at is not since + 15 min on either surface; fails at once naming both times', async () => {
+  const wrong = entry => ({ ...entry, starving_at: iso(Date.parse(entry.since) + 600_000) });
+  const w = signalsWorld({ tweakApi: wrong, tweakCli: wrong });
+  await assert.rejects(w.runSignals(), error => error.step === 'signals' && new RegExp(`^HUB_SMOKE_FAILED signals: the entry for ${B_SIG} has starving_at "2026-11-28T20:10:00\\.400Z", not since 2026-11-28T20:00:00\\.400Z \\+ 15 min \\(2026-11-28T20:15:00\\.400Z\\)$`).test(error.message));
+  assert.equal(w.apiReads.length, 1);
+  assert.ok(w.retired);
+  idle(w);
+  const drift = signalsWorld({ minutes: 20 });
+  drift.registered = true;
+  await assert.rejects(drift.signals(), /not since .* \+ 15 min/);
+  const policy30 = { ...sigPolicy, signals: { starvation_wait_min: 30 } };
+  const v = signalsWorld({ minutes: 30 });
+  v.registered = true;
+  assert.equal((await v.signals({ api: apiCaller(v.fetch, policy30), policy: policy30 })).starvingAt, iso(T0 + 1_800_000), 'the policy value is what is checked, not 15');
+});
+
+test('signals, a wrong claimant or an unreadable since fails at once', async () => {
+  const kind = signalsWorld({ tweakApi: entry => ({ ...entry, claimant: { ...entry.claimant, kind: 'deploy' } }), tweakCli: entry => ({ ...entry, claimant: { ...entry.claimant, kind: 'deploy' } }) });
+  await assert.rejects(kind.runSignals(), error => /^HUB_SMOKE_FAILED signals: the entry for smoke-x-b-sig names the claimant kind "deploy" and holder "hosts:smoke", not agent and hosts:smoke$/.test(error.message));
+  assert.ok(kind.retired);
+  const holder = signalsWorld({ tweakApi: entry => ({ ...entry, claimant: { ...entry.claimant, holder: 'someone' } }), tweakCli: entry => ({ ...entry, claimant: { ...entry.claimant, holder: 'someone' } }) });
+  holder.registered = true;
+  await assert.rejects(holder.signals(), /holder "someone"/);
+  const since = signalsWorld({ tweakApi: entry => ({ ...entry, since: 'yesterday' }), tweakCli: entry => ({ ...entry, since: 'yesterday' }) });
+  since.registered = true;
+  await assert.rejects(since.signals(), /has since "yesterday", not an ISO time/);
+  idle(kind); idle(holder); idle(since);
+});
+
+test('signals, the holder A is listed as starving: fails at once, released', async () => {
+  const w = signalsWorld({ listHolder: true });
+  await assert.rejects(w.runSignals(), error => error.step === 'signals' && /^HUB_SMOKE_FAILED signals: \/status lists smoke-x-a-sig under signals\.starving: the holder of smoke-x is not waiting$/.test(error.message));
+  assert.ok(w.retired);
+  idle(w);
+});
+
+test('signals, no signals served: /status without signals, a non-200 /status, or a CLI signals of null fails at once', async () => {
+  for (const [label, knobs, pattern] of [
+    ['no signals key', { apiAnswer: { status: 200, body: { hosts: {} } } }, /^HUB_SMOKE_FAILED signals: the Hub API serves no signals: GET \/status gave no signals\.starving array$/],
+    ['signals without starving', { apiAnswer: { status: 200, body: { signals: { pending: [] } } } }, /serves no signals/],
+    ['503', { apiAnswer: { status: 503, body: { code: 'HUB_API_RESTARTING', detail: 'restarting' } } }, /serves no signals: GET \/status gave status 503 HUB_API_RESTARTING: restarting/],
+    ['cli null', { cliSignals: null }, /^HUB_SMOKE_FAILED signals: hub-device status --json carries no signals\.starving list \(signals is null\)/],
+    ['cli without starving', { cliSignals: { pending: [] } }, /hub-device status --json carries no signals\.starving/],
+  ]) {
+    const w = signalsWorld(knobs);
+    await assert.rejects(w.runSignals(), error => error.step === 'signals' && pattern.test(error.message), label);
+    assert.ok(w.retired, label);
+    idle(w);
+  }
+  const down = signalsWorld();
+  const inner = down.fetch;
+  down.fetch = async (url, init) => { if (new URL(url).pathname === '/status') throw new Error('socket hang up'); return inner(url, init); };
+  down.registered = true;
+  await assert.rejects(down.signals(), /serves no signals: GET \/status gave status 0 HUB_API_DOWN: socket hang up/);
+  idle(down);
+});
+
+test('signals, never cleared: B is still listed 10 s after the release; fails, B released, the phone retired', async () => {
+  const w = signalsWorld({ neverCleared: true });
+  await assert.rejects(w.runSignals(), error => error.step === 'signals' && /^HUB_SMOKE_FAILED signals: smoke-x-b-sig is still listed under signals\.starving 10 s after the release of smoke-x-a-sig \(/.test(error.message));
+  assert.ok(w.lines.some(text => text === `HUB_SMOKE cleanup: released ${B_SIG}`), 'B is released by the cleanup');
+  assert.ok(w.retired);
+  idle(w);
+  const slow = signalsWorld({ lingerMs: 3000 });
+  slow.registered = true;
+  assert.equal((await slow.signals()).clearedMs >= 3000, true, 'clearing within 10 s is fine, however late');
+});
+
+test('signals, the target is busy or has a waiter: fails, nothing taken, the phone is retired', async () => {
+  const busy = signalsWorld({ busy: true });
+  await assert.rejects(busy.runSignals(), error => error.step === 'signals' && /^HUB_SMOKE_FAILED signals: smoke-x is not free \(lease by somebody, 0 waiting\): nothing was taken$/.test(error.message));
+  assert.deepEqual(busy.fetchLog, []);
+  assert.deepEqual(busy.apiReads, []);
+  assert.ok(busy.retired);
+  const waiting = signalsWorld();
+  waiting.hold.queue.push({ id: 'other-wait', holder: 'x', why: 'y', forMs: 1, waitMs: 1, settle: () => {} });
+  await assert.rejects(waiting.runSignals(), /not free \(free, 1 waiting\): nothing was taken/);
+  assert.deepEqual(waiting.fetchLog, []);
+  const none = signalsWorld();
+  none.registered = true;
+  await assert.rejects(none.signals({ target: 'ghost' }), /^Error: HUB_SMOKE_FAILED signals: status does not list ghost$/);
+  assert.deepEqual(none.fetchLog, []);
+});
+
+test('signals, B ends early: its wait answers before it is listed; fails naming the answer, released, retired', async () => {
+  const w = signalsWorld({ earlyB: true, neverListed: true });
+  await assert.rejects(w.runSignals(), error => error.step === 'signals' && /^HUB_SMOKE_FAILED signals: the wait of B \(smoke-x-b-sig\) ended before it was listed under signals\.starving \(status 409 HUB_LOCK_TIMEOUT: it gave up\)$/.test(error.message));
+  assert.ok(w.retired);
+  assert.ok(w.hold.lease === null);
+});
+
+test('signals, a refused take of A, or a refused release, fails and releases what is live', async () => {
+  const w = signalsWorld();
+  const inner = w.fetch;
+  w.fetch = async (url, init) => (new URL(url).pathname === '/leases' && init?.body && JSON.parse(init.body).id === A_SIG ? { status: 409, text: async () => JSON.stringify({ code: 'HUB_LOCK_TIMEOUT', detail: 'busy' }) } : inner(url, init));
+  await assert.rejects(w.runSignals(), error => /^HUB_SMOKE_FAILED signals: the take of A \(smoke-x-a-sig\) failed \(status 409 HUB_LOCK_TIMEOUT: busy\)/.test(error.message));
+  assert.ok(w.retired);
+  const v = signalsWorld();
+  const base = v.fetch;
+  v.fetch = async (url, init) => (new URL(url).pathname === `/leases/${A_SIG}/release` ? { status: 500, text: async () => JSON.stringify({ code: 'HUB_API_ERROR' }) } : base(url, init));
+  v.registered = true;
+  await assert.rejects(v.signals(), /the release of A \(smoke-x-a-sig\) failed \(status 500 HUB_API_ERROR\)/);
+  idle(v);
+  const u = signalsWorld();
+  const base2 = u.fetch;
+  u.fetch = async (url, init) => (new URL(url).pathname === `/leases/${B_SIG}/release` ? { status: 500, text: async () => JSON.stringify({ code: 'HUB_API_ERROR' }) } : base2(url, init));
+  u.registered = true;
+  await assert.rejects(u.signals(), /the release of B \(smoke-x-b-sig\) failed/);
+  assert.ok(u.lines.includes(`HUB_SMOKE cleanup: released ${B_SIG}`));
+  idle(u);
+});
+
+test('signals, a seam that throws still cleans up and fails at signals', async () => {
+  const w = signalsWorld();
+  w.registered = true;
+  const inner = w.cli;
+  let reads = 0;
+  w.cli = async args => { if (args[0] === 'status' && (reads += 1) === 3) throw new Error('cli exploded'); return inner(args); };
+  await assert.rejects(w.signals(), error => error.step === 'signals' && /gave no document \(exit 127: cli exploded\)/.test(error.message));
+  idle(w);
+});
+
+test('signals, arguments are checked: a target, a tag, a ref, a cli and an api, and a positive finite starvation_wait_min', async () => {
+  const base = { target: 'x', tag: 'x', ref: 'v1', cli: async () => out(0), api: async () => ({}), policy: sigPolicy };
+  for (const missing of ['target', 'tag', 'ref', 'cli', 'api']) await assert.rejects(signalsCheck({ ...base, [missing]: undefined }), TypeError, missing);
+  for (const bad of [undefined, null, 0, -1, NaN, Infinity, '15']) {
+    await assert.rejects(signalsCheck({ ...base, policy: { signals: { starvation_wait_min: bad } } }), error => error instanceof TypeError && /starvation_wait_min must be a positive finite number/.test(error.message), String(bad));
+  }
+  await assert.rejects(signalsCheck({ ...base, policy: {} }), TypeError);
+  await assert.rejects(signalsCheck({ ...base, policy: undefined }), TypeError);
+  const bare = world();
+  await assert.rejects(bare.run({ signals: 'yes' }), error => error instanceof TypeError && /signals is a boolean/.test(error.message));
+  await assert.rejects(bare.run({ signals: 1 }), TypeError);
+  assert.deepEqual(bare.log, [], 'nothing was registered');
+});
+
+test('the CLI arguments: the signals phase is on by default and --no-signals skips it, with the other flags', () => {
+  assert.equal(parseSmokeArgs([]).signals, true);
+  assert.equal(parseSmokeArgs(['--no-signals']).signals, false);
+  assert.deepEqual(parseSmokeArgs(['--no-signals', '--lanes', '--history', '--no-holds', '--ref', 'v1.2.63']), { hubDevice: 'hub-device', ref: 'v1.2.63', holds: false, stream: true, restart: false, lanes: true, history: true, signals: false });
+  assert.deepEqual(parseSmokeArgs(['--ref', 'v1.2.63', '--no-signals']), { hubDevice: 'hub-device', ref: 'v1.2.63', holds: true, stream: true, restart: false, lanes: false, history: false, signals: false });
+  assert.throws(() => parseSmokeArgs(['--signals']), /\[--no-signals\] \(unknown: --signals\)/);
+});
+
+test('runEntry forwards signals (true by default, false for --no-signals)', async () => {
+  const calls = [];
+  const seams = { smoke: async options => { calls.push(options); }, makeCli: command => `cli:${command}`, defaultRef: () => 'v-default' };
+  assert.equal(await runEntry([], seams), 0);
+  assert.equal(await runEntry(['--no-signals'], seams), 0);
+  assert.deepEqual(calls.map(({ signals }) => signals), [true, false]);
 });

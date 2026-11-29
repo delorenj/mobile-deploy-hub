@@ -28,14 +28,20 @@
 //               Event Log; `historyCheck` reads `GET /history` on this host's Hub API and requires both under that spoke's host key, with
 //               `partial: false` and an ISO `synced_through`, and nothing for the id in this host's own log: the agent's push, the replica's
 //               append, the on-demand `/agent/sync` and the merge, proven by a fresh event (an old replica cannot pass it). Read-only;
+//   5f. signals (Story 11.10, default on; `--no-signals` skips it) the hub's starving judgement, served live through both surfaces on the test
+//               phone (`signalsCheck`): A takes the phone and B waits behind it through the Hub API; `GET /status` and `hub-device status --json`
+//               must both list B under `signals.starving` within 10 s, as the same entry (claimant agent `hosts:smoke`, an ISO `since`, and
+//               `starving_at` = `since` + the policy's `signals.starvation_wait_min`), and A must not be listed; the release of A grants B and
+//               both lists must drop A and B within 10 s. It touches no real device;
 //   6. retire   the phone is retired through the API;
 //   7. gone     a new lease is refused `HUB_RESOURCE_RETIRED`, and the `phone` members and `status` no longer list it.
-// Any failure after the register releases the lease it took (and every id the holds and stream phases started) and retires the phone, and each is logged. The run prints
+// Any failure after the register releases the lease it took (and every id the holds, stream, lanes and signals phases started, each of which releases its own ids first) and retires the phone, and each is logged. The run prints
 // `HUB_SMOKE <step>: ...` lines and ends `HUB_SMOKE_OK <ref> <id> leasable after <n> ms` (exit 0) or `HUB_SMOKE_FAILED <step>: ...`
 // (exit 1). It is never part of hosts:install: names and ids are never reused (AD-28), so every run leaves one retired record in
 // registry.json, which is the price of asking for the check and not of every install.
 import { execFile } from 'node:child_process';
 import { resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { sleep as realSleep } from '../ci/lib/pause.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
@@ -64,6 +70,7 @@ export const LANE_FOR_MS = 120_000;
 export const HISTORY_SHOWS_WITHIN_MS = 10_000;
 export const HISTORY_LOOKBACK_MS = 600_000;
 export const HISTORY_MAX_PAGES = 5;
+export const SIGNALS_SHOW_WITHIN_MS = 10_000;
 const HEALTH_RETRY_MS = 500;
 const MAX_WINDOWS = 3;
 const MAX_ITEMS = 500;
@@ -751,12 +758,162 @@ export async function historyCheck({ ref, api, lanes, now = Date.now, sleep = re
   }
 }
 
+// ---------------------------------------------------------------------------------------------------- Story 11.10: the signals phase
+
+// The repeatable live check that the hub's starving judgement is served through both surfaces (Story 11.10, FR-24, AD-57), on `target` (the
+// smoke's test phone; `tag` is its name, so the ids are `<tag>-a-sig`, the holder, and `<tag>-b-sig`, the waiter; the holder is `hosts:smoke`):
+//   1. `hub-device status --json` must list `target` free with nobody waiting, else nothing is taken;
+//   2. A takes `target` through `POST /leases`, then B asks through `POST /leases` with `wait_ms` and stays pending (an agent Lease waiter is
+//      starving like a deploy waiter: `STARVING_KINDS`);
+//   3. one pair of reads every WAITER_POLL_MS for at most 10 s: `GET /status` (`signals.starving`) and `hub-device status --json`
+//      (`signals.starving`, the served list verbatim). It passes when both list an entry with `lease_id` B, and that pair is judged at once:
+//      the two entries are deep equal, `claimant` is `{kind: agent, holder: hosts:smoke}`, `since` is ISO, `starving_at` is exactly `since`
+//      plus `policy.signals.starvation_wait_min` minutes, and no entry is A's (the holder is not starving);
+//   4. A is released through `POST /leases/A/release`, B is granted, and within 10 s of the release neither list has A or B;
+//   5. B is released.
+// A `/status` that is not 200 or has no `signals.starving` array, or a `status --json` whose `signals` is null or has no `starving` array,
+// fails at once. Every wait is a bounded `for` loop with the injected `sleep` (AD-19). Any failure releases every id still live through
+// `hub-device release` (newest first, each logged), awaits the pending wait, then throws `HUB_SMOKE_FAILED signals: ...` (`detail` is the part
+// after the colon). Resolves `{target, id, host, since, starvingAt, shownMs, clearedMs}` (B's id and entry, the time to the passing read and to the clearing).
+export async function signalsCheck({ target, tag, ref, cli, api, policy, now = Date.now, sleep = realSleep, log = () => {} } = {}) {
+  if (typeof target !== 'string' || target === '') throw new TypeError('signalsCheck: a target is required');
+  if (typeof tag !== 'string' || tag === '') throw new TypeError('signalsCheck: a tag is required');
+  if (typeof ref !== 'string' || ref === '') throw new TypeError('signalsCheck: a release ref is required');
+  if (typeof cli !== 'function' || typeof api !== 'function') throw new TypeError('signalsCheck: a cli and an api caller are required');
+  const minutes = isObject(policy?.signals) ? policy.signals.starvation_wait_min : undefined;
+  if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes <= 0) throw new TypeError('signalsCheck: policy.signals.starvation_wait_min must be a positive finite number');
+  const idA = `${tag}-a-sig`;
+  const idB = `${tag}-b-sig`;
+  const why = `hosts:smoke ${ref} signals`;
+  const seconds = SIGNALS_SHOW_WITHIN_MS / 1000;
+  const fail = detail => Object.assign(failure('signals', detail), { detail });
+  const live = new Set();
+  const pending = [];
+  const run = args => Promise.resolve().then(() => cli(args)).catch(error => ({ code: 127, stdout: '', stderr: error.message }));
+  const apiNote = result => `status ${result.status}${result.body?.code ? ` ${result.body.code}` : ''}${result.body?.detail ? `: ${String(result.body.detail).slice(0, 200)}` : ''}`;
+  const entryOf = (list, id) => (Array.isArray(list) ? list : []).find(entry => isObject(entry) && entry.lease_id === id);
+  const take = (id, waitMs) => api({ path: '/leases', body: { resource: target, for_ms: HOLD_FOR_MS, holder: HOLDER, why, id, ...(waitMs > 0 ? { wait_ms: waitMs } : {}) }, waitMs })
+    .then(result => ({ ok: result.status === 200 && typeof result.body?.lease_id === 'string', note: apiNote(result) }));
+  const release = id => api({ path: `/leases/${id}/release`, body: { holder: HOLDER } }).then(result => ({ ok: result.status === 200 && result.body?.outcome === 'released', note: apiNote(result) }));
+
+  // One pair of reads. Either surface that serves no starving list fails at once.
+  const readPair = async () => {
+    const served = await api({ method: 'GET', path: '/status' });
+    if (served.status !== 200 || !Array.isArray(served.body?.signals?.starving)) {
+      throw fail(`the Hub API serves no signals: GET /status gave ${served.status === 200 ? 'no signals.starving array' : apiNote(served)}`);
+    }
+    const shown = await run(['status', '--json']);
+    const body = shown.code === 0 ? parseJson(shown.stdout) : undefined;
+    if (!isObject(body)) throw fail(`hub-device status --json gave no document (${brief(shown)})`);
+    if (!isObject(body.signals) || !Array.isArray(body.signals.starving)) {
+      throw fail(`hub-device status --json carries no signals.starving list (signals is ${body.signals === null || body.signals === undefined ? 'null' : 'not a list holder'}): the CLI could not read the Hub API's signals`);
+    }
+    return { api: served.body.signals.starving, cli: body.signals.starving };
+  };
+
+  // Reads pairs, one every WAITER_POLL_MS, until `done(pair)` answers non-null or `from + 10 s` has come (no read after it). `{found, last}`.
+  const poll = async (from, done, ended = () => null) => {
+    const deadline = from + SIGNALS_SHOW_WITHIN_MS;
+    const tries = Math.ceil(SIGNALS_SHOW_WITHIN_MS / WAITER_POLL_MS) + 2;
+    let last = null;
+    for (let attempt = 1; attempt <= tries; attempt += 1) {
+      const early = ended();
+      if (early !== null) throw fail(early);
+      last = await readPair();
+      const found = done(last);
+      if (found !== null) return { found, last };
+      const left = deadline - now();
+      if (left <= 0) break;
+      await sleep(Math.min(WAITER_POLL_MS, left));
+      if (now() >= deadline) break;
+    }
+    return { found: null, last };
+  };
+  const counts = pair => `/status lists ${pair.api.length}, hub-device status lists ${pair.cli.length}`;
+
+  // What to undo: every id still live (newest first), each logged, then the waits that were pending settle.
+  const undo = async () => {
+    for (const id of [...live].reverse()) {
+      const released = await run(['release', id]);
+      log(`HUB_SMOKE cleanup: ${released.code === 0 ? `released ${id}` : `release of ${id} failed (${brief(released)})`}`);
+      if (released.code === 0) live.delete(id);
+    }
+    await Promise.allSettled(pending);
+  };
+
+  try {
+    // 1. the target is free, with nobody waiting
+    const before = await run(['status', '--json']);
+    const document = before.code === 0 ? parseJson(before.stdout) : undefined;
+    if (!Array.isArray(document?.phones)) throw fail(`status --json gave no phones (${brief(before)})`);
+    const phone = document.phones.find(entry => entry.device === target);
+    if (phone === undefined) throw fail(`status does not list ${target}`);
+    const waiting = (Array.isArray(document.waiters) ? document.waiters : []).filter(entry => entry.device === target || (phone.lock && entry.lock === phone.lock));
+    if ((phone.held ?? 'free') !== 'free' || waiting.length > 0) {
+      throw fail(`${target} is not free (${phone.held ?? 'free'}${phone.holder ? ` by ${phone.holder}` : ''}, ${waiting.length} waiting): nothing was taken`);
+    }
+
+    // 2. A holds, B waits behind it
+    live.add(idA);
+    const held = await take(idA, 0);
+    if (!held.ok) throw fail(`the take of A (${idA}) failed (${held.note})`);
+    let ended = null;
+    live.add(idB);
+    const startedAt = now();
+    const waited = take(idB, HOLD_WAIT_MS).then(result => { ended = result; return result; });
+    pending.push(waited);
+
+    // 3. both surfaces list B, as one entry with the policy's time
+    const shown = await poll(startedAt, pair => {
+      const fromApi = entryOf(pair.api, idB);
+      const fromCli = entryOf(pair.cli, idB);
+      return fromApi !== undefined && fromCli !== undefined ? { fromApi, fromCli } : null;
+    }, () => (ended === null ? null : `the wait of B (${idB}) ended before it was listed under signals.starving (${ended.note})`));
+    if (shown.found === null) throw fail(`${idB} waiting on ${target} was not listed under signals.starving within ${seconds} s (${counts(shown.last)})`);
+    const shownMs = now() - startedAt;
+    const { fromApi, fromCli } = shown.found;
+    if (!isDeepStrictEqual(fromApi, fromCli)) throw fail(`/status and hub-device status list ${idB} differently: /status ${JSON.stringify(fromApi)}, hub-device status ${JSON.stringify(fromCli)}`);
+    if (fromApi.claimant?.kind !== 'agent' || fromApi.claimant?.holder !== HOLDER) {
+      throw fail(`the entry for ${idB} names the claimant kind ${JSON.stringify(fromApi.claimant?.kind ?? null)} and holder ${JSON.stringify(fromApi.claimant?.holder ?? null)}, not agent and ${HOLDER}`);
+    }
+    if (!isoTime(fromApi.since)) throw fail(`the entry for ${idB} has since ${JSON.stringify(fromApi.since ?? null)}, not an ISO time`);
+    const expected = new Date(Date.parse(fromApi.since) + minutes * 60_000).toISOString();
+    if (fromApi.starving_at !== expected) throw fail(`the entry for ${idB} has starving_at ${JSON.stringify(fromApi.starving_at ?? null)}, not since ${fromApi.since} + ${minutes} min (${expected})`);
+    for (const [surface, list] of [['/status', shown.last.api], ['hub-device status', shown.last.cli]]) {
+      if (entryOf(list, idA) !== undefined) throw fail(`${surface} lists ${idA} under signals.starving: the holder of ${target} is not waiting`);
+    }
+
+    // 4. the release of A grants B, and both lists drop A and B
+    const freed = await release(idA);
+    if (!freed.ok) throw fail(`the release of A (${idA}) failed (${freed.note})`);
+    live.delete(idA);
+    const releasedAt = now();
+    const granted = await waited;
+    if (!granted.ok) throw fail(`B (${idB}) was not granted after A was released (${granted.note})`);
+    const cleared = await poll(releasedAt, pair => (entryOf(pair.api, idA) === undefined && entryOf(pair.api, idB) === undefined && entryOf(pair.cli, idA) === undefined && entryOf(pair.cli, idB) === undefined ? true : null));
+    if (cleared.found === null) throw fail(`${idB} is still listed under signals.starving ${seconds} s after the release of ${idA} (${counts(cleared.last)})`);
+    const clearedMs = now() - releasedAt;
+
+    // 5. B is released
+    const done = await release(idB);
+    if (!done.ok) throw fail(`the release of B (${idB}) failed (${done.note})`);
+    live.delete(idB);
+
+    log(`HUB_SMOKE signals: ${idB} waiting on ${target} listed under signals.starving by /status and hub-device status (host ${fromApi.host}, since ${fromApi.since}, starving_at ${fromApi.starving_at}, +${minutes} min), in ${shownMs} ms; cleared ${clearedMs} ms after the release`);
+    return { target, id: idB, host: fromApi.host, since: fromApi.since, starvingAt: fromApi.starving_at, shownMs, clearedMs };
+  } catch (error) {
+    await undo();
+    throw error.smoke ? error : fail(`unexpected: ${error.message}`);
+  }
+}
+
 // The whole check. Seams: `cli(args)` -> `{code, stdout, stderr}` (hub-device), `fetchImpl`, `now`, `sleep`, `log`, `policy`, `members()`
 // (the `phone` word's device names), `name` (the test phone's name), `holds` (`false`, the default, skips the holds phase; `true` runs it on
 // the test phone; a device word runs it on that word), `stream` (`false`, the default, skips the stream phase: see `streamCheck`) and `restart`
 // (`false`, the default; `true` needs `stream` and restarts the service through the `restartUnit` seam, which `systemctl --user restart`s the
 // unit by default), `lanes` (`false`, the default, skips the lanes phase: see `laneCheck`; `lanesOf` is its seam) and `history` (`false`, the
-// default; `true` needs `lanes` and runs `historyCheck` on the lanes it took). Resolves the line `HUB_SMOKE_OK ...`; rejects with
+// default; `true` needs `lanes` and runs `historyCheck` on the lanes it took) and `signals` (`false`, the default; `true` runs `signalsCheck` on the
+// test phone, step 5f; the CLI turns it on by default). Resolves the line `HUB_SMOKE_OK ...`; rejects with
 // `HUB_SMOKE_FAILED <step>: <detail>` (`code` HUB_SMOKE_FAILED, `step`, `smoke: true`) after cleaning up what it registered.
 export async function hubSmoke({
   ref,
@@ -775,6 +932,7 @@ export async function hubSmoke({
   lanes = false,
   lanesOf = hostLanes,
   history = false,
+  signals = false,
 } = {}) {
   if (typeof ref !== 'string' || ref === '') throw new TypeError('hubSmoke: a release ref is required');
   if (typeof cli !== 'function') throw new TypeError('hubSmoke: a cli (hub-device runner) is required');
@@ -785,6 +943,7 @@ export async function hubSmoke({
   if (typeof lanes !== 'boolean') throw new TypeError('hubSmoke: lanes is a boolean');
   if (typeof history !== 'boolean') throw new TypeError('hubSmoke: history is a boolean');
   if (history && !lanes) throw new TypeError('hubSmoke: history needs lanes');
+  if (typeof signals !== 'boolean') throw new TypeError('hubSmoke: signals is a boolean');
   const why = `hosts:smoke ${ref}`;
   const step = (label, text) => log(`HUB_SMOKE ${label}: ${text}`);
   const fail = (label, detail) => { const error = failure(label, detail); log(error.message); return error; };
@@ -908,6 +1067,14 @@ export async function hubSmoke({
       } catch (error) { throw await stop('history', error.detail ?? error.message); }
     }
 
+    // 5f. signals: the starving judgement of a waiter behind a Lease on the test phone, served by /status and `hub-device status` alike
+    // (default off here, on in the CLI). It cleans up its own ids; a failure then retires the phone like any other.
+    if (signals) {
+      try {
+        await signalsCheck({ target: phone, tag: phone, ref, cli, api: apiCaller(fetchImpl, policy), policy, now, sleep, log });
+      } catch (error) { throw await stop('signals', error.detail ?? error.message); }
+    }
+
     // 6. retire
     const retired = await cli(['registry', 'retire', state.id, '--holder', HOLDER, '--why', why]);
     if (retired.code !== 0 || !/^HUB_DEVICE_RETIRED /m.test(retired.stdout ?? '')) throw await stop('retire', `registry retire was refused (${brief(retired)})`);
@@ -943,15 +1110,15 @@ function option(argv, flag) {
   return value;
 }
 
-// The entry's arguments: `{hubDevice, ref, holds, stream, restart, lanes, history}` (`ref` undefined when not given; `holds` true by default, a word for
+// The entry's arguments: `{hubDevice, ref, holds, stream, restart, lanes, history, signals}` (`ref` undefined when not given; `holds` true by default, a word for
 // `--holds-on`, false for `--no-holds`; `stream` true by default, false for `--no-stream`; `restart` false unless `--restart`; `lanes` false
-// unless `--lanes`; `history` false unless `--history`). Throws a usage Error for an unknown word, a flag without its value, both holds flags,
+// unless `--lanes`; `history` false unless `--history`; `signals` true by default, false for `--no-signals`). Throws a usage Error for an unknown word, a flag without its value, both holds flags,
 // `--restart` with `--no-stream`, or `--history` without `--lanes`.
 export function parseSmokeArgs(argv) {
   const valued = new Set(['--hub-device', '--ref', '--holds-on']);
-  const bare = new Set(['--no-holds', '--no-stream', '--restart', '--lanes', '--history']);
+  const bare = new Set(['--no-holds', '--no-stream', '--restart', '--lanes', '--history', '--no-signals']);
   const stray = argv.filter((word, index) => !valued.has(word) && !bare.has(word) && !valued.has(argv[index - 1]));
-  if (stray.length > 0) throw new Error(`usage: mise run hosts:smoke [-- --hub-device <cmd>] [--ref <ref>] [--holds-on <word> | --no-holds] [--no-stream | --restart] [--lanes [--history]] (unknown: ${stray[0]})`);
+  if (stray.length > 0) throw new Error(`usage: mise run hosts:smoke [-- --hub-device <cmd>] [--ref <ref>] [--holds-on <word> | --no-holds] [--no-stream | --restart] [--lanes [--history]] [--no-signals] (unknown: ${stray[0]})`);
   const on = option(argv, '--holds-on');
   const off = argv.includes('--no-holds');
   if (on !== undefined && off) throw new Error('--holds-on and --no-holds exclude each other');
@@ -960,16 +1127,17 @@ export function parseSmokeArgs(argv) {
   if (restart && !stream) throw new Error('--restart and --no-stream exclude each other: the restart is part of the stream phase');
   const lanes = argv.includes('--lanes');
   const history = argv.includes('--history');
+  const signals = !argv.includes('--no-signals');
   if (history && !lanes) throw new Error('--history needs --lanes: the history phase reads back the events the lanes phase wrote');
-  return { hubDevice: option(argv, '--hub-device') ?? 'hub-device', ref: option(argv, '--ref'), holds: off ? false : on ?? true, stream, restart, lanes, history };
+  return { hubDevice: option(argv, '--hub-device') ?? 'hub-device', ref: option(argv, '--ref'), holds: off ? false : on ?? true, stream, restart, lanes, history, signals };
 }
 
-// The entry's body: parse the arguments, run the smoke with `holds`, `stream`, `restart`, `lanes` and `history` forwarded, and resolve the exit code (0, or 1 after a
+// The entry's body: parse the arguments, run the smoke with `holds`, `stream`, `restart`, `lanes`, `history` and `signals` forwarded, and resolve the exit code (0, or 1 after a
 // `HUB_SMOKE_FAILED` line on stderr for a usage failure or a failure that is not the smoke's own, which logged itself).
 export async function runEntry(argv, { smoke = hubSmoke, makeCli = hubDeviceCli, defaultRef = releaseName } = {}) {
   try {
-    const { hubDevice, ref, holds, stream, restart, lanes, history } = parseSmokeArgs(argv);
-    await smoke({ ref: ref ?? defaultRef(), cli: makeCli(hubDevice), holds, stream, restart, lanes, history });
+    const { hubDevice, ref, holds, stream, restart, lanes, history, signals } = parseSmokeArgs(argv);
+    await smoke({ ref: ref ?? defaultRef(), cli: makeCli(hubDevice), holds, stream, restart, lanes, history, signals });
     return 0;
   } catch (error) {
     if (!error.smoke) console.error(`HUB_SMOKE_FAILED ${error.message}`);

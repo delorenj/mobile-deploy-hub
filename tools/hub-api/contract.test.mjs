@@ -661,6 +661,27 @@ test('the document gives the base URL and the Holocene proposal', () => {
   assert.match(text, /MOBILE_DEPLOY_HUB_API_URL/);
 });
 
+// Story 11.10 (AD-57, AD-58, AD-59, AD-64): every additive field Epic 11 ships has a dated note at the top of the document, and so has the Story 11.9
+// forward by `name`. A reader of the document finds each in the notes before the first `##` heading, never only in a spec.
+test('the document keeps a 2026-11-28 note for every additive field Epic 11 ships, and for the Story 11.9 forward by name', () => {
+  const text = readFileSync(DOC, 'utf8');
+  const head = text.slice(0, text.indexOf('\n## '));
+  const notes = head.split(/\n\n/).filter(paragraph => /^(Additive|Behaviour) note, 2026-11-28 \(Story 11\.\d+/.test(paragraph));
+  assert.ok(notes.length >= 6, `${notes.length} dated notes for Epic 11`);
+  for (const field of ['claimant_kind', 'holds', 'holds_more', 'since', 'delivered', 'signals']) {
+    assert.ok(notes.some(note => note.includes(`\`${field}\``)), `no 2026-11-28 note names \`${field}\``);
+  }
+  const forward = notes.find(note => /^Behaviour note, 2026-11-28 \(Story 11\.9/.test(note));
+  assert.ok(forward !== undefined, 'the Story 11.9 behaviour note');
+  assert.match(forward, /`POST \/reservations\/\{run_key\}\/force-release`/);
+  assert.match(forward, /forwarded by its body's `name`/);
+  for (const [story, field] of [['11.2', 'claimant_kind'], ['11.3', 'holds'], ['11.4', 'delivered'], ['11.5', 'since'], ['11.7', 'signals']]) {
+    const note = notes.find(candidate => candidate.startsWith(`Additive note, 2026-11-28 (Story ${story}`));
+    assert.ok(note !== undefined && note.includes(`\`${field}\``), `Story ${story} has its own dated note naming \`${field}\``);
+    assert.match(note, /`contract` stays 1/, `Story ${story}'s note says contract stays 1`);
+  }
+});
+
 // ---- Story 10.4: contract 1 is frozen, a floor under the document ----
 
 // What a freeze file holds, projected from a parsed document: every route (with its shape and `Calls`), every shape's field list, every error code
