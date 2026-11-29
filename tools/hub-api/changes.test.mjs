@@ -661,8 +661,13 @@ async function withService(options, run) {
     assert.equal(sink.head.status, 200);
     const ready = frames(sink);
     assert.equal(ready[0].event, 'ready');
-    const notify = async (path = s.env.HUB_LOCK_DIR) => { fake.fire(path, 'rename', 'x'); mock.timers.tick(CHANGE_DEBOUNCE_MS); await flush(); };
-    await run({ s, svc, fake, sink, notify, since: () => live(sink) });
+    // A re-read is real file IO (the lock dir, the event log, the pending fold), so a fixed number of
+    // flush rounds races a loaded host (the full suite in parallel): wait for the status frame it owes,
+    // bounded, then flush once more. A notification that owes no frame just spends the bound.
+    const statuses = () => live(sink).filter(frame => frame.event === 'status').length;
+    const settle = async (before, rounds = 400) => { for (let round = 0; round < rounds && statuses() === before; round += 1) await flush(1); await flush(); };
+    const notify = async (path = s.env.HUB_LOCK_DIR) => { const before = statuses(); fake.fire(path, 'rename', 'x'); mock.timers.tick(CHANGE_DEBOUNCE_MS); await settle(before); };
+    await run({ s, svc, fake, sink, notify, settle, statuses, since: () => live(sink) });
   } finally {
     await svc?.stop();
     mock.timers.reset();
@@ -726,14 +731,14 @@ test('service: hub-device\'s acquireLease reaches a subscriber in 250 ms with th
 });
 
 test('service: no frame before 250 ms of a burst, one re-read at 250 ms for five notifications', async () => {
-  await withService({}, async ({ s, svc, fake, since }) => {
+  await withService({}, async ({ s, svc, fake, since, settle }) => {
     await acquireLease('adb', { holder: 'agent-a', why: 'burst', forMs: 3_600_000, id: 'l-b', env: s.env, log: () => {}, now: () => svc.clock.t, hostId: 'test-host' });
     for (let n = 0; n < 5; n += 1) { fake.fire(s.env.HUB_LOCK_DIR, 'rename', `n${n}`); mock.timers.tick(20); }
     mock.timers.tick(149);
     await flush();
     assert.deepEqual(since(), [], 'nothing at 249 ms');
     mock.timers.tick(1);
-    await flush();
+    await settle(0);
     assert.equal(since().filter(frame => frame.event === 'status').length, 1);
   });
 });
