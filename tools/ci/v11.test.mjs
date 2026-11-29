@@ -1024,6 +1024,34 @@ test('the v1.2.53 release notes (Epic 6) say what a reader of the tag must know:
   assert.ok(readFileSync(notesPath, 'utf8').indexOf('## v1.2.53') < readFileSync(notesPath, 'utf8').indexOf('## v1.2.52'), 'newest first');
 });
 
+test('the v1.2.63 release notes (Epic 11) say what a reader of the tag must know: every new field is additive, the pending-close rule, the deploy path, the rollback, the signals smoke, the test changes', () => {
+  const text = readFileSync(notesPath, 'utf8');
+  const notes = releaseNotes(text, 'v1.2.63');
+  assert.ok(notes, 'docs/hub-releases.md has a v1.2.63 section');
+  const changes = notes.slice(notes.indexOf('### Test changes you will see'));
+  for (const word of [
+    /Epic 11/, /on top of v1\.2\.62/, /`signals`/, /`capacity`/, /`claimant_kind`/, /`holds`/, /`holds_more`/, /`delivered`/, /`noteDelivered`/, /`since`/, /`tools\/registry\/signals\.mjs`/,
+    /`\/status` carries `signals` in every frame/, /Signals section/, /by name/, /`HUB_DEVICE_AWAY`/,
+    /Every new field is additive to contract 1 and ignored by pinned readers/, /`contract` stays 1/, /adds no hub error code/,
+    /closes only at a `delivered`/, /same-repo `refused`/, /same-repo deploy `acquire`/, /never closes on time/, /`hub-job` acquire/,
+    /deploy path's only touches go through `lock\.mjs`/, /no deploy command imports a v1c module/, /tools\/deploy-path\.test\.mjs/, /No unit or plist is added/,
+    /Rolling back is `hosts:install` of `v1\.2\.62`/, /--allow-downgrade/, /clean checkout at `v1\.2\.62`/, /`delivered` events stay in the log/,
+    /`signalsCheck`/, /`--no-signals`/, /`signals\.starving`/, /`starving_at`/, /`signals\.starvation_wait_min`/, /HUB_SMOKE signals:/, /`HUB_SMOKE_OK` line is unchanged/, /Test changes you will see/,
+  ]) assert.match(notes, word);
+  for (const suite of [
+    'tools/catchup/catchup.test.mjs', 'tools/ci/access.test.mjs', 'tools/ci/editions.test.mjs', 'tools/ci/event-vocabulary.test.mjs', 'tools/ci/hub.test.mjs', 'tools/ci/policy.test.mjs', 'tools/ci/v11.test.mjs',
+    'tools/device/claims.test.mjs', 'tools/device/forward.test.mjs', 'tools/device/status-view.test.mjs', 'tools/host-agent/push.test.mjs', 'tools/host-agent/server.test.mjs', 'tools/hosts/hosts.test.mjs', 'tools/hosts/smoke.test.mjs',
+    'tools/hub-api/agent-push.test.mjs', 'tools/hub-api/changes.test.mjs', 'tools/hub-api/contract.test.mjs', 'tools/hub-api/forward.test.mjs', 'tools/hub-api/reachability-discovery.test.mjs',
+    'tools/hub-api/reservation-force-release.test.mjs', 'tools/hub-api/server.test.mjs', 'tools/hub-api/status.test.mjs', 'tools/registry/reachability.test.mjs',
+    'tools/ci/timeout-holds.test.mjs', 'tools/device/status-signals-cli.test.mjs', 'tools/hub-api/pending.test.mjs', 'tools/hub-api/readings-since.test.mjs', 'tools/hub-api/reservation-forward.test.mjs',
+    'tools/hub-api/status-signals.test.mjs', 'tools/registry/signals.test.mjs', 'tools/thresholds.test.mjs',
+  ]) assert.ok(changes.includes(`\`${suite}\``), `the test-changes list names ${suite}`);
+  assert.doesNotMatch(notes, /`contract` (is|becomes|moves to) 2/);
+  assert.ok(notes.split('\n').every(line => !line.startsWith('## ')), 'no line of the section may look like a heading of the next release');
+  assert.ok(Buffer.byteLength(notes) < notesMaxBytes, 'the section fits a tag annotation whole');
+  assert.ok(text.indexOf('## v1.2.63') !== -1 && text.indexOf('## v1.2.63') < text.indexOf('## v1.2.62'), 'newest first');
+});
+
 test('the v1.2.60 release notes (Epic 10) say what a reader of the tag must know: the replica, history, utilisation, the frozen contract, what pinned readers ignore, v1c, the rollback, the history smoke', () => {
   const text = readFileSync(notesPath, 'utf8');
   const notes = releaseNotes(text, 'v1.2.60');

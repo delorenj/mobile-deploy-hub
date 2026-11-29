@@ -147,7 +147,7 @@ development_status:
   11-7-status-carries-signals-computed-once-per-render: done
   11-8-hub-device-status-shows-the-signals-section: done
   11-9-the-reservation-force-release-forwards-by-name: done
-  11-10-ship-the-signals-release: backlog
+  11-10-ship-the-signals-release: awaiting-operator
   epic-11-retrospective: optional
 
   epic-12: backlog

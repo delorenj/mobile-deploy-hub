@@ -595,3 +595,65 @@ test('old readers give identical answers with and without the new event names in
     assert.ok(before.holders.length === 1 && before.pending !== null && before.eta.hi_ms > 0, 'the fixture is not trivially empty');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+// Story 11.10 (AD-58): the v1c twin of the v1b test above. An older pin's readers (`eta`, `leaseHoldersSince`, `deliveryPendingEvent`) read the log a
+// v1c hub writes: the catch-up's `delivered` events, and the `holds` / `holds_more` a timeout now carries. Their answers must not move.
+test('old readers give identical answers with and without the v1c additions (delivered events, holds on a timeout) in the log', () => {
+  const policy = { queue: { eta_window_days: 30, eta_low_data_min_holds: 2, hold_allowance_min: { android: 15 } } };
+  const now = T0 + 3600_000;
+  const iso = ms => new Date(ms).toISOString();
+  const claimant = { kind: 'agent', holder: 'agent-a', repo: null, run: null, attempt: null, job: null };
+  const deployer = { kind: 'deploy', repo: 'o/a', run: '7', attempt: '1', job: 'android' };
+  const base = [
+    { format: 1, ts: iso(T0 - 7200_000), event: 'acquire', lock: 'adb', hold_kind: 'lease', lease_id: 'l-a', claimant, for_ms: 1_800_000, expires_at: iso(T0 + 1_800_000) },
+    { format: 1, ts: iso(T0 - 5400_000), event: 'release', lock: 'adb', hold_kind: 'lease', lease_id: 'l-a', claimant, held_ms: 1_800_000, for_ms: 1_800_000, expires_at: iso(T0 + 1_800_000), last_alive_at: null },
+    { format: 1, ts: iso(T0 - 3600_000), event: 'release', lock: 'adb', hold_kind: 'job', held_ms: 600_000, for_ms: null, last_alive_at: null, claimant: { kind: 'deploy', holder: null, repo: 'o/a', run: '1', attempt: '1', job: 'android' } },
+    { format: 1, ts: iso(T0 - 1800_000), event: 'release', lock: 'adb', hold_kind: 'job', held_ms: 900_000, for_ms: null, last_alive_at: null, claimant: { kind: 'deploy', holder: null, repo: 'o/a', run: '2', attempt: '1', job: 'android' } },
+  ];
+  const timeout = { format: 1, ts: iso(T0 - 60_000), event: 'timeout', lock: 'adb', reason: 'delivery-pending', claimant: deployer };
+  const withHolds = {
+    ...timeout,
+    holds: [{ role: 'holder', kind: 'lease', holder: 'agent-a', lease_id: 'l-held', why: 'a long soak', since: iso(T0 - 600_000), until: iso(T0 + 600_000) }],
+    holds_more: 2,
+  };
+  const writeLog = (dir, events) => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '2026-11.jsonl'), events.map(event => `${JSON.stringify(event)}\n`).join(''));
+  };
+  const root = mkdtempSync(join(tmpdir(), 'hub-vocab-v1c-'));
+  try {
+    const without = { HUB_EVENT_DIR: join(root, 'without') };
+    const withNew = { HUB_EVENT_DIR: join(root, 'with') };
+    writeLog(without.HUB_EVENT_DIR, [...base, timeout]);
+    writeLog(withNew.HUB_EVENT_DIR, [...base, withHolds]);
+    // The catch-up's `delivered`, by the real function: for the pending repo and run, and for another repo.
+    const at = ms => ({ env: withNew, now: () => ms, hostId: HOST_ID, host: 'h' });
+    assert.equal(lockModule.noteDelivered('adb', { delivery: { repo: 'o/a', run: '7', version: '1.2.3' }, by: 'catch-up' }, at(T0 - 30_000)), true);
+    assert.equal(lockModule.noteDelivered('adb', { delivery: { repo: 'o/b', run: '9', version: '4.5.6' }, by: 'manual' }, at(T0 - 20_000)), true);
+
+    const kinds = env => readFileSync(join(env.HUB_EVENT_DIR, '2026-11.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line).event);
+    assert.equal(kinds(withNew).filter(name => name === 'delivered').length, 2, 'the fixture really carries delivered events');
+    assert.deepEqual(kinds(without).filter(name => name === 'delivered'), []);
+
+    const asked = env => {
+      const events = [...readEvents({ env, log: () => {} })];
+      const pending = deliveryPendingEvent('adb', { repo: 'o/a', run: '7' }, { env, log: () => {} });
+      return {
+        eta: eta({ owner: { kind: 'lease', lease_id: 'held', holder: 'a', started_at: iso(now - 600_000), expires_at: iso(now + 600_000) }, view: [{ file: 'a', kind: 'job', blocking: true, repo: 'o/a', job: 'android', deadline_at: null }] }, events, policy, now),
+        holders: leaseHoldersSince('adb', T0 - 4 * 3600_000, { env, log: () => {} }),
+        pending,
+      };
+    };
+    const before = asked(without);
+    const after = asked(withNew);
+    assert.deepEqual(after.eta, before.eta);
+    assert.deepEqual(after.holders, before.holders);
+    assert.ok(before.holders.length === 1 && before.pending !== null && before.eta.hi_ms > 0, 'the fixture is not trivially empty');
+    assert.deepEqual(after.pending.holds, withHolds.holds, 'the additive fields are there for a reader that wants them');
+    assert.equal(after.pending.holds_more, 2);
+    const { holds, holds_more: more, ...rest } = after.pending;
+    assert.ok(holds !== undefined && more !== undefined);
+    assert.deepEqual(rest, before.pending, 'the same event, once holds and holds_more are removed');
+    assert.equal(after.pending.ts, timeout.ts);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
