@@ -24,6 +24,8 @@ import { signals as computeSignals } from '../registry/signals.mjs';
 import { checkEditBody, checkRegisterBody, checkRetireBody, planEdit, planRegister, planRetire } from '../registry/changes.mjs';
 import { REGISTRY_ERRORS, applySeed, readRegistry, registryState, updateRegistry } from '../registry/store.mjs';
 import { viewPools, viewRecord } from '../registry/view.mjs';
+import { createCapacityFold } from './capacity-fold.mjs';
+import { queryCapacity } from './capacity-answer.mjs';
 import { createHistory, queryHistory } from './history.mjs';
 import { createPeers, failureReason, isContact, isUnreached, offlineView } from './peers.mjs';
 import { deviceCtx } from './readings.mjs';
@@ -347,6 +349,37 @@ export async function utilisationRoute(ctx, { query, signal } = {}) {
   });
 }
 
+// The capacity fold's cache (Story 12.5: the Event Log months it has read and the memo of finished answers, in memory): the context's `capacity` (the
+// service's), or, for a bare `handle()` with none, one per context.
+const fallbackCapacity = new WeakMap();
+function capacityOf(ctx) {
+  if (ctx.capacity) return ctx.capacity;
+  if (!fallbackCapacity.has(ctx)) fallbackCapacity.set(ctx, createCapacityFold());
+  return fallbackCapacity.get(ctx);
+}
+
+// GET /capacity?from&to[&pool|&resource] (Story 12.5, FR-19, FR-21, AD-55): how much waiting one more device would save, for every Pool and live Resource or
+// for the one named, over the window `[from, to)` (`from` and `to` floored to the minute; `to` defaults to, and is clipped to, now; `from` defaults to
+// `capacity.default_window_days` before it). Each target carries measured figures, a replayed range at one more Resource, a modelled point only where the
+// math is valid, its sample, method and flags. It answers from the capacity fold (this host's log and each peer's replica, read once and then only
+// the bytes appended since) with the estimator as its `finish`, takes the peers' coverage as `/history` does (`partial`, `synced_through`) and writes
+// nothing of its own. The Hub API only: the Host Agent has no such route. The query is checked first (400 HUB_USAGE, nothing read); a host that does not
+// know its key is 503 HUB_HOST_UNKNOWN. The logic is tools/hub-api/capacity-answer.mjs and tools/registry/capacity.mjs.
+export async function capacityRoute(ctx, { query, signal } = {}) {
+  const env = ctx.env ?? process.env;
+  let own;
+  try { own = (ctx.hostKey ?? realHostKey)({ env }); } catch (error) {
+    throw error?.code === 'HUB_HOST_UNKNOWN' ? HOST_UNKNOWN(oneLine(error.message)) : error;
+  }
+  return queryCapacity({
+    query, own, env, registry: () => readIt(ctx), hostId: ctx.hostId, now: ctx.now ?? Date.now, signal, policy: ctx.policy, cache: capacityOf(ctx),
+    peers: peersOf(ctx), replicas: replicasOf(ctx), history: historyOf(ctx), transport: transportOf(ctx),
+    contact: (host, at) => noteContact(ctx, host, at), failure: (host, at) => noteFailure(ctx, host, at),
+    log: line => { try { ctx.log?.err?.(line); } catch { /* a broken log seam never changes the answer */ } },
+    out: line => { try { ctx.log?.out?.(line); } catch { /* a broken log seam never changes the answer */ } },
+  });
+}
+
 // POST /agent/push (Story 9.5, AD-49; the `events` replication is Story 10.1): a spoke host's Host Agent pushes its view when
 // something there changed. The body is checked strictly (`checkPushBody`; this service's own host key is refused: it is `own`,
 // and an unknown one is 503 HUB_HOST_UNKNOWN), then everything happens in one serialized operation per host (the replica
@@ -645,6 +678,7 @@ export const ROUTES = Object.freeze([
   Object.freeze({ method: 'GET', path: '/stream', calls: 'claims.statusView', shape: 'StreamFrame', handler: streamRoute, stream: true }),
   Object.freeze({ method: 'GET', path: '/history', calls: 'events.readEventsFrom', shape: 'History', handler: historyRoute }),
   Object.freeze({ method: 'GET', path: '/utilisation', calls: 'events.readEventsFrom', shape: 'Utilisation', handler: utilisationRoute }),
+  Object.freeze({ method: 'GET', path: '/capacity', calls: 'capacity.estimate', shape: 'Capacity', handler: capacityRoute }),
   Object.freeze({ method: 'POST', path: '/agent/push', calls: 'replica.createReplicas', shape: 'AgentPushAck', handler: agentPush }),
   Object.freeze({ method: 'POST', path: '/registry/resources', calls: 'store.updateRegistry', shape: 'Resource', handler: registerResource }),
   Object.freeze({ method: 'POST', path: '/registry/resources/{id}', calls: 'store.updateRegistry', shape: 'Resource', handler: editResource }),

@@ -8,7 +8,7 @@
 // whatever the value, even null); `{name}` in a route path is a parameter.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -241,6 +241,42 @@ function afterHistory({ ctx, before }) {
   }
 }
 
+// The live state `GET /capacity?pool=phone` needs so every field appears (Story 12.5): the Event Log of the default window (the last 14 days) holds 24 served
+// flexible `phone` requests (so `sample.holds` is over the one low-data threshold and the pinned share is 0: `model` is an object, and the replay's
+// ranges are objects), one of them an `agent`'s that waited 20 minutes (a `starved` entry), and one `delivery-pending` timeout on `adb` with its `holds`
+// (a `pending` entry). It starts from `prepareHistory`, so the Mac never answers (`partial`), and `afterHistory` puts the event files back.
+function prepareCapacity(ctx) {
+  const state = prepareHistory(ctx);
+  const hour = 3_600_000;
+  const minute = 60_000;
+  const now = Date.now();
+  const iso = ms => new Date(ms).toISOString();
+  const base = { format: 1, host_id: 'contract-host', resource: null, hold_kind: 'lease', for_ms: null, expires_at: null, deadline_at: null, waited_ms: null, held_ms: null, reason: null, last_alive_at: null };
+  const claimant = (kind, extra) => ({ kind, holder: 'contract-bot', repo: null, run: null, attempt: null, job: null, ...extra });
+  const lines = new Map();
+  const put = (ms, event, extra) => {
+    const month = iso(ms).slice(0, 7);
+    lines.set(month, `${lines.get(month) ?? ''}${JSON.stringify({ ...base, ts: iso(ms), event, ...extra })}\n`);
+  };
+  for (let n = 0; n < 24; n += 1) {
+    const at = now - (4 + n * 12) * hour;
+    const wait = (n === 0 ? 20 : 2) * minute;
+    const id = `capacity-${n}`;
+    const who = claimant(n === 0 ? 'agent' : 'person');
+    const common = { claimant: who, lease_id: id, request: id, pool: 'phone' };
+    const lock = n % 2 === 0 ? 'adb' : 's24';
+    put(at, 'request', { ...common, deadline_at: iso(at + 60 * minute) });
+    put(at + wait, 'acquire', { ...common, lock, waited_ms: wait, expires_at: iso(at + wait + (10 + (n % 5)) * minute) });
+    put(at + wait + (10 + (n % 5)) * minute, 'release', { ...common, lock, held_ms: (10 + (n % 5)) * minute });
+  }
+  put(now - 2 * hour, 'timeout', {
+    lock: 'adb', reason: 'delivery-pending', claimant: claimant('deploy', { repo: 'acme/app', run: '4242', attempt: '1', job: 'android' }), blocked_by: 'contract-held',
+    holds: [{ role: 'holder', kind: 'lease', holder: 'contract-held', lease_id: 'capacity-held', why: 'contract', since: iso(now - 3 * hour), until: iso(now - hour) }],
+  });
+  for (const [month, text] of lines) appendFileSync(join(ctx.env.HUB_EVENT_DIR, `${month}.jsonl`), text);
+  return state;
+}
+
 const POST_SAMPLES = Object.freeze({
   // A push from the Mac to a Hub API on linux (Story 9.5).
   '/agent/push': { status: 200, body: { format: 1, host: 'mac', host_id: null, boot: '0123456789ab', seq: 1, sent_at: '2026-11-26T10:00:00.000Z', status: null, readings: null, events: null } },
@@ -264,6 +300,8 @@ const GET_SAMPLES = Object.freeze({
   '/history': { prepare: prepareHistory, after: afterHistory },
   // `from` long ago, so the window is never in the future whatever the clock says.
   '/utilisation': { query: 'from=2020-01-01', prepare: prepareHistory, after: afterHistory },
+  // `pool=phone` over the default window, with a log that makes every field appear (see prepareCapacity).
+  '/capacity': { query: 'pool=phone', prepare: prepareCapacity, after: afterHistory },
 });
 const sampleOf = (route, samples = POST_SAMPLES) => {
   if (!Object.hasOwn(samples, route.path)) throw new Error(`no request body sample for ${route.method} ${route.path}: add it to POST_SAMPLES`);
@@ -514,7 +552,7 @@ test('the Host Agent table of the document equals AGENT_ROUTES both ways, each w
   for (const route of AGENT_ROUTES.filter(candidate => !['AgentHealth', 'HostView', 'AgentSync'].includes(candidate.shape))) {
     assert.equal(ROUTES.find(candidate => routeKey(candidate) === agentKey(route))?.shape, route.shape, `${agentKey(route)} is the Hub API's route`);
   }
-  for (const route of ROUTES.filter(candidate => !candidate.path.startsWith('/registry') && !['/resources', '/resources/{id}', '/pools', '/discovery', '/stream', '/history', '/utilisation', '/health', '/status', '/agent/push'].includes(candidate.path))) {
+  for (const route of ROUTES.filter(candidate => !candidate.path.startsWith('/registry') && !['/resources', '/resources/{id}', '/pools', '/discovery', '/stream', '/history', '/utilisation', '/capacity', '/health', '/status', '/agent/push'].includes(candidate.path))) {
     assert.ok(AGENT_ROUTES.some(candidate => agentKey(candidate) === routeKey(route)), `${routeKey(route)} is a Hold route the agent serves`);
   }
 });
@@ -739,7 +777,7 @@ test('contract 1 is frozen: the document still has everything contract-freeze.js
   assert.equal(FREEZE.contract, 1);
   assert.match(FREEZE.frozen_at, /^\d{4}-\d{2}-\d{2}$/);
   assert.deepEqual(freezeDiff(FREEZE, contract), []);
-  assert.deepEqual(Object.keys(FREEZE.routes).sort(), [...V1B_HUB].sort(), 'the frozen Hub API routes are the v1b set');
+  assert.deepEqual(Object.keys(FREEZE.routes).sort(), [...V1B_HUB, 'GET /capacity'].sort(), 'the frozen Hub API routes are the v1b set and GET /capacity (Story 12.5)');
   assert.deepEqual(Object.keys(FREEZE.agent_routes).sort(), [...V1B_AGENT].sort(), 'the frozen Host Agent routes are the v1b set');
   for (const row of [...Object.values(FREEZE.routes), ...Object.values(FREEZE.agent_routes)]) assert.ok(row.shape && row.calls, JSON.stringify(row));
   for (const name of new Set([...Object.values(FREEZE.routes), ...Object.values(FREEZE.agent_routes)].map(row => row.shape))) assert.ok(FREEZE.shapes[name]?.length > 0, `${name} is frozen with its fields`);
@@ -805,13 +843,14 @@ test('the freeze is a floor: a removed field, a renamed route, a lost code or me
 
 // ---- Calls: each route runs one named library export ----
 
-const CALLS_CELL = /^(claims|store|events|replica|receipt)\.([A-Za-z_$][\w$]*)$/;
+const CALLS_CELL = /^(claims|store|events|replica|receipt|capacity)\.([A-Za-z_$][\w$]*)$/;
 const CALLS_MODULES = Object.freeze({
   claims: '../device/claims.mjs',
   store: '../registry/store.mjs',
   events: '../ci/lib/events.mjs',
   replica: './replica.mjs',
   receipt: '../ci/lib/receipt.mjs',
+  capacity: '../registry/capacity.mjs',
 });
 const HERE = dirname(fileURLToPath(import.meta.url));
 const modulePath = key => resolve(HERE, CALLS_MODULES[key]);
@@ -851,45 +890,76 @@ test('every route of both tables has a Calls cell equal to its `calls`, an expor
       assert.equal(typeof route.calls, 'string', `${label} ${key} has \`calls\``);
       assert.equal(docCalls[key], route.calls, `${label} ${key}: the document's Calls cell equals the route's calls`);
       const cell = CALLS_CELL.exec(route.calls);
-      assert.ok(cell, `${label} ${key}: "${route.calls}" is <module>.<export> of claims, store, events, replica or receipt`);
+      assert.ok(cell, `${label} ${key}: "${route.calls}" is <module>.<export> of claims, store, events, replica, receipt or capacity`);
       const [, module, name] = cell;
       assert.equal(typeof modules[module][name], 'function', `${label} ${key}: ${route.calls} is an exported function`);
       assert.ok(imported.has(`${modulePath(module)}#${name}`), `${label} ${key}: no service module imports ${name} from ${CALLS_MODULES[module]}`);
     }
   }
   assert.deepEqual(contract.callsOf['POST /leases/{id}/force-release'], 'claims.serviceForceRelease');
-  // The Calls legend names the five modules.
+  // The Calls legend names the six modules.
   const text = readFileSync(DOC, 'utf8');
   for (const [key, path] of Object.entries(CALLS_MODULES)) assert.ok(text.includes(`\`${key}\` (\`tools/${path.replace(/^\.\.\//, '').replace(/^\.\//, 'hub-api/')}\`)`), `the legend names ${key}`);
 });
 
-// ---- GET /capacity is reserved for v1c: documented under Reserved, answered 404 by both services, absent from code ----
+// ---- GET /capacity (Story 12.5): a Hub API route of contract 1, absent from the Host Agent, and no name is reserved ----
 
-const walkSources = dir => readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
-  if (entry.name === 'node_modules' || entry.name.startsWith('.')) return [];
-  const path = join(dir, entry.name);
-  return entry.isDirectory() ? walkSources(path) : entry.name.endsWith('.mjs') && !entry.name.endsWith('.test.mjs') ? [path] : [];
-});
-
-test('GET /capacity is reserved: only under Reserved in the document, 404 HUB_NO_ROUTE on both services, and in no route table or non-test module', async () => {
+test('GET /capacity is a Hub API route of contract 1: in the document table and ROUTES with Calls capacity.estimate, in the freeze, 404 HUB_NO_ROUTE on the Host Agent, and nothing is reserved', async () => {
   const text = readFileSync(DOC, 'utf8');
-  const sections = text.split(/^## /m).filter(section => section.includes('/capacity'));
-  assert.deepEqual(sections.map(section => section.split('\n')[0]), ['Reserved'], '/capacity is only under ## Reserved');
-  assert.ok(!contract.routes.some(key => key.includes('/capacity')) && !contract.agentRoutes.some(key => key.includes('/capacity')));
-  assert.ok(![...ROUTES, ...AGENT_ROUTES].some(route => route.path.includes('/capacity')));
-  const tools = resolve(HERE, '..');
-  const files = walkSources(tools);
-  assert.ok(files.length > 20, 'the tools tree was walked');
-  assert.deepEqual(files.filter(file => readFileSync(file, 'utf8').includes('/capacity')), [], 'no non-test module under tools/ mentions /capacity');
-  const hub = scratch();
+  assert.equal(contract.version, 1);
+  assert.ok(contract.routes.includes('GET /capacity'));
+  assert.equal(contract.shapeOf['GET /capacity'], 'Capacity');
+  assert.equal(contract.callsOf['GET /capacity'], 'capacity.estimate');
+  assert.ok(!contract.agentRoutes.some(key => key.includes('/capacity')), 'the Host Agent table has no /capacity');
+  assert.ok(!AGENT_ROUTES.some(route => route.path.includes('/capacity')));
+  const route = ROUTES.find(candidate => routeKey(candidate) === 'GET /capacity');
+  assert.deepEqual([route.calls, route.shape], ['capacity.estimate', 'Capacity']);
+  assert.deepEqual(FREEZE.routes['GET /capacity'], { shape: 'Capacity', calls: 'capacity.estimate' });
+  assert.ok(FREEZE.shapes.Capacity.length > 0);
+  // `## Reserved` names no route: it says where `/capacity` went, and holds no table row.
+  const reserved = text.split(/^## /m).find(section => section.startsWith('Reserved\n'));
+  assert.ok(reserved, 'the Reserved section stays');
+  assert.match(reserved, /`GET \/capacity`[^\n]*became a route of contract 1 in Story 12\.5/);
+  assert.ok(!reserved.split('\n').some(line => line.startsWith('|')), 'no reserved name is listed');
   const agent = agentScratch();
   try {
-    for (const [label, ctx] of [['Hub API', hub.ctx], ['Host Agent', agent.ctx]]) {
-      const answer = await handle({ method: 'GET', url: '/capacity' }, ctx);
-      assert.equal(answer.status, 404, label);
-      assert.equal(answer.body.code, 'HUB_NO_ROUTE', label);
+    const answer = await handle({ method: 'GET', url: '/capacity' }, agent.ctx);
+    assert.equal(answer.status, 404);
+    assert.equal(answer.body.code, 'HUB_NO_ROUTE');
+    assert.equal(answer.body.reason, 'no-route');
+  } finally { agent.cleanup(); }
+});
+
+test('GET /capacity refuses its query with HUB_USAGE 400 and every reason, before anything is read', async () => {
+  const s = scratch();
+  try {
+    for (const [url, reason] of [['/capacity?x=1', 'bad-query'], ['/capacity?pool=', 'bad-query'], ['/capacity?from=a&from=b', 'bad-query'], ['/capacity?from=nope', 'bad-range'], ['/capacity?from=2026-11-02&to=2026-11-01', 'bad-range'], ['/capacity?from=2020-01-01', 'bad-window'], ['/capacity?pool=phone&resource=s24', 'bad-target'], ['/capacity?pool=ghost', 'bad-target'], ['/capacity?resource=ghost', 'bad-target']]) {
+      const answer = await handle({ method: 'GET', url }, s.ctx);
+      assertProblem(answer, url);
+      assert.deepEqual([answer.status, answer.body.code, answer.body.reason, answer.body.exit], [400, 'HUB_USAGE', reason, 2], url);
     }
-  } finally { hub.cleanup(); agent.cleanup(); }
+    assert.ok(!existsSync(s.ctx.env.HUB_EVENT_DIR) || eventFiles(s.ctx).length === 0, 'no refusal wrote or read a month');
+    const unknown = await handle({ method: 'GET', url: '/capacity' }, { ...s.ctx, hostKey: unknownHost });
+    assertProblem(unknown, 'GET /capacity on a host that does not know its key');
+    assert.deepEqual([unknown.status, unknown.body.code, unknown.body.reason], [503, 'HUB_HOST_UNKNOWN', 'host-unknown']);
+  } finally { s.cleanup(); }
+});
+
+test('GET /capacity logs one HUB_CAPACITY line on the out seam and a refusal logs none', async () => {
+  const s = scratch();
+  try {
+    const lines = [];
+    const ctx = { ...s.ctx, log: { out: line => lines.push(line), err: () => {} } };
+    const state = await prepareHistory(ctx);
+    try {
+      assert.equal((await handle({ method: 'GET', url: '/capacity?pool=phone' }, ctx)).status, 200);
+      assert.equal((await handle({ method: 'GET', url: '/capacity?pool=phone' }, ctx)).status, 200);
+      assert.equal((await handle({ method: 'GET', url: '/capacity?nope=1' }, ctx)).status, 400);
+    } finally { afterHistory(state); }
+    assert.equal(lines.length, 2);
+    assert.match(lines[0], /^HUB_CAPACITY target=pool:phone window=\S+\/\S+ ms=\d+ cached=false$/);
+    assert.match(lines[1], /cached=true$/);
+  } finally { s.cleanup(); }
 });
 
 // ---- every refusal is the same envelope, on every route ----
@@ -921,6 +991,7 @@ const GET_REFUSALS = Object.freeze({
     '/stream': { ctx: { hostKey: unknownHost } },
     '/history': { url: '/history?bogus=1' },
     '/utilisation': { url: '/utilisation' },
+    '/capacity': { url: '/capacity?bogus=1' },
     '/leases/{id}': { url: '/leases/ghost' },
   },
   agent: {

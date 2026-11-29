@@ -155,7 +155,7 @@ development_status:
   12-2-the-fold-advances-on-request-and-never-blocks-the-loop: done
   12-3-the-replay-is-bounded-deterministic-and-honest-about-its-ran: done
   12-4-the-modelled-number-appears-only-where-it-is-valid: done
-  12-5-get-capacity-is-one-additive-route-of-contract-1: backlog
+  12-5-get-capacity-is-one-additive-route-of-contract-1: done
   12-6-hub-device-capacity-asks-the-hub-api: backlog
   12-7-ship-the-capacity-release: backlog
   epic-12-retrospective: optional

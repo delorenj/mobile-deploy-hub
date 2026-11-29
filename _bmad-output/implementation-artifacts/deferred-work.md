@@ -292,3 +292,11 @@ source_spec: `spec-11-9-the-reservation-force-release-forwards-by-name.md`
 severity: low
 reason: Pre-existing: the CLI's `namingOf` returns null for `--reservation` (tools/device/hub-device.mjs), so the CLI never forwarded a Reservation; Story 11.9 scoped forwarding to the Hub API only. With `carries: false` in forward.mjs, a later story needs only a `namingOf` row plus a `forwardCommand` branch.
 status: open
+
+### DW-27: No test observes the peer-reachability marks (`contact` / `failure`) that `GET /capacity` passes to the fold; deleting them leaves the suite green.
+origin: spec-deferred cd691d9e7e82
+location: tools/hub-api/routes.mjs capacityRoute (contact/failure wiring)
+source_spec: `spec-12-5-get-capacity-is-one-additive-route-of-contract-1.md`
+severity: medium
+reason: The verification-gap layer removed the `contact:` and `failure:` lines in `capacityRoute`, and all 137 covering tests still passed. No `/capacity` test asserts a `host-reachability` mark after a failing peer call. `/history` and `/utilisation` share the same untested route-level wiring, so the gap predates this story.
+status: open
