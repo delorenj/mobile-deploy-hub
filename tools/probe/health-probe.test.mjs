@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
 import { HUB_API_SERVICE } from '../hub-client.mjs';
+import { signals } from '../registry/signals.mjs';
 import { DEFAULT_DIR, TEXTFILE_NAME, TMP_NAME, main, metricsText } from './health-probe.mjs';
 
 hermetic();
@@ -294,6 +295,33 @@ test('metricsText is pure: the same input gives the same text, and a down probe 
   const down = metricsText({ status: undefined, up: false, now: NOW });
   assert.equal(down, HEAD_UP(0));
   assert.ok(!down.includes('peer_') && !down.includes('signals'));
+});
+
+test('a /status built with the hub\'s own signals() is counted: a producer-side rename would show here as zeros', async t => {
+  const MIN = 60_000;
+  const DAY = 86_400_000;
+  const own = loadPolicy().policy;
+  const waiters = [
+    { kind: 'job', claimant_kind: null, holder: 'o/app#7', lock: 'adb', resource: 's24', repo: 'o/app', run: '7', since: iso(NOW - (own.signals.starvation_wait_min + 1) * MIN) },
+    { kind: 'lease', claimant_kind: 'agent', holder: 'agent-x', lock: 'adb', resource: 's24', lease_id: 'l1', since: iso(NOW - MIN) },
+  ];
+  const view = { waiters };
+  const readings = new Map([
+    ['s24', { state: 'offline', source: 'probe', checked_at: iso(NOW), since: iso(NOW - (own.signals.away_flag_min + 1) * MIN) }],
+    ['ipad-1', { state: 'absent', source: 'track', checked_at: iso(NOW), since: iso(NOW - (own.signals.retire_suggest_absent_days + 1) * DAY) }],
+  ]);
+  const registry = { resources: [
+    { id: 's24', host: 'linux', seeded: true, retired_at: null, seed_missing: false },
+    { id: 'ipad-1', host: 'mac', seeded: false, retired_at: null, seed_missing: false },
+  ] };
+  const pending = [{ host: 'linux', event_id: 'm1/2026-11/0', at: iso(NOW - MIN), lock: 'adb', resource: 's24', repo: 'o/app', run: '100', job: 'android', holds: null, holds_more: 0, blocked_by: null }];
+  const stale = { mac: { since: iso(NOW - 10 * MIN), unreachable: null } };
+  const served = signals({ linux: view }, readings, registry, pending, stale, own);
+  // The producer really listed one of each (guards this fixture, not the probe).
+  assert.deepEqual(Object.entries(served).map(([kind, list]) => [kind, list.length]), [['starving', 2], ['pending', 1], ['away', 2], ['retire', 1]]);
+  const { dir, run } = harness(t);
+  await run([dir], { fetchImpl: serving({ format: 1, contract: 1, hosts: { linux: view }, registry, stale, signals: served, checked_at: iso(NOW) }) });
+  assert.equal(prom(dir), HEAD_UP(1) + AGE(600) + UNREACH(0) + SIGNALS([1, 1, 1, 0, 0, 0, 1, 1]));
 });
 
 test('the CLI entry runs through a symlink and refuses bad arguments with exit 2 (no network)', t => {
