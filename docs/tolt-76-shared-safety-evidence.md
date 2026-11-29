@@ -68,6 +68,36 @@ Evidence directory (active `tolt-pm` profile scratch):
   This evidence document is the only subsequent commit change; it does not
   change tested source bytes.
 
+## Second integration: owner main repair consumed, gate still red
+
+On 2026-11-29 (07:18–07:30 EST) the lane integrated the owner-landed main
+repair `7ddfa4b4f535ec62970c76eef928d1de8778d4c0` ("test: the check runs half
+the cores wide, and the fold budgets are held on CPU time") using
+`git pull --no-rebase origin main`; clean automatic merge, no conflicts, no
+manual source edits (merge `8856b53e5adafdc2856bade1fdd3e33fc7c13a85`). The
+repair itself was not reproduced or modified by this worker. The unchanged
+full gate (`heavy mise check`) was then run twice on the frozen merge:
+
+| Run | Exit | Tests | Result |
+|---|---|---|---|
+| Run 1, started 2026-11-29T07:18:52-05:00 | 1 | 2527; pass 2525; fail 2 | `capacity-fold-timing.test.mjs:101` cold 30,000-request answer 1606 ms cpu (1826 ms wall) vs <1000; `:113` one target 241 ms cpu (278 ms wall) vs <200 |
+| Run 2, started 2026-11-29T07:28:02-05:00 | 1 | 2527; pass 2525; fail 2 | same two tests: 1427 ms cpu (1306 ms wall) vs <1000; one target 202 ms cpu (142 ms wall) vs <200 |
+
+Host load during both runs was 19–34 on 32 cores (shared box; the repair
+commit message documents these budgets failing under exactly this condition).
+Logs and `/usr/bin/time -v` exit profiles:
+`/home/delorenj/.hermes/profiles/tolt-pm/cache/scratch/tolt76-landing/`
+(`mise-check-8856b53.log` SHA-256
+`4ddbaaf7768adb32c4177db1b5cbfe641023823bc14465ea17a1166cd45fdb13`;
+`mise-check-rerun1.log` SHA-256
+`868ad29fca45b37b9f789553e6e68f9e48a7a2818f2758fa3bafe9f0790fd0fc`;
+`exit-profile.txt`).
+
+**Decision unchanged: landing blocked.** The gate is red on the frozen merge;
+main was not merged, pulled or pushed by this worker; the owned lane and
+worktree are retained. The failing tests are outside the owned paths above,
+and no test was edited or rerun selectively to bypass the gate.
+
 ## Prior failures are not waivers
 
 Preserved files in the same evidence directory:
