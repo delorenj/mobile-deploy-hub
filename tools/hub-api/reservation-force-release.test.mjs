@@ -123,8 +123,9 @@ test('name narrows to one lock; absent tries every reservable lock of this host 
     assert.deepEqual(problemOf(await s.api(KEY, { why: 'x', holder: 'ops', name: 5 })), [400, 'HUB_USAGE', 2, 'bad-name']);
     assert.equal((await s.cli(['force-release', '--reservation', KEY, '--why', 'x', '--name', 'ios'])).code, 2);
     assert.deepEqual([s.entries('adb'), s.entries('mac-ios'), s.forced().length], [[KEY], [KEY], 0], 'nothing written by a bad name');
-    const one = await s.api(KEY, { why: 'x', holder: 'ops', name: 'mac-ios' });
-    assert.deepEqual(one.body.released.map(hold => hold.lock), ['mac-ios']);
+    // Through the CLI, which always acts on its own host (the Hub API forwards a `mac-ios` name to the Mac since Story 11.9).
+    const one = await s.cli(['force-release', '--reservation', KEY, '--why', 'x', '--holder', 'ops', '--name', 'mac-ios']);
+    assert.deepEqual([one.code, one.out], [0, [`HUB_DEVICE_RESERVATION_FORCE_RELEASED mac-ios ${KEY}`]]);
     assert.deepEqual([s.entries('adb'), s.entries('mac-ios')], [[KEY], []], 'only that lock was touched');
     s.reserve('77', 'mac-ios');
     const both = await s.cli(['force-release', '--reservation', KEY, '--why', 'x']);

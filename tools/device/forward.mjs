@@ -93,7 +93,9 @@ export function unwrapCarried(request) {
 const wordNamed = word => (typeof word === 'string' && word !== '' ? [{ word }] : []);
 
 // One entry per Hold route (its key is `<METHOD> <path>`): `check` is the route's own pure body check, `names(input, request)` the device words or `match`
-// queries the request names, and `forward` whether the route is forwarded (a Reservation's force-release is gated by its `name`, never forwarded).
+// queries the request names, `forward` whether the Host Agent forwards the route (a Reservation's force-release is gated there by its `name`; only the
+// Hub API's `hold()` wrapper forwards it, Story 11.9) and `carries` (default true) whether a forward carries the named Resource's record: the Reservation's
+// force-release has `carries: false`, because the far side resolves the lock by `name` and its body check refuses every key but the four.
 export const NAMED = Object.freeze({
   'POST /leases': Object.freeze({ check: checkLeaseBody, names: input => (input.match !== null ? [{ match: input.match }] : wordNamed(input.resource)), forward: true }),
   'GET /leases/{id}': Object.freeze({ check: () => null, names: () => [], forward: true }),
@@ -101,7 +103,7 @@ export const NAMED = Object.freeze({
   'POST /leases/{id}/release': Object.freeze({ check: checkReleaseBody, names: input => wordNamed(input.resource), forward: true }),
   'POST /leases/{id}/force-release': Object.freeze({ check: checkForceReleaseBody, names: (input, { params }) => (namesEmulatorSlot(params?.id) ? [{ word: 'emulator' }] : wordNamed(input.resource)), forward: true }),
   'POST /requests/{id}/cancel': Object.freeze({ check: checkCancelBody, names: input => [...wordNamed(input.resource), ...wordNamed(input.pool)], forward: true }),
-  'POST /reservations/{run_key}/force-release': Object.freeze({ check: checkReservationForceReleaseBody, names: input => wordNamed(input.name), forward: false }),
+  'POST /reservations/{run_key}/force-release': Object.freeze({ check: checkReservationForceReleaseBody, names: input => wordNamed(input.name), forward: false, carries: false }),
 });
 
 // The Resource a device word names by id, name or lock, then by a seed word (`ipad`): null when it is none of those (a Pool word names several).
@@ -207,14 +209,15 @@ export const transportOf = ctx => ctx.request ?? (args => hubRequest(args, {
 // host that does not answer is HUB_DEVICE_AWAY). `request` is the route's request (`{method, path, body, signal}`; a CLI builds the same), `input` its
 // checked body, `place` `{host, records, single}`, `rev` the view's revision. The body is the request's own with:
 //   - the actor set to the sender's when the request has none (`{holder, via: door}`): the first front door that sees none sets it, a forwarder passes it unchanged;
-//   - `resource` the carried record when one Resource is named (a Pool word or a match goes as it is);
+//   - `resource` the carried record when one Resource is named (a Pool word or a match goes as it is; a route with `carries: false`, the Reservation's
+//     force-release, goes as received: the far side resolves its `name`);
 //   - on a take, a client-minted `id` when it has none, so a retried forward takes no second Lease (a repeat of the id and holder answers the existing one);
 //   - on a cancel, `host` (the target's key); its `pool` is the request's own.
 // The call is bound by the wait plus, for an emulator take, the boot budget. The transport is `transportOf(ctx)`.
 export async function forwardHold({ key, request, input, place, rev, door, ctx }) {
   const body = isObject(request.body) ? { ...request.body } : {};
   body.actor = input.actor ?? { holder: input.holder, via: door };
-  if (place.single) body.resource = carried(place.single, rev);
+  if (place.single && NAMED[key]?.carries !== false) body.resource = carried(place.single, rev);
   const emulator = place.records.some(record => record.kind === 'emulator-pool');
   if (key === 'POST /leases' && body.id === undefined) body.id = newLeaseId(emulator ? 'emulator' : 'lease');
   if (key === 'POST /requests/{id}/cancel' && body.host === undefined) body.host = place.host;

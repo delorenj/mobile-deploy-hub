@@ -284,3 +284,11 @@ source_spec: `spec-11-4-the-catch-up-writes-delivered-and-the-pending-fold-keeps
 severity: low
 reason: settle() shares one branch for installed/confirmed on both platforms. The Android confirmed row and the iPad installed row cover it, so the remaining risk is a platform-specific regression in that branch.
 status: open
+
+### DW-26: `hub-device force-release --reservation --name mac-ios` on big-chungus still acts on its own lock dir (404) while the Hub API now forwards the same name to the Mac.
+origin: spec-deferred da076c8ac45c
+location: tools/device/hub-device.mjs:namingOf
+source_spec: `spec-11-9-the-reservation-force-release-forwards-by-name.md`
+severity: low
+reason: Pre-existing: the CLI's `namingOf` returns null for `--reservation` (tools/device/hub-device.mjs), so the CLI never forwarded a Reservation; Story 11.9 scoped forwarding to the Hub API only. With `carries: false` in forward.mjs, a later story needs only a `namingOf` row plus a `forwardCommand` branch.
+status: open

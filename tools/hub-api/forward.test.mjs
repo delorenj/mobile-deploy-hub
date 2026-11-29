@@ -319,14 +319,15 @@ test('a Hub API that does not know its host key forwards nothing and acts in-pro
   } finally { w.cleanup(); }
 });
 
-test('a Reservation\'s force-release is never forwarded: the Hub API\'s is unchanged and the agent\'s is HUB_WRONG_HOST for another host\'s lock', async () => {
+test('a Reservation\'s force-release: the agent\'s public route is HUB_WRONG_HOST for another host\'s lock and forwards nothing; the Hub API forwards a mac-ios name to the Mac', async () => {
   const w = world();
   try {
     const onAgent = await w.agent('/reservations/acme--app--1/force-release', { why: 'dead', holder: 'ops', name: 'adb' });
     assert.deepEqual(problemOf(onAgent).slice(0, 2), [409, 'HUB_WRONG_HOST']);
     assert.deepEqual([w.reachedLinux.length, w.reachedMac.length], [0, 0]);
     const onApi = await w.api('/reservations/acme--app--1/force-release', { why: 'dead', holder: 'ops', name: 'mac-ios' });
-    assert.equal(w.reachedMac.length, 0, 'it ran (or refused) here, and sent nothing');
-    assert.notEqual(onApi.status, 500);
+    assert.equal(w.reachedMac.length, 1, 'the Hub API sent it to the Mac');
+    assert.deepEqual([w.reachedMac[0].host, w.reachedMac[0].forwarded, w.reachedMac[0].body.resource], ['mac', 'api', undefined]);
+    assert.deepEqual(problemOf(onApi).slice(0, 2), [404, 'HUB_RESERVATION_NOT_FOUND'], 'the Mac\'s own answer, relayed');
   } finally { w.cleanup(); }
 });

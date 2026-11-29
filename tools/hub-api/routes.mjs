@@ -569,6 +569,8 @@ export function forceReleaseReservationRoute(ctx, { body, params }) {
 //   - a public request that names Resources on one other host is forwarded there as the door `api`, and that host's answer is relayed as it came (a
 //     far problem is this answer's problem; a host that does not answer is 503 HUB_DEVICE_AWAY, exit 75, `host-unreachable`);
 //   - anything else, and a host that does not know its key (no forwarding: v1a), runs here.
+// A Reservation's force-release (Story 11.9) is forwarded by its body's `name` (`mac-ios` lives on the Mac) with the body as received and no carried
+// `resource` (`carries: false`); the Host Agent's public route stays gated, never forwarded.
 // `route.local` is the raw handler, which the Host Agent runs behind its own forwarding wrapper.
 function hubHold(route) {
   const key = `${route.method} ${route.path}`;
@@ -654,7 +656,7 @@ export const ROUTES = Object.freeze([
   hold({ method: 'POST', path: '/leases/{id}/release', calls: 'claims.serviceRelease', shape: 'Release', handler: releaseLeaseRoute }),
   hold({ method: 'POST', path: '/leases/{id}/force-release', calls: 'claims.serviceForceRelease', shape: 'ForceRelease', handler: forceReleaseLeaseRoute }),
   hold({ method: 'POST', path: '/requests/{id}/cancel', calls: 'claims.cancel', shape: 'Cancel', handler: cancelRequestRoute }),
-  Object.freeze({ method: 'POST', path: '/reservations/{run_key}/force-release', calls: 'claims.forceReleaseReservation', shape: 'ReservationForceRelease', handler: forceReleaseReservationRoute }),
+  hold({ method: 'POST', path: '/reservations/{run_key}/force-release', calls: 'claims.forceReleaseReservation', shape: 'ReservationForceRelease', handler: forceReleaseReservationRoute }),
 ]);
 
 // ---- dispatch ----

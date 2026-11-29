@@ -123,17 +123,19 @@ function forwarding(route) {
   };
 }
 
-// The gate of a route that is never forwarded: a Resource on another host is HUB_WRONG_HOST, nothing written.
+// The gate of a route that is never forwarded: a Resource on another host is HUB_WRONG_HOST, nothing written. It runs the raw handler (`route.local`):
+// the Hub API wraps the same route in its own forwarding (`hold()`, Story 11.9), which reads `registry.json` and must never run here.
 function gated(route) {
   const key = keyOfRoute(route);
   const named = NAMED[key];
+  const local = route.local ?? route.handler;
   return (ctx, request) => {
     const input = named.check(request.body);
     const own = ownKey(ctx);
     const view = knownOf(ctx).current();
     const foreign = namedRecords(key, input, request, view, ctx.policy ?? null).records.find(record => record.host !== own);
     if (foreign) throw wrongHost(foreign, own);
-    return route.handler({ ...withQa(ctx), fleet: holdFleet(view, own, ctx.policy ?? null) }, request);
+    return local({ ...withQa(ctx), fleet: holdFleet(view, own, ctx.policy ?? null) }, request);
   };
 }
 
