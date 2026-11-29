@@ -7,10 +7,17 @@
 //   replay(trace, {members, window, policy, scenario, extra})  one deterministic walk of one trace under one scenario at c members, or
 //                      at c + 1 (`extra`): `{arrivals, total_wait_ms, wait_mean_ms, wait_p95_ms, abandoned, abandoned_share}` over the
 //                      window's arrivals.
-//   estimation(trace, {target, members, window, policy, notes})  a generator: it yields once after each trace's runs and returns the
-//                      answer, so the caller (the fold's `finish`) can give the loop a turn between traces.
-//   estimate(...)      drains `estimation`: `{target, members, c, window, method, measured, replay: {c, c_plus_1}, savings_hours_per_week,
-//                      fidelity, flags}`. Story 12.4 adds `model`, `sample`, `pinned_share`, `low_data` and its own flags.
+//   estimation(trace, {target, members, window, policy, notes, excluded})  a generator: it yields once after each trace's runs and
+//                      returns the answer, so the caller (the fold's `finish`) can give the loop a turn between traces.
+//   estimate(...)      drains `estimation`: `{target, members, c, window, sample, pinned_share, low_data, method, measured,
+//                      replay: {c, c_plus_1}, savings_hours_per_week, fidelity, flags, model}`.
+//   erlangB, erlangC   the closed forms the model uses (Story 12.4, AD-54).
+//
+// Story 12.4 adds the modelled number: Erlang C times Allen-Cunneen over the flexible demand of the window, and only where the math is
+// valid. `model` is null on low data (the one ETA low-data threshold), on a pinned share at or over the policy's cap, on fewer than 3
+// flexible arrivals, or when the flexible sample cannot give a number. With offered load at or over c it is an unstable object with
+// no figure, and the replay at c is transient. No Erlang A figure is ever computed. The answer's sample, pinned share, method name,
+// warm-up and the three remaining flags (`low-data`, `high-abandonment`, `transient`) are raised here too.
 //
 // The walk takes the pinned and flexible requests that arrived from the policy's warm-up before the window to its end, in arrival order, ties
 // broken by host rank, then key, over the c real members and, for c + 1, one hypothetical member with no pinned demand and no blocks.
@@ -31,8 +38,8 @@ export const SCENARIOS = Object.freeze({
   pessimistic: Object.freeze({ quantile: 0.75, grace: true, abandon: 'wait' }),
 });
 
-// The closed set of flags an answer can carry, in the order they are listed. Story 12.4 raises `low-data`, `high-abandonment` and
-// `transient`; Story 12.5 raises `partial` and `ios-contention-revisit`. This module raises `no-flexible-demand` and `model-mismatch`.
+// The closed set of flags an answer can carry, in the order they are listed. This module raises `low-data`, `no-flexible-demand`,
+// `high-abandonment`, `model-mismatch` and `transient`; Story 12.5 raises `partial` and `ios-contention-revisit`.
 export const CAPACITY_FLAGS = Object.freeze(['low-data', 'no-flexible-demand', 'high-abandonment', 'model-mismatch', 'transient', 'partial', 'ios-contention-revisit']);
 
 // What every answer says about its own method, after the caller's notes.
@@ -40,6 +47,15 @@ export const REPLAY_NOTES = Object.freeze([
   'The range is the optimistic scenario\'s minimum and the pessimistic scenario\'s maximum over the full trace and every leave-one-day-out trace; savings are the paired difference of replayed total waiting at c and c + 1, per week.',
   'Measured waits come from logged outcomes: a served request waits to its start, a timeout or a still-waiting request to its deadline (capped at the window end), and a cancelled or pruned request is left out, because the trace records no end for it.',
 ]);
+
+// What the model says about itself, after REPLAY_NOTES.
+export const MODEL_NOTES = Object.freeze([
+  'The model\'s ca2 and cs2 are window averages over flexible demand only: the squared variation of the gaps between flexible arrivals and of the served flexible holds.',
+  'No Erlang A figure is computed, because the hub\'s patience is the logged deadline, not a fitted distribution.',
+]);
+
+// The sample's excluded counts, in the order the fold lists them.
+const EXCLUDED_KEYS = Object.freeze(['hub_job', 'internal', 'smoke', 'admin', 'match']);
 
 const finite = Number.isFinite;
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -63,6 +79,18 @@ function policyOf(policy) {
   if (typeof warmupH !== 'number' || !finite(warmupH) || warmupH < 0) throw new TypeError('capacity: policy.capacity.warmup_h must be a non-negative number');
   if (!Array.isArray(band) || band.length !== 2 || !band.every(finite) || band[0] > band[1]) throw new TypeError('capacity: policy.capacity.fidelity_band must be [low, high]');
   return { warmup: warmupH * HOUR_MS, band };
+}
+
+// The keys only an estimate reads: the one low-data threshold and the two shares. A missing or bad one throws a TypeError.
+function estimationPolicyOf(policy) {
+  const minHolds = policy.queue?.eta_low_data_min_holds;
+  if (!Number.isInteger(minHolds) || minHolds < 1) throw new TypeError('capacity: policy.queue.eta_low_data_min_holds must be a positive whole number');
+  const maxPinned = policy.capacity.model_max_pinned_share;
+  const abandonShare = policy.capacity.abandon_flag_share;
+  const share = value => typeof value === 'number' && finite(value) && value > 0 && value < 1;
+  if (!share(maxPinned)) throw new TypeError('capacity: policy.capacity.model_max_pinned_share must be a number between 0 and 1');
+  if (!share(abandonShare)) throw new TypeError('capacity: policy.capacity.abandon_flag_share must be a number between 0 and 1');
+  return { minHolds, maxPinned, abandonShare };
 }
 
 function scenarioOf(scenario) {
@@ -271,18 +299,85 @@ function measure(trace, context, weeks) {
   };
 }
 
+// Erlang B by the stable recursion B(E, 0) = 1, B(E, j) = E*B / (j + E*B). Null for a load that is not a number at or over 0, or a
+// count that is not a whole number at or over 0.
+export function erlangB(E, c) {
+  if (typeof E !== 'number' || !finite(E) || E < 0 || !Number.isInteger(c) || c < 0) return null;
+  let b = 1;
+  for (let j = 1; j <= c; j += 1) b = (E * b) / (j + E * b);
+  return b;
+}
+
+// Erlang C, the chance a request waits: c*B / (c - E*(1 - B)). Null unless 0 <= E < c with c a whole number: an unstable queue has
+// no steady state, so it has no figure.
+export function erlangC(E, c) {
+  if (typeof E !== 'number' || !finite(E) || !Number.isInteger(c) || c < 0 || E < 0 || E >= c) return null;
+  const b = erlangB(E, c);
+  return (c * b) / (c - E * (1 - b));
+}
+
+// The window's arrivals (pinned and flexible, [from, to)) as counts, and the model's flexible inputs.
+function sampleOf(context, excluded, minHolds) {
+  const { from } = context;
+  const arrivals = context.demand.filter(record => record.arrival_ms >= from);
+  const flexible = arrivals.filter(record => record.class === 'flexible');
+  const holds = arrivals.filter(served).length;
+  const pinned = arrivals.length - flexible.length;
+  const counted = Object.fromEntries(EXCLUDED_KEYS.map(key => [key, Number.isInteger(excluded[key]) ? excluded[key] : 0]));
+  return {
+    flexible,
+    sample: {
+      arrivals: arrivals.length,
+      holds,
+      flexible: flexible.length,
+      pinned,
+      censored: arrivals.filter(record => record.outcome === 'censored').length,
+      excluded: counted,
+    },
+    pinnedShare: arrivals.length === 0 ? null : four(pinned / arrivals.length),
+    lowData: holds < minHolds,
+  };
+}
+
+const meanOf = list => list.reduce((sum, value) => sum + value, 0) / list.length;
+const varianceOf = (list, mean) => list.reduce((sum, value) => sum + (value - mean) ** 2, 0) / (list.length - 1);
+
+// The modelled point (AD-54) over the flexible arrivals of the window, with the unrounded offered load, or null where the math is
+// not valid.
+function modelOf(flexible, c, length) {
+  if (flexible.length < 3) return null;
+  const holds = flexible.filter(served).map(record => record.hold_ms);
+  if (holds.length === 0) return null;
+  const h = meanOf(holds);
+  const E = (flexible.length * h) / length;
+  const cMin = Math.floor(E) + 1;
+  const name = 'erlang-c-allen-cunneen';
+  if (!(E < c)) return { load: E, model: { name, offered_erlangs: four(E), stable: false, c_min: cMin, ca2: null, cs2: null, wq_ms_c: null, wq_ms_c_plus_1: null } };
+  if (holds.length < 2 || h === 0) return null;
+  const times = flexible.map(record => record.arrival_ms).sort(byValue);
+  const gaps = times.slice(1).map((time, at) => time - times[at]);
+  const gap = meanOf(gaps);
+  if (gap === 0) return null;
+  const cs2 = varianceOf(holds, h) / (h * h);
+  const ca2 = varianceOf(gaps, gap) / (gap * gap);
+  const wq = k => (erlangC(E, k) * h / (k - E)) * ((ca2 + cs2) / 2);
+  return { load: E, model: { name, offered_erlangs: four(E), stable: true, c_min: cMin, ca2: four(ca2), cs2: four(cs2), wq_ms_c: whole(wq(c)), wq_ms_c_plus_1: whole(wq(c + 1)) } };
+}
+
 // The answer, as a generator that yields once after each trace's runs (the full trace, then each leave-one-day-out trace) and
 // returns the answer. The arguments are checked when it is called, not at the first step.
-export function estimation(trace, { target, members, window, policy, notes = [] }) {
+export function estimation(trace, { target, members, window, policy, notes = [], excluded = {} }) {
   const list = membersOf(members);
   const { from, to } = windowOf(window);
   const { warmup, band } = policyOf(policy);
+  const limits = estimationPolicyOf(policy);
   if (!Array.isArray(notes)) throw new TypeError('capacity: notes must be a list');
+  if (!isObject(excluded)) throw new TypeError('capacity: excluded must be an object of counts');
   const context = contextOf(trace, list, from, to, warmup);
-  return run({ trace, target, list, from, to, band, notes, context });
+  return run({ trace, target, list, from, to, band, notes, excluded, limits, policy, context });
 }
 
-function* run({ trace, target, list, from, to, band, notes, context }) {
+function* run({ trace, target, list, from, to, band, notes, excluded, limits, policy, context }) {
   const c = list.length;
   const weeks = (to - from) / WEEK_MS;
   const days = Math.ceil((to - from) / DAY_MS);
@@ -322,32 +417,45 @@ function* run({ trace, target, list, from, to, band, notes, context }) {
 
   const range = (side, name, digits) => {
     const found = lowHigh(lows[side][name], highs[side][name]);
-    return found === null ? null : { lo: digits(found.lo), hi: digits(found.hi), transient: false };
+    return found === null ? null : { lo: digits(found.lo), hi: digits(found.hi) };
   };
-  const replayed = side => ({ wait_mean_ms: range(side, 'wait_mean_ms', whole), wait_p95_ms: range(side, 'wait_p95_ms', whole), abandoned: range(side, 'abandoned_share', four) });
+  const replayed = (side, transient) => ({ wait_mean_ms: range(side, 'wait_mean_ms', whole), wait_p95_ms: range(side, 'wait_p95_ms', whole), abandoned: range(side, 'abandoned_share', four), transient });
   const savings = lowHigh(saveLo ?? 0, saveHi ?? 0);
 
   const measured = measure(trace, context, weeks);
   const fidelity = mid.wait_mean_ms === null || !measured.wait_mean_ms ? null : four(mid.wait_mean_ms / measured.wait_mean_ms);
+  const { flexible, sample, pinnedShare, lowData } = sampleOf(context, excluded, limits.minHolds);
+  const modelled = lowData || (pinnedShare !== null && pinnedShare >= limits.maxPinned) ? null : modelOf(flexible, c, to - from);
+  const model = modelled === null ? null : modelled.model;
+  const unstable = model !== null && !model.stable;
   const present = new Set();
-  if (!context.demand.some(record => record.class === 'flexible' && record.arrival_ms >= from)) present.add('no-flexible-demand');
+  if (lowData) present.add('low-data');
+  if (flexible.length === 0) present.add('no-flexible-demand');
+  if (measured.abandoned_share !== null && measured.abandoned_share > limits.abandonShare) present.add('high-abandonment');
   if (fidelity !== null && (fidelity < band[0] || fidelity > band[1])) present.add('model-mismatch');
+  if (unstable) present.add('transient');
 
+  // The warm-up field echoes policy.capacity.warmup_h under its own name (AD-55), the one field form the threshold scan allows.
+  const method = { name: 'btr', warmup_h: policy.capacity.warmup_h, traces: traces.length, scenarios: 3, notes: [...notes, ...REPLAY_NOTES, ...MODEL_NOTES] };
   return {
     target: structuredClone(target ?? null),
     members: [...list],
     c,
     window: { from, to },
-    method: { traces: traces.length, scenarios: 3, notes: [...notes, ...REPLAY_NOTES] },
+    sample,
+    pinned_share: pinnedShare,
+    low_data: lowData,
+    method,
     measured,
-    replay: { c: replayed('c'), c_plus_1: replayed('c_plus_1') },
+    replay: { c: replayed('c', unstable), c_plus_1: replayed('c_plus_1', unstable && modelled.load >= c + 1) },
     savings_hours_per_week: { lo: four(savings.lo), hi: four(savings.hi) },
     fidelity,
     flags: CAPACITY_FLAGS.filter(flag => present.has(flag)),
+    model,
   };
 }
 
-// The answer of `estimation`, drained: for `estimate(trace, {target, members, window, policy, notes})` see the header.
+// The answer of `estimation`, drained: for `estimate(trace, {target, members, window, policy, notes, excluded})` see the header.
 export function estimate(trace, options) {
   const steps = estimation(trace, options);
   let step = steps.next();
