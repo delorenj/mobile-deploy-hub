@@ -77,11 +77,11 @@ export function reapQaServer({ port, env = process.env, home = homedir(), runner
 }
 
 // Whether the lock a phone sits on has no directory: nobody holds it, so no hub QA server has a reason to be running.
-export const lockIsFree = (lock, env = process.env, home = homedir()) => !existsSync(join(lockDir(env, home), `${lock}.lock`));
+export const lockIsFree = (lock, env = process.env) => !existsSync(join(lockDir(env), `${lock}.lock`));
 
 // Reaps the phone's QA server when nobody holds its lock. Never throws.
 export function reapIfFree(phone, { env = process.env, home = homedir(), runner = runBounded } = {}) {
-  try { return lockIsFree(phone.lock, env, home) ? reapQaServer({ port: phone.port, env, home, runner }) : false; } catch { return false; }
+  try { return lockIsFree(phone.lock, env) ? reapQaServer({ port: phone.port, env, home, runner }) : false; } catch { return false; }
 }
 
 // The other adb servers on this host (read from /proc) that list the phone: what keeps the hub's server off its USB interface.

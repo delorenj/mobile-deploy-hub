@@ -19,7 +19,7 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, existsSync, fchmodSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
-import { homedir, hostname } from 'node:os';
+import { hostname, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { appendEvent, hostId as machineId, readEvents } from './events.mjs';
 import { pause, sleep as realSleep } from './pause.mjs';
@@ -27,7 +27,9 @@ import { jobDeadline, jobTimeoutMs } from './deadline.mjs';
 import { loadPolicy } from './policy.mjs';
 import { earliest, eta, etaMoved, formatEta } from './eta.mjs';
 
-export const lockDir = (env = process.env, home = homedir()) => env.HUB_LOCK_DIR || join(home, '.cache/mobile-deploy-hub/locks');
+// HOME may be a session/profile directory. All consumers running as the host's hub account must still share one root.
+// Keep the explicit override first (also works when the OS account lookup is unavailable); never migrate existing locks here.
+export const lockDir = (env = process.env) => env.HUB_LOCK_DIR || join(userInfo().homedir, '.cache/mobile-deploy-hub/locks');
 
 // Names (AD-28, AD-29): this module is the one owner of what a lock or a Resource word may be called, and of the id shapes no word
 // may take (Lease ids keep their own rules). A slug is lowercase letters and digits in runs split by single dashes, 1 to 32
