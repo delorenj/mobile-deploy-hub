@@ -1,0 +1,196 @@
+// MOBI-7: a bounded, read-only projection of the existing Registry and Claims status.
+// No lease, registry writer, broker, discovery, ADB client or emulator provisioner is used here.
+import { fork } from 'node:child_process';
+import { loadPolicy } from '../ci/lib/policy.mjs';
+import { readRegistry, registryState } from '../registry/store.mjs';
+import { loadQaDevices } from '../registry/seed.mjs';
+import { viewRecord, viewPools } from '../registry/view.mjs';
+import { lockActivity, createContext, hostKey, laneReachability, phonesOf, statusView } from './claims.mjs';
+import { DEFAULT_POOL, MAX_POOL, PROFILES, hostPool } from './emulator.mjs';
+
+export const FARM_FORMAT = 1;
+export const FARM_TIMEOUT_MS = 6_000;
+const safe = error => String(error?.code ?? error?.name ?? 'read-failed').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+const observation = (state = 'unknown', at = null, source = null, error = null, age = null, stale = true) =>
+  ({ state, observed_at: at, source, error, age_ms: age, stale });
+const emptyStatus = () => ({ phones: [], locks: [], waiters: [], reservations: [], inventory: { adb_servers: [], emulators: [], xvfb: [] }, emulators: [] });
+const noExports = env => {
+  const clean = { ...env };
+  for (const key of Object.keys(clean)) if (/^(ANDROID_|ADB_|HUB_LEASE|HUB_DEVICE$|HUB_DEVICES$|HUB_ADB$|HUB_ADB_SERVER_PORT$|HUB_EMULATOR_POOL$)/.test(key)) delete clean[key];
+  for (const key of ['NODE_OPTIONS', 'NODE_PATH']) delete clean[key];
+  return clean;
+};
+
+// `sources` is an optional hermetic seam; callers never supply an alternative authority in production.
+// A timeout returns a degraded result; a source which ignores cancellation is not killed and must be a read-only source.
+export async function collectFarmSnapshot({ env = process.env, now = Date.now, sources = {}, timeoutMs = FARM_TIMEOUT_MS, onPartial } = {}) {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > FARM_TIMEOUT_MS) throw new TypeError(`timeoutMs must be 1..${FARM_TIMEOUT_MS}`);
+  const clean = noExports(env);
+  const at = new Date(now()).toISOString();
+  const errors = [];
+  const withError = (source, error) => { errors.push({ source, error: safe(error) }); return null; };
+  const regState = sources.registryState ?? registryState;
+  const read = sources.readRegistry ?? readRegistry;
+  const status = sources.statusView ?? statusView;
+  const keyOf = sources.hostKey ?? hostKey;
+  const ctxOf = sources.createContext ?? createContext;
+  const getFleet = sources.loadFleet ?? (resources => phonesOf(resources));
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), timeoutMs);
+  const wait = new Promise(resolve => deadline.signal.addEventListener('abort', () => resolve(null), { once: true }));
+  try {
+    let registry = null;
+    try {
+      const state = regState(clean);
+      registry = read({ env: clean, ...(sources.devices ? { devices: sources.devices } : {}), qaDevices: () => (sources.qaDevices ?? loadQaDevices)({ env: clean }), warn: () => {} });
+      if (state !== 'ok') errors.push({ source: 'registry', error: state });
+      if (registry.unreadable) errors.push({ source: 'registry', error: 'unreadable' });
+    } catch (error) { withError('registry', error); }
+    let key = null;
+    try { key = keyOf({ env: clean }); } catch (error) { withError('host', error); }
+    const policy = sources.policy ?? (() => loadPolicy().policy);
+    let settings = null;
+    try { settings = typeof policy === 'function' ? policy() : policy; } catch (error) { withError('policy', error); }
+    let capacity = null;
+    try { capacity = (sources.hostPool ?? hostPool)(clean, { useEnv: false, registrySize: registry?.pools?.emulator?.size }); }
+    catch (error) { withError('emulator-pool', error); }
+    const declared = unavailable('pending');
+    declared.observed_at = at;
+    declared.emulator.capacity.configured = capacity;
+    if (registry) {
+      declared.registry = { revision: registry.rev ?? null, source: registry.source, resources: registry.resources.map(record => {
+        const served = viewRecord(record, { audience: 'service' });
+        return served ? { ...served, availability: { available: false, held: 'unknown', observation: observation('unknown', null, record.kind === 'phone' ? 'adb' : record.kind === 'ios-lane' ? 'devicectl' : null, 'not-observed') } } : null;
+      }).filter(Boolean), pools: settings ? viewPools(registry, settings) : [] };
+      declared.sources.registry = observation('observed', at, registry.source, null, 0, false);
+    }
+    declared.errors = [...errors];
+    onPartial?.(declared);
+    let farmStatus = null;
+    let context = null;
+    if (registry && settings && key) {
+      try {
+        context = ctxOf({ env: clean, now, policy: settings, fleet: getFleet(registry.resources), qaDevices: () => [], ...sources.context });
+        const pending = Promise.resolve().then(() => status(key, { audience: 'service', qa_ids: registry.resources.filter(r => r.capabilities?.dedicated_qa === true).map(r => r.id) }, context))
+          .then(value => ({ value }), error => ({ error }));
+        const result = await Promise.race([pending, wait]);
+        if (result === null) errors.push({ source: 'status', error: 'timeout' });
+        else if (result.error) withError('status', result.error);
+        else farmStatus = result.value;
+      } catch (error) { withError('status', error); }
+    } else errors.push({ source: 'status', error: 'prerequisite-unavailable' });
+    const qa = [...new Set(registry?.resources?.filter(r => r.capabilities?.dedicated_qa === true).map(r => r.id) ?? [])];
+    const redactStatus = value => {
+      const copy = structuredClone(value);
+      const hide = row => {
+        if (!row || !qa.includes(row.resource)) return;
+        for (const field of ['serial', 'udid', 'adb_id']) if (field in row) row[field] = null;
+        for (const field of ['phone', 'device']) if (row[field] && typeof row[field] === 'object')
+          for (const identity of ['serial', 'udid', 'adb_id']) if (identity in row[field]) row[field][identity] = null;
+      };
+      for (const key of ['phones', 'locks', 'waiters', 'reservations', 'emulators']) for (const row of copy[key] ?? []) hide(row);
+      return copy;
+    };
+    const view = farmStatus ? redactStatus(farmStatus) : emptyStatus();
+    if (farmStatus) {
+      const failedPhones = view.phones.filter(row => row.presence === 'no adb server' || row.presence === 'adb did not answer');
+      if (failedPhones.length) errors.push({ source: 'adb', error: failedPhones[0].presence === 'no adb server' ? 'no-server' : 'no-answer' });
+      else if (key === 'linux' && view.phones.some(row => row.reachability?.state === 'unknown' && row.reachability?.checked_at === null))
+        errors.push({ source: 'adb', error: 'not-observed' });
+    }
+    const records = registry?.resources ?? [];
+    let laneReading = null;
+    if (farmStatus && key === 'mac' && records.some(record => record.kind === 'ios-lane')) {
+      try {
+        const pendingLane = Promise.resolve().then(() => (sources.laneReachability ?? laneReachability)(ctxOf({ env: clean, now, policy: settings, ...sources.context })))
+          .then(value => ({ value }), error => ({ error }));
+        const result = await Promise.race([pendingLane, wait]);
+        if (result === null) errors.push({ source: 'ipad', error: 'timeout' });
+        else if (result.error) withError('ipad', result.error);
+        else laneReading = result.value;
+        if (laneReading === 'unknown') errors.push({ source: 'ipad', error: 'not-observed' });
+      } catch (error) { withError('ipad', error); }
+    }
+    const resources = records.map(record => {
+      let activity = {};
+      if (record.retired_at || record.seed_missing) {
+        try { activity = lockActivity(record.lock, { env: clean, now }); } catch (error) { withError('locks', error); }
+      }
+      const served = viewRecord(record, { audience: 'service', ...activity });
+      if (!served) return null;
+      const phone = view.phones.find(row => row.lock === record.lock);
+      const lane = view.locks.find(row => row.lock === record.lock);
+      const reach = phone?.reachability ?? lane?.reachability ?? null;
+      const source = record.kind === 'phone' ? 'adb' : record.kind === 'ios-lane' ? 'devicectl' : null;
+      const laneSeen = record.kind === 'ios-lane' && key === 'mac' && laneReading !== null;
+      const seen = laneSeen ? observation(laneReading, laneReading === 'unknown' ? null : new Date(now()).toISOString(), source, laneReading === 'unknown' ? 'not-observed' : null, laneReading === 'unknown' ? null : 0, laneReading === 'unknown')
+        : reach && key === record.host && farmStatus ? observation(reach.state, reach.checked_at, source, reach.state === 'unknown' ? 'not-observed' : null, reach.age_ms, reach.stale)
+        : observation('unknown', null, source, key !== record.host ? 'other-host-not-observed' : 'not-observed');
+      const held = key !== record.host || !farmStatus || (record.kind === 'phone' && !phone)
+        ? 'unknown' : phone?.held ?? (lane ? lane.kind : view.reservations.some(r => r.lock === record.lock && r.blocking && !r.stale) ? 'reserved' : 'free');
+      // A declaration alone is never availability, and stale observations are not current.
+      const queued = view.waiters.some(w => !w.stale && (w.lock === record.lock || Object.hasOwn(w.positions ?? {}, record.lock)));
+      return { ...served, availability: { available: seen.state === 'reachable' && !seen.stale && held === 'free' && !queued && !view.reservations.some(r => r.lock === record.lock && r.blocking && !r.stale), held, observation: seen } };
+    }).filter(Boolean);
+    return {
+      format: FARM_FORMAT, observed_at: at, degraded: errors.length > 0, errors,
+      registry: { revision: registry?.rev ?? null, source: registry?.source ?? 'unavailable', resources, pools: registry && settings ? viewPools(registry, settings) : [] },
+      claims: { leases: view.locks.filter(r => r.kind === 'lease'), holds: view.locks.filter(r => r.kind !== 'lease'), waiters: view.waiters, reservations: view.reservations },
+      emulator: { profiles: PROFILES, capacity: { configured: capacity, maximum: MAX_POOL, default: DEFAULT_POOL }, managed: view.emulators,
+        running: view.inventory.emulators.map(r => ({ ...r, managed: r.managed === true })) },
+      sources: { status: observation(farmStatus ? 'observed' : 'unknown', farmStatus ? at : null, 'claims.statusView', farmStatus ? null : 'unavailable', farmStatus ? 0 : null, !farmStatus),
+        registry: observation(registry ? 'observed' : 'unknown', registry ? at : null, registry?.source ?? 'registry', registry ? null : 'unavailable', registry ? 0 : null, !registry) },
+    };
+  } finally { clearTimeout(timer); }
+}
+
+// The public entrypoint contains blocking Registry, lock and /proc reads in a disposable child.
+// Function-valued source seams run inline for hermetic tests only; production always uses the child.
+export async function readFarmSnapshot(options = {}) {
+  const { env = process.env, timeoutMs = FARM_TIMEOUT_MS, sources } = options;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > FARM_TIMEOUT_MS) throw new TypeError(`timeoutMs must be 1..${FARM_TIMEOUT_MS}`);
+  if (sources !== undefined) return collectFarmSnapshot(options);
+  const deadline = Date.now() + timeoutMs;
+  let child;
+  let timer;
+  let partial = null;
+  const failed = error => partial ? { ...partial, degraded: true, errors: [...partial.errors, { source: 'farm-worker', error }], sources: { ...partial.sources, status: observation('unknown', null, 'claims.statusView', error) } } : unavailable(error);
+  try {
+    const clean = noExports(env);
+    child = fork(new URL('./farm-snapshot-worker.mjs', import.meta.url), [String(timeoutMs)], {
+      env: clean, execArgv: [], detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    });
+    const result = await Promise.race([
+      new Promise((resolve, reject) => {
+        child.on('message', message => {
+          if (message.partial) partial = message.partial;
+          else if (message.snapshot) resolve(message.snapshot);
+        });
+        child.once('error', reject);
+        child.once('exit', () => reject(Object.assign(new Error('reader exited without a snapshot'), { code: 'WORKER_EXIT' })));
+      }),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), Math.max(0, deadline - Date.now())); }),
+    ]);
+    return result === null ? failed('timeout') : result;
+  } catch (error) { return failed(safe(error)); }
+  finally {
+    clearTimeout(timer);
+    if (child) {
+      // Only the disposable reader's new group: never a discovered/foreign/device process.
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+      if (child.connected) child.disconnect();
+      child.unref();
+    }
+  }
+}
+
+function unavailable(error) {
+  return {
+    format: FARM_FORMAT, observed_at: new Date().toISOString(), degraded: true,
+    errors: [{ source: 'farm-worker', error }],
+    registry: { revision: null, source: 'unavailable', resources: [], pools: [] },
+    claims: { leases: [], holds: [], waiters: [], reservations: [] },
+    emulator: { profiles: PROFILES, capacity: { configured: null, maximum: MAX_POOL, default: DEFAULT_POOL }, managed: [], running: [] },
+    sources: { status: observation('unknown', null, 'claims.statusView', error), registry: observation('unknown', null, 'registry', error) },
+  };
+}
