@@ -157,7 +157,7 @@ development_status:
   12-4-the-modelled-number-appears-only-where-it-is-valid: done
   12-5-get-capacity-is-one-additive-route-of-contract-1: done
   12-6-hub-device-capacity-asks-the-hub-api: done
-  12-7-ship-the-capacity-release: awaiting-operator
+  12-7-ship-the-capacity-release: done
   epic-12-retrospective: optional
 
   epic-13: backlog

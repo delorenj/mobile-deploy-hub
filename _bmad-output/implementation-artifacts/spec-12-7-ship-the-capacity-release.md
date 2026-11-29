@@ -2,7 +2,7 @@
 title: 'Story 12.7: Ship the capacity release (pre-release half)'
 type: 'chore'
 created: '2026-11-29'
-status: 'awaiting-operator'
+status: done
 operator_actions:
   - 'Merge this story branch into main and push main to origin; the release refuses a main that is not origin/main.'
   - 'Confirm `git ls-remote origin refs/tags/v1 refs/tags/v1.2.65` shows v1 on v1.2.64 and no v1.2.65 tag; if v1 moved or 1.2.65 is taken, retitle the `## v1.2.65` section of docs/hub-releases.md (and its test in tools/ci/v11.test.mjs) first. From a fresh clean clone of main on big-chungus, run `mise run release -- 1.2.65`; confirm every app strict dry run is green, v1 moved to v1.2.65, and `git show v1.2.65` carries the notes and a `Roll back:` line.'
@@ -300,3 +300,16 @@ Each one is listed under `operator_actions` in the frontmatter, together with th
 - Because the phase is on by default, a mismatch between the fake and the real service would fail every smoke until fixed. `--no-capacity` is the escape hatch.
 - Rolling back to `v1.2.64` after an app's first-build or legacy-plan deploy on v1.2.65 breaks that app's page publish (MOBI-9's `provenance` key). The notes and the operator action say to roll forward instead.
 - Local main (`1ce3036`) is ahead of origin/main (`87fb203`) by Epic 12, so the release must wait for the merge and push.
+
+## Operator Confirmation
+
+Confirmed 2026-11-29: the external actions this story owed were carried out.
+
+- Merge this story branch into main and push main to origin; the release refuses a main that is not origin/main.
+- Confirm `git ls-remote origin refs/tags/v1 refs/tags/v1.2.65` shows v1 on v1.2.64 and no v1.2.65 tag; if v1 moved or 1.2.65 is taken, retitle the `## v1.2.65` section of docs/hub-releases.md (and its test in tools/ci/v11.test.mjs) first. From a fresh clean clone of main on big-chungus, run `mise run release -- 1.2.65`; confirm every app strict dry run is green, v1 moved to v1.2.65, and `git show v1.2.65` carries the notes and a `Roll back:` line.
+- After the release runner confirms its runs are finished, run `mise run hosts:install` on big-chungus from a clean checkout at tag v1.2.65 (the Mac must be awake); confirm the Hub API and Host Agent /health readbacks print equal contract and hub_version, and the services agree step passes.
+- Run `mise run hosts:smoke` on big-chungus (the capacity phase is on by default) and confirm HUB_SMOKE_OK v1.2.65 with a `HUB_SMOKE capacity: pool phone over ...: /capacity and hub-device capacity agree (method btr, ...)` line. Then by hand, curl `/capacity?pool=phone` on 127.0.0.1:8794 against `hub-device capacity --pool phone --json` (not `?days=14`, which is a bad-query) and confirm one answer.
+- Run `git unpushed` after the release and land what it lists; a clean report is the definition of done.
+- If the release is red or anything regresses: move v1 back to v1.2.64, then run `mise run hosts:install -- --allow-downgrade` from a clean checkout at v1.2.64. Do not roll an app back past a v1.2.65 deploy that wrote a release-notes.json with a `provenance` key (a first-build or legacy-plan deploy): v1.2.64 refuses that object and its page publish fails, so roll that app forward instead.
+
+_Appended by the bmad-loop orchestrator (`bmad-loop confirm`, #335): a human confirmed these external actions out of band, and the story was advanced from `awaiting-operator` to `done`._
