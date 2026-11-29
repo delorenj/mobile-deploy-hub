@@ -104,12 +104,15 @@ export function readRegistry({ env = process.env, devices, qaDevices, warn = () 
 // The file as the matcher reads it (`{format, rev, resources, pools: {<name>: {...}}}`), or null when it is missing or unreadable. Only
 // the file: no seed fallback, no QA read, no warning, and it never throws. A reader that must not invent a Resource (the Claims
 // library's take refusal) uses this instead of `readRegistry`.
-export function readRegistryFile(env = process.env) {
+export function readRegistryFile(env = process.env, { onReadError } = {}) {
   try {
     const file = loadFile(registryPath(env));
-    if (file.state !== 'ok') return null;
+    if (file.state !== 'ok') {
+      if (file.state === 'unreadable') onReadError?.({ source: 'registry', error: 'unreadable' });
+      return null;
+    }
     return { format: REGISTRY_FORMAT, rev: file.rev, resources: file.resources, pools: poolsByName(file.pools) };
-  } catch { return null; }
+  } catch (error) { onReadError?.({ source: 'registry', error: error?.code ?? 'read-failed' }); return null; }
 }
 
 // What `registry.json` is right now, for a health check: 'missing', 'unreadable' (it exists and cannot be read or is not a Registry this

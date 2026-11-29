@@ -29,6 +29,11 @@ export async function collectFarmSnapshot({ env = process.env, now = Date.now, s
   const clean = noExports(env);
   const at = new Date(now()).toISOString();
   const errors = [];
+  const readErrors = new Map();
+  const onReadError = ({ source, lock = null, error }) => {
+    const diagnostic = { source, error: safe({ code: error }), ...(lock === null ? {} : { lock }) };
+    readErrors.set(JSON.stringify(diagnostic), diagnostic);
+  };
   const withError = (source, error) => { errors.push({ source, error: safe(error) }); return null; };
   const regState = sources.registryState ?? registryState;
   const read = sources.readRegistry ?? readRegistry;
@@ -45,6 +50,7 @@ export async function collectFarmSnapshot({ env = process.env, now = Date.now, s
       const state = regState(clean);
       registry = read({ env: clean, ...(sources.devices ? { devices: sources.devices } : {}), qaDevices: () => (sources.qaDevices ?? loadQaDevices)({ env: clean }), warn: () => {} });
       if (state !== 'ok') errors.push({ source: 'registry', error: state });
+      else if (registry.source === 'seed') errors.push({ source: 'registry', error: registry.unreadable ? 'unreadable' : 'missing' });
       if (registry.unreadable) errors.push({ source: 'registry', error: 'unreadable' });
     } catch (error) { withError('registry', error); }
     let key = null;
@@ -53,27 +59,31 @@ export async function collectFarmSnapshot({ env = process.env, now = Date.now, s
     let settings = null;
     try { settings = typeof policy === 'function' ? policy() : policy; } catch (error) { withError('policy', error); }
     let capacity = null;
-    try { capacity = (sources.hostPool ?? hostPool)(clean, { useEnv: false, registrySize: registry?.pools?.emulator?.size }); }
-    catch (error) { withError('emulator-pool', error); }
+    let capacityFailed = false;
+    try {
+      capacity = (sources.hostPool ?? hostPool)(clean, { useEnv: false, registrySize: registry?.pools?.emulator?.size,
+        onReadError: ({ error }) => { capacityFailed = true; withError('emulator-pool', { code: error }); } });
+      if (capacityFailed) capacity = null;
+    } catch (error) { withError('emulator-pool', error); }
+    const registryReading = () => {
+      const failure = [...errors, ...readErrors.values()].find(error => error.source === 'registry');
+      return failure || !registry ? observation('unknown', null, registry?.source ?? 'registry', failure?.error ?? 'unavailable')
+        : observation('observed', at, registry.source, null, 0, false);
+    };
     const declared = unavailable('pending');
     declared.observed_at = at;
     declared.emulator.capacity.configured = capacity;
     if (registry) {
       declared.registry = { revision: registry.rev ?? null, source: registry.source, resources: registry.resources.map(record => {
-        const served = viewRecord(record, { audience: 'service' });
+        const served = viewRecord(record, { audience: 'service', held: Boolean(record.retired_at || record.seed_missing) });
         return served ? { ...served, availability: { available: false, held: 'unknown', observation: observation('unknown', null, record.kind === 'phone' ? 'adb' : record.kind === 'ios-lane' ? 'devicectl' : null, 'not-observed') } } : null;
       }).filter(Boolean), pools: settings ? viewPools(registry, settings) : [] };
-      declared.sources.registry = observation('observed', at, registry.source, null, 0, false);
+      declared.sources.registry = registryReading();
     }
     declared.errors = [...errors];
     onPartial?.(declared);
     let farmStatus = null;
     let context = null;
-    const readErrors = new Map();
-    const onReadError = ({ source, lock = null, error }) => {
-      const diagnostic = { source, error: safe({ code: error }), ...(lock === null ? {} : { lock }) };
-      readErrors.set(JSON.stringify(diagnostic), diagnostic);
-    };
     if (registry && settings && key) {
       try {
         context = ctxOf({ env: clean, now, policy: settings, fleet: getFleet(registry.resources), qaDevices: () => [], ...sources.context });
@@ -98,6 +108,13 @@ export async function collectFarmSnapshot({ env = process.env, now = Date.now, s
       return copy;
     };
     const view = farmStatus ? redactStatus(farmStatus) : emptyStatus();
+    if ([...readErrors.values()].some(error => error.source === 'events')) {
+      for (const row of view.waiters) row.eta = null;
+      for (const row of view.locks) row.expected_end = null;
+    }
+    if ([...readErrors.values()].some(error => error.source === 'managed-processes')) {
+      for (const row of view.emulators) for (const pid of row.pids) if (!pid.alive) pid.alive = null;
+    }
     if (farmStatus) {
       const failedPhones = view.phones.filter(row => row.presence === 'no adb server' || row.presence === 'adb did not answer');
       if (failedPhones.length) errors.push({ source: 'adb', error: failedPhones[0].presence === 'no adb server' ? 'no-server' : 'no-answer' });
@@ -128,7 +145,9 @@ export async function collectFarmSnapshot({ env = process.env, now = Date.now, s
     const resources = records.map(record => {
       let activity = {};
       if (record.retired_at || record.seed_missing) {
-        try { activity = lockActivity(record.lock, { env: clean, now }); } catch (error) { withError('locks', error); }
+        try { activity = lockActivity(record.lock, { env: clean, now, onReadError }); } catch (error) { withError('locks', error); }
+        // Unreadable activity cannot prove a retiring Resource idle/hidden.
+        if ([...readErrors.values()].some(error => error.lock === record.lock || (error.source === 'locks' && !error.lock))) activity.held = true;
       }
       const served = viewRecord(record, { audience: 'service', ...activity });
       if (!served) return null;
@@ -140,7 +159,8 @@ export async function collectFarmSnapshot({ env = process.env, now = Date.now, s
       const laneSeen = supportsLane(record) && key === 'mac' && laneReading !== null;
       const failedRead = [...readErrors.values()].find(error => error.lock === record.lock
         || (error.source === 'locks' && !error.lock)
-        || (error.source === 'managed-emulators' && record.kind === 'emulator-pool'));
+        || (['managed-emulators', 'managed-processes'].includes(error.source) && record.kind === 'emulator-pool')
+        || (error.source.startsWith('inventory') && record.kind === 'emulator-pool'));
       const seen = failedRead ? observation('unknown', null, failedRead.source, failedRead.error)
         : unsupportedLane ? observation('unknown', null, source, 'unsupported-identity')
         : laneSeen ? observation(laneReading, laneReading === 'unknown' ? null : new Date(now()).toISOString(), source, laneReading === 'unknown' ? 'not-observed' : null, laneReading === 'unknown' ? null : 0, laneReading === 'unknown')
@@ -154,14 +174,18 @@ export async function collectFarmSnapshot({ env = process.env, now = Date.now, s
     }).filter(Boolean);
     errors.push(...readErrors.values());
     const statusHealthy = farmStatus !== null && readErrors.size === 0;
+    const inventoryError = [...readErrors.values()].find(error => error.source.startsWith('inventory') || ['managed-emulators', 'managed-processes'].includes(error.source));
     return {
       format: FARM_FORMAT, observed_at: at, degraded: errors.length > 0, errors,
       registry: { revision: registry?.rev ?? null, source: registry?.source ?? 'unavailable', resources, pools: registry && settings ? viewPools(registry, settings) : [] },
       claims: { leases: view.locks.filter(r => r.kind === 'lease'), holds: view.locks.filter(r => r.kind !== 'lease'), waiters: view.waiters, reservations: view.reservations },
       emulator: { profiles: PROFILES, capacity: { configured: capacity, maximum: MAX_POOL, default: DEFAULT_POOL }, managed: view.emulators,
-        running: view.inventory.emulators.map(r => ({ ...r, managed: r.managed === true })) },
+        running: view.inventory.emulators.map(r => ({ ...r, managed: r.managed === true ? true
+          : [...readErrors.values()].some(error => ['inventory-ownership', 'managed-emulators', 'managed-processes'].includes(error.source)) ? null : false })) },
       sources: { status: observation(statusHealthy ? 'observed' : 'unknown', farmStatus ? at : null, 'claims.statusView', statusHealthy ? null : farmStatus ? 'partial-read-failure' : 'unavailable', farmStatus ? 0 : null, !statusHealthy),
-        registry: observation(registry ? 'observed' : 'unknown', registry ? at : null, registry?.source ?? 'registry', registry ? null : 'unavailable', registry ? 0 : null, !registry) },
+        inventory: farmStatus && !inventoryError ? observation('observed', at, 'inventory', null, 0, false)
+          : observation('unknown', null, inventoryError?.source ?? 'inventory', inventoryError?.error ?? 'unavailable'),
+        registry: registryReading() },
     };
   } finally { clearTimeout(timer); }
 }
@@ -213,6 +237,6 @@ function unavailable(error) {
     registry: { revision: null, source: 'unavailable', resources: [], pools: [] },
     claims: { leases: [], holds: [], waiters: [], reservations: [] },
     emulator: { profiles: PROFILES, capacity: { configured: null, maximum: MAX_POOL, default: DEFAULT_POOL }, managed: [], running: [] },
-    sources: { status: observation('unknown', null, 'claims.statusView', error), registry: observation('unknown', null, 'registry', error) },
+    sources: { status: observation('unknown', null, 'claims.statusView', error), inventory: observation('unknown', null, 'inventory', error), registry: observation('unknown', null, 'registry', error) },
   };
 }

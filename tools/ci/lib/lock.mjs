@@ -131,9 +131,10 @@ const describe = owner => {
 // names one) is gone or is now another process (holder_process_start differs). A lease is not judged by pid (the
 // process that took it is long gone) or by age. Returns why (`gone`, `abandoned`, `expired`, `holder-gone`, `too-old`),
 // or null while the lock is live.
-function staleness(path, owner, { now, staleMs, host = hostname(), hostId = machineId(), startOf = processStart }) {
+function staleness(path, owner, { now, staleMs, host = hostname(), hostId = machineId(), startOf = processStart, onReadError, lock = null }) {
   let age = 0;
-  try { age = now() - statSync(path).mtimeMs; } catch { return 'gone'; }
+  try { age = now() - statSync(path).mtimeMs; }
+  catch (error) { reportReadError(onReadError, 'locks', lock, error); return 'gone'; }
   // owner.json is written right after mkdir; a lock without one for a minute was abandoned mid-creation.
   if (!owner) return age > 60_000 ? 'abandoned' : null;
   // Same host by machine id when both records carry one, else by hostname (AD-8): a drifted mDNS name is still this Mac.
@@ -628,14 +629,19 @@ let ticketCounter = 0;
 // A pid can be reused, so a queue ticket names one process lifetime: pid plus its start time. On Linux that is
 // /proc/<pid>/stat field 22 (the comm field is parenthesized and may contain spaces); elsewhere (the Mac) it is
 // `ps -o lstart=`. Null when the process is gone or unreadable.
-export function processStart(pid) {
+export function processStart(pid, { procRoot = '/proc', onReadError } = {}) {
   try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    return stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)[19] ?? null;
-  } catch { /* no /proc, or no such process */ }
+    const stat = readFileSync(join(procRoot, String(pid), 'stat'), 'utf8');
+    const start = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)[19] ?? null;
+    if (!start) onReadError?.({ source: 'process-start', error: 'invalid-record' });
+    return start;
+  } catch (error) {
+    if (process.platform === 'linux' && !['ENOENT', 'ESRCH'].includes(error?.code)) onReadError?.({ source: 'process-start', error: error?.code ?? 'read-failed' });
+  }
   if (process.platform === 'linux') return null;
   const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } });
   const start = ps.status === 0 ? ps.stdout.trim() : '';
+  if (ps.error || (ps.status !== 0 && ps.status !== 1)) onReadError?.({ source: 'process-start', error: ps.error?.code ?? 'no-answer' });
   return start ? `ps:${start}` : null;
 }
 
@@ -750,7 +756,8 @@ export function listWaiters(name, { env = process.env, prune = false, now = Date
   let files = [];
   try { files = readdirSync(dir).filter(file => file.endsWith('.json')).sort(); }
   catch (error) { reportReadError(onReadError, 'queue', name, error); return []; }
-  const seams = { now, ...(host === undefined ? {} : { host }), ...(hostId === undefined ? {} : { hostId }), ...(startOf ? { processStart: startOf } : {}), ...(isAlive ? { isAlive } : {}) };
+  const seams = { now, ...(host === undefined ? {} : { host }), ...(hostId === undefined ? {} : { hostId }),
+    ...((startOf || onReadError) ? { processStart: pid => (startOf ?? processStart)(pid, { onReadError: error => onReadError?.({ ...error, lock: name }) }) } : {}), ...(isAlive ? { isAlive } : {}) };
   const waiters = [];
   const pruned = [];
   // Unlinks one ticket; true for the process whose unlink removed it.
@@ -1134,9 +1141,9 @@ function writeTicket(name, body, { env, requested, file = ticketName(requested) 
 
 // The events the ETA reads: the policy window only (`queue.eta_window_days`), read once and never the whole log (AD-18). Throws on a
 // bad policy; callers that must not fail catch it.
-export function etaHistory({ env = process.env, now, policy }) {
+export function etaHistory({ env = process.env, now, policy, onReadError }) {
   const days = policy.queue.eta_window_days;
-  return [...readEvents({ env, since: now - days * 86_400_000, until: now + 1, log: () => {} })];
+  return [...readEvents({ env, since: now - days * 86_400_000, until: now + 1, log: () => {}, onReadError })];
 }
 
 // The live ETA of every waiter of a Queued lock, for the read-only surfaces (`hub-device status` now, the Hub API later). `view` is a
@@ -2212,6 +2219,7 @@ export function listLocks({ env = process.env, now = Date.now, staleMs = 4 * 360
   return entries.map(entry => {
     const path = join(dir, entry);
     const owner = readOwner(path, { onReadError, lock: entry.slice(0, -'.lock'.length) });
-    return { name: entry.slice(0, -'.lock'.length), kind: isLease(owner) ? 'lease' : 'lock', owner, stale: stale(path, owner, { now, staleMs, ...(host === undefined ? {} : { host }), ...(hostId === undefined ? {} : { hostId }), ...(startOf ? { startOf } : {}) }), describe: describe(owner) };
+    return { name: entry.slice(0, -'.lock'.length), kind: isLease(owner) ? 'lease' : 'lock', owner, stale: stale(path, owner, { now, staleMs, ...(host === undefined ? {} : { host }), ...(hostId === undefined ? {} : { hostId }), onReadError, lock: entry.slice(0, -'.lock'.length),
+      ...((startOf || onReadError) ? { startOf: pid => (startOf ?? processStart)(pid, { onReadError: error => onReadError?.({ ...error, lock: entry.slice(0, -'.lock'.length) }) }) } : {}) }), describe: describe(owner) };
   });
 }

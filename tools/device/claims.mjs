@@ -144,16 +144,16 @@ export const httpAnswerOf = error => (Object.hasOwn(HTTP_ANSWERS, error?.code) ?
 const usage = message => Object.assign(new Error(message), { code: 'HUB_USAGE' });
 const failure = (code, message) => Object.assign(new Error(message), { code });
 const away = error => error?.code === 'HUB_PHONE_AWAY';
-const readOwnerOf = (name, env) => readOwner(join(lockDir(env), `${name}.lock`));
+const readOwnerOf = (name, env, onReadError) => readOwner(join(lockDir(env), `${name}.lock`), { onReadError, lock: name });
 
 // Whether the lock `lock` is held (an owner record is there) and whether anyone waits on it (any non-stale queue entry): the two facts
 // a Registry reader needs to tell a retiring Resource (still held or waited on) from a hidden one (AD-31). Read only; never throws
 // (a lock dir that cannot be read is idle).
-export function lockActivity(lock, { env = process.env, now = Date.now, processStart } = {}) {
+export function lockActivity(lock, { env = process.env, now = Date.now, processStart, onReadError } = {}) {
   let held = false;
   let queued = false;
-  try { held = readOwnerOf(lock, env) !== null; } catch { /* idle */ }
-  try { queued = queueView(lock, { env, now, ...(processStart ? { processStart } : {}) }).length > 0; } catch { /* idle */ }
+  try { held = readOwnerOf(lock, env, onReadError) !== null; } catch { /* idle */ }
+  try { queued = queueView(lock, { env, now, ...(processStart ? { processStart } : {}), onReadError }).length > 0; } catch { /* idle */ }
   return { held, queued };
 }
 
@@ -1665,12 +1665,13 @@ const presenceOf = observed => (observed === 'device' ? 'reachable' : observed =
 // names, every held lock); then every name the lock dir holds a `.lock`, `.queue` or `.reservations` for that is a seeded lock, a
 // `res-<slug>` or an `emulator-<n>` slot of the pool, sorted. That is how a free `res-*` or `emulator-<n>` queue with waiters shows.
 // Directory entries are only names: a service, `registry.json` or an `s3-*` lock is never walked unless it is held.
-function walkSet(fleet, env, held) {
+function walkSet(fleet, env, held, onReadError) {
   const names = new Set([...fleet.map(phone => phone.lock), GATE, ...RESERVABLE, ...held]);
   const slot = name => { const match = /^emulator-(\d+)$/.exec(name); return match !== null && String(Number(match[1])) === match[1] && Number(match[1]) >= 1 && Number(match[1]) <= MAX_POOL; };
   const walkable = name => Object.hasOwn(SEED_RESOURCES, name) || (name.startsWith('res-') && resourceOf(name) === name) || slot(name);
   let entries = [];
-  try { entries = readdirSync(lockDir(env)); } catch { /* no lock dir: nothing is held */ }
+  try { entries = readdirSync(lockDir(env)); }
+  catch (error) { if (error?.code !== 'ENOENT') onReadError?.({ source: 'locks', error: error?.code ?? 'read-failed' }); }
   const found = new Set();
   for (const entry of entries) {
     const match = /^(.+)\.(?:lock|queue|reservations)$/.exec(entry);
@@ -1735,9 +1736,9 @@ export async function statusView(key, options, ctx) {
   const loadEtaInputs = () => {
     if (history !== null) return;
     history = false;
-    try { history = policyOf() ? etaHistory({ env, now: nowMs, policy: policyOf() }) : false; } catch { history = false; }
+    try { history = policyOf() ? etaHistory({ env, now: nowMs, policy: policyOf(), onReadError }) : false; } catch { history = false; }
   };
-  for (const name of walkSet(fleet, env, locks.map(entry => entry.lock))) {
+  for (const name of walkSet(fleet, env, locks.map(entry => entry.lock), onReadError)) {
     const view = queueView(name, { env, includeStale: true, now: timing.now, ...startOf, onReadError });
     const device = nameOf(fleet, name);
     // A run's Reservation holds a place but is no waiter: it has its own section, and the tickets are numbered without it.
@@ -1745,7 +1746,7 @@ export async function statusView(key, options, ctx) {
     let etas = new Map();
     if (tickets.some(ticket => !ticket.stale)) {
       loadEtaInputs();
-      if (history) etas = waiterEtas({ owner: readOwnerOf(name, env), view, events: history, policy: settings, now: nowMs });
+      if (history) etas = waiterEtas({ owner: readOwnerOf(name, env, onReadError), view, events: history, policy: settings, now: nowMs });
     }
     tickets.forEach((waiter, index) => {
       // claimant_kind is the ticket's value as written (null when the ticket has none, as a v1.2.46 ticket's): the row stays a
@@ -1780,13 +1781,13 @@ export async function statusView(key, options, ctx) {
     }
   }
   for (const { row, etas } of pooled.values()) row.eta = row.stale ? null : earliest(etas);
-  const found = (ctx.inventory ?? realInventory)({ lockRoot: lockDir(env), hubAdbPort: Number(env.HUB_ADB_SERVER_PORT) || 5037 });
+  const found = (ctx.inventory ?? realInventory)({ lockRoot: lockDir(env), hubAdbPort: Number(env.HUB_ADB_SERVER_PORT) || 5037, onReadError });
   const { observed, at: observedAt } = await phoneObservations(fleet, ctx, found);
   // A retired or seed-missing phone that nobody holds or waits on is gone from the list; a retiring one stays (AD-31).
-  const records = readRegistryFile(env)?.resources ?? [];
+  const records = readRegistryFile(env, { onReadError })?.resources ?? [];
   const shown = fleet.filter(phone => {
     const record = records.find(entry => entry.lock === phone.lock);
-    return !record || visibility(record, lockActivity(phone.lock, { env, now: timing.now, ...startOf })) !== 'hidden';
+    return !record || visibility(record, lockActivity(phone.lock, { env, now: timing.now, ...startOf, onReadError })) !== 'hidden';
   });
   const phones = shown.map(phone => {
     const lock = locks.find(entry => entry.lock === phone.lock) ?? null;
