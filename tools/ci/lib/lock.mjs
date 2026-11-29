@@ -505,6 +505,31 @@ export function holdsOf(owner, blockers = []) {
   } catch { return []; }
 }
 
+// The most blocking Holds a `timeout` event names, and the longest `why` it keeps per entry (Story 11.3, AD-58): entries past
+// the first EVENT_HOLDS_MAX are counted in `holds_more`, and a longer `why` is cut, so the line stays under 4 KiB. The same
+// "first N named, the rest counted" pattern as REFUSED_NAMES_MAX and clip.
+export const EVENT_HOLDS_MAX = 8;
+export const EVENT_HOLD_WHY_MAX = 120;
+
+// The cut copy of `holdsOf`'s answer that a queuedLock `timeout` event carries (Story 11.3, AD-58): the first EVENT_HOLDS_MAX
+// entries in order (the holder first, then the waiters ahead), each a new object (the error's entries are never mutated) with
+// every key it had and its `why` cut to EVENT_HOLD_WHY_MAX code points plus an ellipsis (a non-string `why` stays as it is; a
+// `why` of at most the limit is kept whole; the cut is at code points, never UTF-16 units). `holds_more` counts the entries cut
+// off and is absent when none were. Never throws: a non-array input is no holds.
+function eventHolds(holds) {
+  if (!Array.isArray(holds)) return { holds: [] };
+  const named = holds.slice(0, EVENT_HOLDS_MAX).map(hold => {
+    const entry = { ...hold };
+    if (typeof entry.why === 'string') {
+      const chars = [...entry.why];
+      if (chars.length > EVENT_HOLD_WHY_MAX) entry.why = `${chars.slice(0, EVENT_HOLD_WHY_MAX).join('')}…`;
+    }
+    return entry;
+  });
+  const more = holds.length - named.length;
+  return { holds: named, ...(more > 0 ? { holds_more: more } : {}) };
+}
+
 // Writes `data` (a string or a Buffer) to `path` atomically (AD-27): a unique `<path>.<pid>.<hex>.tmp` opened `wx` at `mode`, written,
 // fsynced and closed, then renamed over `path`, so a reader never sees half a file and two writers never share a tmp. The parent is
 // created when missing. On any failure the tmp is removed and the error rethrown; `path` is then untouched. A tmp left by a process
@@ -1520,12 +1545,14 @@ async function queuedLock(name, fn, { env, timeoutMs, pollMs, staleMs, log, slee
     return true;
   };
   const cancelled = text => failure('HUB_LEASE_CANCELLED', `${selfText} ${text} ${name}`);
-  // The error carries the blocking Holds (`owner`, `holds`) so a caller can name them in its own receipt; the event says what the
-  // caller's timeout means (`timeoutReason`, `deadline` unless the caller named one) and who held the lock.
+  // The error carries the blocking Holds (`owner`, `holds`, uncut) so a caller can name them in its own receipt; the event says
+  // what the caller's timeout means (`timeoutReason`, `deadline` unless the caller named one) and who held the lock. Story 11.3
+  // (AD-58): the event also names the same Holds itself — `holds`, the eventHolds cut copy, `holds_more` counting the rest.
   const timedOut = (message, owner, blockers = []) => {
-    const error = () => Object.assign(failure('HUB_LOCK_TIMEOUT', message), { owner, holds: holdsOf(owner, blockers) });
+    const holds = holdsOf(owner, blockers);
+    const error = () => Object.assign(failure('HUB_LOCK_TIMEOUT', message), { owner, holds });
     if (tryOnly) return error();
-    if (!leave('timeout', { reason: timeoutReason, blocked_by: describe(owner) })) return cancelled('was released while it waited for');
+    if (!leave('timeout', { reason: timeoutReason, blocked_by: describe(owner), ...eventHolds(holds) })) return cancelled('was released while it waited for');
     return error();
   };
   // With `yieldToLease`, a live Lease on the lock ends the wait: the ticket leaves with a cancel event and the caller reads around it.
