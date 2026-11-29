@@ -2,16 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hermetic, sampleLatest } from './test-fixtures.mjs';
 import { androidLockOf, devicesForApp, findAndroid, targetEnv } from './lib/android-target.mjs';
-import { loadDevices, parseDevices } from './lib/devices.mjs';
+import { parseDevices } from './lib/devices.mjs';
 import { loadPolicy, parsePolicy, policyFile } from './lib/policy.mjs';
 import { parseManifest } from './lib/manifest.mjs';
+import { callerHash } from './lib/caller.mjs';
 import { parseVersionInfo } from './lib/version.mjs';
-import { acquireLease, deployTargetCapMs, listReservations, queueView, releaseLease, releaseReservation, reserve, resourceOf, runKey, withLock } from './lib/lock.mjs';
+import { acquireLease, deployTargetCapMs, listReservations, queueView, readOwner, releaseLease, releaseReservation, reserve, resourceOf, runKey, withLock } from './lib/lock.mjs';
 import { readEvents } from './lib/events.mjs';
 import { android } from './commands/android.mjs';
 import { plan } from './commands/plan.mjs';
@@ -29,6 +31,10 @@ import { gate } from './commands/gate.mjs';
 import * as claims from '../device/claims.mjs';
 import { fakeWire } from '../device/wire-fixtures.mjs';
 import { createTrack } from '../hub-api/track.mjs';
+import { createAsyncAdb } from '../device/async-adb.mjs';
+import { observeOffThread } from '../device/observe-thread.mjs';
+import { createSnapshot } from '../hub-api/snapshot.mjs';
+import { startHubApi } from '../hub-api/server.mjs';
 
 hermetic();
 const repo = 'delorenj/holocene';
@@ -37,8 +43,36 @@ const pkg = 'io.automaticai.holocene';
 const resource = 'res-aaos-fixture';
 const target = { name: 'AAOS fixture', serial: 'emulator-5554', avd: 'Fixture_API33', adb_port: 5045, user: 10 };
 const candidate = { slug: 'holocene-auto', lanes: ['android'], android: { package: pkg, signer_sha256: signer, target: resource } };
-const policySource = () => ({ ...JSON.parse(readFileSync(policyFile, 'utf8')), apps: { ...JSON.parse(readFileSync(policyFile, 'utf8')).apps, [repo]: structuredClone(candidate) } });
-const deviceSource = () => ({ ...loadDevices({}), android_targets: { [resource]: { ...target } } });
+const phoneRepo = 'fixture/phone';
+const phoneApp = { slug: 'tower-of-lost-things', lanes: ['android'], android: { package: 'io.fixture.phone', signer_sha256: 'a'.repeat(64) } };
+const policySource = () => ({
+  schema: 1,
+  bump: { levels: ['patch', 'minor', 'major'], default: 'patch' },
+  event: { per: 'run-attempt', strict: true, catch_up: true, types: ['bloodbank.project.deployment.completed', 'bloodbank.project.deployment.failed'] },
+  manifest_schema: [2],
+  apps: { [phoneRepo]: structuredClone(phoneApp), [repo]: structuredClone(candidate) },
+  callers: { workflow: '.github/workflows/deploy.yml', manifest: 'tools/ci/mobile-deploy.json', accept: [callerHash(readFileSync(new URL('../../templates/deploy.yml', import.meta.url), 'utf8'))] },
+  runners: { linux: ['self-hosted', 'Linux'], mac: ['self-hosted', 'macOS'] },
+  devices: { absent: 'pending', android_wait_s: 180, ipad_wait_s: 60 },
+  delivery: { s3: { bucket: 'builds', public: 'https://s3.delo.sh/builds', write: 'http://127.0.0.1:9012', keep_apk: 5, keep_ipa: 1 }, quickdrop: { dir: 'quickdrop/builds', max_mb: 120, keep: 1 }, release: true },
+  mac: { lan_cidr: '192.168.1.0/24', metered_budget_mib: 150, queue_limit_min: 15 },
+  catch_up: { android_every_s: 120, ios_every_s: 300, max_failures: 3 },
+  queue: { wait_margin_min: 2, hold_allowance_min: { plan: 5, android: 15, ios: 60 }, grace_min: 10, reservation_ceiling_min: 180, deploy_target_lease_max_min: 60, catchup_attempt_s: 5, catchup_pending_wait_min: 30, eta_window_days: 30, eta_low_data_min_holds: 20 },
+  registry: { reachability_max_age_s: 60 },
+  signals: { starvation_wait_min: 15, away_flag_min: 30, retire_suggest_absent_days: 14, pending_lookback_days: 30 },
+  capacity: { admin_hold_min: 240, default_window_days: 14, max_window_days: 30, warmup_h: 24, model_max_pinned_share: 0.2, abandon_flag_share: 0.1, fidelity_band: [0.5, 2], contention_revisit_count: 2, contention_revisit_days: 14 },
+  api: { hub_api_port: 8794, host_agent_port: 8795, stream_keepalive_s: 15, peer_connect_timeout_s: 5 },
+});
+const deviceSource = () => ({
+  schema: 1,
+  android: { name: 'S26', model: 'SM-S948U', serial: 'R5GL43A7PCH' },
+  android_extra: [{ name: 'S24', model: 'FixtureS24', serial: 'FIXTURES24' }],
+  android_targets: { [resource]: { ...target } },
+  ios: { name: 'iPad', model: 'iPad14,5', udid: '00008112-0000000000000000' },
+  apple: { team: 'FIXTURE123', dev_signer_sha1: 'A'.repeat(40), profile_min_days: 1 },
+  mac: { host: 'fixture-mac', peer: 'fixture-mac', handoff_dir: 'handoff', handoff_cache: 'cache', outbox: 'outbox', min_free_gib: 1 },
+  linux: { host: 'fixture-linux', staging_dir: 'staging' },
+});
 const manifest = () => ({ schema: 2, project: { slug: candidate.slug, name: 'Holocene Auto' }, version: { read: 'node apps/auto/tools/version.mjs', bump: 'node apps/auto/tools/version.mjs bump' }, android: { package: pkg, export: 'node apps/auto/tools/export.mjs', artifact: 'apps/auto/app/build/outputs/apk/release/app-release.apk', signer_sha256: signer } });
 const noLatest = async () => new Response('', { status: 404 });
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -75,21 +109,21 @@ writeFileSync(dir+'/app-release.apk',JSON.stringify({package:process.env.FIXTURE
   exe(join(tools, 'apksigner'), `console.log('Signer #1 certificate SHA-256 digest: '+(process.env.FIXTURE_SIGNER||'${signer}'));`);
   exe(join(tools, 'aapt2'), `import{readFileSync}from'node:fs';const p=JSON.parse(readFileSync(process.argv.at(-1),'utf8'));console.log(\`package: name='\${p.package}' versionCode='\${p.versionCode}' versionName='\${p.versionName}'\`);`);
   exe(join(bin, 'bb-emit'), 'process.stdin.resume();');
-  exe(join(bin, 'adb'), `import {appendFileSync,readFileSync,existsSync,copyFileSync} from 'node:fs'; import{createHash}from'node:crypto';
+  exe(join(bin, 'adb'), `import {appendFileSync,readFileSync,existsSync,copyFileSync,rmSync,writeFileSync} from 'node:fs'; import{createHash}from'node:crypto';
 const r=process.env.AAOS_STATE, a=process.argv.slice(2); appendFileSync(r+'/adb.log',JSON.stringify({port:process.env.ANDROID_ADB_SERVER_PORT,args:a})+'\\n');
 if(process.env.ANDROID_ADB_SERVER_PORT!=='5045')throw Error('wrong server');
 if(a[0]==='start-server')process.exit(0);
 if(a[0]==='devices'){console.log('List of devices attached\\nR5GL43A7PCH\\tdevice'+(existsSync(r+'/away')?'':'\\nemulator-5554\\tdevice'));process.exit(0);}
 if(a.shift()!=='-s'||a.shift()!=='emulator-5554')throw Error('wrong device');
 if(a[0]==='emu'){console.log(existsSync(r+'/wrong-avd')?'Other_AVD':'Fixture_API33');process.exit(0);}
-if(a[0]==='install'){if(a[1]!=='-r'||a[2]!=='--user'||a[3]!=='10')throw Error('not an in-place user install');copyFileSync(a[4],r+'/installed.apk');console.log('Success');process.exit(0);}
+if(a[0]==='install'){if(a[1]!=='-r'||a[2]!=='--user'||a[3]!=='10')throw Error('not an in-place user install');copyFileSync(a[4],r+'/installed.apk');rmSync(r+'/missing-user',{force:true});console.log('Success');process.exit(0);}
 if(a.shift()!=='shell')throw Error('unknown');
-if(a.join(' ')==='pm has-feature android.hardware.type.automotive'){console.log(existsSync(r+'/phone')?'false':'true');process.exit(0);}
+if(a.join(' ')==='pm has-feature android.hardware.type.automotive'){if(existsSync(r+'/hang-feature')){writeFileSync(r+'/adb-child.pid',String(process.pid));await new Promise(done=>setTimeout(done,30000));}console.log(existsSync(r+'/phone')?'false':'true');process.exit(0);}
 if(a.join(' ')==='am get-current-user'){console.log(existsSync(r+'/wrong-user')?'0':'10');process.exit(0);}
 if(a[0]==='getprop'){console.log(a[1]==='ro.product.model'?'Fixture AAOS':'emulator-5554');process.exit(0);}
 if(a[0]==='dumpsys'&&a[1]==='package'){if(existsSync(r+'/installed.apk')){const p=JSON.parse(readFileSync(r+'/installed.apk'));console.log(\`Packages:\\n  Package [\${p.package}] (1):\\n    versionCode=\${p.versionCode}\\n    versionName=\${p.versionName}\\n\`);}process.exit(0);}
-if(a[0]==='pm'&&a[1]==='path'){if(a[2]!=='--user'||a[3]!=='10')throw Error('wrong user readback');console.log('package:/data/app/fixture/base.apk');process.exit(0);}
-if(a[0]==='sha256sum'){console.log(createHash('sha256').update(readFileSync(r+'/installed.apk')).digest('hex'));process.exit(0);}
+if(a[0]==='pm'&&a[1]==='path'){if(a[2]!=='--user'||a[3]!=='10')throw Error('wrong user readback');if(existsSync(r+'/missing-user')||existsSync(r+'/persistent-missing-user'))process.exit(0);console.log('package:/data/app/fixture/base.apk');process.exit(0);}
+if(a[0]==='sha256sum'){if(!a[1])throw Error('null APK path');console.log(existsSync(r+'/wrong-readback-bytes')?'f'.repeat(64):createHash('sha256').update(readFileSync(r+'/installed.apk')).digest('hex'));process.exit(0);}
 if(a[0]==='dumpsys')process.exit(0);
 throw Error('unknown '+a.join(' '));`);
   git(root, ['init', '-q', '--bare', '-b', 'main', origin]);
@@ -103,9 +137,10 @@ throw Error('unknown '+a.join(' '));`);
   return { root, app, out, env, git, config, install, put, policyPath, calls: () => existsSync(join(root, 'adb.log')) ? readFileSync(join(root, 'adb.log'), 'utf8').trim().split('\n').map(JSON.parse) : [] };
 }
 
-test('strict target policy preserves all six apps; no target is enabled without verified onboarding', () => {
+test('strict target policy preserves existing apps; no target is enabled without verified onboarding', () => {
   const base = loadPolicy().policy;
-  const p = parsePolicy(JSON.stringify(policySource()));
+  const extended = JSON.parse(readFileSync(policyFile, 'utf8')); extended.apps[repo] = structuredClone(candidate);
+  const p = parsePolicy(JSON.stringify(extended));
   for (const [name, app] of Object.entries(base.apps)) assert.deepEqual(p.apps[name], app);
   assert.deepEqual(p.apps[repo], candidate);
   assert.equal(base.apps[repo], undefined, 'Holocene target user/availability and adoption are still outside prerequisites');
@@ -125,12 +160,13 @@ test('target declarations seed the existing Registry and same FIFO lock without 
   const routed = devicesForApp(devices, candidate);
   assert.equal(routed.android.resource, resource);
   assert.equal(resourceOf(resource), resource);
-  assert.equal(devicesForApp(devices, loadPolicy().policy.apps['delorenj/earshot']), devices);
+  assert.equal(devicesForApp(devices, phoneApp), devices);
   const seeded = seed(devices, { qaDevices: () => [] });
   assert.deepEqual(seeded.pools.phone.members, ['s24', 's26']);
   assert.equal(seeded.resources.find(r => r.id === resource).lock, resource);
   assert.equal(seeded.resources.find(r => r.id === resource).deploy_target, true);
-  assert.throws(() => devicesForApp(loadDevices({}), candidate), /never falling back/);
+  const noTarget = deviceSource(); delete noTarget.android_targets;
+  assert.throws(() => devicesForApp(noTarget, candidate), /never falling back/);
   const clean = targetEnv({ ANDROID_SERIAL: 'S26', ADB_SERVER_SOCKET: 'tcp:bad', ANDROID_ADB_SERVER_ADDRESS: 'bad' }, target);
   assert.deepEqual(clean, { ANDROID_ADB_SERVER_PORT: '5045' });
   for (const change of [d => { d.android_targets[resource].extra = true; }, d => { d.android_targets[resource].serial = d.android.serial; }, d => { d.android_targets[resource].user = -1; }, d => { d.android_targets[resource].adb_port = '5045'; }, d => { delete d.android_targets[resource].avd; }]) {
@@ -303,12 +339,14 @@ test('read-only broker presence queries the target port; the phone track never c
   const f = fixture(t);
   const ports = [];
   const wire = fakeWire({ listed: [{ id: target.serial, state: 'device' }] });
-  const ctx = claims.createContext({ env: f.env, inventory: () => ({ adb_servers: [{ port: 5037 }, { port: 5045 }] }), adbQuery: async () => ({ port: 5037, note: null, listed: [], serials: new Map() }), adbWire: (port, options) => { ports.push(port); return wire(port, options); } });
+  const ctx = claims.createContext({ env: f.env, inventory: () => ({ adb_servers: [{ port: 5045 }] }), adbWire: (port, options) => { ports.push(port); return wire(port, options); } });
   const readings = await claims.phoneReadings(claims.fleetOf(deviceSource()), ctx);
   assert.equal(readings.get('aaos-fixture'), 'reachable');
-  assert.equal(readings.get('s26'), 'absent');
+  assert.equal(readings.get('s26'), 'unknown');
   assert.deepEqual(ports, [5045]);
-  const mixed = claims.createContext({ env: f.env, fleet: claims.fleetOf(deviceSource()), policy: loadPolicy().policy, now: () => 100000, inventory: () => ({ adb_servers: [{ port: 5037 }, { port: 5045 }], emulators: [], xvfb: [] }), adbQuery: async () => ({ port: 5037, note: 'not observed', listed: [], serials: new Map(), checked_at: null }), adbWire: wire });
+  const snapshot = createSnapshot({ env: f.env, now: () => 100000, observe: async () => ({ inventory: { adb_servers: [{ port: 5045 }], emulators: [], xvfb: [] }, adb: { port: 5037, note: 'not observed', listed: [], serials: new Map(), checked_at: null }, adb_by_port: new Map([[5045, { port: 5045, note: null, listed: [{ id: target.serial, state: 'device' }], serials: new Map() }]]) }) });
+  await snapshot.ready();
+  const mixed = claims.createContext({ env: f.env, fleet: claims.fleetOf(deviceSource()), policy: loadPolicy(f.policyPath).policy, now: () => 100000, inventory: snapshot.inventory, adbQuery: snapshot.adbQuery, adbWire: () => assert.fail('snapshot consumers never open a query') });
   const view = await claims.statusView('linux', { audience: 'local' }, mixed);
   const reading = name => view.phones.find(phone => phone.device === name).reachability;
   assert.deepEqual([reading('s26').checked_at, reading('s26').stale], [null, true]);
@@ -320,4 +358,205 @@ test('read-only broker presence queries the target port; the phone track never c
   track.ensure(); handlers.onDevices([{ id: target.serial, state: 'device' }]);
   assert.ok(tracked.every(entry => entry.id !== resource));
   track.stop();
+});
+
+const delay = ms => new Promise(done => setTimeout(done, ms));
+async function until(predicate, message, ms = 6000) {
+  const deadline = performance.now() + ms;
+  while (!predicate()) {
+    assert.ok(performance.now() < deadline, message);
+    await delay(10);
+  }
+}
+const laneConfig = f => f.config('android', ['--dry-run', 'false', '--version', '0.2.11', '--android-code', '13', '--build-sha', f.env.GITHUB_SHA]);
+
+for (const state of ['missing-user', 'matching-user', 'other-bytes', 'persistent-missing-user', 'wrong-readback-bytes']) {
+  test(`equal global Android code requires pinned-user package and byte readback: ${state}`, async t => {
+    const f = fixture(t); f.install(13, '0.2.11');
+    if (state === 'other-bytes') f.put(join(f.root, 'installed.apk'), JSON.stringify({ package: pkg, versionName: '0.2.11', versionCode: 13, salt: 'old bytes' }));
+    else if (state !== 'matching-user') f.put(join(f.root, state), '');
+    const run = () => android(laneConfig(f), { env: f.env, home: f.root, policyFile: f.policyPath, log() {} });
+    if (state === 'persistent-missing-user') await assert.rejects(run(), /readback: .*no package for Android user 10/);
+    else if (state === 'wrong-readback-bytes') await assert.rejects(run(), /readback: base.apk .*sha256/);
+    else {
+      const lane = await run();
+      assert.deepEqual([lane.delivery.status, lane.delivery.verified], ['installed', true]);
+    }
+    const installs = f.calls().filter(call => call.args.includes('install'));
+    assert.equal(installs.length, state === 'matching-user' ? 0 : 1);
+    assert.ok(f.calls().every(call => call.port === '5045'));
+    for (const call of f.calls().filter(call => call.args.includes('path'))) assert.deepEqual(call.args.slice(4, 7), ['path', '--user', '10']);
+    assert.ok(!f.calls().some(call => call.args.includes('sha256sum') && !call.args.at(-1)));
+  });
+}
+
+test('actual async-adb broker takes and held plans use the target Resource; cancellation kills its child and frees the lock', async t => {
+  const f = fixture(t);
+  const policy = loadPolicy(f.policyPath).policy;
+  const fleet = claims.fleetOf(deviceSource());
+  const ctx = claims.createContext({ env: f.env, fleet, devices: deviceSource(), policy });
+  const resolved = claims.resolve(resource, { env: f.env, fleet, ids: false });
+  const options = { holder: 'fixture', why: 'async target verification', forMs: 60000, waitMs: 0, id: 'async-aaos-broker', holderPid: null, noConnect: false, phoneWaitMs: 1 };
+  const taken = await claims.take(resolved, options, ctx);
+  try {
+    assert.deepEqual([taken.device.adb_id, taken.device.adb_port], [target.serial, 5045]);
+    assert.equal(readOwner(join(f.env.HUB_LOCK_DIR, `${resource}.lock`)).device.adb_id, target.serial);
+    const before = f.calls().length;
+    assert.equal((await plan(f.config('plan'), { env: f.env, home: f.root, policyFile: f.policyPath, fetchImpl: noLatest, log() {} })).android_code, 14);
+    assert.equal(f.calls().length, before, 'held target plan never queries adb');
+  } finally { releaseLease(resource, taken.lease.lease_id, { env: f.env }); }
+  f.put(join(f.root, 'hang-feature'), '');
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const pending = claims.take(resolved, { ...options, id: 'cancel-aaos', signal: stop.signal }, { ...ctx, adbFactory: createAsyncAdb });
+  const refused = assert.rejects(pending, error => error.name === 'AbortError');
+  const pidFile = join(f.root, 'adb-child.pid');
+  await until(() => existsSync(pidFile), 'real target feature child started');
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  const at = performance.now();
+  stop.abort();
+  await refused;
+  assert.ok(performance.now() - at < 1000, 'cancellation does not wait for the 30s adb timeout');
+  await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, 'aborted adb child exited');
+  assert.equal(readOwner(join(f.env.HUB_LOCK_DIR, `${resource}.lock`)), null);
+  assert.ok(f.calls().every(call => call.port === '5045'));
+});
+
+function catchupFixture(t) {
+  const f = fixture(t); f.install();
+  const bytes = JSON.stringify({ package: pkg, versionName: '0.2.11', versionCode: 13 });
+  const apk = join(f.root, 'candidate.apk'); f.put(apk, bytes);
+  const block = { ...sampleLatest().android, package: pkg, version: '0.2.11', code: 13, signer_sha256: signer, sha256: createHash('sha256').update(bytes).digest('hex'), bytes: Buffer.byteLength(bytes), key: 'holocene-auto/0.2.11/holocene-auto-0.2.11-13.apk', url: 'https://s3.delo.sh/builds/holocene-auto/0.2.11/holocene-auto-0.2.11-13.apk', quickdrop: null, device: { ...sampleLatest().android.device, name: target.name, model: target.name }, run: { ...sampleLatest().run, repo } };
+  const latest = sampleLatest({ slug: candidate.slug, name: 'Holocene Auto', version: block.version, android: block, ios: null, run: block.run });
+  const policy = loadPolicy(f.policyPath).policy;
+  writeMode('live', { env: f.env, home: f.root });
+  const ctx = linuxContext({ env: f.env, home: f.root, devices: deviceSource(), settings: settingsFrom(policy), fetchImpl: noLatest, writer: { putJson() {} }, log() {}, emit() {}, pages() {}, adbWaitMs: 1, lockWaitMs: 200 });
+  ctx.fetchApk = async () => apk; ctx.checkApk = () => {};
+  ctx.record = async () => ({ changed: true });
+  return { f, ctx, latest, block };
+}
+for (const state of ['missing-user', 'matching-user', 'other-bytes', 'persistent-missing-user', 'wrong-readback-bytes']) {
+  test(`catch-up equal global code verifies the pinned-user package and bytes: ${state}`, async t => {
+    const { f, ctx, latest, block } = catchupFixture(t);
+    f.install(13, '0.2.11');
+    if (state === 'other-bytes') f.put(join(f.root, 'installed.apk'), JSON.stringify({ package: pkg, versionName: '0.2.11', versionCode: 13, salt: 'old bytes' }));
+    else if (state !== 'matching-user') f.put(join(f.root, state), '');
+    ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
+    ctx.store = { latest: async () => latest, inflight: async () => null, url: () => block.url };
+    const done = await androidPass(ctx);
+    const failed = ['persistent-missing-user', 'wrong-readback-bytes'].includes(state);
+    assert.equal(done.errors, failed ? 1 : 0);
+    assert.equal(done.results[0].kind, failed ? 'failure' : state === 'matching-user' ? 'confirmed' : 'installed');
+    if (failed) assert.match(done.results[0].reason, state === 'persistent-missing-user' ? /readback: .*no package for Android user 10/ : /readback: base.apk .*sha256/);
+    assert.equal(f.calls().filter(call => call.args.includes('install')).length, state === 'matching-user' ? 0 : 1);
+    assert.ok(f.calls().every(call => call.port === '5045'));
+    for (const call of f.calls().filter(call => call.args.includes('path'))) assert.deepEqual(call.args.slice(4, 7), ['path', '--user', '10']);
+  });
+}
+
+const newDeploy = () => ({ version: '0.2.12', run: 'new-deploy', started_at: new Date().toISOString(), platforms: ['android'] });
+
+test('catch-up rechecks target inflight under its lock after a different device batch waits', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t);
+  const phoneLatest = sampleLatest({ ios: null });
+  Object.assign(phoneLatest.android, phoneApp.android);
+  let publishing = false;
+  const reads = [], locks = [];
+  ctx.store = { latest: async slug => slug === candidate.slug ? latest : phoneLatest, inflight: async slug => {
+    reads.push({ slug, publishing, locked: readOwner(join(f.env.HUB_LOCK_DIR, `${resource}.lock`)) !== null });
+    return slug === candidate.slug && publishing ? newDeploy() : null;
+  }, url: () => block.url };
+  ctx.findPhone = async () => 'private-phone-fixture';
+  ctx.adb = { installed: () => ({ versionName: phoneLatest.android.version, versionCode: phoneLatest.android.code }), baseApk: () => '/fixture/base.apk', sha256: () => phoneLatest.android.sha256 };
+  const held = await acquireLease('adb', { env: f.env, id: 'phone-holder', holder: 'fixture', why: 'delay first device batch', forMs: 60000, log() {} });
+  const release = setTimeout(() => { publishing = true; releaseLease('adb', held.lease_id, { env: f.env }); }, 50);
+  const realLock = ctx.lock;
+  ctx.lock = (name, fn, options) => { locks.push(name); return realLock(name, fn, options); };
+  try {
+    const done = await androidPass(ctx);
+    assert.equal(done.errors, 0);
+    assert.equal(publishing, true);
+    assert.deepEqual(locks, ['adb', resource]);
+    assert.ok(reads.some(read => read.slug === candidate.slug && !read.publishing));
+    assert.ok(reads.some(read => read.slug === candidate.slug && read.publishing && read.locked), 'fresh inflight read holds the AAOS Resource');
+    assert.ok(!done.results.some(result => result.slug === candidate.slug && result.kind === 'installed'));
+    assert.equal(json(join(f.root, 'installed.apk')).versionCode, 12);
+    assert.ok(!f.calls().some(call => call.args.includes('install')));
+  } finally { clearTimeout(release); releaseLease('adb', held.lease_id, { env: f.env }); }
+});
+
+for (const unreadable of [false, true]) {
+  test(`catch-up checks inflight again immediately before install after artifact preparation (${unreadable ? 'unreadable' : 'new deploy'})`, async t => {
+    const { f, ctx, latest, block } = catchupFixture(t);
+    ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
+    let prepared = false;
+    let lastLocked = false;
+    ctx.store = { latest: async () => latest, inflight: async () => {
+      if (prepared) {
+        lastLocked = readOwner(join(f.env.HUB_LOCK_DIR, `${resource}.lock`)) !== null;
+        if (unreadable) throw Error('inflight unavailable');
+        return newDeploy();
+      }
+      return null;
+    }, url: () => block.url };
+    ctx.checkApk = () => { prepared = true; };
+    const done = await androidPass(ctx);
+    assert.equal(prepared, true);
+    assert.equal(lastLocked, true);
+    assert.equal(done.errors, unreadable ? 1 : 0);
+    assert.equal(json(join(f.root, 'installed.apk')).versionCode, 12);
+    assert.ok(!f.calls().some(call => call.args.includes('install')));
+  });
+}
+
+test('off-thread gather carries declared target servers as separate observations without starting one', async t => {
+  const f = fixture(t);
+  const devices = deviceSource(); devices.android_targets[resource].adb_port = 59457;
+  const seen = await observeOffThread({ env: { ...f.env, HUB_DEVICES: join(f.root, 'not-a-file'), HUB_ADB_SERVER_PORT: '59456' }, devices });
+  assert.equal(seen.adb.port, 59456);
+  assert.ok(seen.adb_by_port instanceof Map);
+  assert.equal(seen.adb_by_port.get(59457).port, 59457);
+  assert.equal(seen.adb_by_port.get(59457).note, 'no adb server');
+  assert.equal(f.calls().length, 0);
+});
+
+test('actual Hub API warm status serves target snapshot while a hung target refresh runs, without serialized query stalls', async t => {
+  const f = fixture(t);
+  let listener;
+  class FakeServer extends EventEmitter {
+    constructor(handler) { super(); listener = handler; }
+    listen(port, host, cb) { process.nextTick(cb); return this; }
+    address() { return { port: 1 }; }
+    close(cb) { process.nextTick(cb); return this; }
+  }
+  const hung = fakeWire({ hang: true });
+  const phone = fakeWire({ listed: [{ id: 'R5GL43A7PCH', state: 'device' }] });
+  let clock = Date.now();
+  const svc = await startHubApi({ env: f.env, now: () => clock, policy: loadPolicy(f.policyPath).policy, devices: deviceSource(), qaDevices: () => [], hostKey: () => 'linux', hostId: 'aaos-fixture', signals: new EventEmitter(), onPath: () => true, createServer: fn => new FakeServer(fn), log: { out() {}, err() {} }, inventory: () => ({ adb_servers: [{ port: 5037 }, { port: 5045 }], emulators: [], xvfb: [] }), adbWire: (port, options) => (port === 5045 ? hung : phone)(port, options) });
+  const call = async url => {
+    const req = { method: 'GET', url, async *[Symbol.asyncIterator]() {} };
+    const res = Object.assign(new EventEmitter(), { writableFinished: false, writeHead(code) { this.status = code; }, end(text) { this.text = text; this.writableFinished = true; this.emit('close'); } });
+    const at = performance.now(); await listener(req, res);
+    return { ms: performance.now() - at, status: res.status, body: JSON.parse(res.text) };
+  };
+  try {
+    const cold = await call('/status');
+    assert.equal(cold.status, 200);
+    assert.ok(hung.opened.length > 0, 'the real gather observed the target wire');
+    assert.ok(hung.opened[0].signal.aborted, 'hung wire query was cancelled at its actual deadline');
+    const targetReading = cold.body.hosts.linux.phones.find(entry => entry.lock === resource).reachability;
+    assert.equal(targetReading.state, 'unknown');
+    assert.equal(cold.body.hosts.linux.phones.find(entry => entry.lock === 'adb').reachability.state, 'reachable');
+    const before = hung.opened.length;
+    clock += 6000;
+    const warm = await Promise.all([call('/status'), call('/status'), call('/status'), call('/health')]);
+    for (const answer of warm) {
+      assert.equal(answer.status, 200);
+      assert.ok(answer.ms < 1000, `warm request took ${answer.ms}ms while target query hung`);
+    }
+    assert.equal(hung.opened.length - before, 1, 'one background refresh, never one query per request');
+    assert.equal(warm[0].body.hosts.linux.phones.find(entry => entry.lock === resource).reachability.checked_at, targetReading.checked_at);
+    await until(() => hung.opened.every(opened => opened.signal.aborted), 'background target query is cancelled at its deadline');
+    console.log('AAOS_STATUS_NO_STALL', JSON.stringify({ cold_ms: Math.round(cold.ms), warm_ms: warm.map(answer => Math.round(answer.ms)), target_queries: hung.opened.length }));
+  } finally { await svc.stop(); }
 });

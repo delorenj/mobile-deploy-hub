@@ -186,9 +186,9 @@ export const isLocal = (record, { hostKey: keyOf = hostKey } = {}) => record?.ho
 // ---- context ----
 
 // Timing and emulator settings from the environment, as the CLI always read them; every key can be overridden by a seam.
-export function createContext({ env = process.env, sleep = realSleep, now = Date.now, log = () => {}, warn = () => {}, adbFactory, adbWire, devicectl, hostKey: hostKeyOf, inventory, policy = null, fleet, qaDevices, registry, fetchImpl, timeout, processStart, liveStart, adbQuery } = {}) {
+export function createContext({ env = process.env, sleep = realSleep, now = Date.now, log = () => {}, warn = () => {}, adbFactory, adbWire, devicectl, hostKey: hostKeyOf, inventory, policy = null, fleet, qaDevices, registry, fetchImpl, timeout, processStart, liveStart, adbQuery, devices } = {}) {
   return {
-    env, log, warn, policy, adbFactory, adbWire, devicectl, hostKey: hostKeyOf, inventory, fleet, qaDevices, registry, fetchImpl, timeout, processStart, liveStart, adbQuery,
+    env, log, warn, policy, adbFactory, adbWire, devicectl, hostKey: hostKeyOf, inventory, fleet, devices, qaDevices, registry, fetchImpl, timeout, processStart, liveStart, adbQuery,
     timing: { sleep, now, leasePollMs: Number(env.HUB_DEVICE_POLL_MS) || 1000, phonePollMs: Number(env.HUB_DEVICE_POLL_MS) || 3000 },
     emulator: {
       graceMs: Number(env.HUB_EMULATOR_KILL_GRACE_MS) || 15_000,
@@ -1661,8 +1661,7 @@ async function phoneObservations(fleet, ctx, found) {
   const at = new Map();
   await Promise.all([...groups].map(async ([port, phones]) => {
     const options = { port, running: found.adb_servers.some(server => server.port === port), wire: adbWire ?? createAdbWire, sleep: timing.sleep };
-    // The service snapshot covers only the hub port; it must never answer for another target's server.
-    const adb = await (port === hubPort ? (ctx.adbQuery ?? queryAdb)(options) : queryAdb(options));
+    const adb = await (ctx.adbQuery ?? queryAdb)(options);
     for (const phone of phones) {
       observed.set(phone.device, adbStateOf(adb, phone.serial));
       at.set(phone.device, adb.checked_at);

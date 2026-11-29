@@ -146,14 +146,15 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
         // Only "Re-run failed jobs" of this deploy gets here (or a person who installed it from the link): the same
         // bytes are verified, other bytes reinstall in place.
         if (before.versionName !== config.version) throw new Error(`${label} has versionCode ${planned} as ${before.versionName}, not ${config.version}; something else installed that code`);
-        const onDevice = adb.sha256(id, adb.baseApk(id, spec.package, user));
+        const base = adb.baseApk(id, spec.package, user);
+        const onDevice = base === null ? null : adb.sha256(id, base);
         if (onDevice === sha256) {
           Object.assign(delivery, { verified: true, status: 'installed', reason: null });
           notes.push(`${label} already runs ${was} with this APK (base.apk sha256 matches); not installed again`);
           log(`${marker}_CURRENT ${was} sha256 verified`);
           return;
         }
-        notes.push(`${label} runs ${was} with other bytes; this APK replaces it in place`);
+        notes.push(base === null ? `${label} has no package for Android user ${user}; this APK installs it in place` : `${label} runs ${was} with other bytes; this APK replaces it in place`);
       }
       if (config.dryRun) {
         delivery.reason = `dry run: would install over ${was}`;
@@ -166,7 +167,9 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
       track.stage = 'verify';
       const after = adb.installed(id, spec.package);
       if (!after || after.versionCode !== planned || after.versionName !== config.version) throw new Error(`readback: ${label} reports ${after ? `${after.versionName} (${after.versionCode})` : 'no package'} after the install, expected ${config.version} (${planned})`);
-      const onDevice = adb.sha256(id, adb.baseApk(id, spec.package, user));
+      const base = adb.baseApk(id, spec.package, user);
+      if (base === null) throw new Error(`readback: ${label} has no package for Android user ${user} after the install`);
+      const onDevice = adb.sha256(id, base);
       if (onDevice !== sha256) throw new Error(`readback: base.apk on ${label} has sha256 ${onDevice}, the built APK has ${sha256}`);
       Object.assign(delivery, { verified: true, status: 'installed', reason: null });
       notes.push(`installed on ${label} over ${was}; readback ${config.version} (${planned}), base.apk sha256 matches`);

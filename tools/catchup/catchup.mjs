@@ -455,7 +455,8 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null } = {}
     if (plan.action === 'conflict') throw stageError('install', `${label} has versionCode ${block.code} as ${installed.versionName}, not ${block.version}; something else installed that code`);
     let reinstall = false;
     if (plan.action === 'compare-bytes') {
-      const onDevice = ctx.adb.sha256(id, ctx.adb.baseApk(id, pkg, user));
+      const base = ctx.adb.baseApk(id, pkg, user);
+      const onDevice = base === null ? null : ctx.adb.sha256(id, base);
       if (onDevice === block.sha256) {
         const mine = ctx.journal.mine(item.app.slug, 'android', block);
         return outcome(item, 'android', mine ? 'installed' : 'confirmed', { message: `${label} already runs ${plan.was}, base.apk sha256 matches${mine ? ' (installed by an earlier catch-up pass)' : ' (installed from the link or Quickdrop)'}` });
@@ -470,10 +471,15 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null } = {}
     if (ctx.mode !== 'live') return outcome(item, 'android', 'would-install', { message: `${describe(block.version, block.code)} over ${over} from ${ctx.store.url(block.key)} (${block.bytes} bytes), after sha256 and signer checks` });
     const apk = await ctx.fetchApk(item.app.slug, block);
     ctx.checkApk(apk, block, item.app);
+    const again = await notInFlight(ctx, [item], 'android');
+    if (again.errors) throw stageError('install', 'cannot recheck inflight.json; not touching the device');
+    if (again.work.length === 0) return outcome(item, 'android', 'idle', { message: 'a deploy began publishing before the install; next pass' });
     try { ctx.adb.install(id, apk, user); } catch (error) { throw stageError('install', error.message); }
     const after = ctx.adb.installed(id, pkg);
     if (!after || after.versionCode !== block.code || after.versionName !== block.version) throw stageError('verify', `readback: ${label} reports ${after ? describe(after.versionName, after.versionCode) : 'no package'}, expected ${describe(block.version, block.code)}`);
-    const onDevice = ctx.adb.sha256(id, ctx.adb.baseApk(id, pkg, user));
+    const base = ctx.adb.baseApk(id, pkg, user);
+    if (base === null) throw stageError('verify', `readback: ${label} has no package for Android user ${user} after the install`);
+    const onDevice = ctx.adb.sha256(id, base);
     if (onDevice !== block.sha256) throw stageError('verify', `readback: base.apk on ${label} has sha256 ${String(onDevice).slice(0, 12)}, the build has ${block.sha256.slice(0, 12)}`);
     ctx.journal.put(item.app.slug, 'android', block);
     return outcome(item, 'android', 'installed', { message: `installed over ${over}; readback ${describe(block.version, block.code)}, base.apk sha256 matches` });
@@ -575,16 +581,14 @@ async function androidBatch(ctx, work, { lock, label, open }) {
         return null;
       }
       sideCtx = side.ctx;
-      // A long wait can outlast a deploy that started meanwhile: read inflight.json again before installing an older build.
-      let todo = work;
-      if (wait.ms > (ctx.lockWaitMs ?? ctx.settings.attemptMs)) {
-        const again = await notInFlight(ctx, work, 'android');
-        errors += again.errors;
-        todo = again.work;
-        if (todo.length === 0) return [];
-      }
+      // Every resource wait or earlier batch can outlast a new deploy. Check each app under this lock,
+      // regardless of the requested wait budget; the install path also checks after artifact preparation.
       const found = [];
-      for (const item of todo) found.push(await androidApp(side.ctx, item, side.id, side));
+      for (const item of work) {
+        const again = await notInFlight(ctx, [item], 'android');
+        errors += again.errors;
+        if (again.work.length > 0) found.push(await androidApp(side.ctx, item, side.id, side));
+      }
       return found;
     }, options);
   } catch (error) {

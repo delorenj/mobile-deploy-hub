@@ -181,19 +181,40 @@ advisory scanner scope is unchanged; no scanner rules or bypasses were added.
 On 2026-11-29 in branch `mobi-54-aaos`, based on
 `9285df40dbca45026fdb53d21854b4ab69d9cf62`:
 
-- `heavy mise run check`: exit 0, actionlint clean, **2266/2266 tests passing**,
-  Node **v24.15.0**, duration 152886 ms. Earlier complete runs exposed a v11
-  advisory fixture response and mixed-server snapshot timestamp regression;
-  both were fixed. A subsequent full attempt hit emulator fixture port conflicts
-  and a host-agent timing failure; those files passed **47/47** in isolation,
-  and the final full run above passed without modifying their tests.
-- Focused AAOS/reservation/release/broker/track suite: **165/165** passing.
-  After the timestamp fix, AAOS/snapshot/event-loop suite: **35/35** passing.
-- `mise x -- node tools/conformance.mjs`: exit 0, all six enabled apps
-  (`tower-of-lost-things`, `green-in-between`, `gruvato`, `navi`, `earshot`,
-  `shortwave`) reported `CONFORMANCE_OK`. This is **not** Holocene conformance.
-- `git diff --check`: clean. Canonical caller/template, workflow, production
-  policy/device files and conformance scanner are unchanged.
+- Before repair, the independent `c18c50c` probes reproduced all three defects:
+  warm `/status` waited 5004 ms on a hung target, a delayed target batch installed
+  while a newer deploy was in flight, and an equal global code with no package
+  for user 10 attempted to hash a null APK path. The probe's 4/4 result confirms
+  those deliberately asserted bad outcomes, not correctness.
+- The repaired host gather observes declared target servers in parallel through
+  the existing off-thread snapshot boundary. Warm status reads cached per-server
+  observations without freshening their timestamps; ordinary phone tracking
+  cannot replace target observations. Status projects the live Registry, retaining
+  runtime QA Resources and their serial redaction.
+- Catch-up rechecks inflight under each Resource lock and after artifact
+  preparation immediately before installation. Both direct and catch-up lanes
+  handle absent user-scoped APK paths without hashing null, install in place,
+  and refuse missing-user or wrong-byte readback. Tests use bounded policy/device
+  fixtures and compare existing policy apps dynamically, not a frozen digest.
+- Focused AAOS/snapshot/event-loop/runtime-QA leak suite: **58/58** passing,
+  exit 0, duration 15489 ms (`mobi54-repair-focused4.log`). The actual service
+  request listener served three concurrent warm `/status` requests plus `/health`
+  in **1 ms each** during one hung-target background refresh. Separate real
+  worker and `createAsyncAdb` child-cancellation tests passed; these are hermetic
+  source proofs, not live target acceptance.
+- `heavy mise run --tool node@24.15.0 check`: exit 0, actionlint clean,
+  **2282/2282 tests passing**, Node **v24.15.0**, duration 152800 ms
+  (`mobi54-repair-full2.log`). The first repaired full run exposed a seed-only
+  status projection that hid a runtime QA Resource; the live-Registry projection
+  fixed it, and the existing leak sweep passed without modifying that test.
+- `mise x node@24.15.0 -- node tools/conformance.mjs`: exit 0, all six enabled
+  apps (`tower-of-lost-things`, `green-in-between`, `gruvato`, `navi`, `earshot`,
+  `shortwave`) reported `CONFORMANCE_OK`
+  (`mobi54-repair-conformance-final.log`). This is **not** Holocene conformance.
+- `git diff --check`: clean. Canonical caller/template, workflows, production
+  policy/device files and conformance scanner are unchanged. Production activation
+  remains held on the prerequisites above; no main merge or release is part of
+  this repair.
 
 | Acceptance criterion | Candidate status |
 | --- | --- |
