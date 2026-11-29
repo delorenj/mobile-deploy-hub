@@ -243,6 +243,14 @@ test('a retired record with an absent reading is in neither list', () => {
   assert.deepEqual(signals({}, readings, registry, [], {}, POLICY), empty());
 });
 
+test('a seeded false record reading offline is away but never retire (retire needs absent)', () => {
+  const registry = { resources: [{ id: 'qa-1', host: 'linux', seeded: false, retired_at: null }] };
+  const readings = new Map([['qa-1', { state: 'offline', source: 'probe', checked_at: iso(T0), since: iso(T0) }]]);
+  const { away, retire } = signals({}, readings, registry, [], {}, POLICY);
+  assert.equal(away.length, 1);
+  assert.deepEqual(retire, []);
+});
+
 test('a reading whose since is null or junk flags nothing', () => {
   const registry = { resources: [
     { id: 'a', host: 'linux', seeded: false, retired_at: null },
@@ -265,6 +273,13 @@ test('pending entries pass through in the fold\'s order, holds copied', () => {
   assert.deepEqual(pending.map(entry => entry.event_id), ['m1/2026-11/9', 'm1/2026-11/1'], 'the fold\'s order, never re-sorted');
   assert.deepEqual(pending, entries.map(entry => ({ ...entry })));
   assert.notEqual(pending[0].holds, holds, 'the holds array is copied');
+  assert.notEqual(pending[0].holds[0], holds[0], 'a served hold is not the fold\'s own object');
+});
+
+test('a missing holds_more serves 0, as the fold writes it', () => {
+  const entries = [{ host: 'linux', event_id: 'm1/2026-11/0', at: iso(T0), lock: 'adb', resource: 's26', repo: 'o/app', run: '100', job: null, holds: null, blocked_by: null }];
+  const { pending } = signals({}, new Map(), [], entries, {}, POLICY);
+  assert.equal(pending[0].holds_more, 0);
 });
 
 test('opensPending and closesPending live here with their rules unchanged', () => {
@@ -384,6 +399,12 @@ test('null views, pending and stale read as empty; readings may be a plain objec
   assert.equal(result.away[0].resource, 's26');
 });
 
+test('a non-array waiters or registry.resources is read as empty, never throws', () => {
+  const views = { linux: { waiters: {} }, mac: { waiters: null } };
+  assert.deepEqual(signals(views, new Map(), { resources: {} }, [], {}, POLICY), empty());
+  assert.deepEqual(signals(views, new Map(), { resources: null }, [], {}, POLICY), empty());
+});
+
 test('signals is pure: frozen inputs are unchanged, two calls are deep-equal, and Date.now is never read', () => {
   const { views, readings, registry, pending, stale } = fixture();
   const before = JSON.stringify({ views, readings: [...readings], registry, pending, stale });
@@ -398,13 +419,13 @@ test('signals is pure: frozen inputs are unchanged, two calls are deep-equal, an
   deepFreeze(registry);
   deepFreeze(pending);
   deepFreeze(stale);
-  deepFreeze(POLICY);
   for (const reading of readings.values()) deepFreeze(reading);
+  const policy = deepFreeze(structuredClone(POLICY));
   const realNow = Date.now;
   Date.now = () => { throw new Error('signals must never read a clock'); };
   try {
-    const first = signals(views, readings, registry, pending, stale, POLICY);
-    const second = signals(views, readings, registry, pending, stale, POLICY);
+    const first = signals(views, readings, registry, pending, stale, policy);
+    const second = signals(views, readings, registry, pending, stale, policy);
     assert.deepEqual(second, first, 'the same inputs give the same answer');
   } finally { Date.now = realNow; }
   assert.equal(JSON.stringify({ views, readings: [...readings], registry, pending, stale }), before, 'inputs unchanged');

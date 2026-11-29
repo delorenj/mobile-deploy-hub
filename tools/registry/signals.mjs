@@ -1,4 +1,4 @@
-// The v1c signals (Epic 11, Stories 11.2 and 11.6; AD-57, AD-58, AD-59): the pure half of the hub's judgements, and the one owner of
+// The v1c signals (Epic 11, Stories 11.2 and 11.6; AD-50, AD-57, AD-58, AD-59): the pure half of the hub's judgements, and the one owner of
 // every rule a v1c reading needs. No fs, no network, no timer, no clock beyond the `at` a caller hands `isStarving`, and no thresholds
 // of its own: every threshold is read from the `policy` argument, as `policy.signals.<key>` with no default, so a policy without the
 // block throws a TypeError rather than silently judging by a copied constant. Inputs are never mutated and every output is a fresh
@@ -105,7 +105,8 @@ export function pendingOpen(entry, events) {
 
 const isoOf = value => new Date(Date.parse(value)).toISOString();
 
-// One pending fold entry as a signal serves it: the fold's own keys, copied (`holds` array copied), missing values null.
+// One pending fold entry as a signal serves it: the fold's own keys, copied (`holds` deep-copied, `holds_more` read as the fold
+// writes it: a positive integer, else 0), missing values null.
 const pendingEntry = entry => ({
   host: entry?.host ?? null,
   event_id: entry?.event_id ?? null,
@@ -115,8 +116,8 @@ const pendingEntry = entry => ({
   repo: entry?.repo ?? null,
   run: entry?.run ?? null,
   job: entry?.job ?? null,
-  holds: Array.isArray(entry?.holds) ? [...entry.holds] : entry?.holds ?? null,
-  holds_more: entry?.holds_more ?? null,
+  holds: Array.isArray(entry?.holds) ? structuredClone(entry.holds) : entry?.holds ?? null,
+  holds_more: Number.isInteger(entry?.holds_more) && entry.holds_more > 0 ? entry.holds_more : 0,
   blocked_by: entry?.blocked_by ?? null,
 });
 
@@ -145,13 +146,12 @@ const readingOf = (readings, id) => (readings instanceof Map ? readings.get(id) 
 // omitted from both, never served with a null threshold time.
 export function signals(views, readings, registry, pending, stale, policy) {
   // Read up front: a policy without the block throws here, for every input, rather than only when a list is non-empty.
-  const starvationMin = policy.signals.starvation_wait_min;
   const awayMin = policy.signals.away_flag_min;
   const retireDays = policy.signals.retire_suggest_absent_days;
 
   const starving = [];
   for (const [host, view] of Object.entries(views ?? {})) {
-    for (const row of view?.waiters ?? []) {
+    for (const row of Array.isArray(view?.waiters) ? view.waiters : []) {
       if (row?.stale === true) continue;
       const claimant = claimantOf(row);
       if (!canStarve(claimant) || !isIsoTime(row?.since)) continue;
@@ -165,14 +165,14 @@ export function signals(views, readings, registry, pending, stale, policy) {
         request: row?.request ?? null,
         claimant,
         since,
-        starving_at: new Date(Date.parse(since) + starvationMin * MIN_MS).toISOString(),
+        starving_at: starvingAt(since, policy),
       });
     }
   }
 
   const away = [];
   const retire = [];
-  const records = Array.isArray(registry) ? registry : registry?.resources ?? [];
+  const records = Array.isArray(registry) ? registry : (Array.isArray(registry?.resources) ? registry.resources : []);
   for (const record of records) {
     if (retirement(record) !== null) continue;
     const unreachable = stale?.[record?.host]?.unreachable;
