@@ -36,7 +36,9 @@
 //                    or at/after expiry. --override <why> skips only the waiters check and records who and why on the `extend` event; prints
 //                    HUB_DEVICE_EXTENDED <device> <id> until <iso>)
 //   hub-device status [--json]   (read only: locks, every waiter with its position and live ETA, the Reservations, the inventory; on the Linux host also the
-//                    other hosts' views from the Hub API's `GET /status` (`remote_hosts` in --json; `unavailable` with a reason when the API does not answer or has no view); --json
+//                    other hosts' views from the Hub API's `GET /status` (`remote_hosts` in --json; `unavailable` with a reason when the API does not answer or has no view), followed by a `SIGNALS (from the Hub API)`
+//                    block (`signals` in --json: the served {starving, pending, away, retire} verbatim, or null): the starving, away and retire entries whose served time is at or before this
+//                    clock, every pending delivery with the Holds that blocked it, a count of the entries not yet due, or `unavailable (<why>)`; --json
 //                    gives each lock its `expected_end` (text output has none) and every row its `resource` and its `reachability` {state, checked_at, age_ms, stale}, read over the adb wire on the
 //                    Linux host and through devicectl on the Mac, and none at all on a host that does not know its key)
 //   hub-device discover [--json]   (read only: the devices this host can see that no Resource names, with model, serial and adb id; the hub's
@@ -471,19 +473,37 @@ const REMOTE_WHY = Object.freeze({
 });
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-async function remoteHosts(key, context) {
-  if (key !== 'linux') return {};
+// What `status` shows of the Hub API: one `GET /status` feeds `remote_hosts` (above) and the Signals the hub serves (Story 11.8, FR-13, AD-50).
+// `signals.state` is `none` (no call: another host key), `available` (`list` is the served `{starving, pending, away, retire}`, verbatim) or
+// `unavailable` with a reason: the three above, where `not-served` is a good status document that carries no valid `signals` (a hub before v1c).
+const SIGNALS_WHY = Object.freeze({
+  ...REMOTE_WHY,
+  'not-served': 'the Hub API serves no signals: a hub release before v1c',
+});
+const SIGNAL_LISTS = Object.freeze(['starving', 'pending', 'away', 'retire']);
+const validSignals = value => isObject(value) && SIGNAL_LISTS.every(name => Array.isArray(value[name]));
+
+async function hubStatus(key, context) {
+  if (key !== 'linux') return { remote: {}, signals: { state: 'none', reason: null, list: null } };
   const others = Object.keys(claims.HOST_PLATFORMS).filter(host => host !== key);
-  const gone = reason => Object.fromEntries(others.map(host => [host, { state: 'unavailable', reason, view: null, stale: null }]));
+  const gone = reason => ({
+    remote: Object.fromEntries(others.map(host => [host, { state: 'unavailable', reason, view: null, stale: null }])),
+    signals: { state: 'unavailable', reason, list: null },
+  });
   let answer;
   try {
     answer = await call({ method: 'GET', path: '/status' }, { policy: context.policy ?? loadPolicy().policy, fetchImpl: context.fetchImpl, timeout: context.timeout ?? (ms => AbortSignal.timeout(Math.min(ms, 5000))) });
   } catch { return gone('api-down'); }
   const body = answer.body;
   if (!isObject(body) || body.format !== 1 || !isObject(body.hosts) || (body.stale !== undefined && !isObject(body.stale))) return gone('bad-answer');
-  return Object.fromEntries(others.map(host => [host, isObject(body.hosts[host])
-    ? { state: 'available', reason: null, view: body.hosts[host], stale: body.stale?.[host] ?? null }
-    : { state: 'unavailable', reason: 'not-served', view: null, stale: null }]));
+  return {
+    remote: Object.fromEntries(others.map(host => [host, isObject(body.hosts[host])
+      ? { state: 'available', reason: null, view: body.hosts[host], stale: body.stale?.[host] ?? null }
+      : { state: 'unavailable', reason: 'not-served', view: null, stale: null }])),
+    signals: validSignals(body.signals)
+      ? { state: 'available', reason: null, list: body.signals }
+      : { state: 'unavailable', reason: 'not-served', list: null },
+  };
 }
 
 const remoteLine = (host, entry) => {
@@ -492,6 +512,52 @@ const remoteLine = (host, entry) => {
   const since = isObject(entry.stale) && entry.stale.since !== undefined ? `  [stale since ${entry.stale.since}]` : entry.stale ? '  [stale]' : '';
   return `  ${host}  ${count(entry.view.locks)} held, ${count(entry.view.waiters)} waiting (from the Hub API)${since}`;
 };
+
+// The Signals block. The hub judged every entry once and served the absolute time it crosses its threshold; this only compares that time
+// with its own clock (AD-50): an entry whose time is at or before `nowMs` is shown, the rest are counted. Pending has no threshold, so every
+// served entry is shown. Nothing here computes a duration or reads a threshold.
+const plain = value => String(value ?? '-').replace(/[^\x20-\x7e]/g, '?');
+const named = (resource, lock) => (resource && lock && resource !== lock ? `${plain(resource)} (${plain(lock)})` : plain(resource ?? lock));
+const holdText = hold => {
+  const who = hold?.holder ? ` holder=${plain(hold.holder)}` : '';
+  const why = hold?.why ? ` why="${plain(hold.why)}"` : '';
+  const until = hold?.until ? ` until ${plain(hold.until)}` : '';
+  const kind = [hold?.kind, hold?.lease_id].filter(Boolean).map(plain).join(' ');
+  return hold?.role === 'ahead' ? `#${plain(hold.place)} ${kind}${who}` : `${plain(hold?.role ?? 'holder')} ${kind}${who}${why}${until}`;
+};
+const claimantText = claimant => {
+  if (!isObject(claimant)) return '-';
+  const repo = claimant.repo ? ` ${plain(claimant.repo)}${claimant.run ? ` run ${plain(claimant.run)}` : ''}` : '';
+  return `${plain(claimant.kind)}${claimant.holder ? ` holder=${plain(claimant.holder)}` : ''}${repo}`;
+};
+const SIGNAL_RENDER = Object.freeze({
+  starving: { at: 'starving_at', text: entry => `STARVING  ${named(entry.resource, entry.lock)} on ${plain(entry.host)}${entry.pool ? `  pool ${plain(entry.pool)}` : ''}  ${claimantText(entry.claimant)}  waiting since ${plain(entry.since)}  starving since ${plain(entry.starving_at)}` },
+  away: { at: 'flag_at', text: entry => `AWAY  ${plain(entry.resource)} on ${plain(entry.host)}  ${plain(entry.state)} since ${plain(entry.since)}  flagged since ${plain(entry.flag_at)}` },
+  retire: { at: 'suggest_at', text: entry => `RETIRE?  ${plain(entry.resource)} on ${plain(entry.host)}  absent since ${plain(entry.absent_since)}  retire suggested since ${plain(entry.suggest_at)}` },
+});
+function pendingText(entry) {
+  const holds = Array.isArray(entry.holds) && entry.holds.length > 0;
+  const blocked = holds ? entry.holds.map(holdText).join('; ') : plain(entry.blocked_by);
+  const more = Number.isInteger(entry.holds_more) && entry.holds_more > 0 ? `  +${entry.holds_more} more` : '';
+  return `PENDING  ${plain(entry.repo)} run ${plain(entry.run)} job ${plain(entry.job)}  ${named(entry.resource, entry.lock)} on ${plain(entry.host)}  since ${plain(entry.at)}  blocked by ${blocked}${more}`;
+}
+
+function signalLines(signals, nowMs) {
+  if (signals.state !== 'available') return [`  unavailable (${SIGNALS_WHY[signals.reason] ?? signals.reason})`];
+  const lines = [];
+  let waiting = 0;
+  for (const name of SIGNAL_LISTS) {
+    for (const entry of signals.list[name]) {
+      if (!isObject(entry)) continue;
+      if (name === 'pending') { lines.push(`  ${pendingText(entry)}`); continue; }
+      const render = SIGNAL_RENDER[name];
+      const at = Date.parse(entry[render.at]);
+      if (Number.isFinite(at) && at <= nowMs) lines.push(`  ${render.text(entry)}`); else waiting += 1;
+    }
+  }
+  if (waiting > 0) lines.push(`  ${waiting} listed, not yet due (status --json shows them)`);
+  return lines.length > 0 ? lines : ['  none'];
+}
 
 async function status(parsed, context) {
   const { stdout, timing } = context;
@@ -502,8 +568,8 @@ async function status(parsed, context) {
   try { key = (context.hostKey ?? claims.hostKey)({ env: context.env }); } catch (error) { if (error?.code !== 'HUB_HOST_UNKNOWN') throw error; }
   const result = await claims.statusView(key, { audience: 'local' }, context);
   const { phones, locks, waiters, reservations, inventory: found, emulators } = result;
-  const remote = await remoteHosts(key, context);
-  if (parsed.flags.json) { stdout(JSON.stringify({ ...result, remote_hosts: remote }, null, 2)); return 0; }
+  const { remote, signals } = await hubStatus(key, context);
+  if (parsed.flags.json) { stdout(JSON.stringify({ ...result, remote_hosts: remote, signals: signals.list }, null, 2)); return 0; }
   stdout('PHONES (read only; adb is queried, never connected)');
   for (const phone of phones) {
     const held = phone.held === 'free' ? 'free'
@@ -586,6 +652,8 @@ async function status(parsed, context) {
   if (key === 'linux') {
     stdout('REMOTE HOSTS (from the Hub API)');
     for (const [host, entry] of Object.entries(remote)) stdout(remoteLine(host, entry));
+    stdout('SIGNALS (from the Hub API)');
+    for (const line of signalLines(signals, nowMs)) stdout(line);
   }
   return 0;
 }

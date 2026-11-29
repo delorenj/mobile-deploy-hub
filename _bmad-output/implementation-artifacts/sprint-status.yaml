@@ -145,7 +145,7 @@ development_status:
   11-5-every-reachability-reading-says-how-long-its-state-has-held: done
   11-6-one-pure-function-decides-starving-away-and-retire: done
   11-7-status-carries-signals-computed-once-per-render: done
-  11-8-hub-device-status-shows-the-signals-section: backlog
+  11-8-hub-device-status-shows-the-signals-section: done
   11-9-the-reservation-force-release-forwards-by-name: backlog
   11-10-ship-the-signals-release: backlog
   epic-11-retrospective: optional

@@ -431,8 +431,9 @@ test('status data writes nothing to the lock dir or the Event Log', async () => 
     const json = await s.cli(['status', '--json']);
     assert.equal(json.code, 0);
     // `--json` is the builder's data plus the Story 8.1 `remote_hosts` (empty: this host has no key, so it asks the API for nothing).
-    const { remote_hosts: remote, ...rest } = JSON.parse(json.out.join('\n'));
+    const { remote_hosts: remote, signals, ...rest } = JSON.parse(json.out.join('\n'));
     assert.deepEqual(remote, {});
+    assert.equal(signals, null);
     assert.deepEqual(rest, JSON.parse(JSON.stringify(data)));
   } finally { s.cleanup(); }
 });
