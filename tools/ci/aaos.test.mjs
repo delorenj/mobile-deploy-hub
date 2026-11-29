@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -421,6 +421,59 @@ test('actual async-adb broker takes and held plans use the target Resource; canc
   assert.equal(readOwner(join(f.env.HUB_LOCK_DIR, `${resource}.lock`)), null);
   assert.ok(f.calls().every(call => call.port === '5045'));
 });
+
+test('absent-target discovery uses an abort-aware default poll timer', async () => {
+  const stop = new AbortController();
+  let listed = false;
+  const pending = findAndroid({ startServer() {}, devices() { listed = true; return []; } }, { android: { ...target, resource } }, { waitMs: 10000, pollMs: 3000, signal: stop.signal });
+  const rejected = assert.rejects(pending, error => error.name === 'AbortError');
+  await until(() => listed, 'target discovery listed devices');
+  await delay(0);
+  const at = performance.now();
+  stop.abort();
+  await rejected;
+  assert.ok(performance.now() - at < 1000, 'the default timer must not wait out the 3s poll after abort');
+});
+
+for (const [signal, expected] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  test(`CLI ${signal} during absent-target polling exits promptly with its Resource released`, async t => {
+    const f = fixture(t); f.put(join(f.root, 'away'), '');
+    const polling = join(f.root, 'polling.json');
+    const wrapper = join(f.root, 'poll-cli.mjs');
+    f.put(wrapper, `import { main } from ${JSON.stringify(new URL('../device/hub-device.mjs', import.meta.url).href)};
+import { sleep } from ${JSON.stringify(new URL('./lib/pause.mjs', import.meta.url).href)};
+import { loadPolicy } from ${JSON.stringify(new URL('./lib/policy.mjs', import.meta.url).href)};
+import { writeFileSync } from 'node:fs';
+process.exitCode = await main(${JSON.stringify(['lease', resource, '--for', '1m', '--why', 'absent target poll cancellation', '--wait', '10s', '--id', 'poll-abort'])}, {
+  policy: loadPolicy(${JSON.stringify(f.policyPath)}).policy, hostKey: () => 'linux',
+  sleep: (ms, signal) => { writeFileSync(${JSON.stringify(polling)}, JSON.stringify({ ms, has_signal: signal !== undefined })); return sleep(ms, signal); },
+});`);
+    const child = spawn(process.execPath, [wrapper], { env: { ...f.env, HOME: f.root, HUB_DEVICE_HOME: f.root, HUB_DEVICE_POLL_MS: '3000' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const exited = new Promise((resolve, reject) => { child.once('error', reject); child.once('close', (code, signal) => resolve({ code, signal })); });
+    t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); await exited; });
+    await until(() => existsSync(polling), `CLI entered its absent-target poll: ${stderr}`);
+    assert.equal(json(polling).ms, 3000);
+    assert.equal(readOwner(join(f.env.HUB_LOCK_DIR, `${resource}.lock`)).lease_id, 'poll-abort');
+    const callsBefore = f.calls().length;
+    const at = performance.now();
+    assert.ok(child.kill(signal));
+    const result = await exited;
+    const elapsed = Math.round(performance.now() - at);
+    assert.deepEqual(result, { code: expected, signal: null }, stderr);
+    assert.ok(elapsed < 1000, `${signal} waited ${elapsed}ms for the 3s discovery poll`);
+    assert.equal(readOwner(join(f.env.HUB_LOCK_DIR, `${resource}.lock`)), null);
+    assert.equal(existsSync(join(f.env.HUB_LOCK_DIR, `${resource}.lock`)), false);
+    assert.deepEqual(queueView(resource, { env: f.env }), []);
+    assert.equal(stdout, '', 'aborted discovery exports no lease environment');
+    assert.equal(json(polling).has_signal, true, 'the real poll timer receives the CLI abort signal');
+    assert.equal(f.calls().length, callsBefore, 'abort never starts another discovery attempt');
+    assert.ok(f.calls().every(call => call.port === '5045'));
+    console.log('AAOS_CLI_POLL_ABORT', JSON.stringify({ signal, exit: result.code, abort_ms: elapsed, resource_released: true }));
+  });
+}
 
 function catchupFixture(t) {
   const f = fixture(t); f.install();

@@ -7,6 +7,7 @@
 // A policy target devices.json does not declare is a refusal (HUB_ANDROID_TARGET_REFUSED), never a fall-back to the
 // S26: the policy said where the app may land, and anywhere else is the wrong device.
 import { createAdb, findPhone } from './adb.mjs';
+import { pause, sleep as realSleep } from './pause.mjs';
 
 export const androidLockOf = app => app?.android?.target ?? 'adb';
 export const phoneTargetOf = app => !app?.android?.target;
@@ -39,7 +40,7 @@ export const targetAdb = ({ env, home, devices, factory = createAdb }) => factor
 // (`emulator-<port>`) is its identity — its ro.serialno is not — so it matches the id the port pins. A declared model
 // is checked either way. A target must then prove it is Android Automotive OS: the feature flag is the compatibility
 // evidence, so a phone can never be declared an AAOS target and pass.
-export async function findAndroid(adb, devices, { waitMs = 180_000, pollMs = 3000, sleep = ms => new Promise(done => setTimeout(done, ms)), now = Date.now, ...options } = {}) {
+export async function findAndroid(adb, devices, { waitMs = 180_000, pollMs = 3000, sleep = realSleep, now = Date.now, ...options } = {}) {
   const target = devices.android;
   let id;
   if (/^emulator-\d+$/.test(target.serial)) {
@@ -58,7 +59,7 @@ export async function findAndroid(adb, devices, { waitMs = 180_000, pollMs = 300
         const listed = seen.map(entry => `${entry.id} (${entry.state})`).join(', ') || 'none';
         throw Object.assign(new Error(`the ${target.name} (${target.serial}) is not on this host's adb server after ${Math.round(waitMs / 1000)}s (devices: ${listed}); start it with the app's own sim tooling`), { code: 'HUB_PHONE_AWAY', reason: 'absent' });
       }
-      await sleep(pollMs);
+      await pause(pollMs, { signal: options.signal, sleep });
     }
     if (target.resource && await adb.avd(id) !== target.avd) throw new Error(`HUB_ANDROID_TARGET_REFUSED ${target.resource}: emulator AVD does not match pinned ${target.avd}`);
     if (target.model) {
