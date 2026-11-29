@@ -14,7 +14,7 @@
 // handler as `request.params`; a literal route wins over a parameterised one.
 import { STATUS_CODES } from 'node:http';
 import { idMatchesSerial } from '../ci/lib/adb.mjs';
-import { HOST_PLATFORMS, cancel, checkCancelBody, checkExtendBody, checkForceReleaseBody, checkLeaseBody, checkReleaseBody, checkReservationForceReleaseBody, createContext, discover as discoverHost, exitCodeOf, findLease, forceReleaseReservation, hostKey as realHostKey, httpAnswerOf, leaseRequestId, loadFleet, lockActivity, restartingError, serviceExtend, serviceForceRelease, serviceLease, serviceRelease, statusView } from '../device/claims.mjs';
+import { HOST_PLATFORMS, cancel, checkCancelBody, checkExtendBody, checkForceReleaseBody, checkLeaseBody, checkReleaseBody, checkReservationForceReleaseBody, createContext, discover as discoverHost, exitCodeOf, findLease, forceReleaseReservation, hostKey as realHostKey, httpAnswerOf, leaseRequestId, phonesOf, lockActivity, restartingError, serviceExtend, serviceForceRelease, serviceLease, serviceRelease, statusView } from '../device/claims.mjs';
 import { hubRef } from '../ci/lib/receipt.mjs';
 import { NAMED, forwardHold, hubView, namedRecords, placeOf, transportOf, unwrapCarried, wrongHost } from '../device/forward.mjs';
 import { NO_READING, serve as serveReading } from '../registry/reachability.mjs';
@@ -246,8 +246,8 @@ export async function statusDocument(ctx) {
   const registry = readIt(ctx);
   const statusCtx = createContext({
     env, now: ctx.now, sleep: ctx.sleep, adbWire: ctx.adbWire, devicectl: ctx.devicectl, inventory: ctx.inventory, policy: ctx.policy, hostKey: ctx.hostKey,
-    adbQuery: ctx.adbQuery, processStart: ctx.processStart, liveStart: ctx.liveStart,
-    fleet: loadFleet(env, { warn: () => {} }),
+    adbQuery: ctx.adbQuery, devices: ctx.devices, processStart: ctx.processStart, liveStart: ctx.liveStart,
+    fleet: phonesOf(registry.resources),
   });
   const checkedAt = statusCtx.timing.now();
   const view = await statusView(key, { audience: 'service', qa_ids: dedicatedQaIds(registry) }, statusCtx);

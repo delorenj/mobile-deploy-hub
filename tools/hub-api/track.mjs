@@ -44,7 +44,7 @@ export function createTrack({ env = process.env, now = Date.now, hostKey, record
     const entries = [];
     for (const record of records()) {
       const phone = phonesOf([record])[0];
-      if (phone === undefined) continue;
+      if (phone === undefined || (record.seeded === true && record.deploy_target === true && record.id.startsWith('res-'))) continue;
       entries.push({ id: record.id, state: phoneReachability(adbStateOf(adb, phone.serial)) });
     }
     // The mapping is computed first: a failure changes neither cache, so /status and /resources never disagree.

@@ -219,10 +219,10 @@ export async function startHubApi({ policy, env: given = process.env, log = defa
   const snapshot = injected ?? createSnapshot({
     env, now, log: log.err,
     ...(processStart ? { startOf: processStart } : {}), ...(liveStart ? { liveStartOf: liveStart } : {}),
-    observe: observe ?? (inThread ? ({ env: seen }) => observeHost({ env: seen, inventory, adbWire, ...(sleep ? { sleep } : {}) }) : ({ env: seen }) => observeOffThread({ env: seen })),
+    observe: observe ?? (inThread ? ({ env: seen }) => observeHost({ env: seen, devices, inventory, adbWire, ...(sleep ? { sleep } : {}) }) : ({ env: seen }) => observeOffThread({ env: seen, devices })),
   });
   const device = {
-    adbWire, hostKey, sleep, devicectl,
+    adbWire, hostKey, sleep, devicectl, devices,
     inventory: inventory ?? snapshot.inventory, adbQuery: adbQuery ?? snapshot.adbQuery,
     processStart: snapshot.processStart, liveStart: snapshot.liveStart,
   };

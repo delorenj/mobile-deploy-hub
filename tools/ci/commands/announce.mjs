@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { bbEmit, correlationFor, deploymentEvent } from '../lib/announce.mjs';
 import { completionOf, testflightDelivery, testflightOf } from '../lib/completion.mjs';
 import { hookEnvironment } from '../lib/config.mjs';
+import { devicesForApp } from '../lib/android-target.mjs';
 import { loadDevices } from '../lib/devices.mjs';
 import { hookOutput, runBounded } from '../lib/exec.mjs';
 import { latestKey, parseLatest } from '../lib/latest.mjs';
@@ -78,7 +79,10 @@ export function releaseFinished({ env, needs, devices, releaser = releaseReserva
   const key = runKey(env);
   if (key === null) return [];
   const done = [];
-  if (needs?.android?.result === 'success') done.push(['adb', releaseFor('adb', { releaser, env, log })?.status ?? 'failed']);
+  if (needs?.android?.result === 'success') {
+    const lock = devices?.android?.resource ?? 'adb';
+    done.push([lock, releaseFor(lock, { releaser, env, log })?.status ?? 'failed']);
+  }
   if (needs?.ios?.result === 'success') {
     const host = devices?.mac?.host;
     let status;
@@ -102,7 +106,8 @@ export function releaseFinished({ env, needs, devices, releaser = releaseReserva
 
 export async function announce(config, { env = process.env, home = homedir(), fetchImpl = fetch, log = console.log, lostMac = undefined, credentials = undefined, credentialsFor = null, now = () => new Date(), releaser = releaseReservation, runner = runBounded } = {}) {
   const { policy } = policyBanner(log);
-  const devices = loadDevices(env);
+  const app = policy.apps[env.GITHUB_REPOSITORY ?? ''];
+  const devices = devicesForApp(loadDevices(env), app);
   const needs = parseNeeds(env.HUB_NEEDS);
   const receipts = readReceipts(env.HUB_RECEIPTS || join(config.out, 'receipts'));
   try { releaseFinished({ env, needs, devices, releaser, runner, log }); } catch (error) { log(`HUB_RESERVATION_RELEASE_FAILED ${firstLine(error?.message)}; the ceiling ends it`); }
@@ -113,7 +118,6 @@ export async function announce(config, { env = process.env, home = homedir(), fe
   // refused a broken manifest still gets its event from the policy.
   let manifest = null;
   try { manifest = await loadManifest(config.cwd, config.manifest); } catch (error) { log(`HUB_ANNOUNCE_MANIFEST ${error.message.split('\n')[0]}`); }
-  const app = policy.apps[env.GITHUB_REPOSITORY ?? ''];
   const slug = app?.slug ?? manifest?.project?.slug ?? (env.GITHUB_REPOSITORY ?? 'unknown/app').split('/').pop().toLowerCase().replace(/[^a-z0-9-]/g, '-');
   if (app && manifest?.project && manifest.project.slug !== app.slug) log(`HUB_ANNOUNCE_SLUG the manifest says ${manifest.project.slug}; the event uses the policy's ${app.slug}`);
   const project = { slug, name: manifest?.project?.name ?? app?.slug ?? 'unknown app' };

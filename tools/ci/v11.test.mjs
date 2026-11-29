@@ -567,6 +567,7 @@ function fakeGh({ red = false, conclusion = () => 0, repo = 'delorenj/gruvato' }
     if (args[0] === 'api' && args.some(arg => /commits\/main$/.test(arg))) return `${'a'.repeat(40)}\n`;
     if (args[0] === 'api' && args.some(arg => /actions\/runners$/.test(arg))) return JSON.stringify([{ name: 'mac', status: 'offline', labels: ['self-hosted', 'macOS'] }]);
     if (args[0] === 'api' && args.includes('Accept: application/vnd.github.raw')) {
+      if (args.some(arg => /tools\/ci\/policy\.json/.test(arg))) return JSON.stringify({ apps: { [repo]: { lanes: ['android', 'ios'], android: {} } } });
       if (args.some(arg => /deploy\.yml/.test(arg))) return '    with:\n      manifest: tools/ci/mobile-deploy.json\n';
       return JSON.stringify({ schema: 2, android: {}, ios: {} });
     }

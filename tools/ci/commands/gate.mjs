@@ -13,7 +13,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { checkApp } from '../../conformance.mjs';
-import { createAdb, findPhone } from '../lib/adb.mjs';
+import { createAdb } from '../lib/adb.mjs';
 import { checkCaller, refusal } from '../lib/caller.mjs';
 import { loadDevices } from '../lib/devices.mjs';
 import { attempt, runBounded } from '../lib/exec.mjs';
@@ -22,6 +22,7 @@ import { editionsOf, loadManifest } from '../lib/manifest.mjs';
 import { liveLease } from '../lib/lock.mjs';
 import { macEstimate, tailscaleStatus } from '../lib/metered.mjs';
 import { appFor, bundleSplitOf, editionPinOf, groupsLabel, requiredTargets, testflightPolicyOf } from '../lib/policy.mjs';
+import { androidLockOf, devicesForApp, findAndroid, targetAdb, targetMarker } from '../lib/android-target.mjs';
 import { buildReceipt, setOutputs, writeReceipt } from '../lib/receipt.mjs';
 import { jobWriter, probe, readObject } from '../lib/s3.mjs';
 import { guarded, peekS26, policyBanner, readCatchupMode, readMacLink, releaseRef, reserveFor } from './common.mjs';
@@ -136,13 +137,13 @@ function testflightWhy({ policy, manifest, required, scope, iosLane, storePrefli
   return `a store app (ios.store)${storePreflight ? ', with the ios.store.preflight hook on the Mac' : ''}; ${policy.completion.required.testflight === 'store' ? 'the caller\'s testflight input is not read' : 'the caller requested TestFlight'}`;
 }
 
-// The gate's S26 probe. Under a live Lease on `adb` it only Peeks (Story 3.1, AD-13): findPhone starts the server and connects,
-// which could disturb the leaseholder's session. A Peek that read is `present`, any other outcome `unknown`; never a throw.
-async function quickS26({ env, home, devices, adbFactory, manifest, adbRunner, log }) {
-  const lease = liveLease('adb', { env });
-  if (lease) return peekS26({ lease, manifest, devices, env, home, log, adbRunner }).state === 'read' ? 'present' : 'unknown';
+// The gate's Android probe. Under a live Lease on the target's lock it only Peeks (Story 3.1, AD-13): findPhone starts the server
+// and connects, which could disturb the leaseholder's session. A Peek that read is `present`, any other outcome `unknown`; never a throw.
+async function quickS26({ env, home, devices, adbFactory, manifest, adbRunner, log, app }) {
+  const lease = liveLease(androidLockOf(app), { env });
+  if (lease) return peekS26({ lease, manifest, devices, env, home, log, adbRunner, marker: `${targetMarker(devices)}_PEEK` }).state === 'read' ? 'present' : 'unknown';
   try {
-    await findPhone(adbFactory({ env, home }), { serial: devices.android.serial, model: devices.android.model, waitMs: Number(env.HUB_GATE_ADB_WAIT_MS) || 6000, pollMs: 2000, nudgeEvery: 2, log: () => {} });
+    await findAndroid(targetAdb({ env, home, devices, factory: adbFactory }), devices, { waitMs: Number(env.HUB_GATE_ADB_WAIT_MS) || 6000, pollMs: 2000, nudgeEvery: 2, log: () => {} });
     return 'present';
   } catch (error) {
     // Away is the code findPhone attaches, never its wording: the message names the reason (absent, unauthorized, offline).
@@ -162,8 +163,8 @@ export async function gate(config, {
   const out = join(config.out, 'gate');
   return guarded('gate', out, config, env, async track => {
     track.stage = 'preflight';
-    const devices = loadDevices(env);
     const { app, caller } = checkRun({ policy, config, env, read: callerReader(config, env) });
+    const devices = devicesForApp(loadDevices(env), app);
     const manifest = await checkManifest({ policy, app, config });
     checkBundleSplit({ policy, repo: env.GITHUB_REPOSITORY ?? '', app, manifest, log });
     checkConformance({ policy, app, config, env });
@@ -180,7 +181,7 @@ export async function gate(config, {
       throw refusal('s3', `the build directory's ${latestKey(app.slug)} cannot be read or is invalid (${error.message}); deliver and the catch-up depend on it`);
     }
 
-    const s26 = scope.android ? await quickS26({ env, home, devices, adbFactory, manifest, adbRunner, log }) : 'n/a';
+    const s26 = scope.android ? await quickS26({ env, home, devices, adbFactory, manifest, adbRunner, log, app }) : 'n/a';
     let link = { link: 'n/a', addr: null, reason: 'the iPad is out of scope', catchup: null };
     let iosLane = 'skip-platform';
     if (scope.ios) {
@@ -242,10 +243,10 @@ export async function gate(config, {
       throw refusal('s3', `the build directory write probe failed (${error.message.split('\n')[0]}); deliver would fail after the bump`);
     }
 
-    // The run's place on the S26 (FR-9, AD-7), taken now that nothing can refuse it any more: its build can take as long as it
-    // likes without losing its turn to whoever asks while it compiles. An iOS-only run reserves nothing on `adb`. A Reservation
-    // is an optimization: a failure to make one never fails the gate.
-    if (scope.android) reserveFor('adb', { reserver, env, log });
+    // The run's place on the Android target (FR-9, AD-7), taken now that nothing can refuse it any more: its build can take as
+    // long as it likes without losing its turn to whoever asks while it compiles. An iOS-only run reserves nothing. A
+    // Reservation is an optimization: a failure to make one never fails the gate.
+    if (scope.android) reserveFor(androidLockOf(app), { reserver, env, log, policy });
 
     const store = manifest.ios?.store ? { signer_sha1: manifest.ios.store.signer_sha1 ?? null, secrets: manifest.ios.store.secrets ?? [] } : null;
     const outputs = {

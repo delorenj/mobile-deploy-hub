@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { adbEnv, adbPath, parseDeviceList, parseMdnsEndpoint, parseMdnsServices } from '../ci/lib/adb.mjs';
+import { adbEnv, adbPath, parseAndroidUser, parseDeviceList, parseMdnsEndpoint, parseMdnsServices } from '../ci/lib/adb.mjs';
 
 export const aborted = signal => signal.reason ?? Object.assign(new Error('adb aborted'), { name: 'AbortError' });
 
@@ -60,6 +60,9 @@ export function createAsyncAdb({ env: given = process.env, signal } = {}) {
     mdnsEndpoint: async serial => parseMdnsEndpoint(await call(['mdns', 'services'], 15_000), serial),
     connect: endpoint => call(['connect', endpoint], 30_000),
     devices: async () => parseDeviceList(await call(['devices'])),
+    feature: async (id, name) => (await call(['-s', id, 'shell', 'pm', 'has-feature', name])).trim(),
+    avd: async id => (await call(['-s', id, 'emu', 'avd', 'name'])).trim().split(/\r?\n/)[0],
+    currentUser: async id => parseAndroidUser(await call(['-s', id, 'shell', 'am', 'get-current-user'])),
     prop: async (id, name) => (await call(['-s', id, 'shell', 'getprop', name])).trim(),
   };
 }

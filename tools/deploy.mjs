@@ -280,6 +280,17 @@ export async function checkPhone({ adb, log = console.log, sleep = ms => new Pro
   }
 }
 
+// Resolve only advisory routing from the pinned hub policy; the gate remains authoritative. An unreadable policy
+// must not turn an AAOS app into a phone preflight.
+export function androidPreflightTarget(gh, repo, ref) {
+  try {
+    const policy = JSON.parse(gh(['api', '-H', 'Accept: application/vnd.github.raw', `repos/${hubRepo}/contents/tools/ci/policy.json?ref=${ref}`]));
+    const app = policy.apps?.[repo];
+    if (!app?.lanes?.includes('android')) return { kind: 'unknown' };
+    return app.android?.target ? { kind: 'target', id: app.android.target } : { kind: 'phone' };
+  } catch { return { kind: 'unknown' }; }
+}
+
 // A real run's receipts (artifacts) and big-chungus staging last 7 days; a rerun after that would publish nothing.
 export const rerunWindowDays = 7;
 
@@ -312,7 +323,7 @@ export async function deploy(options, {
   try { workflowText = read(`.github/workflows/${options.workflow}`); } catch { /* checked below where it matters */ }
   const lanes = lanesFrom(workflowText, read);
   if (options.platform === 'ios' && !lanes.ios) throw new Error(`${lanes.manifest} declares no ios section, so there is no iPad lane to deploy`);
-  if (options.platform === 'android' && !lanes.android) throw new Error(`${lanes.manifest} declares no android section, so there is no S26 lane to deploy`);
+  if (options.platform === 'android' && !lanes.android) throw new Error(`${lanes.manifest} declares no android section, so there is no Android lane to deploy`);
   const ios = options.platform !== 'android' && lanes.ios;
   const android = options.platform !== 'ios' && lanes.android;
   if (ios) {
@@ -326,8 +337,13 @@ export async function deploy(options, {
     }
   }
   if (android && adb && host === phone.host) {
-    const seen = await checkPhone({ adb, log, sleep });
-    if (!seen.found) log(`DEPLOY_NOTE the S26 is away; it will be pending (${seen.why}). It installs from the notification's Install APK, Quickdrop, or the catch-up when it is back`);
+    const target = androidPreflightTarget(gh, repo, options.hubRef || hubRefFrom(workflowText) || 'v1');
+    if (target.kind === 'phone') {
+      const seen = await checkPhone({ adb, log, sleep });
+      if (!seen.found) log(`DEPLOY_NOTE the S26 is away; it will be pending (${seen.why}). It installs from the notification's Install APK, Quickdrop, or the catch-up when it is back`);
+    } else {
+      log(`DEPLOY_NOTE Android target ${target.id ?? 'unknown (policy unreadable)'}: no S26 preflight; the gate verifies the policy-selected device`);
+    }
   }
 
   const before = runs();

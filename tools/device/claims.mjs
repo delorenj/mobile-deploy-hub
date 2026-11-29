@@ -26,11 +26,12 @@ import { findPhone, idMatchesSerial } from '../ci/lib/adb.mjs';
 import { createDevicectl } from '../ci/lib/devicectl.mjs';
 import { earliest, expectedEnd } from '../ci/lib/eta.mjs';
 import { loadDevices } from '../ci/lib/devices.mjs';
-import { CLAIMANT_KINDS, MAX_LEASE_MS, RESERVABLE, SEED_RESOURCES, acquireLease, acquirePool, cachedProcessStart, cancelRequest, capText, checkActor, deployTargetCapMs, etaHistory, extendLease, forceRelease, forceReleaseJobError, heldText, isLease, listLocks, lockDir, newLeaseId as newLockLeaseId, queueView, readOwner, releaseLease, releaseReservation, resourceOf, updateLease, waiterEtas } from '../ci/lib/lock.mjs';
+import { CLAIMANT_KINDS, MAX_LEASE_MS, RESERVABLE, SEED_RESOURCES, acquireLease, acquirePool, cachedProcessStart, cancelRequest, capText, checkActor, deployTargetCapMs, etaHistory, extendLease, forceRelease, forceReleaseJobError, heldText, isLease, isReservable, listLocks, lockDir, newLeaseId as newLockLeaseId, queueView, readOwner, releaseLease, releaseReservation, resourceOf, updateLease, waiterEtas } from '../ci/lib/lock.mjs';
 import { sleep as realSleep } from '../ci/lib/pause.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { awayHint, dedicatedPhoneOfLock, foreignHolders, qaAdbEnv, reapQaServer } from '../ci/lib/qa-phones.mjs';
 import { createAdbWire } from './adb-wire.mjs';
+import { findAndroid, targetEnv } from '../ci/lib/android-target.mjs';
 import { createAsyncAdb } from './async-adb.mjs';
 import { GATE, LEASE_ID, MAX_POOL, PROFILES, doomed, emulatorStatus, exportsOf as emulatorExports, forceReleaseSlot, hostPool, isEmulatorLease, isEmulatorLock, isEmulatorSlot, provision, readRecord, reap, releaseEmulator as releaseEmulatorLease, resolveImage, slotHolding, teardownNow } from './emulator.mjs';
 import { offThread } from './emulator-thread.mjs';
@@ -185,9 +186,9 @@ export const isLocal = (record, { hostKey: keyOf = hostKey } = {}) => record?.ho
 // ---- context ----
 
 // Timing and emulator settings from the environment, as the CLI always read them; every key can be overridden by a seam.
-export function createContext({ env = process.env, sleep = realSleep, now = Date.now, log = () => {}, warn = () => {}, adbFactory, adbWire, devicectl, hostKey: hostKeyOf, inventory, policy = null, fleet, qaDevices, registry, fetchImpl, timeout, processStart, liveStart, adbQuery } = {}) {
+export function createContext({ env = process.env, sleep = realSleep, now = Date.now, log = () => {}, warn = () => {}, adbFactory, adbWire, devicectl, hostKey: hostKeyOf, inventory, policy = null, fleet, qaDevices, registry, fetchImpl, timeout, processStart, liveStart, adbQuery, devices } = {}) {
   return {
-    env, log, warn, policy, adbFactory, adbWire, devicectl, hostKey: hostKeyOf, inventory, fleet, qaDevices, registry, fetchImpl, timeout, processStart, liveStart, adbQuery,
+    env, log, warn, policy, adbFactory, adbWire, devicectl, hostKey: hostKeyOf, inventory, fleet, devices, qaDevices, registry, fetchImpl, timeout, processStart, liveStart, adbQuery,
     timing: { sleep, now, leasePollMs: Number(env.HUB_DEVICE_POLL_MS) || 1000, phonePollMs: Number(env.HUB_DEVICE_POLL_MS) || 3000 },
     emulator: {
       graceMs: Number(env.HUB_EMULATOR_KILL_GRACE_MS) || 15_000,
@@ -548,18 +549,22 @@ function reapQaServerOf(lock, ctx) {
 async function connectPhone(phone, lease, options, ctx) {
   const { env, log, timing } = ctx;
   const dedicated = dedicatedOf(phone, ctx);
-  const port = String(dedicated ? dedicated.port : env.HUB_ADB_SERVER_PORT || '5037');
+  const target = (ctx.devices ?? loadDevices(env)).android_targets?.[phone.lock];
+  const port = String(target?.adb_port ?? (dedicated ? dedicated.port : env.HUB_ADB_SERVER_PORT || '5037'));
   const device = { phone: phone.device, serial: null, adb_id: null, adb_port: Number(port) };
   if (options.noConnect) return device;
   try {
     // Holding the phone's lock, any server already on the hub's QA port is a leftover of an earlier hold: start from none.
     if (dedicated) reapQaServer({ port: dedicated.port, env });
-    const adbEnv = dedicated ? qaAdbEnv(env, port) : { ...env, ANDROID_ADB_SERVER_PORT: port };
+    const adbEnv = target ? targetEnv(env, target) : dedicated ? qaAdbEnv(env, port) : { ...env, ANDROID_ADB_SERVER_PORT: port };
     delete adbEnv.ANDROID_SERIAL;
     const adb = ctx.adbFactory
       ? ctx.adbFactory({ env: adbEnv, signal: options.signal })
       : createAsyncAdb({ env: adbEnv, signal: options.signal });
-    device.adb_id = await findPhone(adb, { serial: phone.serial, model: phone.model, waitMs: options.phoneWaitMs, pollMs: timing.phonePollMs, sleep: timing.sleep, now: timing.now, label: 'HUB_PHONE', log, signal: options.signal });
+    const findOptions = { waitMs: options.phoneWaitMs, pollMs: timing.phonePollMs, sleep: timing.sleep, now: timing.now, label: 'HUB_PHONE', log, signal: options.signal };
+    device.adb_id = target
+      ? await findAndroid(adb, { android: { ...target, resource: phone.lock } }, findOptions)
+      : await findPhone(adb, { serial: phone.serial, model: phone.model, ...findOptions });
     // `serial` names the phone itself, not the adb id, which changes with each wireless endpoint.
     device.serial = phone.serial;
   } catch (error) {
@@ -593,7 +598,7 @@ const noSerialAway = phone => Object.assign(failure('HUB_PHONE_AWAY', `${phone?.
 async function takePhone(phone, options, ctx) {
   const { env, log, timing } = ctx;
   if (!phone.serial && !options.noConnect) throw noSerialAway(phone);
-  const lease = await acquireLease(phone.lock, { ...options, env, log, pollMs: timing.leasePollMs, sleep: timing.sleep, now: timing.now });
+  const lease = await acquireLease(phone.lock, { ...options, env, log, policy: ctx.policy, pollMs: timing.leasePollMs, sleep: timing.sleep, now: timing.now });
   try {
     const device = await connectPhone(phone, lease, options, ctx);
     return { kind: 'phone', phone, lease, device };
@@ -1189,11 +1194,13 @@ const RUN_KEY = /^[A-Za-z0-9][A-Za-z0-9-]*--[A-Za-z0-9._-]+--\d{1,20}$/;
 
 // A deploy run's Reservation (AD-7), released through lock.mjs on this host. Without a name every reservable name here is
 // tried (a host holds only its own: adb on Linux, mac-ios on the Mac). Returns the list of {name, key} it released.
+const reservationLocks = ctx => [...new Set([...RESERVABLE, ...(ctx.fleet ?? loadFleet(ctx.env)).map(entry => entry.lock).filter(isReservable)])];
+
 export function releaseReservations({ key, name }, ctx) {
   if (!RUN_KEY.test(key)) throw usage(`reservation release: "${key}" is not a run key (owner--repo--run)`);
-  if (name !== undefined && !RESERVABLE.includes(name)) throw usage(`reservation release: --name is one of ${RESERVABLE.join(', ')}`);
+  if (name !== undefined && !isReservable(name)) throw usage(`reservation release: --name is one of ${RESERVABLE.join(', ')}`);
   const released = [];
-  for (const lock of name ? [name] : RESERVABLE) {
+  for (const lock of name ? [name] : reservationLocks(ctx)) {
     const result = releaseReservation(lock, { env: ctx.env, key, now: ctx.timing.now, reason: 'released' });
     if (result.status === 'released') released.push({ name: lock, key });
   }
@@ -1606,11 +1613,11 @@ export function forceReleaseReservation(runKey, input, ctx) {
   const why = checkWhy(input?.why);
   if (typeof runKey !== 'string' || !RUN_KEY.test(runKey)) throw bodyUsage('bad-run-key', `force-release: "${runKey}" is not a run key (owner--repo--run)`);
   const name = input?.name ?? null;
-  if (name !== null && !RESERVABLE.includes(name)) throw bodyUsage('bad-name', `force-release: --name is one of ${RESERVABLE.join(', ')}`);
+  if (name !== null && !isReservable(name)) throw bodyUsage('bad-name', `force-release: --name is one of ${RESERVABLE.join(', ')}`);
   const local = serviceLocal(ctx);
   const released = [];
   let ended = null;
-  for (const lock of name ? [name] : RESERVABLE) {
+  for (const lock of name ? [name] : reservationLocks(ctx)) {
     const result = releaseReservation(lock, { env: local.env, key: runKey, now: local.timing.now, actor, why });
     if (result.status !== 'released') continue;
     ended ??= result.reservation;
@@ -1638,14 +1645,29 @@ export function adbStateOf(adb, serial) {
 // Mac, with no /proc, asks nothing). An id that cannot be read (unauthorized, offline) is not matched, so that phone reads absent.
 //
 // `ctx.adbQuery` is the query seam (Story 8.2, AD-44): a service passes its host snapshot's, which answers from the last gather and adds
-// `checked_at` (ms: when the snapshot was taken, null when no gather ever succeeded). Returns `{observed, at}`: `at` is when the
-// observation was made (the answer's own `checked_at`, so a reading made from an old snapshot shows its age; null when nobody observed
-// anything), and undefined for a query this asked itself, which a reader stamps with its own clock as it always did.
+// `checked_at` (ms: when the snapshot was taken, null when no gather ever succeeded). Each phone carries the timestamp
+// of its own server's answer: null means nobody observed it, undefined means this call queried it directly.
 async function phoneObservations(fleet, ctx, found) {
   const { env, adbWire, timing } = ctx;
   const hubPort = Number(env.HUB_ADB_SERVER_PORT) || 5037;
-  const adb = await (ctx.adbQuery ?? queryAdb)({ port: hubPort, running: found.adb_servers.some(server => server.port === hubPort), wire: adbWire ?? createAdbWire, sleep: timing.sleep });
-  return { observed: new Map(fleet.map(phone => [phone.device, adbStateOf(adb, phone.serial)])), at: adb.checked_at };
+  const targets = (ctx.devices ?? loadDevices(env)).android_targets ?? {};
+  const groups = new Map();
+  for (const phone of fleet) {
+    const port = targets[phone.lock]?.adb_port ?? hubPort;
+    if (!groups.has(port)) groups.set(port, []);
+    groups.get(port).push(phone);
+  }
+  const observed = new Map();
+  const at = new Map();
+  await Promise.all([...groups].map(async ([port, phones]) => {
+    const options = { port, running: found.adb_servers.some(server => server.port === port), wire: adbWire ?? createAdbWire, sleep: timing.sleep };
+    const adb = await (ctx.adbQuery ?? queryAdb)(options);
+    for (const phone of phones) {
+      observed.set(phone.device, adbStateOf(adb, phone.serial));
+      at.set(phone.device, adb.checked_at);
+    }
+  }));
+  return { observed, at };
 }
 
 // The one adb-to-Reachability path (AD-35): the hub's adb server over the wire (inventory first, so a server nobody started is never
@@ -1823,8 +1845,9 @@ export async function statusView(key, options, ctx) {
       if (resource === null) continue;
       // Stamped with when adb was observed, never with this request's time: a reading made from an old snapshot shows its age (Story 8.2).
       // No observation (a snapshot no gather ever filled) is no reading: the row shows unknown and stale.
-      if (observedAt === null) continue;
-      const taken = observedAt ?? readAt;
+      const checkedAt = observedAt.get(phone.device);
+      if (checkedAt === null) continue;
+      const taken = checkedAt ?? readAt;
       readings.set(resource, stamp(phoneReachability(observed.get(phone.device) ?? null), { checkedAt: taken, receivedAt: readAt, ageMsAtReceipt: Math.max(0, readAt - taken) }));
     }
   }

@@ -33,6 +33,7 @@ export function parseBaseApk(output) {
 }
 
 export const parseSha256 = output => /\b([0-9a-f]{64})\b/.exec(output)?.[1] ?? null;
+export const parseAndroidUser = output => /^\d+$/.test(output.trim()) ? Number(output.trim()) : NaN;
 
 // `dumpsys activity activities`: the package of the activity on top (topResumedActivity on Android 10+,
 // mResumedActivity before), or null.
@@ -124,6 +125,9 @@ export function createAdb({ env: given = process.env, home = homedir(), runner =
     connect: endpoint => call(['connect', endpoint], 30_000),
     devices: () => parseDeviceList(call(['devices'])),
     prop: (id, name) => call(['-s', id, 'shell', 'getprop', name]).trim(),
+    avd: id => call(['-s', id, 'emu', 'avd', 'name']).trim().split(/\r?\n/)[0],
+    currentUser: id => parseAndroidUser(call(['-s', id, 'shell', 'am', 'get-current-user'])),
+    feature: (id, name) => call(['-s', id, 'shell', 'pm', 'has-feature', name]).trim(),
     installed: (id, pkg) => parsePackage(call(['-s', id, 'shell', 'dumpsys', 'package', pkg], 60_000), pkg),
     // `user` (a dedicated QA phone: only its allowed Android users): the package as that user has it, null when that user has none.
     baseApk: (id, pkg, user = null) => {

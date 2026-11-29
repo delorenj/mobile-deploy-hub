@@ -39,20 +39,23 @@ export function testflightHookEnv(policy, env) {
 
 // A run reserves a device when it starts (FR-9, AD-7): the gate takes `adb`, preflight-ios takes `mac-ios` on the Mac. A Reservation
 // only keeps the run's place in line, so a failure to make one is logged and never fails the job (`reserver` is the test seam).
-export function reserveFor(name, { reserver = reserve, env = process.env, log = console.log } = {}) {
+export function reserveFor(name, { reserver = reserve, env = process.env, log = console.log, policy = null } = {}) {
   try {
-    return reserver(name, { env, log });
+    return reserver(name, { env, log, ...(policy ? { policy } : {}) });
   } catch (error) {
     log(`HUB_RESERVATION_FAILED ${name} ${firstLine(error?.message)}; the run goes on without a reserved place`);
     return null;
   }
 }
 
-// The Peek at the S26 under a live Lease (Story 3.1, AD-13): one read-only query through peekInstalled, never a lock, and one
-// log line that names the Lease, the id, the port and the outcome. Returns the peek result.
-export function peekS26({ lease, manifest, devices, env = process.env, home = homedir(), log = console.log, adbRunner }) {
-  const peek = peekInstalled({ pkg: manifest.android?.package, serial: devices.android?.serial, lease, env, home, ...(adbRunner ? { runner: adbRunner } : {}) });
-  log(`HUB_S26_PEEK lease=${lease.lease_id ?? '-'} adb=${peek.adb_id ?? '-'} port=${peek.adb_port} ${peek.state === 'read' ? (peek.installed ? `read ${peek.installed.versionName ?? '-'} (${peek.installed.versionCode})` : 'read (not installed)') : `unknown (${peek.reason})`}`);
+// The Peek at the Android target under a live Lease (Story 3.1, AD-13): one read-only query through peekInstalled, never a lock, and one
+// log line that names the Lease, the id, the port and the outcome. Returns the peek result. `devices` is already routed
+// (devicesForApp): the S26 peeks its serial, a policy-targeted app peeks its own target.
+export function peekS26({ lease, manifest, devices, env = process.env, home = homedir(), log = console.log, adbRunner, marker = 'HUB_S26_PEEK' }) {
+  const peek = devices.android.resource
+    ? { state: 'unknown', installed: null, adb_id: null, adb_port: devices.android.adb_port, reason: 'AAOS identity and foreground user checks wait until the Lease ends' }
+    : peekInstalled({ pkg: manifest.android?.package, serial: devices.android?.serial, lease, env, home, ...(adbRunner ? { runner: adbRunner } : {}) });
+  log(`${marker} lease=${lease.lease_id ?? '-'} adb=${peek.adb_id ?? '-'} port=${peek.adb_port} ${peek.state === 'read' ? (peek.installed ? `read ${peek.installed.versionName ?? '-'} (${peek.installed.versionCode})` : 'read (not installed)') : `unknown (${peek.reason})`}`);
   return peek;
 }
 

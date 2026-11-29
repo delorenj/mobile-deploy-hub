@@ -12,7 +12,6 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
-import { createAdb, findPhone } from '../lib/adb.mjs';
 import { bbEmit, bloodbankTree, correlationFor, deploymentEvent, scopeOf } from '../lib/announce.mjs';
 import { testflightDelivery } from '../lib/completion.mjs';
 import { devProfile, identities, installedProfiles, signingProbe } from '../lib/apple.mjs';
@@ -29,6 +28,7 @@ import { buildReceipt, setOutputs, writeReceipt } from '../lib/receipt.mjs';
 import { jobWriter, readObject } from '../lib/s3.mjs';
 import { parseVersionInfo } from '../lib/version.mjs';
 import { checkCaller, refusal } from '../lib/caller.mjs';
+import { androidLockOf, devicesForApp, findAndroid, targetAdb, targetLabel, targetMarker } from '../lib/android-target.mjs';
 import { defaultGroups, groupsLabel, iosVersionOf, tagOnlyOf, tagPrefixOf, testflightPolicyOf } from '../lib/policy.mjs';
 import { checkDisk, checkSecrets, firstLine, guarded, isoNow, peekS26, policyBanner, reachIpad, readMacLink, releaseFor, reserveFor, runOf, short, testflightHookEnv } from './common.mjs';
 import { callerReader, checkPins } from './gate.mjs';
@@ -130,7 +130,7 @@ export function sampleEvent({ manifest, devices, version, androidCode, commit, e
   const declared = { android: Boolean(manifest.android), ios: Boolean(manifest.ios) };
   const needs = { gate: { result: 'success' }, plan: { result: 'success' }, android: { result: 'success' }, ios: { result: 'success' }, 'ios-export': { result: 'success' }, deliver: { result: 'success' } };
   const receipts = {
-    android: { delivery: { platform: 'android', target: devices.android.model, version, build: String(androidCode ?? 1), sha256: '0'.repeat(64), verified: false, status: 'pending', reason: "not on big-chungus's adb" } },
+    android: { delivery: { platform: 'android', target: devices.android.model ?? devices.android.name, version, build: String(androidCode ?? 1), sha256: '0'.repeat(64), verified: false, status: 'pending', reason: 'not on the target adb server' } },
     ios: { delivery: { platform: 'ios', target: devices.ios.model, version, build: '1', sha256: '0'.repeat(64), verified: true, status: 'installed' } },
   };
   const base = 'https://s3.delo.sh/builds';
@@ -168,14 +168,17 @@ async function eventPreflight({ config, manifest, devices, version, androidCode,
 // Away is the code findPhone attaches, never its wording: the message names the reason (absent, unauthorized, offline).
 const notOnAdb = error => error?.code === 'HUB_PHONE_AWAY';
 
-export async function plan(config, { env = process.env, home = homedir(), fetchImpl = fetch, s3Factory = null, log = console.log, macLinkNow = null, releaser = releaseReservation, adbRunner = runBounded } = {}) {
-  const { policy } = policyBanner(log);
+export async function plan(config, { env = process.env, home = homedir(), fetchImpl = fetch, s3Factory = null, log = console.log, macLinkNow = null, releaser = releaseReservation, adbRunner = runBounded, policyFile } = {}) {
+  const { policy } = policyBanner(log, policyFile);
   const manifest = await loadManifest(config.cwd, config.manifest);
   // The manifest as dispatched (github.sha): the bump must land on a main whose manifest the gate checked.
   const dispatchedManifest = readFileSync(join(config.cwd, config.manifest), 'utf8');
   return guarded('plan', join(config.out, 'plan'), config, env, async track => {
-    const devices = loadDevices(env);
     const app = policy.apps[env.GITHUB_REPOSITORY ?? ''] ?? null;
+    const devices = devicesForApp(loadDevices(env), app);
+    const lock = androidLockOf(app);
+    const label = targetLabel(devices);
+    const marker = targetMarker(devices);
     if (env.GITHUB_ACTIONS === 'true') {
       // The plan spends the version, so it holds the run to the template caller again (a deploy.yml that skipped the
       // gate, or one that is not the template, stops here).
@@ -191,9 +194,9 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
     // The iPad lane runs only when the gate said so (the Mac online and within its data budget).
     const iosLane = config.iosLane || 'run';
     const scope = { android: declared.android, ios: declared.ios && iosLane === 'run' };
-    // A run that skips the Android lane has no later job that takes the S26: whatever place it holds on `adb` ends here (Story 2.6,
-    // AD-7). A no-op when the gate reserved nothing.
-    if (!scope.android) releaseFor('adb', { releaser, env, log, reason: 'skipped' });
+    // A run that skips the Android lane has no later job that takes the target: whatever place it holds on its lock ends here
+    // (Story 2.6, AD-7). A no-op when the gate reserved nothing.
+    if (!scope.android) releaseFor(lock, { releaser, env, log, reason: 'skipped' });
     if (config.platform === 'android' && !manifest.android) throw new Error('platform android but the manifest has no android section');
     if (config.platform === 'ios' && !manifest.ios) throw new Error('platform ios but the manifest has no ios section');
     if (config.testflight && !manifest.ios?.store) throw new Error(`TestFlight is for an app with ios.store; ${manifest.project.slug} has no App Store Connect app in its manifest`);
@@ -228,40 +231,41 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
     const latestText = await readObject(policy, latestKey(manifest.project.slug), { fetchImpl, env });
     const latest = latestText === null ? null : parseLatest(latestText, { slug: manifest.project.slug });
 
-    // The S26, waited for; away is pending, not a stop. A wrong device still stops the run. Under a live Lease on `adb` the plan
-    // never waits and never touches the server: it Peeks (Story 3.1, AD-13). A Job Hold of another deploy is still waited for
-    // in the Queue, and a Lease that takes `adb` meanwhile ends that wait (yieldToLease).
+    // The Android target, waited for; away is pending, not a stop. A wrong device still stops the run. Under a live Lease on the
+    // target's lock the plan never waits and never touches the server: it Peeks (Story 3.1, AD-13). A Job Hold of another deploy
+    // is still waited for in the Queue, and a Lease that takes the lock meanwhile ends that wait (yieldToLease).
     let phone = null;
     let s26 = 'n/a';
     if (scope.android) {
+      const name = devices.android.resource ? devices.android.name : `S26 ${devices.android.model}`;
       const peek = lease => {
-        const result = peekS26({ lease, manifest, devices, env, home, log, adbRunner });
+        const result = peekS26({ lease, manifest, devices, env, home, log, adbRunner, marker: `${marker}_PEEK` });
         s26 = result.state === 'read' ? 'present' : 'unknown';
         phone = result.state === 'read' ? result.installed : null;
         notes.push(result.state === 'read'
-          ? `S26 ${devices.android.model}: peeked under lease ${lease.lease_id ?? '-'} of ${lease.holder ?? 'someone'} (adb port ${result.adb_port}); ${phone ? `${manifest.android.package} ${phone.versionName ?? '-'} (${phone.versionCode}) installed` : `${manifest.android.package} not installed`}`
-          : `S26 ${devices.android.model}: held by lease ${lease.lease_id ?? '-'} of ${lease.holder ?? 'someone'}; its version is unknown (${result.reason}), so the downgrade guard falls to install time`);
+          ? `${name}: peeked under lease ${lease.lease_id ?? '-'} of ${lease.holder ?? 'someone'} (adb port ${result.adb_port}); ${phone ? `${manifest.android.package} ${phone.versionName ?? '-'} (${phone.versionCode}) installed` : `${manifest.android.package} not installed`}`
+          : `${name}: held by lease ${lease.lease_id ?? '-'} of ${lease.holder ?? 'someone'}; its version is unknown (${result.reason}), so the downgrade guard falls to install time`);
       };
-      const leased = liveLease('adb', { env });
+      const leased = liveLease(lock, { env });
       if (leased) {
         peek(leased);
       } else {
         try {
-          phone = await withLock('adb', async () => {
-            const adb = createAdb({ env, home });
-            const id = await findPhone(adb, { serial: devices.android.serial, model: devices.android.model, waitMs: Number(env.HUB_ADB_WAIT_MS) || policy.devices.android_wait_s * 1000 });
+          phone = await withLock(lock, async () => {
+            const adb = targetAdb({ env, home, devices });
+            const id = await findAndroid(adb, devices, { waitMs: Number(env.HUB_ADB_WAIT_MS) || policy.devices.android_wait_s * 1000 });
             return adb.installed(id, manifest.android.package);
           }, { env, timeoutMs: 20 * 60_000, yieldToLease: true });
           s26 = 'present';
-          notes.push(`S26 ${devices.android.model}: ${phone ? `${manifest.android.package} ${phone.versionName} (${phone.versionCode}) installed` : `${manifest.android.package} not installed`}`);
+          notes.push(`${name}: ${phone ? `${manifest.android.package} ${phone.versionName} (${phone.versionCode}) installed` : `${manifest.android.package} not installed`}`);
         } catch (error) {
           if (error?.code === 'HUB_LOCK_YIELDED') {
             peek(error.owner);
           } else {
             if (!notOnAdb(error)) throw error;
             s26 = 'away';
-            log(`HUB_S26_PENDING the S26 is not on big-chungus's adb after ${policy.devices.android_wait_s}s; the bump goes ahead and the S26 delivery will be pending`);
-            notes.push('S26: away (pending); the build is published for a later install');
+            log(`${marker}_PENDING ${label} is not on its adb server after ${policy.devices.android_wait_s}s; the bump goes ahead and the delivery will be pending`);
+            notes.push(`${label}: away (pending); the build is published for a later install`);
           }
         }
       }
@@ -297,7 +301,7 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
         // consume a version. The final snapshot uses the actual bump SHA after the transaction succeeds.
         authoredNotes(config.cwd, { current: bumped.version, previous: latest?.version ?? null, previousCommit: latest?.commit ?? null, commit: env.GITHUB_SHA || '0000000' });
         if (phone && bumped.android_code !== undefined && bumped.android_code <= phone.versionCode) {
-          throw new Error(`the S26 already has ${manifest.android.package} versionCode ${phone.versionCode}, at or above the planned ${bumped.android_code}; Android would refuse the update. Bump past it (--bump minor) or find out what installed that build`);
+          throw new Error(`${label} already has ${manifest.android.package} versionCode ${phone.versionCode}, at or above the planned ${bumped.android_code}; Android would refuse the update. Bump past it (--bump minor) or find out what installed that build`);
         }
         if (scope.android && latest?.android && bumped.android_code !== undefined && bumped.android_code <= latest.android.code) {
           log(`HUB_PLAN_REFUSED planned code ${bumped.android_code} is not above the published ${latest.android.code}`);
@@ -377,12 +381,12 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
     await writeReceipt(join(config.out, 'plan'), buildReceipt({
       lane: 'plan', config: { ...config, buildSha: result.sha }, env, version: next.version, androidCode: next.android_code, build: next.ios_build, notes,
       bump, ios_version: iosVersion, testflight: { train: config.iosVersion ? 'explicit' : store.train, groups: store.groups },
-      devices: { s26: phone, s26_state: s26, ipad: declared.ios && iosLane === 'run' ? { version: config.ipadVersion, build: config.ipadBuild || null } : null, ios_lane: laneNow },
+      devices: { s26: phone, s26_state: s26, android_target: devices.android.resource ?? null, ipad: declared.ios && iosLane === 'run' ? { version: config.ipadVersion, build: config.ipadBuild || null } : null, ios_lane: laneNow },
       published: latest ? { android: latest.android ? { version: latest.android.version, code: latest.android.code } : null, ios: latest.ios ? { version: latest.ios.version, build: latest.ios.build } : null } : null,
       bloodbank: { commit: tree.commit, clean: tree.dirty ? tree.dirty.length === 0 : null },
       release_notes: releaseNotes,
     }), env);
-    log(`HUB_PLAN version=${result.current.version} next=${next.version} android_code=${next.android_code ?? '-'} platform=${config.platform} bump=${config.bump} dry_run=${config.dryRun} s26=${s26} ios_lane=${laneNow} ios_version=${iosVersion} groups=${store.groups.join(',')} build_sha=${short(result.sha)}`);
+    log(`HUB_PLAN version=${result.current.version} next=${next.version} android_code=${next.android_code ?? '-'} platform=${config.platform} bump=${config.bump} dry_run=${config.dryRun} s26=${s26} target=${devices.android.resource ?? '-'} ios_lane=${laneNow} ios_version=${iosVersion} groups=${store.groups.join(',')} build_sha=${short(result.sha)}`);
     return { ...outputs, schema: 2, run_android: scope.android, run_ios: scope.ios };
   });
 }

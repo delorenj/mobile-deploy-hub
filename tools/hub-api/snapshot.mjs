@@ -3,8 +3,9 @@
 // so one slow read or a lease wait that is spinning never stalls another request. Generic over the host's own `observe`, built the way
 // readings.mjs is, so the Host Agent (Epic 9) reuses it.
 //
-// A snapshot is plain data: `{taken_at, inventory, adb, starts, live_starts}`. `adb` is the `queryAdb` result ({port, note, listed,
-// serials}); `starts` and `live_starts` are Map(pid -> value). It holds only observations of the HOST. The lock dir, `registry.json` and the
+// A snapshot is plain data: `{taken_at, inventory, adb, adb_by_port, starts, live_starts}`. `adb` is the hub server's `queryAdb` result
+// ({port, note, listed, serials}); `adb_by_port` also holds declared target servers. `starts` and `live_starts` are Map(pid -> value).
+// It holds only observations of the HOST. The lock dir, `registry.json` and the
 // Event Log are read from disk on every request, and anything that passes with time (`stale`, `expected_end`, grace) is derived from `now`
 // by the reader, never held here.
 //
@@ -57,6 +58,7 @@ export function createSnapshot({ env = process.env, now = Date.now, maxAgeMs = J
         taken_at: at,
         inventory: seen.inventory,
         adb: seen.adb,
+        adb_by_port: new Map(seen.adb_by_port ?? []),
         starts: new Map(seen.starts ?? []),
         live_starts: new Map(seen.live_starts ?? []),
       };
@@ -107,11 +109,14 @@ export function createSnapshot({ env = process.env, now = Date.now, maxAgeMs = J
       touch();
       return structuredClone((current ?? emptySnapshot(env)).inventory);
     },
-    adbQuery: async () => {
+    adbQuery: async ({ port = Number(env?.HUB_ADB_SERVER_PORT) || 5037 } = {}) => {
       touch();
-      if (tracked !== null) return { port: (current ?? emptySnapshot(env)).adb.port, note: null, listed: tracked, serials: (current ?? emptySnapshot(env)).adb.serials, checked_at: now() };
+      const hubPort = Number(env?.HUB_ADB_SERVER_PORT) || 5037;
+      if (port === hubPort && tracked !== null) return { port: hubPort, note: null, listed: tracked, serials: (current ?? emptySnapshot(env)).adb.serials, checked_at: now() };
       if (current === null) await refresh();
-      return { ...current.adb, checked_at: current.taken_at };
+      const answer = current.adb_by_port?.get(port) ?? (port === hubPort ? current.adb : null);
+      // A newly declared or never-observed server is unknown, not an excuse for request-path I/O.
+      return answer ? { ...answer, checked_at: answer.checked_at === undefined ? current.taken_at : answer.checked_at } : { port, note: NOT_OBSERVED, listed: [], serials: new Map(), checked_at: null };
     },
     track: listed => { tracked = Array.isArray(listed) ? [...listed] : []; },
     untrack: () => { tracked = null; },
