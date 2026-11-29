@@ -266,7 +266,8 @@ const FOLLOW_SKIPS = new Set(['HUB_EVENT_OFFSET', 'HUB_EVENT_LINE_TOO_LONG']);
 // returns the `{id, offset, event}` entries appended since the last call, oldest first (a line that is not an event is skipped). It drains
 // the current month through readEventsFrom, then every later month file from byte 0, so a month change loses nothing. A position the log
 // never had (the file was truncated or replaced: HUB_EVENT_OFFSET, or a line over the read bound: HUB_EVENT_LINE_TOO_LONG) is one
-// `HUB_EVENT_FOLLOW_SKIPPED <month> <code>` line, and the tail jumps to that month's end rather than stall.
+// `HUB_EVENT_FOLLOW_SKIPPED <month> <code>` line, and the tail jumps to that month's end rather than stall. `position()` is where the next
+// read starts (`{month, offset}`): a reader created beside the tail (Story 11.4's pending fold) primes over exactly the lines before it.
 export function followEvents({ env = process.env, now = Date.now, hostId: id, log = console.error } = {}) {
   const months = () => {
     try {
@@ -292,6 +293,10 @@ export function followEvents({ env = process.env, now = Date.now, hostId: id, lo
   };
 
   return {
+    // Where the next read starts. Fresh after creation this is the tail's start position: the end of the log at that instant.
+    position() {
+      return { month, offset };
+    },
     read() {
       const out = [];
       for (;;) {

@@ -13,7 +13,9 @@
 // The guarantees are a deploy's: installs are in place only (adb install -r, devicectl device install app), never
 // over a newer build, only after the bytes match latest.json (sha256) and the policy's pins (on Android the package and
 // the signer, on iOS the bundle: a latest.json that disagrees with the policy is refused, whoever wrote it), and every
-// install is read back. One event per status change, none for a device the deploy itself installed.
+// install is read back. One event per status change, none for a device the deploy itself installed. In live mode a pass
+// also writes one `delivered` event on the device's lock for every build it installed or confirmed (AD-58), so the Event
+// Log says a pending delivery was later delivered; a failed write is one HUB_CATCHUP_EVENT_FAILED line and the install stands.
 //
 // v1.2.35 (TOLT-152): a build the deploy installed can be replaced later by another channel with the same bundle id (a
 // TestFlight build over the development build is the known case). The iPad pass also reads each app whose ios block
@@ -41,7 +43,7 @@ import { loadDevices } from '../ci/lib/devices.mjs';
 import { createDevicectl, createIpad } from '../ci/lib/devicectl.mjs';
 import { runBounded } from '../ci/lib/exec.mjs';
 import { apkKey, compareRelease, compareSemver, inflightKey, ipaKey, isBusyPending, latestKey, platforms, serializeLatest, updateDevice, validateLatest } from '../ci/lib/latest.mjs';
-import { checkDelivery, deliveryPendingEvent, leaseHoldersSince, noteRefused, withLock } from '../ci/lib/lock.mjs';
+import { checkDelivery, deliveryPendingEvent, leaseHoldersSince, noteDelivered, noteRefused, withLock } from '../ci/lib/lock.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { sha256File } from '../ci/lib/receipt.mjs';
 import { awayHint, dedicatedPhones, foreignHolders, qaAdbEnv, reapIfFree, reapQaServer } from '../ci/lib/qa-phones.mjs';
@@ -343,6 +345,18 @@ async function settle(ctx, result) {
   }
   if (result.kind === 'failure') ctx.log(`HUB_CATCHUP_PENDING ${where}: attempt failed at ${result.stage}: ${result.reason}`);
   else ctx.log(`${result.marker ?? markerOf[result.kind]} ${where}: ${result.message}${named}`);
+  // Story 11.4 (AD-58): an installed or confirmed build closes its pending delivery in the Event Log with one `delivered`
+  // event on the device's lock. Written before the record, because the device runs the build whatever the recording does;
+  // a false return, a throw or a bad delivery is one line and never changes the result. Watch mode returned above.
+  if (result.kind === 'installed' || result.kind === 'confirmed') {
+    try {
+      const delivery = { repo: result.repo, run: String(result.block.run.id), version: result.block.version };
+      const written = noteDelivered(lockOf[result.platform], { delivery, by: result.kind === 'installed' ? 'catch-up' : 'manual' }, { env: ctx.env });
+      if (!written) ctx.log(`HUB_CATCHUP_EVENT_FAILED ${where}: the delivered event was not written (the write returned false); the install stands`);
+    } catch (error) {
+      ctx.log(`HUB_CATCHUP_EVENT_FAILED ${where}: the delivered event was not written (${oneLine(error)}); the install stands`);
+    }
+  }
   let recorded;
   try {
     recorded = await ctx.record(factsOf(result));
