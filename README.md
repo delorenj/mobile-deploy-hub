@@ -345,6 +345,9 @@ Screenshots are PNGs under `store/apple/screenshots/<DISPLAY_TYPE>/NN-name.png` 
 
 It never touches builds, TestFlight groups, in-app purchases or review submission. `exportCompliance` is only compared with the latest build's `usesNonExemptEncryption` and reported. App Privacy (the nutrition label) has no public API; keep the exact answers beside the listing as `store/apple/app-privacy.md`.
 
+
+**The in-app purchase review screenshot.** Apple holds an in-app purchase at `MISSING_METADATA` until it has one App Review screenshot of the purchase as the app shows it. `node tools/iap-review-shot.mjs <bundle-id> <product-id>` prints the purchase's state and its screenshot; add a PNG to plan a replacement, and `--apply` deletes the old one, reserves, uploads, commits and waits until Apple has processed it, then prints the state again (`READY_TO_SUBMIT` once nothing else is missing). The app makes the PNG (Tower: `mise run iap:shot`). Apple refuses this write to the App Manager key, so the tool uses the Admin key unless `HUB_ASC_KEY` says otherwise. It never submits for review: attaching the purchase to a version and pressing Add for Review stay in App Store Connect.
+
 ## Hosts and checks
 
 For the iOS job's ephemeral token boundary and the authorized new TestFlight
