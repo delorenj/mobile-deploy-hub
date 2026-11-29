@@ -316,3 +316,11 @@ source_spec: `spec-13-2-the-probe-runs-as-a-candybar-job.md`
 severity: low
 reason: AGENTS.md:35 restates "runs the installed release and is resumed only after a release containing the probe is installed", which the desk README owns; trimming it to a pointer edits an agent-context file, so it is deferred rather than patched.
 status: open
+
+### DW-30: docs/features.md (the feature map) names none of the v1c hub features: the signals judgement, the capacity estimate, the health probe and its Candybar job, and the smoke phases that prove them.
+origin: spec-deferred 126eec9a5651
+location: docs/features.md
+source_spec: `spec-13-3-ship-the-probe-release.md`
+severity: low
+reason: `grep -i 'probe|capacity|signals|smoke' docs/features.md` finds nothing. The drift predates this story, because Epics 11 and 12 are missing too, and updating the map for three epics is more than this release's direct correction.
+status: open

@@ -3,15 +3,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hermetic } from '../ci/test-fixtures.mjs';
-import { CAPACITY_PAIRS, HISTORY_MAX_PAGES, HISTORY_SHOWS_WITHIN_MS, HOLD_EXTEND_MS, SIGNALS_SHOW_WITHIN_MS, LANE_SHOWS_WITHIN_MS, LEASABLE_WITHIN_MS, RESTART_WITHIN_MS, STATUS_WITHIN_MS, TRY_EVERY_MS, WAITER_SHOWS_WITHIN_MS, apiCaller, capacityCheck, holdParity, hubDeviceCli, hubSmoke, laneCheck, historyCheck, parseSmokeArgs, runEntry, signalsCheck, sseReader, streamCheck } from './smoke.mjs';
+import { CAPACITY_PAIRS, PROBE_FRESH_MS, HISTORY_MAX_PAGES, HISTORY_SHOWS_WITHIN_MS, HOLD_EXTEND_MS, SIGNALS_SHOW_WITHIN_MS, LANE_SHOWS_WITHIN_MS, LEASABLE_WITHIN_MS, RESTART_WITHIN_MS, STATUS_WITHIN_MS, TRY_EVERY_MS, WAITER_SHOWS_WITHIN_MS, apiCaller, capacityCheck, holdParity, hubDeviceCli, hubSmoke, laneCheck, historyCheck, parseSmokeArgs, probeCheck, runEntry, signalsCheck, sseReader, streamCheck } from './smoke.mjs';
 import { ID_PATTERN, createStream } from '../hub-api/stream.mjs';
 import { phoneWordMembers } from '../device/claims.mjs';
 import { loadDevices } from '../ci/lib/devices.mjs';
+import { TEXTFILE_NAME, metricsText } from '../probe/health-probe.mjs';
 import { planRegister } from '../registry/changes.mjs';
 import { seed } from '../registry/seed.mjs';
 import { writeRegistry } from '../registry/store.mjs';
@@ -547,10 +548,10 @@ test('apiCaller: posts JSON to the policy port, answers {status, body}, never re
 });
 
 test('the CLI arguments: --holds-on takes a word, --no-holds turns the phase off, the default is on, a bad combination is a usage failure', () => {
-  assert.deepEqual(parseSmokeArgs([]), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true });
+  assert.deepEqual(parseSmokeArgs([]), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true, probe: true });
   assert.equal(parseSmokeArgs(['--holds-on', 's24']).holds, 's24');
   assert.equal(parseSmokeArgs(['--no-holds']).holds, false);
-  assert.deepEqual(parseSmokeArgs(['--hub-device', 'node x.mjs', '--ref', 'v1.2.56', '--no-holds']), { hubDevice: 'node x.mjs', ref: 'v1.2.56', holds: false, stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true });
+  assert.deepEqual(parseSmokeArgs(['--hub-device', 'node x.mjs', '--ref', 'v1.2.56', '--no-holds']), { hubDevice: 'node x.mjs', ref: 'v1.2.56', holds: false, stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true, probe: true });
   assert.throws(() => parseSmokeArgs(['--holds-on']), /--holds-on takes a value/);
   assert.throws(() => parseSmokeArgs(['--holds-on', '--no-holds']), /--holds-on takes a value/);
   assert.throws(() => parseSmokeArgs(['--holds-on', 's24', '--no-holds']), /exclude each other/);
@@ -582,9 +583,9 @@ test('runEntry forwards holds (true by default, a word, false), the ref and the 
   assert.equal(await runEntry(['--holds-on', 's24', '--ref', 'v1.2.56', '--hub-device', 'node x.mjs'], seams()), 0);
   assert.equal(await runEntry(['--no-holds'], seams()), 0);
   assert.deepEqual(calls, [
-    { ref: 'v-default', cli: 'cli:hub-device', holds: true, stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true },
-    { ref: 'v1.2.56', cli: 'cli:node x.mjs', holds: 's24', stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true },
-    { ref: 'v-default', cli: 'cli:hub-device', holds: false, stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true },
+    { ref: 'v-default', cli: 'cli:hub-device', holds: true, stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true, probe: true },
+    { ref: 'v1.2.56', cli: 'cli:node x.mjs', holds: 's24', stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true, probe: true },
+    { ref: 'v-default', cli: 'cli:hub-device', holds: false, stream: true, restart: false, lanes: false, history: false, signals: true, capacity: true, probe: true },
   ]);
   assert.deepEqual(makes, ['hub-device', 'node x.mjs', 'hub-device']);
   const before = calls.length;
@@ -910,9 +911,9 @@ test('stream, arguments: restart needs stream, both are booleans; the default se
 });
 
 test('the CLI arguments: the stream phase is on by default, --no-stream skips it, --restart turns the restart on, both together are a usage failure', () => {
-  assert.deepEqual(parseSmokeArgs(['--no-stream']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: false, restart: false, lanes: false, history: false, signals: true, capacity: true });
-  assert.deepEqual(parseSmokeArgs(['--restart']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: true, lanes: false, history: false, signals: true, capacity: true });
-  assert.deepEqual(parseSmokeArgs(['--no-holds', '--restart', '--ref', 'v1.2.57']), { hubDevice: 'hub-device', ref: 'v1.2.57', holds: false, stream: true, restart: true, lanes: false, history: false, signals: true, capacity: true });
+  assert.deepEqual(parseSmokeArgs(['--no-stream']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: false, restart: false, lanes: false, history: false, signals: true, capacity: true, probe: true });
+  assert.deepEqual(parseSmokeArgs(['--restart']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: true, lanes: false, history: false, signals: true, capacity: true, probe: true });
+  assert.deepEqual(parseSmokeArgs(['--no-holds', '--restart', '--ref', 'v1.2.57']), { hubDevice: 'hub-device', ref: 'v1.2.57', holds: false, stream: true, restart: true, lanes: false, history: false, signals: true, capacity: true, probe: true });
   assert.throws(() => parseSmokeArgs(['--restart', '--no-stream']), /--restart and --no-stream exclude each other/);
   assert.throws(() => parseSmokeArgs(['--no-stream', '--restart']), /exclude each other/);
   assert.throws(() => parseSmokeArgs(['--stream']), /unknown: --stream/);
@@ -1196,8 +1197,8 @@ test('lanes, arguments are checked: laneCheck wants a tag, a ref, a cli and a la
 test('the CLI arguments: --lanes turns the lanes phase on, the default is off, and it combines with the other flags', () => {
   assert.equal(parseSmokeArgs([]).lanes, false);
   assert.equal(parseSmokeArgs(['--lanes']).lanes, true);
-  assert.deepEqual(parseSmokeArgs(['--lanes', '--restart', '--no-holds', '--ref', 'v1.2.58']), { hubDevice: 'hub-device', ref: 'v1.2.58', holds: false, stream: true, restart: true, lanes: true, history: false, signals: true, capacity: true });
-  assert.throws(() => parseSmokeArgs(['--lane']), /\[--lanes \[--history\]\] \[--no-signals\] \[--no-capacity\] \(unknown: --lane\)/);
+  assert.deepEqual(parseSmokeArgs(['--lanes', '--restart', '--no-holds', '--ref', 'v1.2.58']), { hubDevice: 'hub-device', ref: 'v1.2.58', holds: false, stream: true, restart: true, lanes: true, history: false, signals: true, capacity: true, probe: true });
+  assert.throws(() => parseSmokeArgs(['--lane']), /\[--lanes \[--history\]\] \[--no-signals\] \[--no-capacity\] \[--no-probe\] \(unknown: --lane\)/);
 });
 
 test('runEntry forwards lanes to hubSmoke (false by default)', async () => {
@@ -1481,8 +1482,8 @@ test('history, a lanes failure never reaches history, and history needs lanes: a
 test('the CLI arguments: --history turns the history phase on and needs --lanes; the default is off', () => {
   assert.equal(parseSmokeArgs([]).history, false);
   assert.equal(parseSmokeArgs(['--lanes']).history, false);
-  assert.deepEqual(parseSmokeArgs(['--lanes', '--history']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: false, lanes: true, history: true, signals: true, capacity: true });
-  assert.deepEqual(parseSmokeArgs(['--history', '--lanes', '--restart', '--ref', 'v1.2.60']), { hubDevice: 'hub-device', ref: 'v1.2.60', holds: true, stream: true, restart: true, lanes: true, history: true, signals: true, capacity: true });
+  assert.deepEqual(parseSmokeArgs(['--lanes', '--history']), { hubDevice: 'hub-device', ref: undefined, holds: true, stream: true, restart: false, lanes: true, history: true, signals: true, capacity: true, probe: true });
+  assert.deepEqual(parseSmokeArgs(['--history', '--lanes', '--restart', '--ref', 'v1.2.60']), { hubDevice: 'hub-device', ref: 'v1.2.60', holds: true, stream: true, restart: true, lanes: true, history: true, signals: true, capacity: true, probe: true });
   assert.throws(() => parseSmokeArgs(['--history']), /^Error: --history needs --lanes/);
   assert.throws(() => parseSmokeArgs(['--history', '--no-holds']), /--history needs --lanes/);
 });
@@ -1784,9 +1785,9 @@ test('signals, arguments are checked: a target, a tag, a ref, a cli and an api, 
 test('the CLI arguments: the signals phase is on by default and --no-signals skips it, with the other flags', () => {
   assert.equal(parseSmokeArgs([]).signals, true);
   assert.equal(parseSmokeArgs(['--no-signals']).signals, false);
-  assert.deepEqual(parseSmokeArgs(['--no-signals', '--lanes', '--history', '--no-holds', '--ref', 'v1.2.63']), { hubDevice: 'hub-device', ref: 'v1.2.63', holds: false, stream: true, restart: false, lanes: true, history: true, signals: false, capacity: true });
-  assert.deepEqual(parseSmokeArgs(['--ref', 'v1.2.63', '--no-signals']), { hubDevice: 'hub-device', ref: 'v1.2.63', holds: true, stream: true, restart: false, lanes: false, history: false, signals: false, capacity: true });
-  assert.throws(() => parseSmokeArgs(['--signals']), /\[--no-signals\] \[--no-capacity\] \(unknown: --signals\)/);
+  assert.deepEqual(parseSmokeArgs(['--no-signals', '--lanes', '--history', '--no-holds', '--ref', 'v1.2.63']), { hubDevice: 'hub-device', ref: 'v1.2.63', holds: false, stream: true, restart: false, lanes: true, history: true, signals: false, capacity: true, probe: true });
+  assert.deepEqual(parseSmokeArgs(['--ref', 'v1.2.63', '--no-signals']), { hubDevice: 'hub-device', ref: 'v1.2.63', holds: true, stream: true, restart: false, lanes: false, history: false, signals: false, capacity: true, probe: true });
+  assert.throws(() => parseSmokeArgs(['--signals']), /\[--no-signals\] \[--no-capacity\] \[--no-probe\] \(unknown: --signals\)/);
 });
 
 test('runEntry forwards signals (true by default, false for --no-signals)', async () => {
@@ -1989,8 +1990,8 @@ test('capacity, arguments are checked: a ref, a cli, an api, a pool, and a posit
 test('the CLI arguments: the capacity phase is on by default and --no-capacity skips it, with the other flags', () => {
   assert.equal(parseSmokeArgs([]).capacity, true);
   assert.equal(parseSmokeArgs(['--no-capacity']).capacity, false);
-  assert.deepEqual(parseSmokeArgs(['--no-capacity', '--no-signals', '--lanes', '--ref', 'v1.2.65']), { hubDevice: 'hub-device', ref: 'v1.2.65', holds: true, stream: true, restart: false, lanes: true, history: false, signals: false, capacity: false });
-  assert.throws(() => parseSmokeArgs(['--capacity']), /\[--no-signals\] \[--no-capacity\] \(unknown: --capacity\)/);
+  assert.deepEqual(parseSmokeArgs(['--no-capacity', '--no-signals', '--lanes', '--ref', 'v1.2.65']), { hubDevice: 'hub-device', ref: 'v1.2.65', holds: true, stream: true, restart: false, lanes: true, history: false, signals: false, capacity: false, probe: true });
+  assert.throws(() => parseSmokeArgs(['--capacity']), /\[--no-signals\] \[--no-capacity\] \[--no-probe\] \(unknown: --capacity\)/);
 });
 
 test('runEntry forwards capacity (true by default, false for --no-capacity)', async () => {
@@ -1999,4 +2000,190 @@ test('runEntry forwards capacity (true by default, false for --no-capacity)', as
   assert.equal(await runEntry([], seams), 0);
   assert.equal(await runEntry(['--no-capacity'], seams), 0);
   assert.deepEqual(calls.map(({ capacity }) => capacity), [true, false]);
+});
+
+// ---------------------------------------------------------------------------------------------------- Story 13.3: the probe phase
+
+const PNOW = Date.parse('2026-11-29T20:00:00.000Z');
+const probeStatus = (extra = {}) => ({
+  format: 1, hosts: { linux: {}, mac: {} },
+  stale: { mac: { since: iso(PNOW - 33_200), unreachable: null } },
+  signals: { starving: [], pending: [{ host: 'linux' }], away: [], retire: [] }, ...extra,
+});
+const probeText = ({ at = PNOW - 30_000, up = true, status = probeStatus() } = {}) => metricsText({ status, up, now: at });
+
+// A temp textfile directory holding `text` (when not null) at `mode`; `done()` removes it.
+function probeDir(text = probeText(), mode = 0o644) {
+  const dir = mkdtempSync(join(tmpdir(), 'probe-smoke-'));
+  if (text !== null) {
+    writeFileSync(join(dir, TEXTFILE_NAME), text);
+    chmodSync(join(dir, TEXTFILE_NAME), mode);
+  }
+  return { dir, done: () => rmSync(dir, { recursive: true, force: true }) };
+}
+const probeRun = async (text, { mode, ...extra } = {}) => {
+  const d = probeDir(text, mode);
+  const lines = [];
+  try { return { result: await probeCheck({ ref: 'v1.2.66', dir: d.dir, now: () => PNOW, log: line => lines.push(line), ...extra }), lines, dir: d.dir }; } finally { d.done(); }
+};
+const probeFails = async (text, pattern, options = {}) => {
+  const d = probeDir(text, options.mode);
+  try {
+    await assert.rejects(probeCheck({ ref: 'v1.2.66', dir: d.dir, now: () => PNOW, ...options.extra }), error => {
+      assert.equal(error.step, 'probe');
+      assert.equal(error.smoke, true);
+      assert.match(error.message, /^HUB_SMOKE_FAILED probe: /);
+      assert.equal(error.message, `HUB_SMOKE_FAILED probe: ${error.detail}`);
+      assert.match(error.message, pattern);
+      return true;
+    });
+  } finally { d.done(); }
+};
+
+test('probe, a current file: the line, the result, read-only', async () => {
+  const { result, lines, dir } = await probeRun(probeText());
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0], `HUB_SMOKE probe: ${dir}/mobile-deploy-hub.prom written 30 s ago (mode 644): up 1, peer mac unreachable 0 view age 3.2 s, signals 1 (starving 0, pending 1, away 0, retire 0)`);
+  assert.deepEqual(result, { path: `${dir}/mobile-deploy-hub.prom`, ageS: 30, peers: [{ host: 'mac', unreachable: 0, viewAgeS: 3.2 }], signals: { total: 1, starving: 0, pending: 1, away: 0, retire: 0 } });
+});
+
+test('probe, an unreachable peer with no view age and every kind counted', async () => {
+  const at = PNOW - 30_000;
+  const status = probeStatus({ stale: { mac: { since: null, unreachable: iso(at) } }, signals: { starving: [{ host: 'linux', starving_at: iso(at - 1) }], pending: [{ host: 'mac' }, { host: 'mac' }], away: [{ host: 'mac', flag_at: iso(at) }], retire: [{ host: 'linux', suggest_at: iso(at - 5) }] } });
+  const { result, lines } = await probeRun(probeText({ status }));
+  assert.match(lines[0], /: up 1, peer mac unreachable 1, signals 5 \(starving 1, pending 2, away 1, retire 1\)$/);
+  assert.deepEqual(result.peers, [{ host: 'mac', unreachable: 1, viewAgeS: null }]);
+});
+
+test('probe, no file or not a regular file: names the path and the resume command', async () => {
+  await probeFails(null, /\/mobile-deploy-hub\.prom is not there .*candybar resume mobile-deploy-hub-health/);
+  const d = probeDir(null);
+  try {
+    mkdirSync(join(d.dir, TEXTFILE_NAME));
+    await assert.rejects(probeCheck({ ref: 'v1.2.66', dir: d.dir, now: () => PNOW }), /is not a regular file.*candybar resume mobile-deploy-hub-health/);
+  } finally { d.done(); }
+});
+
+test('probe, mode 0600: fails naming the mode and nobody; 0640 too, 0604 and 0755 pass', async () => {
+  await probeFails(probeText(), /has mode 600, which lacks other-read: node-exporter reads it as nobody/, { mode: 0o600 });
+  await probeFails(probeText(), /has mode 640/, { mode: 0o640 });
+  for (const mode of [0o604, 0o755]) assert.equal((await probeRun(probeText(), { mode })).result.ageS, 30);
+});
+
+test('probe, stale: 400 s old fails naming the age and the 360 s bound; the bound itself passes', async () => {
+  assert.equal(PROBE_FRESH_MS, 360_000);
+  await probeFails(probeText({ at: PNOW - 400_000 }), /written 400 s ago, older than the 360 s bound.*candybar resume mobile-deploy-hub-health/);
+  assert.equal((await probeRun(probeText({ at: PNOW - PROBE_FRESH_MS }))).result.ageS, 360);
+  await probeFails(probeText({ at: PNOW - PROBE_FRESH_MS - 1000 }), /older than the 360 s bound/);
+});
+
+test('probe, a timestamp in the future: 120 s ahead fails, 30 s ahead passes at age 0', async () => {
+  await probeFails(probeText({ at: PNOW + 120_000 }), /stamped 120 s in the future/);
+  assert.equal((await probeRun(probeText({ at: PNOW + 30_000 }))).result.ageS, 0);
+});
+
+test('probe, a missing, non-finite or non-numeric timestamp fails', async () => {
+  const text = probeText();
+  await probeFails(text.replace(/^mobile_deploy_hub_probe_timestamp_seconds .*$/m, ''), /no mobile_deploy_hub_probe_timestamp_seconds sample/);
+  await probeFails(text.replace(/^(mobile_deploy_hub_probe_timestamp_seconds) .*$/m, '$1 NaN'), /has a line that is not a sample/);
+  await probeFails(text.replace(/^(mobile_deploy_hub_probe_timestamp_seconds) .*$/m, '$1 +Inf'), /has a line that is not a sample/);
+  await probeFails(text.replace(/^(mobile_deploy_hub_probe_timestamp_seconds) .*$/m, '$1 soon'), /has a line that is not a sample/);
+});
+
+test('probe, an up 0 file says the last run saw the API down; a missing up sample fails too', async () => {
+  await probeFails(probeText({ up: false, status: undefined }), /mobile_deploy_hub_service_up is 0: the last probe run saw the Hub API down.*rerun the smoke after the next fire/);
+  await probeFails(probeText().replace(/^mobile_deploy_hub_service_up\{.*$/m, ''), /no mobile_deploy_hub_service_up\{service="hub-api"\} sample/);
+});
+
+test('probe, an unbounded label, a host outside the host keys or a kind outside the kinds fails naming it', async () => {
+  const text = probeText();
+  await probeFails(text.replace('mobile_deploy_hub_signals{host="linux",kind="starving"}', 'mobile_deploy_hub_signals{host="linux",kind="starving",lease_id="l-1"}'), /carries the label lease_id/);
+  await probeFails(text.replace('mobile_deploy_hub_peer_unreachable{host="mac"}', 'mobile_deploy_hub_peer_unreachable{host="pixel"}'), /carries host="pixel"/);
+  await probeFails(text.replace('kind="away"', 'kind="x"'), /carries kind="x"/);
+});
+
+test('probe, a missing or malformed peer sample fails naming the host', async () => {
+  const text = probeText();
+  await probeFails(text.replace(/^mobile_deploy_hub_peer_unreachable\{host="mac"\} .*$/m, ''), /no mobile_deploy_hub_peer_unreachable\{host="mac"\} sample of 0 or 1/);
+  await probeFails(text.replace(/^(mobile_deploy_hub_peer_unreachable\{host="mac"\}) .*$/m, '$1 2'), /sample of 0 or 1 \(it is 2\)/);
+  // The serving host has no peer sample of its own: serving 'mac' needs the linux one instead.
+  await probeFails(text, /no mobile_deploy_hub_peer_unreachable\{host="linux"\} sample/, { extra: { serving: 'mac' } });
+});
+
+test('probe, a missing or malformed signals sample fails naming the pair', async () => {
+  const text = probeText();
+  await probeFails(text.replace(/^mobile_deploy_hub_signals\{host="mac",kind="retire"\} .*$/m, ''), /no mobile_deploy_hub_signals\{host="mac",kind="retire"\} sample/);
+  await probeFails(text.replace(/^(mobile_deploy_hub_signals\{host="linux",kind="pending"\}) .*$/m, '$1 -1'), /is -1, not a non-negative integer/);
+  await probeFails(text.replace(/^(mobile_deploy_hub_signals\{host="linux",kind="pending"\}) .*$/m, '$1 1.5'), /is 1.5, not a non-negative integer/);
+});
+
+test('probe, a foreign family or a line that is not a sample fails; comments and blank lines are skipped', async () => {
+  await probeFails(`${probeText()}mobile_deploy_hub_other 1\n`, /carries the family mobile_deploy_hub_other/);
+  await probeFails(`${probeText()}go_goroutines 4\n`, /carries the family go_goroutines/);
+  await probeFails(`${probeText()}not a sample line\n`, /has a line that is not a sample: "not a sample line"/);
+  await probeFails(`${probeText()}mobile_deploy_hub_signals{host=linux} 1\n`, /has a line that is not a sample/);
+  assert.equal((await probeRun(`\n# a comment\n\n${probeText()}\n# trailing\n`)).result.ageS, 30);
+});
+
+test('probe, arguments are checked: a ref, a directory, a serving host key', async () => {
+  await assert.rejects(probeCheck({ dir: '/x' }), TypeError);
+  await assert.rejects(probeCheck({ ref: 'v1', dir: '' }), TypeError);
+  await assert.rejects(probeCheck({ ref: 'v1', dir: '/x', serving: 'pixel' }), TypeError);
+});
+
+test('probe, a fake fs is honoured: the file is read through it and nothing is written', async () => {
+  const text = probeText();
+  const calls = [];
+  const fs = {
+    statSync: path => { calls.push(['stat', path]); return { isFile: () => true, mode: 0o100644 }; },
+    readFileSync: path => { calls.push(['read', path]); return text; },
+  };
+  const result = await probeCheck({ ref: 'v1.2.66', dir: '/fake/dir/', fs, now: () => PNOW });
+  assert.equal(result.path, '/fake/dir/mobile-deploy-hub.prom');
+  assert.deepEqual(calls, [['stat', '/fake/dir/mobile-deploy-hub.prom'], ['read', '/fake/dir/mobile-deploy-hub.prom']]);
+});
+
+test('probe, in the smoke: step 5h runs after capacity and before retire; the OK line is unchanged; a failure retires the phone', async () => {
+  const d = probeDir(probeText({ at: 1_000_000 - 5000 }));
+  try {
+    const w = world();
+    const line = await w.run({ probe: true, probeDir: d.dir });
+    assert.equal(line, 'HUB_SMOKE_OK v1.2.53 res-smoke-x leasable after 0 ms');
+    const at = prefix => w.lines.findIndex(entry => entry.startsWith(prefix));
+    assert.ok(at('HUB_SMOKE release:') < at('HUB_SMOKE probe:') && at('HUB_SMOKE probe:') < at('HUB_SMOKE retire:'));
+    assert.deepEqual(verbs(w), ['registry list', 'registry add', 'lease', 'status', 'release', 'registry retire', 'lease', 'status'], 'the probe phase takes nothing');
+  } finally { d.done(); }
+  const empty = probeDir(null);
+  try {
+    const w = world();
+    await assert.rejects(w.run({ probe: true, probeDir: empty.dir }), error => error.step === 'probe' && /^HUB_SMOKE_FAILED probe: .*candybar resume mobile-deploy-hub-health/.test(error.message));
+    assert.ok(w.retired, 'the phone is retired');
+    assert.ok(w.lines.some(entry => entry.startsWith('HUB_SMOKE_FAILED probe:')));
+  } finally { empty.done(); }
+});
+
+test('probe: false (the hubSmoke default) is the exact existing call list and reads no file', async () => {
+  const w = world();
+  await w.run({ probeDir: '/nonexistent/probe-dir' });
+  assert.deepEqual(verbs(w), ['registry list', 'registry add', 'lease', 'status', 'release', 'registry retire', 'lease', 'status']);
+  assert.ok(!w.lines.some(entry => entry.startsWith('HUB_SMOKE probe:')));
+  const bare = world();
+  await assert.rejects(bare.run({ probe: 'yes' }), error => error instanceof TypeError && /probe is a boolean/.test(error.message));
+  await assert.rejects(bare.run({ probe: 1 }), TypeError);
+  assert.deepEqual(bare.log, [], 'nothing was registered');
+});
+
+test('the CLI arguments: the probe phase is on by default and --no-probe skips it, with the other flags', () => {
+  assert.equal(parseSmokeArgs([]).probe, true);
+  assert.equal(parseSmokeArgs(['--no-probe']).probe, false);
+  assert.deepEqual(parseSmokeArgs(['--no-probe', '--no-capacity', '--ref', 'v1.2.66']), { hubDevice: 'hub-device', ref: 'v1.2.66', holds: true, stream: true, restart: false, lanes: false, history: false, signals: true, capacity: false, probe: false });
+  assert.throws(() => parseSmokeArgs(['--probe']), /\[--no-capacity\] \[--no-probe\] \(unknown: --probe\)/);
+});
+
+test('runEntry forwards probe (true by default, false for --no-probe)', async () => {
+  const calls = [];
+  const seams = { smoke: async options => { calls.push(options); }, makeCli: command => `cli:${command}`, defaultRef: () => 'v-default' };
+  assert.equal(await runEntry([], seams), 0);
+  assert.equal(await runEntry(['--no-probe'], seams), 0);
+  assert.deepEqual(calls.map(({ probe }) => probe), [true, false]);
 });

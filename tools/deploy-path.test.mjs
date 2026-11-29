@@ -13,11 +13,11 @@ import { fileURLToPath } from 'node:url';
 // The deploy path's entry points (relative to the repo root): a directory stands for its non-test .mjs files, a file for itself.
 export const DEPLOY_PATH = Object.freeze(['tools/ci/commands', 'tools/catchup', 'tools/ci/hub.mjs', 'tools/ci/macwatch.mjs', 'tools/deploy.mjs']);
 // What the deploy path must never reach: a file, or a directory (trailing slash) with everything under it.
-export const FORBIDDEN = Object.freeze(['tools/device/claims.mjs', 'tools/device/forward.mjs', 'tools/registry/', 'tools/hub-api/', 'tools/host-agent/', 'tools/hub-client.mjs']);
-// The v1c modules (Epics 11 and 12), by file: the signals judgement, the capacity estimate and its fold, answer and pending ledger. They are
-// covered by the directory entries above too, and named here so that moving one elsewhere (out of tools/registry/ or tools/hub-api/) cannot
+export const FORBIDDEN = Object.freeze(['tools/device/claims.mjs', 'tools/device/forward.mjs', 'tools/registry/', 'tools/hub-api/', 'tools/host-agent/', 'tools/hub-client.mjs', 'tools/probe/']);
+// The v1c modules (Epics 11 to 13), by file: the signals judgement, the capacity estimate and its fold, answer and pending ledger, and the health probe
+// (Story 13.3). They are covered by the directory entries above too, and named here so that moving one elsewhere (out of tools/registry/ or tools/hub-api/) cannot
 // take it out of the deploy path's reach unnoticed (Story 12.7).
-export const V1C = Object.freeze(['tools/registry/signals.mjs', 'tools/registry/capacity.mjs', 'tools/hub-api/capacity-fold.mjs', 'tools/hub-api/capacity-answer.mjs', 'tools/hub-api/pending.mjs']);
+export const V1C = Object.freeze(['tools/registry/signals.mjs', 'tools/registry/capacity.mjs', 'tools/hub-api/capacity-fold.mjs', 'tools/hub-api/capacity-answer.mjs', 'tools/hub-api/pending.mjs', 'tools/probe/health-probe.mjs']);
 
 const repoRoot = resolve(fileURLToPath(new URL('../', import.meta.url)));
 
@@ -65,7 +65,8 @@ export function violations(root, { deployPath = DEPLOY_PATH, forbidden = FORBIDD
 test('the deploy path tables are frozen data that name the v1b code', () => {
   assert.ok(Object.isFrozen(DEPLOY_PATH) && Object.isFrozen(FORBIDDEN));
   assert.deepEqual([...DEPLOY_PATH], ['tools/ci/commands', 'tools/catchup', 'tools/ci/hub.mjs', 'tools/ci/macwatch.mjs', 'tools/deploy.mjs']);
-  for (const path of ['tools/device/claims.mjs', 'tools/device/forward.mjs', 'tools/registry/', 'tools/hub-api/', 'tools/host-agent/', 'tools/hub-client.mjs']) assert.ok(FORBIDDEN.includes(path), path);
+  assert.deepEqual([...FORBIDDEN], ['tools/device/claims.mjs', 'tools/device/forward.mjs', 'tools/registry/', 'tools/hub-api/', 'tools/host-agent/', 'tools/hub-client.mjs', 'tools/probe/']);
+  for (const path of ['tools/device/claims.mjs', 'tools/device/forward.mjs', 'tools/registry/', 'tools/hub-api/', 'tools/host-agent/', 'tools/hub-client.mjs', 'tools/probe/']) assert.ok(FORBIDDEN.includes(path), path);
 });
 
 test('the live deploy path imports nothing forbidden, directly or transitively', () => {
@@ -77,7 +78,7 @@ test('the live deploy path imports nothing forbidden, directly or transitively',
 
 test('no deploy entry reaches a v1c module: each exists, is covered by FORBIDDEN, and the scan with the V1C table finds nothing', () => {
   assert.ok(Object.isFrozen(V1C));
-  assert.deepEqual([...V1C], ['tools/registry/signals.mjs', 'tools/registry/capacity.mjs', 'tools/hub-api/capacity-fold.mjs', 'tools/hub-api/capacity-answer.mjs', 'tools/hub-api/pending.mjs']);
+  assert.deepEqual([...V1C], ['tools/registry/signals.mjs', 'tools/registry/capacity.mjs', 'tools/hub-api/capacity-fold.mjs', 'tools/hub-api/capacity-answer.mjs', 'tools/hub-api/pending.mjs', 'tools/probe/health-probe.mjs']);
   for (const file of V1C) {
     assert.ok(isFile(join(repoRoot, file)), `${file} exists`);
     assert.ok(forbiddenHit(repoRoot, join(repoRoot, file), FORBIDDEN) !== null, `${file} is covered by FORBIDDEN`);

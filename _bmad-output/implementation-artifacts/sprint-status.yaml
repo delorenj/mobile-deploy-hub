@@ -163,7 +163,7 @@ development_status:
   epic-13: backlog
   13-1-the-probe-reads-the-hub-api-and-writes-the-textfile: done
   13-2-the-probe-runs-as-a-candybar-job: done
-  13-3-ship-the-probe-release: backlog
+  13-3-ship-the-probe-release: awaiting-operator
   epic-13-retrospective: optional
 
   epic-14: backlog
