@@ -57,14 +57,14 @@ test('ADB did not answer is explicit degradation while Registry and capacity rem
   const view = await readFarmSnapshot(fixture({ ...empty, phones: [{ ...phone('s24', 'unknown'), presence: 'adb did not answer' }] }));
   assert.equal(view.degraded, true);
   assert.ok(view.errors.some(e => e.source === 'adb' && e.error === 'no-answer'));
-  assert.equal(view.registry.resources.length, 4);
+  assert.equal(view.registry.resources.length, listed.resources.length);
 });
 
 test('format, declared resources and profiles stay separate from observations and instances', async () => {
   const view = await readFarmSnapshot(fixture());
   assert.equal(view.format, FARM_FORMAT);
   assert.equal(view.registry.revision, 4);
-  assert.deepEqual(view.registry.resources.map(r => r.id), ['s24', 's26', 'ios-lane', 'emulator']);
+  assert.deepEqual(view.registry.resources.map(r => r.id), ['s24', 's26', 'ios-lane', 'res-holocene-auto', 'emulator']);
   assert.equal(view.registry.resources.find(r => r.id === 'ios-lane').availability.observation.state, 'unknown');
   assert.equal(view.registry.resources.find(r => r.id === 's24').availability.available, false);
   assert.equal(view.emulator.capacity.configured, 2);
@@ -121,7 +121,7 @@ test('timeout returns degraded, without losing the readable Registry and emulato
   const result = await readFarmSnapshot({ ...fixture(empty, { statusView: () => new Promise(() => {}) }), timeoutMs: 12 });
   assert.equal(result.degraded, true);
   assert.ok(result.errors.some(e => e.source === 'status' && e.error === 'timeout'));
-  assert.equal(result.registry.resources.length, 4);
+  assert.equal(result.registry.resources.length, listed.resources.length);
   assert.equal(result.registry.resources[0].availability.observation.state, 'unknown');
   assert.equal(result.emulator.capacity.configured, 2);
   await assert.rejects(readFarmSnapshot({ timeoutMs: FARM_TIMEOUT_MS + 1 }), /timeoutMs/);
@@ -141,7 +141,7 @@ test('missing Registry is an explicitly degraded seed, and a failed policy keeps
   assert.equal(missing.registry.source, 'seed');
   assert.deepEqual(missing.errors, [{ source: 'registry', error: 'missing' }]);
   const failed = await readFarmSnapshot(fixture(empty, { policy: () => { throw Object.assign(Error('private path'), { code: 'POLICY_FAILED' }); } }));
-  assert.equal(failed.registry.resources.length, 4);
+  assert.equal(failed.registry.resources.length, listed.resources.length);
   assert.ok(failed.errors.some(row => row.source === 'policy' && row.error === 'POLICY_FAILED'));
   assert.equal(failed.sources.status.state, 'unknown');
   assert.equal(JSON.stringify(failed).includes('private path'), false);
@@ -183,7 +183,7 @@ test('production child returns the same projection from scratch authorities with
     const answer = await readFarmSnapshot({ env });
     assert.equal(answer.registry.revision, 1);
     assert.equal(answer.format, FARM_FORMAT);
-    assert.equal(answer.registry.resources.length, 4);
+    assert.equal(answer.registry.resources.length, listed.resources.length);
     assert.equal(answer.registry.resources[0].availability.available, false);
     assert.equal(process.pid, pid);
     assert.deepEqual([readdirSync(locks), readFileSync(join(locks, 'registry.json'), 'utf8'), readdirSync(events), readFileSync(join(events, 'proof.jsonl'), 'utf8')], before);
@@ -272,7 +272,7 @@ test('production timeout retains readable Registry/capacity when the Claims lock
     assert.equal(answer.degraded, true);
     assert.ok(answer.errors.some(row => row.source === 'farm-worker' && row.error === 'timeout'));
     assert.equal(answer.registry.revision, 1);
-    assert.equal(answer.registry.resources.length, 4);
+    assert.equal(answer.registry.resources.length, listed.resources.length);
     assert.equal(answer.emulator.capacity.configured, 2);
     assert.ok(answer.registry.resources.every(row => row.availability.available === false));
   } finally { rmSync(root, { recursive: true, force: true }); }

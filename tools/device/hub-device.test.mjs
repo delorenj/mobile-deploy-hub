@@ -8,7 +8,7 @@ import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAdb, findPhone } from '../ci/lib/adb.mjs';
-import { loadDevices } from '../ci/lib/devices.mjs';
+import { loadPhoneDevices as loadDevices, phoneDevicesFile } from '../ci/phone-fixtures.mjs';
 import { acquireLease, releaseLease, reserve, withLock } from '../ci/lib/lock.mjs';
 import { readEvents } from '../ci/lib/events.mjs';
 import { writeMonthOfEvents } from '../ci/test-fixtures.mjs';
@@ -63,7 +63,7 @@ function fixture() {
   const adb = join(root, 'adb');
   writeFileSync(adb, fakeAdb(state));
   chmodSync(adb, 0o755);
-  const env = { PATH: process.env.PATH, HOME: root, USER: 'tester', HUB_ADB: adb, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_DEVICE_POLL_MS: '5', HUB_DEVICE_PHONE_SLICE_MS: '300', HUB_ADB_SERVER_PORT: '5037' };
+  const env = { HUB_DEVICES: phoneDevicesFile, PATH: process.env.PATH, HOME: root, USER: 'tester', HUB_ADB: adb, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_DEVICE_POLL_MS: '5', HUB_DEVICE_PHONE_SLICE_MS: '300', HUB_ADB_SERVER_PORT: '5037' };
   // The same two phones on the hub's adb wire (status asks it, never the adb binary): `away-<serial>` leaves one out, `unauth-<serial>` lists it unauthorized.
   const wire = fakeWire({ listed: () => [S24_SERIAL, SERIAL].filter(serial => !existsSync(join(state, `away-${serial}`))).map(serial => ({ id: `adb-${serial}-zz._adb-tls-connect._tcp`, state: existsSync(join(state, `unauth-${serial}`)) ? 'unauthorized' : 'device', model: serial === SERIAL ? 'SM_S948U' : 'SM_S928U' })) });
   const run = async (argv, extra = {}) => {

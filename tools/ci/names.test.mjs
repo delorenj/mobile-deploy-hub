@@ -92,8 +92,8 @@ test('fleetOf refuses a reserved extra phone with a plain Error (no code), and b
   assert.throws(() => fleetOf(extra('Pixel 7')), error => error.code === undefined && /may not be/.test(error.message), 'not a slug');
   assert.throws(() => fleetOf(extra(g(29, 'p'))), error => error.code === undefined && /may not be/.test(error.message), '29 characters');
   assert.equal(fleetOf(extra(g(28, 'p')))[0].device, g(28, 'p'), '28 characters loads');
-  assert.deepEqual(fleetOf(devices).map(phone => [phone.device, phone.lock]), [['s24', 's24'], ['s26', 'adb']]);
-  assert.deepEqual(fleetOf(extra('Pixel')).map(phone => phone.lock), ['pixel', 'adb']);
+  assert.deepEqual(fleetOf(devices).map(phone => [phone.device, phone.lock]), [['s24', 's24'], ['s26', 'adb'], ['holocene-auto', 'res-holocene-auto']]);
+  assert.deepEqual(fleetOf(extra('Pixel')).map(phone => phone.lock), ['pixel', 'adb', 'res-holocene-auto']);
 });
 
 test('the CLI\'s own device words are reserved', () => {

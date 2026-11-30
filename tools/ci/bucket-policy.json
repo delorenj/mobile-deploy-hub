@@ -48,6 +48,8 @@
         "arn:aws:s3:::builds/earshot/inflight.json",
         "arn:aws:s3:::builds/gruvato/latest.json",
         "arn:aws:s3:::builds/gruvato/inflight.json",
+        "arn:aws:s3:::builds/holocene-auto/latest.json",
+        "arn:aws:s3:::builds/holocene-auto/inflight.json",
         "arn:aws:s3:::builds/shortwave/latest.json",
         "arn:aws:s3:::builds/shortwave/inflight.json",
         "arn:aws:s3:::builds/tower-of-lost-things/latest.json",
