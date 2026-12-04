@@ -1,5 +1,25 @@
 # MOBI-57: physical-iPad touch prerequisite checkpoint
 
+**2026-12-04 update. The reserved host setup is complete; the physical
+device prerequisite remains unavailable. No working physical-touch route is
+claimed.**
+
+- Xcode first-launch status now returns **0** on `hub-mac` (selected
+  `/Applications/Xcode.app/Contents/Developer`, Xcode 27.2 / 27B52).
+- The Mac’s device inventory lists the physical iPad Pro 12.9-inch (6th
+  generation) as paired and booted, but its connection state is
+  `unavailable`, DDI services are unavailable, and `devicectl` reports
+  `AMDevicePowerAssertionCreate ... has not responded`. Its last successful
+  connection was 2026-11-30. The live hub has no active Mac locks, waiters
+  or Reservations.
+- The physical touch bridge, exclusive lease proof, fresh app identity,
+  capture, save backup/journal and verified restoration have therefore not
+  been run. The checkpoint in the sections below remains the evidence for
+  AC2–AC4 and must be re-evaluated when the iPad is awake, unlocked and
+  reachable on the home network.
+
+The original 2026-11-30 diagnosis follows.
+
 **2026-11-30, 17:36–17:46 UTC. Outcome: blocked at a demonstrated reserved
 host package/license boundary. No working physical-touch route is claimed.**
 
@@ -147,11 +167,15 @@ alone is never a working-window/touch assertion.
    TOLT PM owns Globe Chimney, Pancake Stack and Dandelion gameplay acceptance.
    **There is no working-route handoff yet.**
 
-AC1 diagnosis and authority boundary are evidenced. AC2 physical touch, AC3 safe
-capture/fresh launch/backup/journal/restoration and AC4 working-route handoff remain
-**NOT RUN / NOT SATISFIED**, not waived. No Lease, app launch/termination, device
-input, screenshot, save read/write, setup, license acceptance or access change was
-performed by this worker.
+AC1 diagnosis and authority boundary are evidenced; the Xcode first-launch
+prerequisite was subsequently completed on 2026-12-04. AC2 physical touch,
+AC3 safe capture/fresh launch/backup/journal/restoration and AC4 working-route
+handoff remain **NOT RUN / NOT SATISFIED**, not waived. The physical iPad is
+currently unreachable from `hub-mac`, so no further guarded device work has
+been performed. No Lease, app launch/termination, device input, screenshot,
+save read/write, setup, license acceptance or access change was performed by
+the hub PM worker; the prior separate operator setup is not represented as an
+AC2–AC4 pass.
 
 ## Source safety and checks
 
