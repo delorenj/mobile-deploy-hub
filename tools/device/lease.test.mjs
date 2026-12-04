@@ -449,7 +449,10 @@ test('a tomb is never listed and never blocks the lock name, not even for an old
 // ---- every hold on a Queued lock is recorded, with liveness (AD-2, AD-4, AD-9, AD-19, MOBI-27) ----
 
 const HOST_ID = 'test-machine-id';
-const T0 = Date.parse('2026-11-23T10:00:00Z');
+// T0 is two hours ago, kept inside the current UTC month. The Event Log is one file per month, read in month order, so a fixed date mixed
+// with events a test writes on the real clock reads back out of order once the real month moves on (v1.2.67's first release check, December).
+const MONTH_START = (() => { const d = new Date(); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); })();
+const T0 = Math.max(MONTH_START, Math.floor((Date.now() - 2 * 3600_000) / 60_000) * 60_000);
 const at = ms => new Date(ms).toISOString();
 // The event without its envelope (format, ts, host, host_id, hub_version), which Story 1.1 pins.
 const body = ({ format, ts, host, host_id, hub_version, resource, ...rest }) => rest; // Story 5.2: `resource` is additive (AD-2); the v1.2.46 body is what these tests pin, names.test.mjs pins `resource`
@@ -629,7 +632,7 @@ test('a job reclaim carries last_alive_at from the alive mtime (approx); a Lease
   const f = fixture();
   try {
     staleJob(f);
-    const lastAlive = Date.parse('2026-11-23T09:58:00Z');
+    const lastAlive = T0 - 2 * 60_000;
     writeFileSync(join(f.lock, 'alive'), '');
     utimesSync(join(f.lock, 'alive'), new Date(lastAlive), new Date(lastAlive));
     await lease(f, { id: 'after-job' });

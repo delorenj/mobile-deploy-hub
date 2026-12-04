@@ -129,7 +129,7 @@ test('no heavy on PATH is HUB_API_NO_HEAVY and nothing is bound', async () => {
 test('a log behind the file gets one registry-edit "recovered" before the seed writes', async () => {
   const s = scratch();
   try {
-    await applySeed({ env: s.env, devices: s.seams.devices, qaDevices: () => [], hostId: HOST, log: () => {} });
+    await applySeed({ env: s.env, devices: s.seams.devices, qaDevices: () => [], now: s.seams.now, hostId: HOST, log: () => {} });
     const doc = s.file();
     doc.rev = 3;
     doc.resources[0].name = 'drifted';
