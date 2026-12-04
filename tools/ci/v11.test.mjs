@@ -1130,6 +1130,15 @@ test('the v1.2.65 release notes (Epic 12) say what a reader of the tag must know
   assert.ok(text.indexOf('## v1.2.65') !== -1 && text.indexOf('## v1.2.65') < text.indexOf('## v1.2.64'), 'newest first');
 });
 
+test('the v1.2.67 release notes say v1.2.66 was red on a full build store, never on v1, and that its section ships whole', () => {
+  const text = readFileSync(notesPath, 'utf8');
+  const notes = releaseNotes(text, 'v1.2.67');
+  assert.ok(notes, 'docs/hub-releases.md has a v1.2.67 section');
+  for (const word of [/v1\.2\.66 \(Epic 13/, /no hub change/, /never on `v1`/, /Navi/, /minimum free drive threshold/, /Everything in the v1\.2\.66 section below ships in this pin/, /candybar pause mobile-deploy-hub-health/, /`v1\.2\.65`/, /--allow-downgrade/]) assert.match(notes, word);
+  assert.ok(notes.split('\n').every(line => !line.startsWith('## ')), 'no line of the section may look like a heading of the next release');
+  assert.ok(text.indexOf('## v1.2.67') < text.indexOf('## v1.2.66'), 'newest first');
+});
+
 test('the v1.2.64 release notes say v1.2.63 was red in an app hook, never on v1, and that its section ships whole', () => {
   const text = readFileSync(notesPath, 'utf8');
   const notes = releaseNotes(text, 'v1.2.64');

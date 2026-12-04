@@ -4,6 +4,10 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.67
+
+v1.2.66 (Epic 13: the health probe) with no hub change beyond TOLT-180's `tools/iap-review-shot.mjs` (a local App Store Connect tool, not on the deploy path; see the README). v1.2.66 was tagged and rolled back, never on `v1`: Tower, Green-in-Between and Gruvato were green, then Navi's release dry run was refused at its gate (`HUB_GATE_REFUSED`, s3) because the build store (MinIO on big-chungus) had reached its minimum free drive threshold with 32 GiB free on `/`. Nothing in the hub caused it; the disk has since been freed. Everything in the v1.2.66 section below ships in this pin, including the paused `mobile-deploy-hub-health` job (resume it only after `hosts:install` of this release), the probe smoke phase and its rollback: `candybar pause mobile-deploy-hub-health`, then `v1.2.65` (`mise run hosts:install -- --allow-downgrade` from a clean checkout at `v1.2.65`).
+
 ## v1.2.66
 
 Epic 13 (the hub is watched without opening a port), on top of v1.2.65, plus MOBI-7's read-only farm snapshot. A probe now reads the Hub API's own answers and writes them as Prometheus gauges into a node-exporter textfile, and a Candybar job fires it every 2 minutes on the one clock. The hub itself opens no port and writes no metrics file: the probe is the only writer. Nothing alerts on the Mac (NFR-8): a sleeping Mac is normal, so its view age and unreachable state are exposed as series only, and the probe never reads the Mac directly. The Prometheus rules that alert on these series land with the v1c close-out (Epic 17, `33GOD/monitoring`), not in this release.
