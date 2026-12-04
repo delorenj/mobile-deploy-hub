@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 11-24-2026 08:06
-last_updated: 2026-11-29
+last_updated: 2026-12-04
 project: Mobile Deploy Hub
 project_key: MOBI
 tracking_system: file-system
@@ -163,7 +163,7 @@ development_status:
   epic-13: backlog
   13-1-the-probe-reads-the-hub-api-and-writes-the-textfile: done
   13-2-the-probe-runs-as-a-candybar-job: done
-  13-3-ship-the-probe-release: awaiting-operator
+  13-3-ship-the-probe-release: done
   epic-13-retrospective: optional
 
   epic-14: backlog

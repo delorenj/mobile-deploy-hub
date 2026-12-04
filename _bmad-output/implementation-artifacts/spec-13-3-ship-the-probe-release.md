@@ -2,7 +2,7 @@
 title: 'Story 13.3: Ship the probe release (pre-release half)'
 type: 'chore'
 created: '2026-11-29'
-status: 'awaiting-operator'
+status: done
 operator_actions:
   - 'Merge this story branch into main and push main to origin; the release refuses a main that is not origin/main.'
   - 'Confirm `git ls-remote origin refs/tags/v1 refs/tags/v1.2.66` shows v1 on v1.2.65 and no v1.2.66 tag; if v1 moved or 1.2.66 is taken, retitle the `## v1.2.66` section of docs/hub-releases.md (and its test in tools/ci/v11.test.mjs) first. From a fresh clean clone of main on big-chungus, run `mise run release -- 1.2.66`; confirm every app strict dry run is green, v1 moved to v1.2.66, and `git show v1.2.66` carries the notes and a `Roll back:` line that names `candybar pause mobile-deploy-hub-health on big-chungus`.'
@@ -316,3 +316,18 @@ Status: awaiting-operator
 - The probe phase has never run against the real textfile. Its first live run is operator action 5. Its fixtures come from the probe's own `metricsText`.
 - The phase is on by default, so a smoke run before the job's first fire, or within one fire of a Hub API restart, fails loudly. The message says what to do, and `--no-probe` is the escape hatch.
 - The release must wait for the orchestrator to merge this branch and push main. The release refuses a main that is not origin/main.
+
+## Operator Confirmation
+
+Confirmed 2026-12-04: the external actions this story owed were carried out.
+
+- Merge this story branch into main and push main to origin; the release refuses a main that is not origin/main.
+- Confirm `git ls-remote origin refs/tags/v1 refs/tags/v1.2.66` shows v1 on v1.2.65 and no v1.2.66 tag; if v1 moved or 1.2.66 is taken, retitle the `## v1.2.66` section of docs/hub-releases.md (and its test in tools/ci/v11.test.mjs) first. From a fresh clean clone of main on big-chungus, run `mise run release -- 1.2.66`; confirm every app strict dry run is green, v1 moved to v1.2.66, and `git show v1.2.66` carries the notes and a `Roll back:` line that names `candybar pause mobile-deploy-hub-health on big-chungus`.
+- After the release runner confirms its runs are finished, run `mise run hosts:install` on big-chungus from a clean checkout at tag v1.2.66 (the Mac must be awake); confirm the Hub API and Host Agent /health readbacks print equal contract and hub_version, and that `~/.local/share/mobile-deploy-hub/current/tools/probe/health-probe.mjs` exists.
+- Resume, read back and prove the job: `candybar resume mobile-deploy-hub-health`, read it back with `candybar show mobile-deploy-hub-health` (enabled, schedule `*/2 * * * *`, the absolute argv), then `candybar run mobile-deploy-hub-health --wait` and confirm a terminal success `HUB_PROBE service=hub-api up=1` in `candybar history`, and that `~/.local/state/node-exporter-textfile/mobile-deploy-hub.prom` is current. Run `uv run candybar doctor --repo . --live --json` from the hub checkout and confirm no finding names the job and no native timer, cron or launchd interval competes with it.
+- Run `mise run hosts:smoke` on big-chungus (the probe phase is on by default; wait for the job to fire once first) and confirm HUB_SMOKE_OK v1.2.66 with a `HUB_SMOKE probe: ... up 1, peer mac unreachable ...` line.
+- Look at node-exporter: confirm the node-exporter container serves the `mobile_deploy_hub_*` series from the textfile directory (the series are visible in its metrics or in Prometheus).
+- Run `git unpushed` after the release and land what it lists; a clean report is the definition of done.
+- If the release is red or anything regresses: `candybar pause mobile-deploy-hub-health` first, then move v1 back to v1.2.65 and run `mise run hosts:install -- --allow-downgrade` from a clean checkout at v1.2.65 (the `Roll back:` line of the release tag says the same).
+
+_Appended by the bmad-loop orchestrator (`bmad-loop confirm`, #335): a human confirmed these external actions out of band, and the story was advanced from `awaiting-operator` to `done`._
