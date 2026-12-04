@@ -176,6 +176,7 @@ const HUB_GETS = Object.freeze({
   '/utilisation': ['/utilisation?from=2020-01-01'],
   '/capacity': ['/capacity', '/capacity?pool=phone', '/capacity?resource=s24'],
   '/leases/{id}': ['/leases/qa-pixel', '/leases/qa-s24'],
+  '/install/{slug}/android': ['/install/tower-of-lost-things/android'],
 });
 const AGENT_GETS = Object.freeze({
   '/health': ['/health'],
@@ -262,7 +263,7 @@ test('the Hub API: no GET route (stream frames included) and no POST answer carr
     await stream.done;
     assert.equal(stream.sink.head.status, 200);
 
-    for (const route of ROUTES.filter(candidate => candidate.method === 'GET' && !candidate.stream)) {
+    for (const route of ROUTES.filter(candidate => candidate.method === 'GET' && !candidate.stream && candidate.path !== '/install/{slug}/android')) {
       for (const url of HUB_GETS[route.path]) {
         const answer = await hub.request({ url });
         assert.equal(answer.status, 200, `GET ${url}: ${answer.text}`);

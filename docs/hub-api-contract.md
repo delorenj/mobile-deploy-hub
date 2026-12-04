@@ -60,8 +60,9 @@ The Hub API is the one writer of the Registry (design v1.1, AD-42). Holocene's p
 | POST | `/leases/{id}/force-release` | ForceRelease | 7.6, 7.8 | `claims.serviceForceRelease` |
 | POST | `/requests/{id}/cancel` | Cancel | 7.5 | `claims.cancel` |
 | POST | `/reservations/{run_key}/force-release` | ReservationForceRelease | 7.7 | `claims.forceReleaseReservation` |
+| GET | `/install/{slug}/android` | InstallApkRedirect | 13.1 | `s3.readObject` |
 
-`Calls` names the one library export a route runs, as `<module>.<export>`, so a client reads what a route does from the code that does it. The modules are `claims` (`tools/device/claims.mjs`), `store` (`tools/registry/store.mjs`), `events` (`tools/ci/lib/events.mjs`), `replica` (`tools/hub-api/replica.mjs`), `receipt` (`tools/ci/lib/receipt.mjs`) and `capacity` (`tools/registry/capacity.mjs`). `contract.test.mjs` checks each cell equals the route's `calls`, that the export is a function and that a service module imports it.
+`Calls` names the one library export a route runs, as `<module>.<export>`, so a client reads what a route does from the code that does it. The modules are `claims` (`tools/device/claims.mjs`), `store` (`tools/registry/store.mjs`), `events` (`tools/ci/lib/events.mjs`), `replica` (`tools/hub-api/replica.mjs`), `receipt` (`tools/ci/lib/receipt.mjs`), `capacity` (`tools/registry/capacity.mjs`), `s3` (`tools/ci/lib/s3.mjs`) and `sigv4` (`tools/ci/lib/sigv4.mjs`). `contract.test.mjs` checks each cell equals the route's `calls`, that the export is a function and that a service module imports it.
 
 ## Reserved
 
@@ -654,6 +655,19 @@ An error of these codes carries the named members besides the `Problem` fields a
 | `HUB_API_RESTARTING` | `retry` | Always `requeue`: the service is stopping, so ask again (a wait is placed again with the same `id`). `hub-client` raises the same code, with `api: false`, for a connection reset during a wait (the service died). |
 | `HUB_FORCE_RELEASE_JOB` | `repo`, `run`, `job` | The run to cancel instead (`owner/name`, the run id, the job name); each is `null` when unknown (a local run, the catch-up). |
 | `HUB_REPLICA_GAP` | `size` | The settled size of the pushed month's replica file, so the agent adopts it and pushes again from it. |
+
+### InstallApkRedirect
+
+`GET /install/{slug}/android`: returns a 302 redirect to a presigned URL for the current device APK of the app identified by `slug`. The presigned URL has a short TTL (300s) and `Cache-Control: private, no-store`. The endpoint is only reachable on the tailnet (enforced by Traefik binding to the Tailscale interface).
+
+Success (302):
+- Status 302 with `Location` header set to the presigned URL for the current device APK
+- No response body
+
+Error responses (problem+json):
+- 404 `HUB_NO_ROUTE` when `slug` is not configured in policy (`reason: unknown-slug`)
+- 404 `HUB_RESOURCE_NOT_FOUND` when the app has no current device build (`reason: no-build`)
+- 500 `HUB_API_ERROR` when presigning fails (`reason: presign-failed`)
 
 ## Request bodies
 

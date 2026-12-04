@@ -85,11 +85,17 @@ ${body}
 }
 
 // MOBI-17: a page is an anonymous object for some apps, so it links the device APK only when the policy publishes that
-// device edition (`apkLinks`, from lib/access.mjs). Otherwise the S26 gets its APK from adb, Quickdrop, the catch-up, or
-// the presigned link in the notification; the page says so instead of linking a URL that answers 403.
-function buttons(latest, { apkLinks = false } = {}) {
+// device edition (`apkLinks`, from lib/access.mjs). For private device editions, the page links the tailnet-only install
+// endpoint instead, which returns a fresh presigned URL on each tap. The S26 gets its APK from adb, Quickdrop, the
+// catch-up, or the presigned link in the notification; the page never links a URL that answers 403.
+function buttons(latest, { apkLinks = false, slug = '' } = {}) {
   const parts = [];
-  if (apkLinks && latest.android?.url) parts.push(`<a class="button" href="${attr(latest.android.url)}">Install APK${latest.android.bytes ? ` (${megabytes(latest.android.bytes)})` : ''}</a>`);
+  if (apkLinks && latest.android?.url) {
+    parts.push(`<a class="button" href="${attr(latest.android.url)}">Install APK${latest.android.bytes ? ` (${megabytes(latest.android.bytes)})` : ''}</a>`);
+  } else if (!apkLinks && latest.android?.url && slug) {
+    // Private device edition: link the tailnet-only install endpoint, not the private APK URL.
+    parts.push(`<a class="button" href="${attr(`/install/${slug}/android`)}">Install APK${latest.android.bytes ? ` (${megabytes(latest.android.bytes)})` : ''}</a>`);
+  }
   if (latest.ios?.install_url) parts.push(`<a class="button" href="${attr(latest.ios.install_url)}">Install on iPad</a>`);
   return parts.length > 0 ? `<div class="buttons">${parts.join('')}</div>` : '';
 }
@@ -131,11 +137,11 @@ export function appPage({ latest, history = [], releaseNotes = {}, access = null
   const body = `<h1>${html(latest.name)}</h1>
 <p class="muted">Newest deploy ${html(latest.version)}, commit <code>${html(short(latest.commit))}</code>, ${runLink}${latest.hub_ref ? `, hub ${html(latest.hub_ref)}` : ''}</p>
 <div class="card">
-${buttons(latest, { apkLinks })}
+${buttons(latest, { apkLinks, slug: latest.slug })}
 <ul>
 ${deviceItems(latest)}
 </ul>
-${latest.android && !apkLinks ? '<p class="muted">The Android build is private: it installs on the owner\'s phone through the deploy, and a download link arrives in the deploy notification.</p>' : ''}
+${latest.android && !apkLinks ? '<p class="muted">The Android build is private: it installs on the owner\'s phone through the deploy, and the Install APK button above links a tailnet-only endpoint that returns a fresh presigned URL on each tap.</p>' : ''}
 ${sizes ? `<p class="muted">${html(sizes)}</p>` : ''}
 </div>
 <section class="card"><h2>Release notes · ${html(latest.version)}</h2>${noteSections(releaseNotes[latest.version], { current: true })}</section>
@@ -168,7 +174,7 @@ export function indexPage(apps, { access = openAccess } = {}) {
     ? '<p class="muted">No builds yet. The first real deploy of each app publishes here.</p>'
     : apps.map(latest => `<div class="card">
 <h2>${access(latest.slug).pageOpen ? `<a href="${attr(`${latest.slug}/index.html`)}">${html(latest.name)}</a>` : html(latest.name)} ${html(latest.version)}</h2>
-${buttons(latest, { apkLinks: access(latest.slug).devicePublic })}
+${buttons(latest, { apkLinks: access(latest.slug).devicePublic, slug: latest.slug })}
 <ul>
 ${deviceItems(latest)}
 </ul>

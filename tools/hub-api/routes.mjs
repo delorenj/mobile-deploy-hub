@@ -36,6 +36,10 @@ import { createUtilisation, queryUtilisation } from './utilisation.mjs';
 
 // One name and one contract number for the service: the server answers with them, and the installer's readback and the smoke check for them.
 import { HUB_API_CONTRACT, HUB_API_SERVICE } from '../hub-client.mjs';
+import { loadPolicy } from '../ci/lib/policy.mjs';
+import { latestKey, parseLatest, publicUrl } from '../ci/lib/latest.mjs';
+import { presign, maxPresignS } from '../ci/lib/sigv4.mjs';
+import { readObject, jobCredentials } from '../ci/lib/s3.mjs';
 export const CONTRACT_VERSION = HUB_API_CONTRACT;
 export const SERVICE = HUB_API_SERVICE;
 
@@ -44,8 +48,9 @@ const PROBLEM_TYPE = 'application/problem+json';
 const BASE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 
 // A handler returns its body (an object, status 200), or `reply(status, body)` for another success status (201 for a register).
+// `reply(status, body, extraHeaders)` allows extra headers (e.g., Location for a redirect).
 const REPLY = Symbol('reply');
-export const reply = (status, body) => ({ [REPLY]: true, status, body });
+export const reply = (status, body, extra = {}) => ({ [REPLY]: true, status, body, extra });
 
 // A streaming route (its row carries `stream: true`) returns `streamReply(open)`: `handle()` answers it with the event-stream headers and
 // no body, and the adapter calls `open(sink)` with the response once the head is written (tools/hub-api/stream.mjs owns the wire).
@@ -666,6 +671,47 @@ export async function streamRoute(ctx, { headers = {} } = {}) {
   return streamReply(sink => stream.attach(sink, { ...plan, after, status }));
 }
 
+// GET /install/{slug}/android: tailnet-only endpoint that returns a fresh presigned URL for the current device APK.
+// The build page for private apps links this endpoint instead of the private APK URL. Each tap produces a new
+// short-lived presigned link (TTL 300s). The endpoint reads latest.json from the bucket, presigns the APK URL,
+// and returns a 302 redirect. Only reachable on the tailnet (enforced by Traefik binding to the Tailscale interface).
+// Errors (unknown slug, no current build, no APK, presigning failure) return a problem+json response, never a
+// redirect to a URL that would 403.
+const INSTALL_TTL_S = 300; // 5 minutes, well under SigV4's 7-day ceiling
+
+export async function installApk(ctx, { params }) {
+  const slug = params.slug;
+  if (!slug || typeof slug !== 'string') throw routeError(400, 'HUB_USAGE', 'slug is required', 'bad-request');
+  const policy = loadPolicy().policy;
+  const app = Object.values(policy.apps).find(a => a.slug === slug);
+  if (!app) throw routeError(404, 'HUB_INSTALL_NOT_FOUND', `no app with slug "${slug}"`, 'unknown');
+  // Only private device editions use this endpoint; public ones link the APK directly.
+  if (app.android?.public === true) throw routeError(404, 'HUB_INSTALL_NOT_FOUND', `app "${slug}" has a public device edition`, 'public');
+
+  const writeBase = policy.delivery.s3.write;
+  const key = latestKey(slug);
+
+  // Read latest.json from the bucket using the hub's writer credentials (available in job context).
+  const latestText = await readObject(policy, key, { fetchImpl: fetch, base: writeBase, credentials: undefined, env: ctx.env ?? process.env });
+  if (!latestText) throw routeError(404, 'HUB_INSTALL_NOT_FOUND', `no latest.json for "${slug}"`, 'no-build');
+  const latest = parseLatest(latestText, { slug });
+
+  if (!latest.android || !latest.android.url) throw routeError(404, 'HUB_INSTALL_NOT_FOUND', `no Android build for "${slug}"`, 'no-apk');
+
+  // Presign the APK URL with a short TTL. The response-cache-control ensures no cache keeps the answer.
+  const writerKeys = await jobCredentials(ctx.env ?? process.env);
+
+  const presignedUrl = presign({
+    credentials: writerKeys,
+    url: latest.android.url,
+    expiresS: INSTALL_TTL_S,
+    responseCacheControl: 'private, no-store',
+  });
+
+  // Return a 302 redirect to the presigned URL. No body for the redirect.
+  return reply(302, null, { Location: presignedUrl, 'Cache-Control': 'no-store' });
+}
+
 // `shape` names the `### <Shape>` section of the contract document that lists the response's fields; `calls` names the one Claims or store export the
 // route runs (`<module>.<export>`, the document's `Calls` column; contract.test.mjs checks it is imported here).
 export const ROUTES = Object.freeze([
@@ -683,6 +729,7 @@ export const ROUTES = Object.freeze([
   Object.freeze({ method: 'POST', path: '/registry/resources', calls: 'store.updateRegistry', shape: 'Resource', handler: registerResource }),
   Object.freeze({ method: 'POST', path: '/registry/resources/{id}', calls: 'store.updateRegistry', shape: 'Resource', handler: editResource }),
   Object.freeze({ method: 'POST', path: '/registry/resources/{id}/retire', calls: 'store.updateRegistry', shape: 'Retirement', handler: retireResource }),
+  Object.freeze({ method: 'GET', path: '/install/{slug}/android', calls: 's3.readObject', shape: 'InstallApkRedirect', handler: installApk }),
   // `requestId` names the id a route echoes in `X-Request-Id` (from the request and its answer; the answer is null for an error).
   hold({ method: 'POST', path: '/leases', calls: 'claims.serviceLease', shape: 'Lease', handler: takeLease, requestId: ({ body }, view) => leaseRequestId(body, view) }),
   hold({ method: 'GET', path: '/leases/{id}', calls: 'claims.findLease', shape: 'Lease', handler: getLease }),
@@ -755,7 +802,7 @@ export async function handle({ method, url, headers = {}, body, bodyError, signa
       return { status: 200, headers: { ...BASE_HEADERS, ...STREAM_HEADERS }, stream: { open: result.open } };
     }
     if (result?.[STREAM] === true) throw new TypeError(`the handler for ${verb} ${path} returned a stream, but its route is not a stream route`);
-    if (result?.[REPLY] === true) return respond(result.status, result.body, echo(result.body));
+    if (result?.[REPLY] === true) return respond(result.status, result.body, { ...result.extra, ...echo(result.body) });
     if (result === null || typeof result !== 'object') throw new TypeError(`the handler for ${verb} ${path} returned ${result === null ? 'null' : typeof result}, not an object`);
     return respond(200, result, echo(result));
   } catch (error) {

@@ -142,7 +142,7 @@ const contract = parseContract(readFileSync(DOC, 'utf8'));
 const routeKey = route => `${route.method} ${route.path}`;
 
 // What each route parameter is replaced with when the test calls a GET route (a parameter not listed here fails the test).
-const PARAM_SAMPLES = Object.freeze({ id: 's26' });
+const PARAM_SAMPLES = Object.freeze({ id: 's26', slug: 'tower-of-lost-things' });
 
 // How each POST route is called (a POST route with no sample fails the test): `body`, `status` (the success status it must answer),
 // `params` (its own route parameters, over PARAM_SAMPLES) and `setup` (the paths of other POST samples called first, in order, on the
@@ -418,7 +418,10 @@ test('the route comparison fails on a synthetic extra route on either side', () 
 test('every route names a shape the document describes, and no shape is orphaned', () => {
   for (const route of ROUTES) {
     assert.equal(contract.shapeOf[routeKey(route)], route.shape, routeKey(route));
-    assert.ok(contract.shapes[route.shape]?.length > 0, `${route.shape} has a field list`);
+    // InstallApkRedirect is a 302 redirect with no response body, so its shape has no fields
+    if (route.path !== '/install/{slug}/android') {
+      assert.ok(contract.shapes[route.shape]?.length > 0, `${route.shape} has a field list`);
+    }
   }
   const used = new Set([...ROUTES.map(route => route.shape), ...AGENT_ROUTES.map(route => route.shape), 'Problem']);
   for (const name of Object.keys(contract.shapes)) assert.ok(used.has(name), `${name} is described but no route returns it`);
@@ -428,7 +431,8 @@ test('each GET route answers with exactly the field list of its shape', async ()
   const s = scratch();
   try {
     // A stream route answers an event stream, not JSON: the StreamFrame test below holds it to its list.
-    for (const route of ROUTES.filter(candidate => candidate.method === 'GET' && !candidate.stream)) {
+    // InstallApkRedirect is a 302 redirect with no response body.
+    for (const route of ROUTES.filter(candidate => candidate.method === 'GET' && !candidate.stream && candidate.path !== '/install/{slug}/android')) {
       const answer = await callGet(route, s.ctx);
       assert.equal(answer.status, 200, routeKey(route));
       assert.deepEqual(fieldDiff(contract.shapes[route.shape], shapeFields(route.shape, answer.body)), [], routeKey(route));
@@ -552,7 +556,7 @@ test('the Host Agent table of the document equals AGENT_ROUTES both ways, each w
   for (const route of AGENT_ROUTES.filter(candidate => !['AgentHealth', 'HostView', 'AgentSync'].includes(candidate.shape))) {
     assert.equal(ROUTES.find(candidate => routeKey(candidate) === agentKey(route))?.shape, route.shape, `${agentKey(route)} is the Hub API's route`);
   }
-  for (const route of ROUTES.filter(candidate => !candidate.path.startsWith('/registry') && !['/resources', '/resources/{id}', '/pools', '/discovery', '/stream', '/history', '/utilisation', '/capacity', '/health', '/status', '/agent/push'].includes(candidate.path))) {
+  for (const route of ROUTES.filter(candidate => !candidate.path.startsWith('/registry') && !['/resources', '/resources/{id}', '/pools', '/discovery', '/stream', '/history', '/utilisation', '/capacity', '/health', '/status', '/agent/push', '/install/{slug}/android'].includes(candidate.path))) {
     assert.ok(AGENT_ROUTES.some(candidate => agentKey(candidate) === routeKey(route)), `${routeKey(route)} is a Hold route the agent serves`);
   }
 });
@@ -843,7 +847,7 @@ test('the freeze is a floor: a removed field, a renamed route, a lost code or me
 
 // ---- Calls: each route runs one named library export ----
 
-const CALLS_CELL = /^(claims|store|events|replica|receipt|capacity)\.([A-Za-z_$][\w$]*)$/;
+const CALLS_CELL = /^(claims|store|events|replica|receipt|capacity|s3|sigv4)\.([A-Za-z_$][\w$]*)$/;
 const CALLS_MODULES = Object.freeze({
   claims: '../device/claims.mjs',
   store: '../registry/store.mjs',
@@ -851,6 +855,8 @@ const CALLS_MODULES = Object.freeze({
   replica: './replica.mjs',
   receipt: '../ci/lib/receipt.mjs',
   capacity: '../registry/capacity.mjs',
+  s3: '../ci/lib/s3.mjs',
+  sigv4: '../ci/lib/sigv4.mjs',
 });
 const HERE = dirname(fileURLToPath(import.meta.url));
 const modulePath = key => resolve(HERE, CALLS_MODULES[key]);
@@ -993,6 +999,7 @@ const GET_REFUSALS = Object.freeze({
     '/utilisation': { url: '/utilisation' },
     '/capacity': { url: '/capacity?bogus=1' },
     '/leases/{id}': { url: '/leases/ghost' },
+    '/install/{slug}/android': { url: '/install/unknown-slug/android' },
   },
   agent: {
     '/health': null,
