@@ -4,6 +4,10 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.69
+
+v1.2.68 with no hub change. v1.2.68 was tagged and rolled back, never on `v1`: Tower was green, then Green-in-Between's release dry run went red in its own `ios.device` hook, because its Godot import refused `res://ui/screens/hall_screen.gd` (it used `BallAvatar` as a type without preloading it, from Green-in-Between `f9d456ee`, POOL-312; fixed in Green-in-Between `657114c`). The failed job rerun on the same commit was red the same way, so it was the app, not the runner. Everything in the v1.2.68 section below ships in this pin, and with it the v1.2.67 and v1.2.66 sections: the paused `mobile-deploy-hub-health` job (resume it only after `hosts:install` of this release), the probe smoke phase and the rollback: `candybar pause mobile-deploy-hub-health`, then `v1.2.65` (`mise run hosts:install -- --allow-downgrade` from a clean checkout at `v1.2.65`).
+
 ## v1.2.68
 
 v1.2.67 with no hub change. v1.2.67 was tagged and rolled back, never on `v1`: Tower, Green-in-Between and Gruvato were green, then Navi's release dry run went red in its own `android.export` hook (Gradle `:app:packageRelease`, `IncrementalSplitterRunnable`) with no Navi app change since its last green dry run. The failed job alone, rerun on the same run (47408993120), was green, so the failure was transient on the runner. Everything in the v1.2.67 section below ships in this pin, and with it the v1.2.66 section: the paused `mobile-deploy-hub-health` job (resume it only after `hosts:install` of this release), the probe smoke phase and the rollback: `candybar pause mobile-deploy-hub-health`, then `v1.2.65` (`mise run hosts:install -- --allow-downgrade` from a clean checkout at `v1.2.65`).
