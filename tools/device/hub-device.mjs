@@ -156,7 +156,7 @@ export function parseArgs(argv) {
 
 const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
-const USAGE = 'usage: hub-device lease s24|s26|phone --for <dur> --why <text> [--wait <dur>] [--no-connect] [--id ID] [--pid N] [--holder WHO] [--env-serial NAME]... [--json] [--verbose] | lease ipad|mac --for <dur> --why <text> [--wait <dur>] [--no-connect] [--id ID] [--holder WHO] [--json] | lease emulator [--profile NAME] --for <dur> --why <text> [--wait <dur>] [--id ID] [--pid N] [--holder WHO] [--env-serial NAME]... [--json] | release [emulator] [<lease_id>|--any] [--resource R] [--holder WHO] | extend [<lease_id>] --for <dur> [--override <why>] [--resource R] [--holder WHO] [--json] | cancel <request_id> [--resource R] [--pool P] [--why <text>] [--holder WHO] [--json] | force-release <lease_id> --why <text> [--resource R] [--holder WHO] [--json] | force-release emulator-<n> --why <text> [--holder WHO] [--json] | force-release --reservation <run_key> --why <text> [--name adb|mac-ios] [--holder WHO] [--json] | status [--json] | discover [--json] | reservation release --run <key> [--name adb|mac-ios] [--json] | run s24|s26|phone|emulator [--profile NAME] [--for <dur>] [--why <text>] [--wait <dur>] [--holder WHO] [--env-serial NAME]... [--verbose] -- <cmd...> | lease --match <query> --for <dur> --why <text> [--wait <dur>] [--no-connect] [--id ID] [--pid N] [--holder WHO] [--env-serial NAME]... [--json] [--verbose] | run --match <query> [--for <dur>] [--why <text>] [--wait <dur>] [--holder WHO] [--env-serial NAME]... [--verbose] -- <cmd...> | registry add --kind K --name N [--model M] [--serial S] [--udid U] [--profile P] [--host H] [--cap k=v]... [--if-rev N] [--why <text>] [--holder WHO] [--json] | registry edit <id> [--name N] [--cap k=v]... [--uncap k]... [--if-rev N] [--why <text>] [--holder WHO] [--json] | registry retire <id> [--if-rev N] [--why <text>] [--holder WHO] [--json] | registry list [--json] | capacity [--pool <name>|--resource <id>] [--days n | --from <iso> --to <iso>] [--json]';
+const USAGE = 'usage: hub-device lease s24|s26|phone --for <dur> --why <text> [--wait <dur>] [--no-connect] [--id ID] [--pid N] [--holder WHO] [--env-serial NAME]... [--json] [--verbose] | lease ipad|mac --for <dur> --why <text> [--wait <dur>] [--no-connect] [--id ID] [--holder WHO] [--json] | lease emulator [--profile NAME] --for <dur> --why <text> [--wait <dur>] [--id ID] [--pid N] [--holder WHO] [--env-serial NAME]... [--json] | release [emulator] [<lease_id>|--any] [--resource R] [--holder WHO] | extend [<lease_id>] --for <dur> [--override <why>] [--resource R] [--holder WHO] [--json] | cancel <request_id> [--resource R] [--pool P] [--why <text>] [--holder WHO] [--json] | force-release <lease_id> --why <text> [--resource R] [--holder WHO] [--json] | force-release emulator-<n> --why <text> [--holder WHO] [--json] | force-release --reservation <run_key> --why <text> [--name adb|mac-ios] [--holder WHO] [--json] | status [--json] | discover [--json] | reservation release --run <key> [--name adb|mac-ios] [--json] | run s24|s26|phone|emulator [--profile NAME] [--for <dur>] [--why <text>] [--wait <dur>] [--holder WHO] [--env-serial NAME]... [--verbose] -- <cmd...> | lease --match <query> --for <dur> --why <text> [--wait <dur>] [--no-connect] [--id ID] [--pid N] [--holder WHO] [--env-serial NAME]... [--json] [--verbose] | run --match <query> [--for <dur>] [--why <text>] [--wait <dur>] [--holder WHO] [--env-serial NAME]... [--verbose] -- <cmd...> | registry add --kind K --name N [--model M] [--serial S] [--udid U] [--profile P] [--host H] [--cap k=v]... [--if-rev N] [--why <text>] [--holder WHO] [--json] | registry edit <id> [--name N] [--cap k=v]... [--uncap k]... [--if-rev N] [--why <text>] [--holder WHO] [--json] | registry retire <id> [--if-rev N] [--why <text>] [--holder WHO] [--json] | registry list [--json] | capacity [--pool <name>|--resource <id>] [--days n | --from <iso> --to <iso>] [--json] | enroll --name N [--model M] [--serial S] [--udid U] [--host H] [--why <text>] [--holder WHO] [--json] [--wait] [--verify]';
 
 // Leases are honoured only by a hub whose lock.mjs knows them. The catch-up runs from the installed release, and an
 // older one sees a lease's short-lived pid as a dead job and reclaims the lock at once, so lease and run say so.
@@ -842,6 +842,226 @@ function printRegistryList(result, context) {
   for (const pool of result.pools) stdout(`  ${pool.name}  ${pool.kind}  ${pool.members.join(',') || '-'}${pool.gate ? `  gate ${pool.gate}` : ''}`);
 }
 
+// `enroll --name N [--model M] [--serial S] [--udid U] [--host H] [--why <text>] [--holder WHO] [--json] [--wait] [--verify]`: enroll a device with validation and lifecycle events
+async function enrollCommand(parsed, context) {
+  const { env, stdout, stderr } = context;
+  
+  // Validate required parameters
+  if (!parsed.flags.name) throw usage('enroll requires --name <device_name>');
+  
+  // Check for security constraints - no shell commands from browser
+  if (parsed.flags.name.includes(';') || parsed.flags.name.includes('|') || parsed.flags.name.includes('&')) {
+    throw usage('device name contains invalid characters');
+  }
+  
+  const input = {
+    name: parsed.flags.name,
+    model: parsed.flags.model || null,
+    serial: parsed.flags.serial || null,
+    udid: parsed.flags.udid || null,
+    host: parsed.flags.host || 'linux', // Default to Linux for Android devices
+    why: parsed.flags.why || 'device enrollment',
+    holder: parsed.flags.holder || 'hub-device',
+    wait: Boolean(parsed.flags.wait),
+    verify: Boolean(parsed.flags.verify)
+  };
+  
+  // Validate identity information
+  if (!input.model && !input.serial && !input.udid) {
+    throw usage('enroll requires at least one of --model, --serial, or --udid');
+  }
+  
+  try {
+    // Step 1: Device discovery and validation
+    if (input.verify) {
+      await verifyDeviceIdentity(input, context);
+    }
+    
+    // Step 2: Check for existing device (collision detection)
+    const existingDevice = await checkExistingDevice(input, context);
+    if (existingDevice) {
+      if (input.wait) {
+        stderr(`HUB_DEVICE_ALREADY_EXISTS ${input.name} (id: ${existingDevice.id})`);
+        return claims.EXIT_OK;
+      } else {
+        throw usage(`device ${input.name} already exists with id ${existingDevice.id}`);
+      }
+    }
+    
+    // Step 3: Create device registry entry
+    const registryResult = await createDeviceRegistryEntry(input, context);
+    
+    // Step 4: Emit Bloodbank lifecycle event
+    await emitEnrollmentEvent(input, registryResult, context);
+    
+    // Step 5: Return enrollment result
+    if (parsed.flags.json) {
+      stdout(JSON.stringify({
+        success: true,
+        device_id: registryResult.id,
+        device_name: registryResult.name,
+        message: 'Device enrolled successfully',
+        timestamp: new Date().toISOString()
+      }));
+    } else {
+      stdout(`HUB_DEVICE_ENROLLED ${registryResult.name} ${registryResult.id}`);
+    }
+    
+    return claims.EXIT_OK;
+    
+  } catch (error) {
+    if (error.code === 'HUB_DEVICE_ALREADY_EXISTS') {
+      stderr(`HUB_DEVICE_ALREADY_EXISTS ${input.name}: ${error.message}`);
+      return claims.exitCodeOf(error);
+    }
+    throw error;
+  }
+}
+
+// Verify device identity through ADB
+async function verifyDeviceIdentity(input, context) {
+  const { env, stderr, adbWire } = context;
+  
+  try {
+    // Use ADB to verify device identity
+    if (input.serial) {
+      const adbPath = require('../ci/lib/adb.mjs').adbPath(env);
+      const { runBounded } = require('../ci/lib/exec.mjs');
+      
+      // Get device properties via ADB
+      const properties = await runBounded(adbPath, ['shell', 'getprop'], { 
+        timeout: 10000,
+        env 
+      });
+      
+      // Parse properties to extract model and other details
+      const modelMatch = properties.match(/\[ro.product.model\]:\s*\[(.+)\]/);
+      const manufacturerMatch = properties.match(/\[ro.product.manufacturer\]:\s*\[(.+)\]/);
+      
+      const detectedModel = modelMatch ? modelMatch[1] : null;
+      const detectedManufacturer = manufacturerMatch ? manufacturerMatch[1] : null;
+      
+      if (input.model && detectedModel && input.model !== detectedModel) {
+        throw new Error(`model mismatch: expected ${input.model}, detected ${detectedModel}`);
+      }
+      
+      stderr(`HUB_DEVICE_VERIFIED ${input.serial}: model=${detectedModel}, manufacturer=${detectedManufacturer}`);
+    }
+    
+    return true;
+  } catch (error) {
+    throw new Error(`device verification failed: ${error.message}`);
+  }
+}
+
+// Check for existing device with same identity
+async function checkExistingDevice(input, context) {
+  const { env, registry } = context;
+  
+  try {
+    // Load current registry
+    const currentRegistry = registry ? registry : require('../registry/store.mjs').readRegistry({ env });
+    
+    if (!currentRegistry?.resources) return null;
+    
+    // Check for duplicate serial or UDID
+    for (const record of currentRegistry.resources) {
+      if (record.retired_at) continue; // Skip retired devices
+      
+      // Check for identity collision
+      if (input.serial && record.identity?.serial === input.serial) {
+        return record;
+      }
+      if (input.udid && record.identity?.udid === input.udid) {
+        return record;
+      }
+    }
+    
+    return null;
+  } catch (error) {
+    throw new Error(`failed to check existing devices: ${error.message}`);
+  }
+}
+
+// Create device registry entry
+async function createDeviceRegistryEntry(input, context) {
+  const { env } = context;
+  
+  try {
+    // Prepare registry input
+    const registryInput = {
+      kind: 'phone',
+      name: input.name,
+      host: input.host,
+      identity: {
+        model: input.model,
+        serial: input.serial,
+        udid: input.udid
+      },
+      capabilities: {
+        android_wireless: true,
+        usb_pairing: true
+      },
+      actor: { holder: input.holder, via: 'enroll' },
+      why: input.why
+    };
+    
+    // Use the existing registry API to create the entry
+    const { updateRegistry } = require('../registry/store.mjs');
+    const { planRegister } = require('../registry/changes.mjs');
+    
+    const result = await updateRegistry({
+      env,
+      if_rev: 0, // New entry
+      reason: 'enroll',
+      actor: registryInput.actor,
+      why: registryInput.why,
+      now: () => Date.now(),
+      hostId: 'hub-device',
+      log: context.stderr,
+      change: ({ resources }) => {
+        const planned = planRegister({ resources }, registryInput, { now: () => Date.now() });
+        return { resources: planned.resources };
+      }
+    });
+    
+    return result.change.resources[result.change.resources.length - 1];
+  } catch (error) {
+    throw new Error(`failed to create registry entry: ${error.message}`);
+  }
+}
+
+// Emit Bloodbank lifecycle event for device enrollment
+async function emitEnrollmentEvent(input, deviceRecord, context) {
+  const { env } = context;
+  
+  try {
+    // Create Bloodbank event for device enrollment
+    const event = {
+      type: 'bloodbank.project.device.enrolled',
+      published: {
+        device_id: deviceRecord.id,
+        device_name: deviceRecord.name,
+        model: deviceRecord.identity?.model,
+        serial: deviceRecord.identity?.serial,
+        host: deviceRecord.host,
+        timestamp: new Date().toISOString()
+      },
+      correlation_id: `enroll-${deviceRecord.id}`,
+      source: 'mobile-deploy-hub'
+    };
+    
+    // Emit event through Bloodbank integration
+    const { bbEmit } = require('../ci/lib/announce.mjs');
+    await bbEmit([event], { env });
+    
+    context.stderr(`HUB_DEVICE_ENROLLMENT_EVENT ${deviceRecord.name} ${deviceRecord.id}`);
+  } catch (error) {
+    context.stderr(`HUB_DEVICE_ENROLLMENT_EVENT_FAILED ${input.name}: ${error.message}`);
+    // Don't fail enrollment if event emission fails
+  }
+}
+
 async function registryCommand(parsed, context) {
   const { stdout, env } = context;
   const verb = parsed.words[1];
@@ -1216,6 +1436,7 @@ export async function main(argv, {
       case 'run': return await runCommand(parsed, context);
       case 'registry': return await registryCommand(parsed, context);
       case 'capacity': return await capacityCommand(parsed, context);
+      case 'enroll': return await enrollCommand(parsed, context);
       default: throw usage(USAGE);
     }
   } catch (error) {

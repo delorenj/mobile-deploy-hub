@@ -1,0 +1,337 @@
+// Device enrollment validation for MOBI-8
+// Handles device identity verification, validation, and security checks
+
+import { runBounded } from '../ci/lib/exec.mjs';
+import { adbPath } from '../ci/lib/adb.mjs';
+
+// Device identity validation schema
+export const IDENTITY_SCHEMA = {
+  model: { type: 'string', optional: true, pattern: /^[A-Za-z0-9\s\-_]+$/ },
+  serial: { type: 'string', optional: true, pattern: /^[A-Za-z0-9]+$/ },
+  udid: { type: 'string', optional: true, pattern: /^[A-Za-z0-9\-]+$/ },
+  profile: { type: 'string', optional: true }
+};
+
+// Security constraints
+export const SECURITY_CONSTRAINTS = {
+  // Device name validation (no shell injection)
+  deviceName: /^[a-zA-Z0-9_\-]+$/,
+  // Maximum length for device names
+  maxNameLength: 64,
+  // Maximum length for identity fields
+  maxIdentityLength: 128,
+  // Forbidden device names
+  forbiddenNames: ['admin', 'system', 'root', 'hub', 'registry']
+};
+
+// Device capabilities for enrolled devices
+export const DEFAULT_CAPABILITIES = {
+  android_wireless: true,
+  usb_pairing: true,
+  deployment_target: true,
+  identity_verification: true
+};
+
+// Validate device identity input
+export function validateIdentityInput(identity) {
+  const errors = [];
+  
+  if (!identity || typeof identity !== 'object') {
+    errors.push('identity must be an object');
+    return errors;
+  }
+  
+  // Check each identity field
+  for (const [key, value] of Object.entries(identity)) {
+    if (!IDENTITY_SCHEMA[key]) {
+      errors.push(`unknown identity field: ${key}`);
+      continue;
+    }
+    
+    const schema = IDENTITY_SCHEMA[key];
+    
+    // Check type
+    if (schema.type === 'string' && typeof value !== 'string') {
+      errors.push(`identity.${key} must be a string`);
+      continue;
+    }
+    
+    // Check pattern
+    if (schema.pattern && !schema.pattern.test(value)) {
+      errors.push(`identity.${key} contains invalid characters`);
+      continue;
+    }
+    
+    // Check length
+    if (value && value.length > SECURITY_CONSTRAINTS.maxIdentityLength) {
+      errors.push(`identity.${key} is too long (max ${SECURITY_CONSTRAINTS.maxIdentityLength} characters)`);
+    }
+  }
+  
+  // Require at least one identity field
+  const hasIdentityField = Object.keys(identity).some(key => 
+    IDENTITY_SCHEMA[key] && identity[key] && identity[key].trim() !== ''
+  );
+  
+  if (!hasIdentityField) {
+    errors.push('at least one identity field (model, serial, or udid) is required');
+  }
+  
+  return errors;
+}
+
+// Validate device name for security
+export function validateDeviceName(name) {
+  const errors = [];
+  
+  if (!name || typeof name !== 'string') {
+    errors.push('device name is required');
+    return errors;
+  }
+  
+  if (name.length === 0 || name.length > SECURITY_CONSTRAINTS.maxNameLength) {
+    errors.push(`device name must be between 1 and ${SECURITY_CONSTRAINTS.maxNameLength} characters`);
+  }
+  
+  if (!SECURITY_CONSTRAINTS.deviceName.test(name)) {
+    errors.push('device name contains invalid characters (only alphanumeric, underscore, and hyphen allowed)');
+  }
+  
+  if (SECURITY_CONSTRAINTS.forbiddenNames.includes(name.toLowerCase())) {
+    errors.push(`device name "${name}" is reserved`);
+  }
+  
+  // Check for shell injection attempts
+  if (name.includes(';') || name.includes('|') || name.includes('&') || 
+      name.includes('$(') || name.includes('`') || name.includes('${')) {
+    errors.push('device name contains potentially dangerous characters');
+  }
+  
+  return errors;
+}
+
+// Verify device identity through ADB
+export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPath } = {}) {
+  const errors = [];
+  
+  try {
+    const adb = customAdbPath || adbPath(env);
+    
+    // Only verify serial for now (UDID would require different approach)
+    if (identity.serial) {
+      // Get device properties via ADB
+      const properties = await runBounded(adb, ['shell', 'getprop'], { 
+        timeout: 10000,
+        env 
+      });
+      
+      // Parse properties
+      const modelMatch = properties.match(/\[ro.product.model\]:\s*\[(.+)\]/);
+      const manufacturerMatch = properties.match(/\[ro.product.manufacturer\]:\s*\[(.+)\]/);
+      const serialMatch = properties.match(/\[ro.serialno\]:\s*\[(.+)\]/);
+      
+      const detectedModel = modelMatch ? modelMatch[1].trim() : null;
+      const detectedManufacturer = manufacturerMatch ? manufacturerMatch[1].trim() : null;
+      const detectedSerial = serialMatch ? serialMatch[1].trim() : null;
+      
+      // Verify serial matches
+      if (detectedSerial && detectedSerial !== identity.serial) {
+        errors.push(`serial mismatch: expected ${identity.serial}, detected ${detectedSerial}`);
+      }
+      
+      // Verify model if provided
+      if (identity.model && detectedModel && detectedModel !== identity.model) {
+        errors.push(`model mismatch: expected ${identity.model}, detected ${detectedModel}`);
+      }
+      
+      return {
+        verified: errors.length === 0,
+        details: {
+          model: detectedModel,
+          manufacturer: detectedManufacturer,
+          serial: detectedSerial
+        },
+        errors
+      };
+    }
+    
+    return {
+      verified: true,
+      details: {},
+      errors
+    };
+    
+  } catch (error) {
+    errors.push(`device verification failed: ${error.message}`);
+    return {
+      verified: false,
+      details: {},
+      errors
+    };
+  }
+}
+
+// Check for device collision in existing registry
+export function checkDeviceCollision(identity, existingResources) {
+  const collisions = [];
+  
+  if (!existingResources) return collisions;
+  
+  for (const resource of existingResources) {
+    // Skip retired devices
+    if (resource.retired_at) continue;
+    
+    // Check for serial collision
+    if (identity.serial && resource.identity?.serial === identity.serial) {
+      collisions.push({
+        type: 'serial',
+        resourceId: resource.id,
+        resourceName: resource.name,
+        value: identity.serial
+      });
+    }
+    
+    // Check for UDID collision
+    if (identity.udid && resource.identity?.udid === identity.udid) {
+      collisions.push({
+        type: 'udid',
+        resourceId: resource.id,
+        resourceName: resource.name,
+        value: identity.udid
+      });
+    }
+    
+    // Check for model collision (less strict, but log as warning)
+    if (identity.model && resource.identity?.model === identity.model) {
+      collisions.push({
+        type: 'model',
+        resourceId: resource.id,
+        resourceName: resource.name,
+        value: identity.model,
+        severity: 'warning'
+      });
+    }
+  }
+  
+  return collisions;
+}
+
+// Generate device capabilities based on identity
+export function generateCapabilities(identity, baseCapabilities = DEFAULT_CAPABILITIES) {
+  const capabilities = { ...baseCapabilities };
+  
+  // Adjust capabilities based on device type
+  if (identity.model) {
+    const model = identity.model.toLowerCase();
+    
+    // Samsung devices get special wireless capabilities
+    if (model.includes('samsung') || model.includes('sm-')) {
+      capabilities.samsung_wireless = true;
+    }
+    
+    // Pixel devices get Google-specific capabilities
+    if (model.includes('pixel')) {
+      capabilities.google_services = true;
+    }
+    
+    // Generic Android capabilities
+    if (model.includes('android')) {
+      capabilities.generic_android = true;
+    }
+  }
+  
+  return capabilities;
+}
+
+// Validate device enrollment input
+export function validateEnrollmentInput(input) {
+  const errors = [];
+  
+  // Validate device name
+  const nameErrors = validateDeviceName(input.name);
+  errors.push(...nameErrors.map(e => `name: ${e}`));
+  
+  // Validate identity
+  if (input.identity) {
+    const identityErrors = validateIdentityInput(input.identity);
+    errors.push(...identityErrors.map(e => `identity: ${e}`));
+  }
+  
+  // Validate host
+  if (input.host && !['linux', 'mac'].includes(input.host)) {
+    errors.push('host must be either "linux" or "mac"');
+  }
+  
+  // Validate holder
+  if (input.holder && typeof input.holder !== 'string') {
+    errors.push('holder must be a string');
+  }
+  
+  // Validate why
+  if (input.why && typeof input.why !== 'string') {
+    errors.push('why must be a string');
+  }
+  
+  return errors;
+}
+
+// Create standardized device record for registry
+export function createDeviceRecord(input, actor) {
+  const now = new Date().toISOString();
+  
+  return {
+    kind: 'phone',
+    name: input.name,
+    host: input.host || 'linux',
+    identity: input.identity || {},
+    capabilities: generateCapabilities(input.identity),
+    deploy_target: false,
+    seeded: false,
+    created_at: now,
+    actor: actor || { holder: 'hub-device', via: 'enroll' },
+    why: input.why || 'device enrollment'
+  };
+}
+
+// Format device verification results
+export function formatVerificationResult(result) {
+  const output = [];
+  
+  if (result.verified) {
+    output.push('✓ Device identity verified successfully');
+  } else {
+    output.push('✗ Device identity verification failed');
+    result.errors.forEach(error => output.push(`  - ${error}`));
+  }
+  
+  if (result.details.model) {
+    output.push(`  Model: ${result.details.model}`);
+  }
+  
+  if (result.details.manufacturer) {
+    output.push(`  Manufacturer: ${result.details.manufacturer}`);
+  }
+  
+  if (result.details.serial) {
+    output.push(`  Serial: ${result.details.serial}`);
+  }
+  
+  return output.join('\n');
+}
+
+// Format collision detection results
+export function formatCollisionResults(collisions) {
+  if (collisions.length === 0) {
+    return '✓ No device collisions detected';
+  }
+  
+  const output = ['✗ Device collisions detected:'];
+  
+  collisions.forEach(collision => {
+    const severity = collision.severity === 'warning' ? 'WARNING' : 'CONFLICT';
+    output.push(`  ${severity}: ${collision.type} collision with device "${collision.resourceName}" (${collision.resourceId})`);
+    output.push(`    Value: ${collision.value}`);
+  });
+  
+  return output.join('\n');
+}

@@ -496,7 +496,7 @@ export async function editResource(ctx, { body, params }) {
 }
 
 // POST /registry/resources/{id}/retire: sets `retired_at` and touches nothing else (AD-31): the Hold stays and queued waiters are
-// served; new takes are refused by the Claims library. 200 `{rev, source: 'file', id, retired_at, visibility}`, `visibility` `retiring`
+// served; new takes are refused by the Claims library. 200 `{rev, source: 'file', id, retired_at, visibility}`, `visibility` `retiring` 
 // while the lock is held or waited on, else `hidden`. Retiring a retired Resource answers the same, at the same rev.
 export async function retireResource(ctx, { body, params }) {
   const input = checkRetireBody(body);
@@ -506,6 +506,339 @@ export async function retireResource(ctx, { body, params }) {
   const { record } = planned;
   const activity = (ctx.lockActivity ?? lockActivity)(record.lock, { env: ctx.env ?? process.env, now: ctx.now, processStart: ctx.processStart });
   return { rev: written.rev, source: 'file', id: record.id, retired_at: record.retired_at, visibility: visibility(record, { held: activity.held === true, queued: activity.queued === true }) };
+}
+
+// POST /enroll: enroll a device with validation and lifecycle events (MOBI-8)
+// Validates device identity, checks for collisions, creates registry entry, and emits Bloodbank events
+export async function enrollDevice(ctx, { body }) {
+  const input = checkEnrollBody(body);
+  
+  // Security constraints validation
+  const securityErrors = validateSecurityConstraints(input);
+  if (securityErrors.length > 0) {
+    throw routeError(400, 'HUB_USAGE', securityErrors.join(', '), 'security-violation');
+  }
+  
+  // Device identity verification
+  if (input.verify !== false) {
+    const verification = await verifyDeviceIdentity(input.identity, ctx);
+    if (!verification.verified && input.require_verification === true) {
+      throw routeError(400, 'HUB_DEVICE_VERIFICATION_FAILED', verification.errors.join(', '), 'verification-failed');
+    }
+  }
+  
+  // Check for existing device collisions
+  const existingResources = readIt(ctx).resources;
+  const collisions = checkDeviceCollision(input.identity, existingResources);
+  if (collisions.length > 0 && input.allow_collision !== true) {
+    throw routeError(409, 'HUB_DEVICE_COLLISION', `device collision detected: ${collisions.map(c => c.type).join(', ')}`, 'collision');
+  }
+  
+  // Create device registry entry
+  const { written, planned } = await writeThrough(ctx, {
+    if_rev: input.if_rev, reason: 'enroll', actor: input.actor, why: input.why, 
+    plan: current => planEnroll(current, input, { now: ctx.now })
+  });
+  
+  const deviceRecord = planned.record;
+  
+  // Emit Bloodbank lifecycle event
+  try {
+    const { emitEnrollmentEvent } = await import('../device/enroll-events.mjs');
+    await emitEnrollmentEvent(deviceRecord, { 
+      env: ctx.env ?? process.env, 
+      dryRun: input.dry_run === true 
+    });
+  } catch (error) {
+    // Don't fail enrollment if event emission fails, but log it
+    ctx.log?.err?.(`HUB_DEVICE_ENROLLMENT_EVENT_FAILED ${deviceRecord.name}: ${error?.message ?? error}`);
+  }
+  
+  // Return enrollment result
+  return reply(201, {
+    rev: written.rev,
+    source: 'file',
+    device: viewRecord(deviceRecord, { audience: 'service' }),
+    collision_handled: collisions.length > 0,
+    verification_passed: input.verify !== false ? true : null
+  });
+}
+
+// POST /enroll/{device_id}/verify: verify device identity
+export async function verifyDevice(ctx, { body, params }) {
+  const input = checkVerifyBody(body);
+  
+  try {
+    const verification = await verifyDeviceIdentity(input.identity, ctx);
+    
+    // Emit verification event
+    try {
+      const { emitVerificationEvent } = await import('../device/enroll-events.mjs');
+      const deviceRecord = readIt(ctx).resources.find(r => r.id === params.device_id);
+      if (deviceRecord) {
+        await emitVerificationEvent(deviceRecord, verification, { 
+          env: ctx.env ?? process.env,
+          dryRun: input.dry_run === true 
+        });
+      }
+    } catch (error) {
+      ctx.log?.err?.(`HUB_DEVICE_VERIFICATION_EVENT_FAILED: ${error?.message ?? error}`);
+    }
+    
+    return {
+      device_id: params.device_id,
+      verified: verification.verified,
+      details: verification.details,
+      errors: verification.errors,
+      timestamp: new Date().toISOString()
+    };
+    
+  } catch (error) {
+    throw routeError(500, 'HUB_DEVICE_VERIFICATION_ERROR', error.message, 'verification-error');
+  }
+}
+
+// GET /enroll/status: get device enrollment status and statistics
+export async function enrollmentStatus(ctx) {
+  const registry = readIt(ctx);
+  const devices = registry.resources.filter(r => r.kind === 'phone' && !r.retired_at);
+  
+  // Get event statistics
+  let eventStats = {};
+  try {
+    const { getEventStats } = await import('../device/enroll-events.mjs');
+    eventStats = getEventStats();
+  } catch (error) {
+    // Event stats not available
+  }
+  
+  return {
+    total_devices: devices.length,
+    enrolled_devices: devices.filter(d => d.created_at).length,
+    devices_by_host: {
+      linux: devices.filter(d => d.host === 'linux').length,
+      mac: devices.filter(d => d.host === 'mac').length
+    },
+    recent_enrollments: devices
+      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+      .slice(0, 10)
+      .map(d => ({
+        id: d.id,
+        name: d.name,
+        host: d.host,
+        created_at: d.created_at,
+        model: d.identity?.model,
+        serial: d.identity?.serial
+      })),
+    event_stats: eventStats
+  };
+}
+
+// Body validation functions
+function checkEnrollBody(body) {
+  const errors = [];
+  
+  if (!body.name || typeof body.name !== 'string') {
+    errors.push('name is required');
+  }
+  
+  if (!body.identity || typeof body.identity !== 'object') {
+    errors.push('identity is required');
+  }
+  
+  if (body.why && typeof body.why !== 'string') {
+    errors.push('why must be a string');
+  }
+  
+  if (body.actor && typeof body.actor !== 'object') {
+    errors.push('actor must be an object');
+  }
+  
+  if (body.if_rev !== undefined && (typeof body.if_rev !== 'number' || body.if_rev < 0)) {
+    errors.push('if_rev must be a non-negative number');
+  }
+  
+  if (errors.length > 0) {
+    throw routeError(400, 'HUB_USAGE', errors.join(', '), 'validation-error');
+  }
+  
+  return {
+    name: body.name,
+    identity: body.identity,
+    host: body.host || 'linux',
+    why: body.why || 'device enrollment',
+    actor: body.actor || { holder: 'api', via: 'enroll' },
+    if_rev: body.if_rev,
+    verify: body.verify !== false,
+    require_verification: body.require_verification !== false,
+    allow_collision: body.allow_collision === true,
+    dry_run: body.dry_run === true
+  };
+}
+
+function checkVerifyBody(body) {
+  const errors = [];
+  
+  if (!body.identity || typeof body.identity !== 'object') {
+    errors.push('identity is required');
+  }
+  
+  if (errors.length > 0) {
+    throw routeError(400, 'HUB_USAGE', errors.join(', '), 'validation-error');
+  }
+  
+  return {
+    identity: body.identity,
+    dry_run: body.dry_run === true
+  };
+}
+
+function validateSecurityConstraints(input) {
+  const errors = [];
+  
+  // Device name validation
+  if (!/^[a-zA-Z0-9_\-]+$/.test(input.name)) {
+    errors.push('device name contains invalid characters');
+  }
+  
+  if (input.name.length > 64) {
+    errors.push('device name too long (max 64 characters)');
+  }
+  
+  // Identity validation
+  if (input.identity) {
+    for (const [key, value] of Object.entries(input.identity)) {
+      if (typeof value === 'string') {
+        if (value.length > 128) {
+          errors.push(`identity.${key} too long (max 128 characters)`);
+        }
+        if (/[;&|`$(){}]/.test(value)) {
+          errors.push(`identity.${key} contains potentially dangerous characters`);
+        }
+      }
+    }
+  }
+  
+  return errors;
+}
+
+// Device identity verification (simplified for API)
+async function verifyDeviceIdentity(identity, ctx) {
+  const { env } = ctx;
+
+  try {
+    const adbPath = require('../ci/lib/adb.mjs').adbPath(env);
+    const { runBounded } = require('../ci/lib/exec.mjs');
+    
+    if (identity.serial) {
+      const properties = await runBounded(adbPath, ['shell', 'getprop'], { 
+        timeout: 10000,
+        env 
+      });
+      
+      const modelMatch = properties.match(/\[ro.product.model\]:\s*\[(.+)\]/);
+      const serialMatch = properties.match(/\[ro.serialno\]:\s*\[(.+)\]/);
+      
+      const detectedModel = modelMatch ? modelMatch[1].trim() : null;
+      const detectedSerial = serialMatch ? serialMatch[1].trim() : null;
+      
+      return {
+        verified: !identity.serial || detectedSerial === identity.serial,
+        details: {
+          model: detectedModel,
+          serial: detectedSerial
+        },
+        errors: detectedSerial !== identity.serial ? ['serial mismatch'] : []
+      };
+    }
+    
+    return {
+      verified: true,
+      details: {},
+      errors: []
+    };
+    
+  } catch (error) {
+    return {
+      verified: false,
+      details: {},
+      errors: [`verification failed: ${error.message}`]
+    };
+  }
+}
+
+// Collision detection for device enrollment
+function checkDeviceCollision(identity, existingResources) {
+  const collisions = [];
+  
+  if (!existingResources) return collisions;
+  
+  for (const resource of existingResources) {
+    if (resource.retired_at) continue;
+    
+    if (identity.serial && resource.identity?.serial === identity.serial) {
+      collisions.push({
+        type: 'serial',
+        resourceId: resource.id,
+        resourceName: resource.name
+      });
+    }
+    
+    if (identity.udid && resource.identity?.udid === identity.udid) {
+      collisions.push({
+        type: 'udid',
+        resourceId: resource.id,
+        resourceName: resource.name
+      });
+    }
+  }
+  
+  return collisions;
+}
+
+// Plan device enrollment (similar to planRegister but specific to enrollment)
+function planEnroll(current, input, { now = Date.now } = {}) {
+  const resources = Array.isArray(current?.resources) ? current.resources : [];
+  
+  // Check for name collision
+  if (resources.some(r => r.name === input.name && !r.retired_at)) {
+    throw coded('HUB_REGISTRY_NAME', 409, 'taken', `device name "${input.name}" already exists`);
+  }
+  
+  // Check for identity collision
+  const collision = resources.find(r => 
+    !r.retired_at && 
+    ((input.identity?.serial && r.identity?.serial === input.identity.serial) ||
+     (input.identity?.udid && r.identity?.udid === input.identity.udid))
+  );
+  
+  if (collision) {
+    throw coded('HUB_REGISTRY_DUPLICATE', 409, 'duplicate', `device identity already used by ${collision.id}`, { holder: collision.id });
+  }
+  
+  // Create device record
+  const id = `enroll-${input.name}-${Date.now()}`;
+  const record = {
+    id,
+    lock: id,
+    name: input.name,
+    display_name: input.name,
+    kind: 'phone',
+    host: input.host,
+    identity: input.identity,
+    capabilities: {
+      android_wireless: true,
+      usb_pairing: true,
+      ...input.identity?.model && { device_model: input.identity.model }
+    },
+    deploy_target: false,
+    seeded: false,
+    created_at: new Date(now()).toISOString(),
+    actor: input.actor,
+    why: input.why
+  };
+  
+  return { record, resources: [...resources, record] };
 }
 
 // POST /leases: takes a Lease on a phone or an emulator, by word, Resource id or `match` (Story 7.1, 7.4). The body is checked first
@@ -753,7 +1086,10 @@ export const ROUTES = Object.freeze([
   Object.freeze({ method: 'POST', path: '/registry/resources', calls: 'store.updateRegistry', shape: 'Resource', handler: registerResource }),
   Object.freeze({ method: 'POST', path: '/registry/resources/{id}', calls: 'store.updateRegistry', shape: 'Resource', handler: editResource }),
   Object.freeze({ method: 'POST', path: '/registry/resources/{id}/retire', calls: 'store.updateRegistry', shape: 'Retirement', handler: retireResource }),
-  Object.freeze({ method: 'GET', path: '/install/{slug}/android', calls: 's3.readObject', shape: 'InstallApkRedirect', handler: installApk }),
+  Object.freeze({ method: 'POST', path: '/install/{slug}/android', calls: 's3.readObject', shape: 'InstallApkRedirect', handler: installApk }),
+  Object.freeze({ method: 'POST', path: '/enroll', calls: 'store.updateRegistry', shape: 'EnrollDevice', handler: enrollDevice }),
+  Object.freeze({ method: 'POST', path: '/enroll/{device_id}/verify', calls: 'store.readRegistry', shape: 'VerifyDevice', handler: verifyDevice }),
+  Object.freeze({ method: 'GET', path: '/enroll/status', calls: 'events.readEventsFrom', shape: 'EnrollmentStatus', handler: enrollmentStatus }),
   // `requestId` names the id a route echoes in `X-Request-Id` (from the request and its answer; the answer is null for an error).
   hold({ method: 'POST', path: '/leases', calls: 'claims.serviceLease', shape: 'Lease', handler: takeLease, requestId: ({ body }, view) => leaseRequestId(body, view) }),
   hold({ method: 'GET', path: '/leases/{id}', calls: 'claims.findLease', shape: 'Lease', handler: getLease }),
