@@ -691,22 +691,46 @@ export async function installApk(ctx, { params }) {
   const writeBase = policy.delivery.s3.write;
   const key = latestKey(slug);
 
-  // Read latest.json from the bucket using the hub's writer credentials (available in job context).
-  const latestText = await readObject(policy, key, { fetchImpl: fetch, base: writeBase, credentials: undefined, env: ctx.env ?? process.env });
+  // Read latest.json from the bucket using the hub's writer credentials (available via GITHUB_ACTIONS/HUB_S3_LOCAL).
+  let latestText;
+  try {
+    latestText = await readObject(policy, key, { fetchImpl: ctx.fetchImpl ?? fetch, base: writeBase, credentials: undefined, env: ctx.env ?? process.env });
+  } catch (error) {
+    // A private object read without keys answers 403 with a message; treat as no build.
+    if (String(error?.message ?? error).includes('403')) {
+      throw routeError(404, 'HUB_INSTALL_NOT_FOUND', `no latest.json for "${slug}"`, 'no-build');
+    }
+    throw error;
+  }
   if (!latestText) throw routeError(404, 'HUB_INSTALL_NOT_FOUND', `no latest.json for "${slug}"`, 'no-build');
   const latest = parseLatest(latestText, { slug });
 
   if (!latest.android || !latest.android.url) throw routeError(404, 'HUB_INSTALL_NOT_FOUND', `no Android build for "${slug}"`, 'no-apk');
 
   // Presign the APK URL with a short TTL. The response-cache-control ensures no cache keeps the answer.
-  const writerKeys = await jobCredentials(ctx.env ?? process.env);
+  let writerKeys;
+  try {
+    // Tests can inject credentials via ctx.credentials to avoid hitting DeLoSecrets.
+    if (ctx.credentials) {
+      writerKeys = ctx.credentials;
+    } else {
+      writerKeys = await jobCredentials(ctx.env ?? process.env);
+    }
+  } catch (error) {
+    throw routeError(500, 'HUB_API_ERROR', `signing keys unavailable: ${oneLine(error?.message ?? error)}`, 'internal');
+  }
 
-  const presignedUrl = presign({
-    credentials: writerKeys,
-    url: latest.android.url,
-    expiresS: INSTALL_TTL_S,
-    responseCacheControl: 'private, no-store',
-  });
+  let presignedUrl;
+  try {
+    presignedUrl = presign({
+      credentials: writerKeys,
+      url: latest.android.url,
+      expiresS: INSTALL_TTL_S,
+      responseCacheControl: 'private, no-store',
+    });
+  } catch (error) {
+    throw routeError(500, 'HUB_API_ERROR', `presigning failed: ${oneLine(error?.message ?? error)}`, 'presign-failed');
+  }
 
   // Return a 302 redirect to the presigned URL. No body for the redirect.
   return reply(302, null, { Location: presignedUrl, 'Cache-Control': 'no-store' });

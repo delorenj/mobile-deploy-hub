@@ -354,7 +354,7 @@ async function callGet(route, ctx) {
 
 function scratch() {
   const root = mkdtempSync(join(tmpdir(), 'hub-api-contract-'));
-  const env = { PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events') };
+  const env = { PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), GITHUB_ACTIONS: 'true', HUB_S3_LOCAL: 'true' };
   const devices = structuredClone(loadDevices({}));
   // One unregistered phone on a fake adb server, so `GET /discovery` has a device to describe; nothing here touches a real adb.
   const serverUp = () => ({ adb_servers: [{ port: 5037, pid: 4242, cwd: null }], emulators: [], xvfb: [] });
@@ -1033,6 +1033,201 @@ test('every refusal of every route is application/problem+json with exactly the 
       assert.deepEqual([missing.status, missing.body.code, missing.body.reason], [404, 'HUB_NO_ROUTE', 'no-route']);
     } finally { s.cleanup(); }
   }
+});
+
+// ---- GET /install/{slug}/android contract tests ----
+
+// A fake S3 server for testing the install endpoint. It serves latest.json and APK objects.
+function createFakeS3({ latestText = null, apkExists = true, credentials = { access: 'TESTACCESS', secret: 'testsecret123' } } = {}) {
+  const base = 'http://127.0.0.1:9012';
+  const bucket = 'builds';
+  return async (input, { signal, headers } = {}) => {
+    const url = new URL(input);
+    const key = url.pathname.replace(`/${bucket}/`, '');
+    if (key === 'latest.json' || key.endsWith('/latest.json')) {
+      if (!latestText) {
+        return new Response(null, { status: 404, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(latestText, { status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' } });
+    }
+    if (key.endsWith('.apk')) {
+      if (!apkExists) {
+        return new Response(null, { status: 404, headers: { 'Content-Type': 'application/json' } });
+      }
+      // Return a fake APK response
+      return new Response('fake apk content', { status: 200, headers: { 'Content-Type': 'application/vnd.android.package-archive' } });
+    }
+    return new Response(null, { status: 404 });
+  };
+}
+
+// Sample latest.json text for tower-of-lost-things with a private Android build
+function sampleLatestText({ slug = 'tower-of-lost-things', version = '0.2.2', code = 4, androidUrl = null } = {}) {
+  const base = 'https://s3.delo.sh/builds';
+  const key = `${slug}/${version}/${slug}-${version}-${code}.apk`;
+  const url = androidUrl ?? `${base}/${key}`;
+  const androidRun = { repo: 'delorenj/tower-of-lost-things', id: '37940000000', attempt: 1, url: 'https://github.com/delorenj/tower-of-lost-things/actions/runs/37940000000' };
+  const androidCorrelation = '6f1c2b44-0d1e-5a7b-9c3d-2e4f5a6b7c8d';
+  const androidCommit = 'b'.repeat(40);
+  const iosRun = { repo: 'delorenj/tower-of-lost-things', id: '37940000001', attempt: 1, url: 'https://github.com/delorenj/tower-of-lost-things/actions/runs/37940000001' };
+  const iosCorrelation = '7f1c2b44-0d1e-5a7b-9c3d-2e4f5a6b7c8e';
+  const iosCommit = 'c'.repeat(40);
+  return JSON.stringify({
+    schema: 1,
+    slug,
+    name: 'Tower of Lost Things',
+    version,
+    commit: 'b'.repeat(40),
+    hub_ref: 'v1.1.0',
+    run: { repo: 'delorenj/tower-of-lost-things', id: '37940000000', attempt: 1, url: 'https://github.com/delorenj/tower-of-lost-things/actions/runs/37940000000' },
+    correlation: '6f1c2b44-0d1e-5a7b-9c3d-2e4f5a6b7c8d',
+    updated_at: '2026-10-09T20:00:00Z',
+    android: {
+      package: 'io.automaticai.towerofdumbthings',
+      version,
+      code,
+      key,
+      url,
+      bytes: 72300000,
+      sha256: 'a'.repeat(64),
+      signer_sha256: 'c'.repeat(64),
+      quickdrop: `builds/${slug}-${version}-${code}.apk`,
+      device: { name: 'S26', model: 'SM-S948U', status: 'pending', since: '2026-10-09T20:00:00Z', by: null, reason: "not on big-chungus's adb", failures: 0 },
+      run: androidRun,
+      correlation: androidCorrelation,
+      commit: androidCommit,
+    },
+    ios: {
+      bundle: 'io.automaticai.towerofdumbthings',
+      version: '0.2.2',
+      build: '4',
+      key: `${slug}/0.2.2/${slug}-0.2.2-4.ipa`,
+      url: `${base}/${slug}/0.2.2/${slug}-0.2.2-4.ipa`,
+      bytes: 27300000,
+      sha256: 'd'.repeat(64),
+      manifest_url: `${base}/${slug}/ios/manifest.plist`,
+      install_url: `itms-services://?action=download-manifest&url=${base}/${slug}/ios/manifest.plist`,
+      device: { name: 'iPad', model: 'iPad14,5', status: 'installed', since: '2026-10-09T20:00:00Z', by: 'deploy', reason: null, failures: 0 },
+      run: iosRun,
+      correlation: iosCorrelation,
+      commit: iosCommit,
+    },
+  });
+}
+
+test('GET /install/{slug}/android returns 302 with presigned URL for valid private app', async () => {
+  const s = scratch();
+  const fakeCredentials = Object.freeze({ access: 'TESTACCESS', secret: 'testsecret123' });
+  let oldKeys = jobKeys;
+  jobKeys = null; // clear cache
+  try {
+    const latestText = sampleLatestText();
+    const fetchImpl = createFakeS3({ latestText });
+    const route = ROUTES.find(candidate => routeKey(candidate) === 'GET /install/{slug}/android');
+    const answer = await handle({ method: 'GET', url: '/install/tower-of-lost-things/android' }, { ...s.ctx, fetchImpl, credentials: fakeCredentials });
+    assert.equal(answer.status, 302, JSON.stringify(answer.body));
+    assert.ok(answer.headers.Location, 'has Location header');
+    assert.match(answer.headers.Location, /^https:\/\/s3\.delo\.sh\/builds\/tower-of-lost-things\/0\.2\.2\/tower-of-lost-things-0\.2\.2-4\.apk\?/);
+    assert.equal(answer.headers['Cache-Control'], 'no-store');
+  } finally { s.cleanup(); }
+});
+
+test('GET /install/{slug}/android presigned URL has TTL ~300s and Cache-Control: private, no-store', async () => {
+  const s = scratch();
+  const fakeCredentials = Object.freeze({ access: 'TESTACCESS', secret: 'testsecret123' });
+  try {
+    const latestText = sampleLatestText();
+    const fetchImpl = createFakeS3({ latestText });
+    const route = ROUTES.find(candidate => routeKey(candidate) === 'GET /install/{slug}/android');
+    const answer = await handle({ method: 'GET', url: '/install/tower-of-lost-things/android' }, { ...s.ctx, fetchImpl, credentials: fakeCredentials });
+    assert.equal(answer.status, 302);
+    const location = answer.headers.Location;
+    // Parse the presigned URL to check X-Amz-Expires
+    const url = new URL(location);
+    const expires = url.searchParams.get('X-Amz-Expires');
+    assert.equal(expires, '300', 'TTL should be 300 seconds');
+    // The response-cache-control is in the signed query as response-cache-control
+    const responseCacheControl = url.searchParams.get('response-cache-control');
+    assert.equal(responseCacheControl, 'private, no-store', 'response-cache-control should be private, no-store');
+    // The redirect itself has Cache-Control: no-store
+    assert.equal(answer.headers['Cache-Control'], 'no-store');
+  } finally { s.cleanup(); }
+});
+
+test('GET /install/{slug}/android second request produces different URL (fresh signature)', async () => {
+  const s = scratch();
+  const fakeCredentials = Object.freeze({ access: 'TESTACCESS', secret: 'testsecret123' });
+  try {
+    const latestText = sampleLatestText();
+    const fetchImpl = createFakeS3({ latestText });
+    const route = ROUTES.find(candidate => routeKey(candidate) === 'GET /install/{slug}/android');
+    const answer1 = await handle({ method: 'GET', url: '/install/tower-of-lost-things/android' }, { ...s.ctx, fetchImpl });
+    const answer2 = await handle({ method: 'GET', url: '/install/tower-of-lost-things/android' }, { ...s.ctx, fetchImpl });
+    assert.equal(answer1.status, 302);
+    assert.equal(answer2.status, 302);
+    // The signatures should be different (X-Amz-Signature changes each time)
+    const sig1 = new URL(answer1.headers.Location).searchParams.get('X-Amz-Signature');
+    const sig2 = new URL(answer2.headers.Location).searchParams.get('X-Amz-Signature');
+    assert.ok(sig1 !== sig2, 'second request should produce a different signature');
+  } finally { s.cleanup(); }
+});
+
+test('GET /install/{slug}/android unknown slug returns 404', async () => {
+  const s = scratch();
+  try {
+    const fetchImpl = createFakeS3({ latestText: sampleLatestText() });
+    const answer = await handle({ method: 'GET', url: '/install/unknown-slug/android' }, { ...s.ctx, fetchImpl });
+    assert.equal(answer.status, 404, JSON.stringify(answer.body));
+    assert.equal(answer.body.code, 'HUB_INSTALL_NOT_FOUND');
+    assert.equal(answer.body.reason, 'unknown');
+  } finally { s.cleanup(); }
+});
+
+test('GET /install/{slug}/android no current build returns 404', async () => {
+  const s = scratch();
+  const fakeCredentials = Object.freeze({ access: 'TESTACCESS', secret: 'testsecret123' });
+  try {
+    // latest.json exists but has no android block
+    const latestText = JSON.stringify({
+      ...JSON.parse(sampleLatestText()),
+      android: null,
+    });
+    const fetchImpl = createFakeS3({ latestText });
+    const answer = await handle({ method: 'GET', url: '/install/tower-of-lost-things/android' }, { ...s.ctx, fetchImpl, credentials: fakeCredentials });
+    assert.equal(answer.status, 404, JSON.stringify(answer.body));
+    assert.equal(answer.body.code, 'HUB_INSTALL_NOT_FOUND');
+    assert.equal(answer.body.reason, 'no-apk');
+  } finally { s.cleanup(); }
+});
+
+test('GET /install/{slug}/android missing latest.json returns 404', async () => {
+  const s = scratch();
+  const fakeCredentials = Object.freeze({ access: 'TESTACCESS', secret: 'testsecret123' });
+  try {
+    const fetchImpl = createFakeS3({ latestText: null });
+    const answer = await handle({ method: 'GET', url: '/install/tower-of-lost-things/android' }, { ...s.ctx, fetchImpl, credentials: fakeCredentials });
+    assert.equal(answer.status, 404, JSON.stringify(answer.body));
+    assert.equal(answer.body.code, 'HUB_INSTALL_NOT_FOUND');
+    assert.equal(answer.body.reason, 'no-build');
+  } finally { s.cleanup(); }
+});
+
+test('GET /install/{slug}/android missing signing keys returns 500 with honest error', async () => {
+  const s = scratch();
+  try {
+    const latestText = sampleLatestText();
+    // Fake S3 that works, but we'll inject an env without GITHUB_ACTIONS/HUB_S3_LOCAL so jobCredentials fails
+    const fetchImpl = createFakeS3({ latestText });
+    const env = { ...s.ctx.env };
+    delete env.GITHUB_ACTIONS;
+    delete env.HUB_S3_LOCAL;
+    const answer = await handle({ method: 'GET', url: '/install/tower-of-lost-things/android' }, { ...s.ctx, fetchImpl, env });
+    assert.equal(answer.status, 500, JSON.stringify(answer.body));
+    assert.equal(answer.body.code, 'HUB_API_ERROR');
+    assert.match(answer.body.detail, /signing keys unavailable/);
+    // Should NOT be a 302 redirect to a 403 URL
+    assert.ok(!answer.headers.Location, 'should not redirect when keys are missing');
+  } finally { s.cleanup(); }
 });
 
 // ---- every write answers the state a fresh read shows ----

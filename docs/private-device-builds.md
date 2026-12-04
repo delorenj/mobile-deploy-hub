@@ -120,6 +120,29 @@ open. The device APK and its receipts ride the Release only when GitHub says the
 answer counts as public) or the policy publishes the device edition; otherwise `HUB_RELEASE_DEVICE_HELD`, so making an
 app repo public never hands out what the bucket keeps private.
 
+## The tailnet-only install endpoint (MOBI-59)
+
+For private device editions, the build page no longer links the private APK URL directly (which would 403). Instead, it
+links `GET /install/{slug}/android` on the Hub API, a tailnet-only endpoint that returns a fresh presigned URL for the
+current device APK.
+
+- **Reachability:** Only accessible on the tailnet. The Hub API service binds to `127.0.0.1` (loopback), and Traefik on
+  big-chungus fronts it on the Tailscale interface. No public internet path exists.
+- **Behavior:** Each tap produces a new short-lived presigned link (TTL 300s, `Cache-Control: private, no-store` on the
+  presigned URL, and `Cache-Control: no-store` on the 302 redirect itself). The endpoint reads `latest.json` from the
+  bucket using the hub's writer credentials (enabled by `GITHUB_ACTIONS=true` and `HUB_S3_LOCAL=true` on the service),
+  presigns the APK URL, and returns a 302 redirect.
+- **Error responses (problem+json, never a redirect to a 403 URL):**
+  - 404 `HUB_INSTALL_NOT_FOUND` `reason: unknown` — slug not configured in policy
+  - 404 `HUB_INSTALL_NOT_FOUND` `reason: public` — app has a public device edition (links APK directly)
+  - 404 `HUB_INSTALL_NOT_FOUND` `reason: no-build` — no `latest.json` for the slug
+  - 404 `HUB_INSTALL_NOT_FOUND` `reason: no-apk` — `latest.json` exists but has no Android build
+  - 500 `HUB_API_ERROR` `reason: internal` — signing keys unavailable (DeLoSecrets unreachable or misconfigured)
+  - 500 `HUB_API_ERROR` `reason: presign-failed` — presigning the URL failed
+- **No anonymous objects carry presigned links:** The guard in `createS3.putText` (MOBI-17) still refuses any anonymous
+  object that contains a presigned link or a private device APK URL. The install endpoint is the only way a person gets
+  a presigned link for a private device APK outside the notification/catch-up event.
+
 ## Applying it (land stage)
 
 The bucket policy is applied by `tools/bucket-policy.mjs`, idempotently, and never by a deploy:
