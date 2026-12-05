@@ -33,7 +33,7 @@ if(x.version!=='1.2.3'||process.env.GH_TOKEN||process.env.HOME)throw Error('layo
 console.log(JSON.stringify(${JSON.stringify(goodClaim)}));\n`;
 const manifest = JSON.stringify({ schema: 2, project: { slug: 'tower-of-lost-things', name: 'Tower' }, version: { read: 'false', bump: 'false' }, ios: { bundle, export: 'false', archive: 'device.tgz', receipt: 'device.json', device: 'false', device_artifact: 'device.xcarchive', store: { archive: 'store.tgz', receipt: 'store-export.json', upload: 'node tools/store.mjs upload', assign: 'node tools/store.mjs assign' } } });
 
-function fixture({ modern = true, adapter = goodAdapter, extra = {}, originalDeps = {}, appManifest = manifest } = {}) {
+function fixture({ modern = true, adapter = goodAdapter, extra = {}, originalDeps = {}, appManifest = manifest, deployVersion = '1.2.3' } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hub-recovery-test-'));
   const appDir = join(root, 'app'), hubRoot = join(root, 'hub');
   mkdirSync(appDir); mkdirSync(join(hubRoot, 'tools/ci'), { recursive: true });
@@ -51,7 +51,7 @@ function fixture({ modern = true, adapter = goodAdapter, extra = {}, originalDep
   for (const [path, body] of Object.entries(originalDeps)) put(join(appDir, path), body);
   git(['add', '--', '.']); git(['commit', '-qm', 'original dispatch fixture']);
   const dispatchSha = git(['rev-parse', 'HEAD']).trim();
-  put(join(appDir, 'version.json'), '{"version":"1.2.3","build":"55"}');
+  put(join(appDir, 'version.json'), JSON.stringify({ version: deployVersion, build: '55' }));
   git(['add', '--', 'version.json']); git(['commit', '-qm', 'post-bump original build fixture']);
   const originalSha = git(['rev-parse', 'HEAD']).trim();
   put(join(appDir, 'tools/recovery.mjs'), adapter);
@@ -62,16 +62,16 @@ function fixture({ modern = true, adapter = goodAdapter, extra = {}, originalDep
   put(join(appDir, 'tools/recovery.mjs'), 'dirty local file must not execute');
   const receiptEnv = { GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', GITHUB_SHA: dispatchSha, HUB_REF: 'v1.2.48' };
   const config = { dryRun: false, buildSha: originalSha };
-  const base = buildReceipt({ lane: 'fixture', config, env: receiptEnv, version: '1.2.3' });
-  const ios = { ...base, lane: 'ios', outcome: 'failure', stage: 'deliver', reason: 'hook ios.store.assign failed (exit 1)', store: { status: 'failed', uploaded: 'run', version: '1.2.3', build: '55', groups: ['Owner Testing'] } };
+  const base = buildReceipt({ lane: 'fixture', config, env: receiptEnv, version: deployVersion });
+  const ios = { ...base, lane: 'ios', outcome: 'failure', stage: 'deliver', reason: 'hook ios.store.assign failed (exit 1)', store: { status: 'failed', reason: 'hook ios.store.assign failed (exit 1)', uploaded: 'run', version: '1.2.3', build: '55', groups: ['Owner Testing'] } };
   const upload = { bundle, version: '1.2.3', build: '55', artifact_sha256: artifactHash };
   if (modern) ios.store.receipt_sha256 = hash(JSON.stringify(upload));
-  const exported = { ...base, lane: 'ios-export', build: '55', artifacts: [{ name: 'store.tgz', sha256: artifactHash }, { name: 'store-export.json', sha256: hash(JSON.stringify({ version: '1.2.3' })) }] };
+  const exported = { ...base, lane: 'ios-export', build: '55', artifacts: [{ name: 'store.tgz', sha256: artifactHash }, { name: 'store-export.json', sha256: hash(JSON.stringify({ version: deployVersion })) }] };
   const entries = {
     'ios-out': { 'hub-receipt-ios.json': ios, ...(modern ? { 'testflight-upload.json': upload } : {}) },
     'gate-out': { 'hub-receipt-gate.json': buildReceipt({ lane: 'gate', config: { dryRun: false }, env: receiptEnv, gate: { caller: callerHash(caller) } }) },
     'plan-out': { 'hub-receipt-plan.json': { ...base, lane: 'plan', build: '55', ios_version: '1.2.3', testflight: { groups: ['Owner Testing'] } } },
-    'ios-receipt': { 'hub-receipt-ios-export.json': exported, 'store-export.json': { version: '1.2.3' } },
+    'ios-receipt': { 'hub-receipt-ios-export.json': exported, 'store-export.json': { version: deployVersion } },
   };
   const remotes = new Map();
   const artifacts = {};
@@ -120,8 +120,8 @@ function appleFake({ present = false, edit = () => {}, onPost = null } = {}) {
     }
     let response;
     if (path.startsWith('/v1/apps?')) response = { data: [{ id: 'app-1', type: 'apps', attributes: { bundleId: bundle } }] };
-    else if (path.startsWith('/v1/builds?')) response = { data: [{ id: 'build-1', type: 'builds', attributes: { version: '55', processingState: 'VALID', expired: false }, relationships: { app: { data: { id: 'app-1' } }, preReleaseVersion: { data: { id: 'train-1' } } } }], included: [{ id: 'train-1', type: 'preReleaseVersions', attributes: { version: '1.2.3', platform: 'IOS' } }] };
-    else if (path === '/v1/apps/app-1/betaGroups?include=app&limit=200') response = { data: [{ id: 'group-1', type: 'betaGroups', attributes: { name: 'Owner Testing', isInternalGroup: true }, relationships: { app: { data: { id: 'app-1' } } } }] };
+    else if (path.startsWith('/v1/builds?')) response = { data: [{ id: 'build-1', type: 'builds', attributes: { version: '55', processingState: 'VALID', expired: false }, relationships: { app: { data: { type: 'apps', id: 'app-1' } }, preReleaseVersion: { data: { type: 'preReleaseVersions', id: 'train-1' } } } }], included: [{ id: 'train-1', type: 'preReleaseVersions', attributes: { version: '1.2.3', platform: 'IOS' } }] };
+    else if (path === '/v1/apps/app-1/betaGroups?include=app&limit=200') response = { data: [{ id: 'group-1', type: 'betaGroups', attributes: { name: 'Owner Testing', isInternalGroup: true }, relationships: { app: { data: { type: 'apps', id: 'app-1' } } } }] };
     else if (path === '/v1/betaGroups/group-1/relationships/builds?limit=200') response = { data: assigned ? [{ type: 'builds', id: 'build-1' }] : [] };
     else throw Error(`unexpected provider operation ${path}`);
     edit(response, path, calls);
@@ -141,7 +141,7 @@ function macFixture(options = {}) {
 
 // Exercise the actual command process with real Git, ZIP parser, release byte
 // authentication and sandbox. Only gh/op/Apple are fixture transports.
-async function executable(f, apple = appleFake()) {
+async function executable(f, apple = appleFake(), extraEnv = {}) {
   const installation = join(f.root, 'installed');
   cpSync(fileURLToPath(new URL('../../tools', import.meta.url)), join(installation, 'tools'), { recursive: true });
   const tree = [];
@@ -174,7 +174,7 @@ globalThis.fetch=async(url,options)=>{const u=new URL(url);appendFileSync(${JSON
 if(options.method==='POST'){if(u.pathname!=='/v1/betaGroups/group-1/relationships/builds'||options.body!==JSON.stringify({data:[{type:'builds',id:'build-1'}]}))throw Error('forbidden mutation');assigned=true;return{ok:true,status:204};}
 if(options.method!=='GET')throw Error('forbidden method');const data=routes[assigned?1:0][u.pathname+u.search];if(!data)throw Error('unhandled private route');return{ok:true,status:200,json:async()=>data};};`);
   const path = join(f.root, 'request.json'); writeFileSync(path, JSON.stringify(f.request));
-  const result = spawnSync(process.execPath, ['--import', preload, join(installation, 'tools/testflight.mjs'), 'recover', path], { cwd: f.appDir, encoding: 'utf8', timeout: 30_000, env: { PATH: `${bin}:${process.env.PATH}`, HUB_LOCK_DIR: f.options.env.HUB_LOCK_DIR, TMPDIR: process.env.TMPDIR } });
+  const result = spawnSync(process.execPath, ['--import', preload, join(installation, 'tools/testflight.mjs'), 'recover', path], { cwd: f.appDir, encoding: 'utf8', timeout: 30_000, env: { PATH: `${bin}:${process.env.PATH}`, HUB_LOCK_DIR: f.options.env.HUB_LOCK_DIR, TMPDIR: process.env.TMPDIR, ...extraEnv } });
   const calls = existsSync(callsFile) ? readFileSync(callsFile, 'utf8').trim().split('\n').map(JSON.parse) : [];
   return { ...result, calls, posts: calls.filter(c => c.method === 'POST') };
 }
@@ -522,7 +522,7 @@ test('independent review actual CLI refuses corrupted local Git object bytes', a
 for (const duplicate of [false, true]) test(`independent review actual CLI selects exact marketing train; duplicate exact=${duplicate}`, async () => {
   const f = fixture(), apple = appleFake({ edit: (r, p) => {
     if (!p.startsWith('/v1/builds?')) return;
-    r.data.push({ ...r.data[0], id: 'older-build', relationships: { ...r.data[0].relationships, preReleaseVersion: { data: { id: 'older-train' } } } });
+    r.data.push({ ...r.data[0], id: 'older-build', relationships: { ...r.data[0].relationships, preReleaseVersion: { data: { type: 'preReleaseVersions', id: 'older-train' } } } });
     r.included.push({ id: 'older-train', type: 'preReleaseVersions', attributes: { version: duplicate ? '1.2.3' : '1.2.2', platform: 'IOS' } });
   } });
   try {
@@ -639,6 +639,98 @@ for (const level of ['original commit', 'reviewed commit', 'root tree', 'referen
     const result = await executable(f);
     assert.equal(result.status, 1, result.stderr + result.stdout);
     assert.match(result.stderr, /corrupt source object/); assert.deepEqual(result.calls, []);
+  } finally { f.cleanup(); }
+});
+
+for (const missing of ['none', 'original commit', 'reviewed commit', 'root tree', 'subtree', 'blob']) test(`R4-1 actual CLI object reads ignore repository/env programs; missing=${missing}`, async () => {
+  const f = fixture();
+  try {
+    const marker = join(f.root, 'undeclared-program-ran'), helper = join(f.root, 'fake-transport');
+    writeFileSync(helper, `#!/bin/sh\nprintf 'undeclared %s\\n' "$*" >> '${marker}'\nexit 1\n`); chmodSync(helper, 0o700);
+    f.git(['config', 'extensions.partialClone', 'origin']);
+    f.git(['config', 'remote.origin.promisor', 'true']);
+    f.git(['config', 'remote.origin.url', 'ssh://fixture.invalid/repo']);
+    for (const key of ['core.sshCommand', 'core.fsmonitor', 'core.pager']) f.git(['config', key, helper]);
+    const globalConfig = join(f.root, 'global-config');
+    writeFileSync(globalConfig, `[core]\nsshCommand = ${helper}\n[remote "origin"]\nurl = ssh://fixture.invalid/repo\npromisor = true\n[extensions]\npartialClone = origin\n`);
+    const fakeBin = join(f.root, 'untrusted-bin'); mkdirSync(fakeBin); cpSync(helper, join(fakeBin, 'git'));
+    let oid;
+    if (missing.endsWith('commit')) oid = missing.startsWith('original') ? f.originalSha : f.reviewedSha;
+    if (missing === 'root tree') oid = f.git(['rev-parse', `${f.originalSha}^{tree}`]).trim();
+    if (missing === 'subtree') oid = f.git(['rev-parse', `${f.originalSha}:tools/ci`]).trim();
+    if (missing === 'blob') oid = f.git(['rev-parse', `${f.originalSha}:${policy.callers.workflow}`]).trim();
+    if (oid) rmSync(join(f.appDir, '.git/objects', oid.slice(0, 2), oid.slice(2)));
+    const result = await executable(f, appleFake(), {
+      PATH: `${fakeBin}:${join(f.root, 'bin')}:${process.env.PATH}`,
+      HOME: f.root, XDG_CONFIG_HOME: f.root, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_SYSTEM: globalConfig,
+      GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.sshCommand', GIT_CONFIG_VALUE_0: helper,
+      GIT_CONFIG_PARAMETERS: `'core.sshCommand'='${helper}'`, GIT_SSH: helper, GIT_SSH_COMMAND: helper,
+      GIT_EXEC_PATH: fakeBin, GIT_PAGER: helper, GIT_DIR: '/nonexistent', GIT_WORK_TREE: '/nonexistent',
+      GIT_OBJECT_DIRECTORY: '/nonexistent', GIT_ALTERNATE_OBJECT_DIRECTORIES: '/nonexistent', GIT_NO_LAZY_FETCH: '0',
+    });
+    assert.equal(result.status, missing === 'none' ? 0 : 1, result.stderr + result.stdout);
+    if (missing !== 'none') { assert.match(result.stderr, /git failed/); assert.deepEqual(result.calls, []); }
+    else assert.equal(result.posts.length, 1);
+    assert.equal(existsSync(marker), false, 'no app/environment-selected helper may run before refusal');
+  } finally { f.cleanup(); }
+});
+
+for (const layout of ['worktree', 'packed', 'bare']) test(`R4-1 actual CLI reads present local ${layout} objects without app config`, async () => {
+  const f = fixture();
+  try {
+    if (layout === 'packed') f.git(['gc', '--prune=now']);
+    if (layout === 'bare') f.request.appDir = join(f.appDir, '.git');
+    if (layout === 'worktree') {
+      const path = join(f.root, 'linked'); f.git(['worktree', 'add', '--detach', path, f.reviewedSha]); f.request.appDir = path;
+    }
+    const result = await executable(f);
+    assert.equal(result.status, 0, result.stderr + result.stdout); assert.equal(result.posts.length, 1);
+  } finally { f.cleanup(); }
+});
+
+for (const modern of [true, false]) test(`R4-2 actual CLI accepts distinct deploy/export and store marketing versions; modern=${modern}`, async () => {
+  const f = fixture({ modern, deployVersion: '1.2.4', adapter: `console.log(JSON.stringify(${JSON.stringify(goodClaim)}));` });
+  try {
+    const result = await executable(f);
+    assert.equal(result.status, 0, result.stderr + result.stdout); assert.equal(result.posts.length, 1);
+    assert.match(result.stdout, /"outcome":"assigned"/);
+  } finally { f.cleanup(); }
+});
+
+for (const [name, mutate] of [
+  ['export receipt bundle', f => { f.entries['ios-receipt']['store-export.json'].bundle = 'wrong.bundle'; }],
+  ['export receipt build', f => { f.entries['ios-receipt']['store-export.json'].build = '999'; }],
+  ['export receipt distribution', f => { f.entries['ios-receipt']['store-export.json'].distribution = 'device'; }],
+  ['export artifact marketing version', f => { f.exported.artifacts[0].version = '1.2.4'; }],
+]) test(`R4-2 split-version actual CLI still refuses ${name}`, async () => {
+  const f = fixture({ deployVersion: '1.2.4', adapter: `console.log(JSON.stringify(${JSON.stringify(goodClaim)}));` });
+  try {
+    mutate(f);
+    f.exported.artifacts.find(a => a.name === 'store-export.json').sha256 = hash(JSON.stringify(f.entries['ios-receipt']['store-export.json'])); f.refresh('ios-receipt');
+    const result = await executable(f);
+    assert.equal(result.status, 1, result.stderr + result.stdout); assert.deepEqual(result.calls, []);
+  } finally { f.cleanup(); }
+});
+
+for (const relationship of ['build app', 'build train', 'group app']) for (const type of ['betaGroups', undefined]) test(`R4-3 actual CLI requires typed ${relationship} relationship; type=${type}`, async () => {
+  const f = fixture(), apple = appleFake({ edit: (r, p) => {
+    let data;
+    if (p.startsWith('/v1/builds?') && relationship.startsWith('build')) data = r.data[0].relationships[relationship === 'build app' ? 'app' : 'preReleaseVersion'].data;
+    if (p.includes('/betaGroups?') && relationship === 'group app') data = r.data[0].relationships.app.data;
+    if (data) { if (type === undefined) delete data.type; else data.type = type; }
+  } });
+  try {
+    const result = await executable(f, apple);
+    assert.equal(result.status, 3, result.stderr + result.stdout); assert.match(result.stdout, /"outcome":"unknown"/); assert.equal(result.posts.length, 0);
+  } finally { f.cleanup(); }
+});
+
+for (const modern of [true, false]) test(`R4 additional observation actual CLI refuses conflicting failed-upload subreason; modern=${modern}`, async () => {
+  const f = fixture({ modern });
+  try {
+    f.ios.store.reason = 'hook ios.store.upload failed (exit 1)'; f.refresh('ios-out');
+    const result = await executable(f);
+    assert.equal(result.status, 1, result.stderr + result.stdout); assert.match(result.stderr, /conflicting original store failure reason/); assert.deepEqual(result.calls, []);
   } finally { f.cleanup(); }
 });
 

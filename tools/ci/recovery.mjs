@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parsePolicy } from './lib/policy.mjs';
 import { callerHash, checkCallerRef } from './lib/caller.mjs';
@@ -29,7 +29,48 @@ const run = (bin, args, options = {}) => {
   need(!answer.error && answer.status === 0, `${bin} failed (exit ${answer.status ?? 'unknown'})`);
   return answer.stdout;
 };
-const gitRead = appDir => args => run('git', ['--no-replace-objects', '-C', appDir, ...args], { encoding: ['show', 'cat-file'].includes(args[0]) ? null : 'utf8' });
+// Never open the app's repository as a Git repository: even cat-file can lazy
+// fetch missing promisor objects through a config-selected transport. Locate its
+// object directory as data, then read through an empty private bare repository.
+const gitRead = appDir => {
+  let objects;
+  return args => {
+    need(args.length === 3 && args[0] === 'cat-file' && ['commit', 'tree', 'blob'].includes(args[1]) && sha.test(args[2]), 'unsupported local object operation');
+    if (!objects) {
+      need(isAbsolute(appDir ?? ''), 'absolute app object store required');
+      const dot = join(appDir, '.git');
+      let dir = appDir;
+      if (existsSync(dot)) {
+        if (lstatSync(dot).isDirectory()) dir = dot;
+        else {
+          const pointer = /^gitdir: ([^\r\n]+)\n?$/.exec(readFileSync(dot, 'utf8'));
+          need(pointer, 'invalid app Git directory pointer');
+          dir = resolve(appDir, pointer[1]);
+        }
+      }
+      const common = join(dir, 'commondir');
+      if (existsSync(common)) {
+        const pointer = readFileSync(common, 'utf8').trim();
+        need(pointer && !/[\r\n\0]/.test(pointer), 'invalid common object directory pointer');
+        dir = resolve(dir, pointer);
+      }
+      objects = realpathSync(join(dir, 'objects'));
+      need(lstatSync(objects).isDirectory(), 'missing local app object directory');
+    }
+    const bare = mkdtempSync(join(tmpdir(), 'hub-recovery-objects-'));
+    try {
+      mkdirSync(join(bare, 'objects')); mkdirSync(join(bare, 'refs'));
+      writeFileSync(join(bare, 'HEAD'), 'ref: refs/heads/unused\n');
+      // Do not inherit GIT_CONFIG_*, GIT_EXEC_PATH, GIT_SSH*, loader variables,
+      // HOME, PATH or repository discovery settings from the invoking process.
+      const env = { PATH: '/usr/bin:/bin', HOME: bare, XDG_CONFIG_HOME: bare,
+        GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_OBJECT_DIRECTORY: objects, GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1',
+        GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_ATTR_NOSYSTEM: '1' };
+      return run('/usr/bin/git', ['--no-pager', '--no-replace-objects', `--git-dir=${bare}`, '-c', 'protocol.allow=never', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], { cwd: bare, env, encoding: null });
+    } finally { rmSync(bare, { recursive: true, force: true }); }
+  };
+};
 const object = (git, type, oid) => {
   need(sha.test(oid ?? ''), 'unbounded Git object identity');
   const bytes = Buffer.from(git(['cat-file', type, oid]));
@@ -161,8 +202,9 @@ function authenticatedArchive(api, repo, runId, descriptor, name) {
 function uploadBinding({ original, exported, spec, files, bundle, version, build }) {
   const store = spec.store;
   need(typeof store.upload === 'string' && store.upload.trim() && original.store.uploaded === 'run' && /^hook ios\.store\.assign failed(?: \(exit \d+\))?$/.test(original.reason ?? ''), 'blocked_legacy_evidence: successful original upload hook followed by failed assignment required');
-  const metadata = (item, label) => {
-    need((item.bundle === undefined || item.bundle === bundle) && (item.version === undefined || item.version === version) && (item.build === undefined || String(item.build) === build) && (item.distribution === undefined || item.distribution === 'store') && (item.verified === undefined || item.verified === true), `${label} identity/verification conflict`);
+  need(original.store.reason == null || original.store.reason === original.reason, 'blocked_legacy_evidence: conflicting original store failure reason');
+  const metadata = (item, label, expectedVersion = version) => {
+    need((item.bundle === undefined || item.bundle === bundle) && (item.version === undefined || item.version === expectedVersion) && (item.build === undefined || String(item.build) === build) && (item.distribution === undefined || item.distribution === 'store') && (item.verified === undefined || item.verified === true), `${label} identity/verification conflict`);
   };
   let artifact = original.store_ipa;
   if (store.receipt) {
@@ -173,7 +215,9 @@ function uploadBinding({ original, exported, spec, files, bundle, version, build
     need(bytes && exported.artifacts.some(a => a.name === store.receipt && a.sha256 === hash(bytes)), 'blocked_legacy_evidence: original export receipt bytes/digest missing');
     const exportRecord = parse(bytes, 'original store export receipt');
     need(exportRecord.version === original.version, 'blocked_legacy_evidence: export version conflict');
-    metadata(exportRecord, 'original store export');
+    // checkAppReceipt authenticates this producer's deploy version, not the
+    // TestFlight marketing train. IPA/upload/provider metadata use the train.
+    metadata(exportRecord, 'original store export', original.version);
     artifact = exported.artifacts.find(a => a.name === store.archive);
     need(artifact, 'blocked_legacy_evidence: original store export artifact missing');
     metadata(artifact, 'original export artifact');
@@ -380,6 +424,7 @@ export function appleTransport({ fetchImpl = fetch, read = opRead } = {}) {
   };
 }
 const providerId = id => typeof id === 'string' && /^[A-Za-z0-9-]{1,80}$/.test(id);
+const resourceId = (data, type, id = data?.id) => data && !Array.isArray(data) && data.type === type && providerId(data.id) && data.id === id;
 export function appleAssignment({ request = appleTransport() } = {}) {
   const list = async path => {
     const response = await request('GET', path);
@@ -393,14 +438,15 @@ export function appleAssignment({ request = appleTransport() } = {}) {
       const app = one(apps.data, 'app');
       need(app.type === 'apps' && app.attributes?.bundleId === target.bundle, 'unknown: Apple app bundle conflict');
       const builds = await list(`/v1/builds?filter[app]=${app.id}&filter[version]=${target.build}&include=preReleaseVersion,app&limit=200`);
-      const matches = builds.data.filter(b => b.type === 'builds' && b.attributes?.version === target.build && b.relationships?.app?.data?.id === app.id && (builds.included ?? []).some(t => t.type === 'preReleaseVersions' && t.id === b.relationships?.preReleaseVersion?.data?.id && t.attributes?.version === target.version && t.attributes.platform === 'IOS'));
+      need(builds.data.every(b => resourceId(b, 'builds') && resourceId(b.relationships?.app?.data, 'apps', app.id) && resourceId(b.relationships?.preReleaseVersion?.data, 'preReleaseVersions')), 'unknown: conflicting Apple build relationship identity');
+      const matches = builds.data.filter(b => b.attributes?.version === target.build && (builds.included ?? []).some(t => resourceId(t, 'preReleaseVersions', b.relationships.preReleaseVersion.data.id) && t.attributes?.version === target.version && t.attributes.platform === 'IOS'));
       const build = one(matches, 'exact app/build/marketing version');
-      const trainId = build.relationships?.preReleaseVersion?.data?.id;
-      const train = one((builds.included ?? []).filter(t => t.type === 'preReleaseVersions' && t.id === trainId), 'marketing version');
-      need(build.type === 'builds' && build.attributes?.version === target.build && build.attributes.processingState === 'VALID' && build.attributes.expired === false && build.relationships?.app?.data?.id === app.id && train.attributes?.version === target.version && train.attributes.platform === 'IOS', 'unknown: Apple build identity/eligibility conflict');
+      const trainId = build.relationships.preReleaseVersion.data.id;
+      const train = one((builds.included ?? []).filter(t => t.id === trainId && t.type === 'preReleaseVersions'), 'marketing version');
+      need(build.attributes?.version === target.build && build.attributes.processingState === 'VALID' && build.attributes.expired === false && train.attributes?.version === target.version && train.attributes.platform === 'IOS', 'unknown: Apple build identity/eligibility conflict');
       const groups = await list(`/v1/apps/${app.id}/betaGroups?include=app&limit=200`);
       const group = one(groups.data.filter(g => g.attributes?.name === target.groups[0]), 'group');
-      need(group.type === 'betaGroups' && group.attributes.isInternalGroup === true && group.relationships?.app?.data?.id === app.id, 'unknown: Apple group is not internal to this app');
+      need(group.type === 'betaGroups' && group.attributes.isInternalGroup === true && resourceId(group.relationships?.app?.data, 'apps', app.id), 'unknown: Apple group is not internal to this app');
       const members = await list(`/v1/betaGroups/${group.id}/relationships/builds?limit=200`);
       need(members.data.every(m => m.type === 'builds' && providerId(m.id)) && new Set(members.data.map(m => m.id)).size === members.data.length, 'unknown: malformed Apple membership');
       return { app_id: app.id, bundle: target.bundle, build_id: build.id, version: target.version, build: target.build, group_id: group.id, group: target.groups[0], internal: true, assigned: members.data.some(m => m.id === build.id) };
