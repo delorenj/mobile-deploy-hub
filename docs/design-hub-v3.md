@@ -15,7 +15,7 @@ Every deploy of Tower (`pile-of-dumb-things`), Green In Between (`green-in-betwe
 | `--dry-run true\|false` | `true` | `false` deploys |
 | `--bump patch\|minor\|major` | `patch` | no "none": a deploy that failed after its bump is finished with `gh run rerun <id> --failed`; leave the flag blank so a red last real run is offered that rerun |
 | `--platform both\|android\|ios` | `both` | narrows the devices too |
-| `--testflight true\|false` | `false` | also TestFlight Owner Testing (apps with `ios.store`: Tower) |
+| `--testflight true\|false` | `false` | also TestFlight Owner Testing (apps with `ios.store`). Since MOBI-52 the released policy owes TestFlight on every deploy of a store app and the flag is not read (README, "Deploy policy") |
 | `--play true\|false` | `false` | also Play (apps with `android.bundle`: none yet) |
 | `--dry-handoff true\|false` | `false` | dry run ships the Xcode export to the Mac (Tower only) |
 

@@ -452,9 +452,12 @@ export function readShipPolicy(gh, hubRef) {
     const policy = JSON.parse(gh(['api', '-H', 'Accept: application/vnd.github.raw', `repos/${hubRepo}/contents/tools/ci/policy.json?ref=${hubRef}`]));
     const completion = policy?.completion;
     const reruns = Number.isSafeInteger(completion?.reruns) && completion.reruns >= 0 && completion.reruns <= 3 ? completion.reruns : 0;
-    return { reruns, laneUnavailable: completion?.lane_unavailable === 'refuse' ? 'refuse' : 'skip', read: true };
+    return {
+      reruns, laneUnavailable: completion?.lane_unavailable === 'refuse' ? 'refuse' : 'skip', read: true,
+      devices: completion?.required?.devices === 'lanes', testflight: completion?.required?.testflight === 'store',
+    };
   } catch (error) {
-    return { reruns: 0, laneUnavailable: 'refuse', read: false, why: error.message.split('\n')[0] };
+    return { reruns: 0, laneUnavailable: 'refuse', read: false, devices: true, testflight: true, why: error.message.split('\n')[0] };
   }
 }
 
@@ -615,7 +618,12 @@ export async function ship(options, {
   // A Mac that GitHub shows offline makes the gate skip the iPad lane; with lane_unavailable: refuse there is no point
   // in a dry run that would only prove it.
   const lanes = lanesFrom(workflowText, path => readRemote(path));
-  if (lanes.ios && policy.laneUnavailable === 'refuse') {
+  // The gate refuses only a lane the policy owes: the iPad when devices are required, TestFlight for an app with
+  // ios.store. An unreadable manifest is assumed to owe both (the gate decides).
+  let storeApp = true;
+  try { storeApp = Boolean(JSON.parse(readRemote(lanes.manifest ?? manifestPath)).ios?.store); } catch { /* assume a store app */ }
+  const iosOwed = policy.devices || (policy.testflight && storeApp);
+  if (lanes.ios && policy.laneUnavailable === 'refuse' && iosOwed) {
     try {
       const runners = JSON.parse(gh(['api', `repos/${repo}/actions/runners`, '--jq', '[.runners[] | {name, status, labels: [.labels[].name]}]']) || '[]');
       const macs = runners.filter(runner => runner.labels.some(label => label.toLowerCase() === 'macos'));

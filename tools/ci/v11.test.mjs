@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -229,13 +229,16 @@ test('a Reservation that cannot be made never fails the gate: it logs HUB_RESERV
   } finally { await f.cleanup(); }
 });
 
-test('released policy keeps TestFlight opt-in and lets unavailable iOS lanes skip on real runs', async () => {
+test('a policy with no completion block keeps TestFlight opt-in and lets unavailable iOS lanes skip on real runs', async () => {
   const manifest = towerManifest({ ios: { ...towerManifest().ios, export: 'true', archive: 'App.tgz', receipt: 'app.json', store: { archive: 'Store.tgz', receipt: 'store.json', upload: 'true', assign: 'true', signer_sha1: 'F8A5C5309FC1B6C7DD7662A28EA822BE3309C351' } } });
   const f = await gateFixture({ manifest });
+  const legacy = join(f.root, 'legacy-policy.json');
+  const { completion, ...rest } = JSON.parse(readFileSync(policyFile, 'utf8'));
+  writeFileSync(legacy, JSON.stringify(rest));
   try {
-    assert.equal((await gate(f.configure(['--dry-run', 'false']), f.deps())).testflight, false);
-    assert.equal((await gate(f.configure(['--dry-run', 'false', '--testflight', 'true']), f.deps())).testflight, true);
-    const offline = f.deps({ tailscale: () => peer('', false) });
+    assert.equal((await gate(f.configure(['--dry-run', 'false']), f.deps({ policyFile: legacy }))).testflight, false);
+    assert.equal((await gate(f.configure(['--dry-run', 'false', '--testflight', 'true']), f.deps({ policyFile: legacy }))).testflight, true);
+    const offline = f.deps({ policyFile: legacy, tailscale: () => peer('', false) });
     const skipped = await gate(f.configure(['--dry-run', 'false', '--testflight', 'true']), offline);
     assert.deepEqual([skipped.ios_lane, skipped.testflight], ['skip-offline', false]);
     const receipt = JSON.parse(readFileSync(join(f.root, 'out/gate/hub-receipt-gate.json'), 'utf8'));

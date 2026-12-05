@@ -225,9 +225,14 @@ export async function gate(config, {
     const completion = { required, testflight, store_preflight: storePreflight, lane_unavailable: policy.completion.lane_unavailable, ...(testflight ? { groups: tfPolicy.groups, train: tfPolicy.train } : {}) };
     track.receipt = { gate: { ios_lane: iosLane, mac_link: scope.ios ? link.link : 'unknown', s26, catchup, completion } };
 
+    // TestFlight owed means the iOS lane is not optional: a real run that leaves it out (--platform android) is refused
+    // before a version is spent, never shipped green with TestFlight silently missing.
+    if (!config.dryRun && required.testflight && !scope.ios) throw refusal('testflight', `${app.slug} owes TestFlight on every deploy (policy completion.required.testflight: store), and --platform ${config.platform} leaves the iOS lane out; use --platform both. Nothing was spent`);
+
     // A required lane that would not run is a refusal on a real run, before any version is spent (policy completion).
-    if (!config.dryRun && scope.ios && iosLane !== 'run' && policy.completion.lane_unavailable === 'refuse') {
-      const owed = `the iPad${testflight ? ' and TestFlight' : ''}`;
+    // The refusal covers only a lane the policy owes: the iPad when devices are required, TestFlight for a store app.
+    if (!config.dryRun && scope.ios && iosLane !== 'run' && policy.completion.lane_unavailable === 'refuse' && (required.ios || required.testflight)) {
+      const owed = [required.ios && 'the iPad', required.testflight && 'TestFlight'].filter(Boolean).join(' and ');
       const why = iosLane === 'skip-metered'
         ? `the Mac is on a metered link and the iPad build would go over its ${policy.mac.metered_budget_mib} MiB budget, so ${owed} would not be delivered; pass --metered allow to build it anyway`
         : `the Mac is offline (${link.reason}), so ${owed} would not be delivered; bring the Mac back, or narrow with --platform android (the completion verdict is then INCOMPLETE)`;

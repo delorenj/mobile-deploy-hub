@@ -4,6 +4,13 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.71
+
+- Changed: TestFlight is owed by every deploy of an app with an App Store app (MOBI-52, the owner's rule "TestFlight for every deploy"): Tower, Green In Between, Gruvato and Navi, no per-app opt-out. The policy gains `completion: { required: { devices: never, testflight: store }, lane_unavailable: refuse, reruns: 0 }`. The caller's `--testflight` input is no longer read.
+- A real deploy that cannot deliver TestFlight is refused at the gate before a version is spent: the Mac offline, a metered link over the data budget (`--metered allow` goes on), or `--platform android` on a store app. A dry run still changes nothing and reports TestFlight as owed. An app with no App Store app keeps skipping an away iPad, and absent devices are still pending.
+- `mise run ship` stops early on an offline Mac only when the policy owes the iPad or TestFlight for that app.
+- Roll back by moving `v1` to v1.2.70, or by deleting the `completion` block in a later release.
+
 ## v1.2.70
 
 - New: the Play store listing from the repo (MOBI-61). The caller template gains one input, `play_listing` (default false); dispatching an app's `deploy.yml` with `play_listing=true` runs only the new `play-listing` job: it reads the app's `store/play/listing.json`, compares each image's sha256 and the listing text with what Play serves, and on `dry_run=false` deletes + uploads what differs, validates, commits and reads Play back. `dry_run=true` only reports the diff. Idempotent. The new template's hash joins `callers.accept`; older callers keep working and gain the input when they copy the template. README, "The Play listing".

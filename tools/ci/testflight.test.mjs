@@ -1,5 +1,6 @@
-// TestFlight follows the caller's opt-in with the deployed policy. The explicit strict completion fixture below
-// exercises the deferred policy-derived TestFlight and pre-bump lane refusal without activating them.
+// The released policy owes TestFlight on every real deploy of an app with ios.store (MOBI-52), and refuses before a
+// version is spent when it cannot be delivered. The strict fixture below adds required devices on top of that;
+// the legacy fixture (no completion block, the v1.2.25 rollback) keeps the old opt-in.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -84,7 +85,7 @@ test('strict completion requires TestFlight for store apps even when the caller 
     ['non-store app without TestFlight', manifest({ store: false }), [], home, null, ['run', 'false', 'false']],
     ['store app with ios.store.preflight', manifest({ preflight: true }), real, home, null, ['run', 'true', 'true']],
     ['no ios.store', manifest({ store: false }), real, home, null, ['run', 'false', 'false']],
-    ['--platform android narrows TestFlight out (INCOMPLETE later)', manifest(), [...real, '--platform', 'android'], offline, null, ['skip-platform', 'false', 'false']],
+    ['a dry run with --platform android narrows TestFlight out (INCOMPLETE later)', manifest(), ['--platform', 'android'], offline, null, ['skip-platform', 'false', 'false']],
     ['a dry run with the Mac offline still owes TestFlight', manifest(), [], offline, null, ['skip-offline', 'true', 'false']],
     ['a dry run over the metered budget still owes TestFlight', manifest(), [], metered, heavyLatest, ['skip-metered', 'true', 'false']],
     ['a real run over budget with --metered allow', manifest(), [...real, '--metered', 'allow'], metered, heavyLatest, ['run', 'true', 'false']],
@@ -108,6 +109,7 @@ test('a real run whose required iOS lane would not run is refused at the gate, b
     ['metered over budget', manifest(), real, metered, heavyLatest, /HUB_GATE_REFUSED lane_unavailable: the Mac is on a metered link .*150 MiB budget, so the iPad and TestFlight would not be delivered; pass --metered allow/],
     ['no store app: the iPad alone', manifest({ store: false }), real, offline, null, /HUB_GATE_REFUSED lane_unavailable: the Mac is offline .*so the iPad would not be delivered/],
     ['--platform ios with the Mac offline', manifest(), [...real, '--platform', 'ios'], offline, null, /HUB_GATE_REFUSED lane_unavailable/],
+    ['--platform android on a store app', manifest(), [...real, '--platform', 'android'], home, null, /HUB_GATE_REFUSED testflight: tower-of-lost-things owes TestFlight on every deploy .*--platform android leaves the iOS lane out.*Nothing was spent/],
   ];
   for (const [name, app, flags, tailscale, latest, refusal] of cases) {
     const f = await fixture({ app });
@@ -117,8 +119,8 @@ test('a real run whose required iOS lane would not run is refused at the gate, b
       assert.equal(f.outputs().ios_lane, undefined, `${name}: no outputs, so plan (needs: gate success) never runs`);
       const receipt = f.receipt();
       assert.equal(receipt.outcome, 'failure');
-      assert.match(receipt.reason, /^HUB_GATE_REFUSED lane_unavailable: /, 'announce and the completion verdict read the refusal from here');
-      assert.notEqual(receipt.gate.ios_lane, 'run', 'and what the gate read');
+      assert.match(receipt.reason, /^HUB_GATE_REFUSED (lane_unavailable|testflight): /, 'announce and the completion verdict read the refusal from here');
+      if (receipt.gate) assert.notEqual(receipt.gate.ios_lane, 'run', 'and what the gate read');
     } finally { await f.cleanup(); }
   }
 });
@@ -133,8 +135,11 @@ test('lane_unavailable: skip is the v1.2 rollback: the real run goes on with the
   } finally { await f.cleanup(); }
 });
 
-test('released policy skips an unavailable lane, does not require devices, and leaves TestFlight opt-in', async () => {
-  const f = await fixture({ policyText: JSON.stringify(releasedPolicy) });
+const { completion: _dropped, ...legacyBase } = releasedPolicy;
+const legacyPolicyText = JSON.stringify(legacyBase);
+
+test('a policy with no completion block (the v1.2.25 rollback) skips an unavailable lane, requires no device, and leaves TestFlight opt-in', async () => {
+  const f = await fixture({ policyText: legacyPolicyText });
   try {
     const defaultRun = await f.run(real);
     assert.deepEqual([defaultRun.ios_lane, defaultRun.testflight], ['run', false]);
@@ -145,6 +150,54 @@ test('released policy skips an unavailable lane, does not require devices, and l
     assert.deepEqual([unavailable.ios_lane, unavailable.testflight], ['skip-offline', false]);
     assert.equal(f.receipt().gate.completion.lane_unavailable, 'skip');
   } finally { await f.cleanup(); }
+});
+
+test('the released policy owes TestFlight on every deploy of a store app: no flag or platform choice skips it, and the iPad alone stays optional', async () => {
+  assert.deepEqual(releasedPolicy.completion, { required: { devices: 'never', testflight: 'store' }, lane_unavailable: 'refuse', reruns: 0 });
+  const released = JSON.stringify(releasedPolicy);
+  const owed = { android: false, ios: false, testflight: true };
+  // Home, and the caller says no: TestFlight is owed anyway, on a dry run and a real one.
+  for (const flags of [[], real, [...real, '--testflight', 'false'], [...real, '--platform', 'ios']]) {
+    const f = await fixture({ policyText: released });
+    try {
+      const result = await f.run(flags);
+      assert.deepEqual([result.ios_lane, result.testflight], ['run', true], flags.join(' '));
+      assert.deepEqual(f.receipt().gate.completion.required, owed, flags.join(' '));
+    } finally { await f.cleanup(); }
+  }
+  // A real deploy that could not deliver it is refused before a version is spent.
+  const refused = [
+    ['Mac offline', real, offline, null, /HUB_GATE_REFUSED lane_unavailable: the Mac is offline .*so TestFlight would not be delivered.*Nothing was spent/],
+    ['metered over budget', real, metered, heavyLatest, /HUB_GATE_REFUSED lane_unavailable: .*metered link .*so TestFlight would not be delivered; pass --metered allow/],
+    ['--platform android', [...real, '--platform', 'android'], home, null, /HUB_GATE_REFUSED testflight: .*owes TestFlight on every deploy/],
+  ];
+  for (const [name, flags, tailscale, latest, refusal] of refused) {
+    const f = await fixture({ policyText: released });
+    try {
+      await assert.rejects(f.run(flags, { tailscale, latest }), refusal, name);
+      assert.deepEqual(f.writes, [], `${name}: refused before the S3 probe`);
+      assert.equal(f.outputs().testflight, undefined, `${name}: no outputs, so no later job runs`);
+    } finally { await f.cleanup(); }
+  }
+  // The same real deploy with --metered allow goes on over the budget.
+  const allowed = await fixture({ policyText: released });
+  try {
+    const result = await allowed.run([...real, '--metered', 'allow'], { tailscale: metered, latest: heavyLatest });
+    assert.deepEqual([result.ios_lane, result.testflight], ['run', true]);
+  } finally { await allowed.cleanup(); }
+  // A dry run changes nothing, so it may narrow or sit offline and only reports TestFlight as owed.
+  const dry = await fixture({ policyText: released });
+  try {
+    const result = await dry.run([], { tailscale: offline });
+    assert.deepEqual([result.ios_lane, result.testflight], ['skip-offline', true]);
+  } finally { await dry.cleanup(); }
+  // An app with no ios.store owes no TestFlight, and its iPad stays optional: a Mac that is away skips, as before.
+  const plain = await fixture({ app: manifest({ store: false }), policyText: released });
+  try {
+    const result = await plain.run(real, { tailscale: offline });
+    assert.deepEqual([result.ios_lane, result.testflight], ['skip-offline', false]);
+    assert.deepEqual(plain.receipt().gate.completion.required, { android: false, ios: false, testflight: false });
+  } finally { await plain.cleanup(); }
 });
 
 test('only the gate reads inputs.testflight; every downstream job reads the gate output, announce included', () => {
