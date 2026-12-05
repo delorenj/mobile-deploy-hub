@@ -16,7 +16,7 @@ import { loadDevices } from '../ci/lib/devices.mjs';
 import { acquireLease, buildTicket, listWaiters, noteReachability, reserve } from '../ci/lib/lock.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
-import { EXIT_CODES, createLeaseWaits } from '../device/claims.mjs';
+import { EXIT_CODES, createLeaseWaits, withoutDeployIdentity } from '../device/claims.mjs';
 import { fakeWire } from '../device/wire-fixtures.mjs';
 import { AGENT_ROUTES } from '../host-agent/routes.mjs';
 import { createPeers } from './peers.mjs';
@@ -1211,17 +1211,29 @@ test('GET /install/{slug}/android missing signing keys returns 500 with honest e
   const s = scratch();
   try {
     const latestText = sampleLatestText();
-    // Fake S3 that works, but we'll inject an env without GITHUB_ACTIONS/HUB_S3_LOCAL so jobCredentials fails
     const fetchImpl = createFakeS3({ latestText });
-    const env = { ...s.ctx.env };
-    delete env.GITHUB_ACTIONS;
-    delete env.HUB_S3_LOCAL;
-    const answer = await handle({ method: 'GET', url: '/install/tower-of-lost-things/android' }, { ...s.ctx, fetchImpl, env });
+    const readSecret = async () => { throw new Error('the vault is unreachable'); };
+    const answer = await handle({ method: 'GET', url: '/install/tower-of-lost-things/android' }, { ...s.ctx, fetchImpl, readSecret });
     assert.equal(answer.status, 500, JSON.stringify(answer.body));
     assert.equal(answer.body.code, 'HUB_API_ERROR');
     assert.match(answer.body.detail, /signing keys unavailable/);
     // Should NOT be a 302 redirect to a 403 URL
     assert.ok(!answer.headers.Location, 'should not redirect when keys are missing');
+  } finally { s.cleanup(); }
+});
+
+// The service's context env is what startHubApi builds: withoutDeployIdentity drops every GITHUB_* key, and the unit sets no job context.
+// The route must reach the signing step from that env, reading the writer's keys itself (it never depended on a job context).
+test('GET /install/{slug}/android signs from the service env that startHubApi builds (no GITHUB_*, no injected credentials)', async () => {
+  const s = scratch();
+  try {
+    const fetchImpl = createFakeS3({ latestText: sampleLatestText() });
+    const env = withoutDeployIdentity({ ...s.ctx.env, GITHUB_ACTIONS: 'true', HUB_S3_LOCAL: 'true' });
+    assert.equal(env.GITHUB_ACTIONS, undefined);
+    const readSecret = async () => 'servicekey123';
+    const answer = await handle({ method: 'GET', url: '/install/tower-of-lost-things/android' }, { ...s.ctx, env, fetchImpl, readSecret });
+    assert.equal(answer.status, 302, JSON.stringify(answer.body));
+    assert.match(answer.headers.Location, /X-Amz-Signature=/);
   } finally { s.cleanup(); }
 });
 

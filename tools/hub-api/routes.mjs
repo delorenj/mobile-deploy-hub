@@ -40,7 +40,7 @@ import { loadPolicy } from '../ci/lib/policy.mjs';
 import { latestKey, parseLatest } from '../ci/lib/latest.mjs';
 import { accessFor } from '../ci/lib/access.mjs';
 import { presign } from '../ci/lib/sigv4.mjs';
-import { readObject, jobCredentials } from '../ci/lib/s3.mjs';
+import { readObject, writerCredentials } from '../ci/lib/s3.mjs';
 export const CONTRACT_VERSION = HUB_API_CONTRACT;
 export const SERVICE = HUB_API_SERVICE;
 
@@ -692,7 +692,8 @@ export async function installApk(ctx, { params }) {
   // The hub's writer keys read the private pointer and sign the link: without them nothing is answered (never a redirect to a 403).
   let keys;
   try {
-    keys = ctx.credentials ?? await jobCredentials(env);
+    // The service belongs to no workflow job (and its env has no GITHUB_*), so it reads the writer's keys itself, not through jobCredentials.
+    keys = ctx.credentials ?? await writerCredentials({ env, ...(ctx.readSecret ? { read: ctx.readSecret } : {}) });
   } catch (error) {
     throw routeError(500, 'HUB_API_ERROR', `signing keys unavailable: ${oneLine(error?.message ?? error)}`, 'internal');
   }

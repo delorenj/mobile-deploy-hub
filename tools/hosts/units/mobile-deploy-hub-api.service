@@ -9,10 +9,7 @@ Documentation=https://github.com/delorenj/mobile-deploy-hub/blob/main/docs/hub-a
 [Service]
 Type=simple
 Environment=HOME=%h
-# GITHUB_ACTIONS=true and HUB_S3_LOCAL=true allow jobCredentials() in s3.mjs to work (MOBI-59).
-# The service runs outside a workflow job but needs the writer's keys for authenticated reads.
-Environment=GITHUB_ACTIONS=true
-Environment=HUB_S3_LOCAL=true
+# MOBI-59: the install route reads the writer's keys itself (writerCredentials), so the unit sets no job context.
 # %h/.local/bin first: that is where `heavy` lives, and the service refuses to start without it.
 Environment=PATH=%h/.local/bin:@NODE@/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=@NODE@/bin/node %h/.local/share/mobile-deploy-hub/releases/@REF@/tools/hub-api/server.mjs
