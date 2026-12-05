@@ -169,6 +169,17 @@ test('the Mac unavailable stops ship before a version is spent: GitHub shows it 
   assert.deepEqual(late.state.reruns, [], 'a refusal is never rerun');
 });
 
+test('under the released policy (TestFlight owed, devices optional) an offline Mac stops ship early for a store app only', async () => {
+  const offline = [{ name: 'carries-macbook-air', status: 'offline', labels: ['self-hosted', 'macOS'] }];
+  const store = world({ policy: policyText, runners: offline, files: { 'tools/ci/mobile-deploy.json': appManifest('node tools/testflight.mjs upload') } });
+  assert.equal((await store.go()).status, 5);
+  assert.match(store.last(), /^SHIP_BLOCKED .*the Mac runner \(carries-macbook-air\) is offline.*No version was spent$/);
+  assert.deepEqual(store.state.dispatched, [], 'a store app owes TestFlight, so no dry run either');
+  const plain = world({ policy: policyText, runners: offline, outcomes: [dryOk(), { conclusion: 'success', completion: verdict('COMPLETE') }] });
+  assert.equal((await plain.go()).status, 0, 'an app with no ios.store owes nothing on the Mac: the gate decides');
+  assert.ok(plain.state.dispatched.length > 0);
+});
+
 test('red after the bump -> rerun (same version) -> complete; reruns are capped by the policy', async () => {
   const red = verdict('RED', { bumped: true, failure: { job: 'ios', stage: 'build', reason: 'rsync IPA to big-chungus failed (exit 255)' } });
   const w = world({ outcomes: [dryOk(), { conclusion: 'failure', completion: red, reruns: [{ conclusion: 'success', completion: verdict('COMPLETE') }] }] });
