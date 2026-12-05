@@ -700,6 +700,10 @@ test('the hub never removes an app, clears its data or downgrades it', () => {
       assert.match(text, /export function signerMigrationGuidance\(/);
       assert.doesNotMatch(text, /\b(?:spawn|exec|runBounded|attempt|fetch)\s*\(|\b(?:from|import)\s*['"](?:node:child_process|\.\/exec)/);
       assert.ok(own.every(hit => / uninstall: /.test(hit)), 'operator guidance cannot add another destructive command');
+    } else if (relative(repoRoot, file) === 'tools/ci/signer-migration-guard.mjs') {
+      assert.ok(own.every(hit => / uninstall: /.test(hit)), 'only the guarded operator command may uninstall');
+      assert.match(text, /lease\(lock, \{ env, now \}\)/);
+      assert.match(text, /lease_id !== id/);
     } else hits.push(...own);
   }
   assert.deepEqual(hits, []);

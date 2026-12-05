@@ -125,7 +125,7 @@ export function validateSignerMismatch(where, mismatch) {
   exactKeys(`${where}.target`, target, ['lock', 'adb_id', 'adb_host', 'adb_port', 'android_user']);
   text(`${where}.target.lock`, target.lock, { max: 100, pattern: /^(adb|res-[a-z0-9][a-z0-9-]*)$/ });
   text(`${where}.target.adb_id`, target.adb_id, { max: 200, pattern: /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/ });
-  text(`${where}.target.adb_host`, target.adb_host, { max: 200, pattern: /^[A-Za-z0-9][A-Za-z0-9.-]*$/ });
+  if (target.adb_host !== '127.0.0.1') fail(`${where}.target.adb_host must be the local hub ADB server (127.0.0.1)`);
   count(`${where}.target.adb_port`, target.adb_port, { min: 1 });
   if (target.adb_port > 65535) fail(`${where}.target.adb_port must be <= 65535`);
   count(`${where}.target.android_user`, target.android_user);

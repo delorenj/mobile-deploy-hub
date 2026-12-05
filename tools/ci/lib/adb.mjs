@@ -142,8 +142,8 @@ export function createAdb({ env: given = process.env, home = homedir(), runner =
     },
     // Read the installed APK's certificate, not dumpsys' short Java signature hash. Ambiguous or unreadable
     // certificates throw; callers must never infer either a match or a mismatch from missing evidence.
-    installedSigner: (id, pkg) => {
-      const path = parseBaseApk(call(['-s', id, 'shell', 'pm', 'path', pkg]));
+    installedSigner: (id, pkg, user = null) => {
+      const path = parseBaseApk(call(['-s', id, 'shell', 'pm', 'path', ...userArgs(user), pkg]));
       if (!path) throw new Error('installed package has no readable base.apk');
       const scratch = mkdtempSync(join(tmpdir(), 'hub-installed-signer-'));
       try {

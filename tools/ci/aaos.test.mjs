@@ -123,7 +123,7 @@ if(a.join(' ')==='pm has-feature android.hardware.type.automotive'){if(existsSyn
 if(a.join(' ')==='am get-current-user'){console.log(existsSync(r+'/wrong-user')?'0':'10');process.exit(0);}
 if(a[0]==='getprop'){console.log(a[1]==='ro.product.model'?'Fixture AAOS':'emulator-5554');process.exit(0);}
 if(a[0]==='dumpsys'&&a[1]==='package'){if(existsSync(r+'/installed.apk')){const p=JSON.parse(readFileSync(r+'/installed.apk'));console.log(\`Packages:\\n  Package [\${p.package}] (1):\\n    versionCode=\${p.versionCode}\\n    versionName=\${p.versionName}\\n\`);}process.exit(0);}
-if(a[0]==='pm'&&a[1]==='path'){if(a[2]==='--user'&&a[3]==='10'){if(existsSync(r+'/missing-user')||existsSync(r+'/persistent-missing-user'))process.exit(0);}else if(a.length!==3)throw Error('wrong package query');console.log('package:/data/app/fixture/base.apk');process.exit(0);}
+if(a[0]==='pm'&&a[1]==='path'){if(a[2]!=='--user'||a[3]!=='10'||a[4]!=='${pkg}')throw Error('wrong user/package query');if(existsSync(r+'/missing-user')||existsSync(r+'/persistent-missing-user'))process.exit(0);console.log('package:/data/app/fixture/base.apk');process.exit(0);}
 if(a[0]==='sha256sum'){if(!a[1])throw Error('null APK path');console.log(existsSync(r+'/wrong-readback-bytes')?'f'.repeat(64):createHash('sha256').update(readFileSync(r+'/installed.apk')).digest('hex'));process.exit(0);}
 if(a[0]==='dumpsys')process.exit(0);
 throw Error('unknown '+a.join(' '));`);
@@ -506,8 +506,7 @@ for (const state of ['missing-user', 'matching-user', 'other-bytes', 'persistent
     if (failed) assert.match(done.results[0].reason, state === 'persistent-missing-user' ? /readback: .*no package for Android user 10/ : /readback: base.apk .*sha256/);
     assert.equal(f.calls().filter(call => call.args.includes('install')).length, state === 'matching-user' ? 0 : 1);
     assert.ok(f.calls().every(call => call.port === '5045'));
-    for (const call of f.calls().filter(call => call.args.includes('path') && call.args.includes('--user'))) assert.deepEqual(call.args.slice(4, 7), ['path', '--user', '10']);
-    assert.ok(f.calls().some(call => call.args.includes('path') && !call.args.includes('--user')), 'installed certificate is package-global');
+    for (const call of f.calls().filter(call => call.args.includes('path'))) assert.deepEqual(call.args.slice(4, 7), ['path', '--user', '10']);
   });
 }
 

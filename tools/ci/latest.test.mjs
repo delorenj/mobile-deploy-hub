@@ -61,6 +61,8 @@ test('MOBI-62 signer evidence is strict, Android-only, and survives pending retr
     d => { d.android.device.signer_mismatch.installed_version_code = -1; },
     d => { d.android.device.signer_mismatch.package = 'foreign.app'; },
     d => { d.android.device.signer_mismatch.target.adb_id = 'x;rm'; },
+    d => { d.android.device.signer_mismatch.target.adb_host = 'other-adb.example.invalid'; },
+    d => { d.android.device.signer_mismatch.target.adb_host = 'localhost'; },
     d => { d.android.device.signer_mismatch.target.adb_port = 65536; },
     d => { d.android.device.signer_mismatch.target.android_user = -1; },
     d => { d.android.device.signer_mismatch.target.extra = 1; },

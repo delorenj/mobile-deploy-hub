@@ -309,7 +309,7 @@ test('MOBI-62: Holocene policy target holds a foreign signer without spending at
     assert.match(guidance.command, /catchup\.mjs.*retry 'holocene-auto' android/);
     assert.match(guidance.context, /Android user 10/);
     assert.match(guidance.warning, /ALL Android users.*Explicit operator authorization/);
-    assert.match(appPage({ latest: stored }), /operator only[\s\S]*uninstall/);
+    assert.match(appPage({ latest: stored }), /operator only[\s\S]*app data for ALL Android users/);
     assert.match(deviceLine('android', stored.android), /signer-mismatch.*versionCode 11/);
     host.qa.clearCalls();
     await androidPass(host.ctx);
@@ -425,11 +425,12 @@ test('MOBI-62: generated operator command routes only its named target and requi
     const bin = join(root, 'bin');
     mkdirSync(bin);
     const log = join(root, 'calls');
-    script(join(bin, 'hub-device'), 'while [ "$1" != -- ]; do shift; done; shift; export ANDROID_SERIAL=emulator-5554 ANDROID_ADB_SERVER_PORT=5060; exec "$@"');
+    script(join(bin, 'hub-device'), 'while [ "$1" != -- ]; do shift; done; shift; export ANDROID_SERIAL=emulator-5554 ANDROID_ADB_SERVER_PORT=5060 HUB_LEASE_ID=run-fixture; exec "$@"');
     script(join(bin, 'adb'), 'printf "adb %s\\n" "$*" >> "$MIGRATION_LOG"');
     script(join(bin, 'node'), 'printf "node %s\\n" "$*" >> "$MIGRATION_LOG"');
     const mismatch = { package: 'io.automaticai.holocene', target: { lock: 'res-holocene-auto', adb_id: 'emulator-5554', adb_host: '127.0.0.1', adb_port: 5060, android_user: 10 } };
     const command = signerMigrationGuidance('holocene-auto', mismatch).command;
+    assert.ok(command.indexOf('read -r consent') < command.indexOf('hub-device run'), 'authorization precedes lease acquisition');
     const env = { ...process.env, HOME: root, PATH: `${bin}:${process.env.PATH}`, MIGRATION_LOG: log };
     const no = spawnSync('sh', ['-c', command], { env, input: 'NO\n', encoding: 'utf8' });
     assert.notEqual(no.status, 0);
@@ -437,7 +438,7 @@ test('MOBI-62: generated operator command routes only its named target and requi
     const yes = spawnSync('sh', ['-c', command], { env, input: 'DELETE\n', encoding: 'utf8' });
     assert.equal(yes.status, 0, yes.stderr);
     assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), [
-      'adb -H 127.0.0.1 -P 5060 -s emulator-5554 uninstall io.automaticai.holocene',
+      `node ${root}/.local/share/mobile-deploy-hub/current/tools/ci/signer-migration-guard.mjs res-holocene-auto run-fixture 127.0.0.1 5060 emulator-5554 io.automaticai.holocene`,
       `node ${root}/.local/share/mobile-deploy-hub/current/tools/catchup/catchup.mjs retry holocene-auto android`,
     ]);
   } finally { rmSync(root, { recursive: true, force: true }); }
