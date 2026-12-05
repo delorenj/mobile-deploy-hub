@@ -37,13 +37,13 @@ Recover Tower's failed first TestFlight delivery through a general hub recovery 
 - Recovery is assignment-only: no upload, build, bump, tag, release, workflow dispatch/rerun, install, host restart, group creation, tester invitation, external review submission, policy edit or completion/event rewrite.
 - Only an existing policy-authorized internal group is eligible. Do not reinterpret an external group as internal or expand assignment scope; unsupported policy targets block without a write.
 - New hub code is Node 24 ESM. Tests use `hermetic()` and injected/fake providers; no live Apple, build bucket or host/device state. Reuse existing lock primitives if serialization is needed, not a second lock/queue/device store.
-- Source changes require checks and independent review before commit. This isolation/spec phase makes no commit, push, merge, release, installation or live recovery.
+- Source changes are authorized in the owned worktree and may be committed as a scoped candidate. Independent specification/quality review gates landing; normal release/install and TOLT-128's same-candidate released-path proof are separately authorized phases. No push, merge, publication or live recovery is authorized in this worker turn.
 
 ## Non-goals
 
 - General same-version rebuild recovery, a durable TestFlight polling service, automatic reruns or automatic publication.
 - Proving testers can install, Beta App Review approval, changing completion policy or retroactively making the original Actions run green.
-- Implementing fixes to the preserved draft during this phase.
+- Implementing a provider-capable app-hook runner or a new recovery platform. App tooling is an offline evidence Adapter; only the hub-owned Apple Strategy can assign.
 
 ## Success signal
 

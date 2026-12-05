@@ -1,3 +1,11 @@
+# MOBI-11 — supervised recovery candidate checkpoint
+
+The historical rejected-draft findings below remain the review baseline, not the status of the repaired worktree. In owned branch `mobi-11-recovery-20261205` at base checkpoint `3cd80d225cc0dd0cafb3b02099bb100ee5e79ead`, the worker repaired R1–R6 without changing policy or performing live operations. The scoped candidate changes `tools/ci/recovery.mjs`, `tools/testflight.mjs`, `tools/ci/recovery.test.mjs`, `SPEC.md`, `acceptance.md`, and this checkpoint; the initial preserved normal-lane upload-intent producer in `tools/ci/commands/ios.mjs` and workflow artifact mapping remain at base. Authenticated GitHub ZIP digests are required, the installed executor is checked against a separate immutable released tree, historical policy and run/attempt/caller/manifest/export/source joins are bound, and an offline reviewed closure reads evidence at the original `HUB_OUT/ios` layout. The Apple strategy verifies exact app/build/internal group and pre/post membership. One shared delivery-key journal records fsynced intent before a write; unknown effects cannot trigger automatic re-POST after restart, changed export directory or changed repair SHA. The front-door and actual sandbox adapter execute in hermetic tests, including legacy receipts without new upload JSON or `state` hook. Neither this fixture nor these checks establish Tower's missing original artifacts; live eligibility remains blocked.
+
+Verification after final edits: see the final worker handback for actual exits and durable log paths. Independent specification/quality review is still required before landing; source commit is not an approved release. Parent retains board ownership and should not relabel this In Progress item based solely on this source candidate. No push, merge, release, install, restart, deployment, Apple write, provider lookup, or historical recovery was performed in this turn. Tower's run `45499021259` still has zero retained Actions artifacts and missing provenance joins; do not substitute metadata or fabricated archive receipts. Revisit only if equivalent authenticated original evidence is located.
+
+## Prior rejected draft checkpoint (historical)
+
 # MOBI-11 — rejected draft checkpoint
 
 Owner: mobile-deploy-hub-pm. 2026-12-05. NOT complete, NOT approved, NOT for release or live recovery.

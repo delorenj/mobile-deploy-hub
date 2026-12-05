@@ -1,158 +1,382 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { recoverTestflight } from './recovery.mjs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { appleAssignment, appleTransport, bindRecovery, recoverTestflight } from './recovery.mjs';
+import { testflightMain } from '../testflight.mjs';
 import { loadPolicy } from './lib/policy.mjs';
 import { callerHash, templateFile } from './lib/caller.mjs';
-import { hermetic } from './test-fixtures.mjs';
+import { testflightStep } from './commands/ios.mjs';
+import { hermetic, zipOf } from './test-fixtures.mjs';
 
 hermetic();
 const hash = data => createHash('sha256').update(data).digest('hex');
+const blob = data => createHash('sha1').update(`blob ${Buffer.byteLength(data)}\0`).update(data).digest('hex');
 const repo = 'delorenj/tower-of-lost-things';
-const sourceSha = 'a'.repeat(40);
-const reviewedSha = 'b'.repeat(40);
-const { policy, sha256: policyHash } = loadPolicy();
+const hub = 'delorenj/mobile-deploy-hub';
+const historical = 'c'.repeat(40), executing = 'd'.repeat(40);
+const policyBytes = readFileSync(fileURLToPath(new URL('./policy.json', import.meta.url)));
+const { policy } = loadPolicy();
+const bundle = policy.apps[repo].ios.bundle;
 const caller = readFileSync(templateFile, 'utf8');
-const manifest = JSON.stringify({
-  schema: 2, project: { slug: 'tower-of-lost-things', name: 'Tower of Lost Things' },
-  version: { read: 'node tools/version.mjs read', bump: 'node tools/version.mjs bump' },
-  ios: { bundle: policy.apps[repo].ios.bundle, device: 'true', device_artifact: 'App.xcarchive',
-    store: { build: 'true', artifact: 'store.ipa', upload: 'node tools/store.mjs upload',
-      assign: 'node tools/store.mjs assign', state: 'node tools/store.mjs state', signer_sha1: 'A'.repeat(40) } },
-});
+const artifactHash = 'e'.repeat(64);
+const goodClaim = { schema: 1, bundle, version: '1.2.3', build: '55', artifact_sha256: artifactHash, groups: ['Owner Testing'] };
+const goodAdapter = `import {readFileSync} from 'node:fs';
+const x=JSON.parse(readFileSync(process.env.HUB_OUT+'/ios/store-export.json','utf8'));
+if(x.version!=='1.2.3'||process.env.GH_TOKEN||process.env.HOME)throw Error('layout/env');
+console.log(JSON.stringify(${JSON.stringify(goodClaim)}));\n`;
+const manifest = JSON.stringify({ schema: 2, project: { slug: 'tower-of-lost-things', name: 'Tower' }, version: { read: 'false', bump: 'false' }, ios: { bundle, export: 'false', archive: 'device.tgz', receipt: 'device.json', device: 'false', device_artifact: 'device.xcarchive', store: { archive: 'store.tgz', receipt: 'store-export.json', upload: 'node tools/store.mjs upload', assign: 'node tools/store.mjs assign' } } });
 
-function fixture() {
-  const root = mkdtempSync(join(tmpdir(), 'hub-tf-recovery-'));
-  const evidenceDir = join(root, 'evidence');
-  const receiptDir = join(root, 'receipts');
-  const appDir = join(root, 'app');
-  mkdirSync(evidenceDir);
-  mkdirSync(appDir);
-  const archive = join(root, 'ios-out.zip');
-  const gateArchive = join(root, 'gate-out.zip');
-  const planArchive = join(root, 'plan-out.zip');
-  const original = {
-    repo, run_id: '123', run_attempt: '1', hub_ref: 'v1.2.66', policy: policyHash,
-    dry_run: false, dispatch_sha: sourceSha, sha: sourceSha,
+function fixture({ modern = true, adapter = goodAdapter, extra = {}, originalDeps = {} } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'hub-recovery-test-'));
+  const appDir = join(root, 'app'), hubRoot = join(root, 'hub');
+  mkdirSync(appDir); mkdirSync(join(hubRoot, 'tools/ci'), { recursive: true });
+  const put = (path, body) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, body); };
+  // A fake remote release tree, not a release created on GitHub.
+  put(join(hubRoot, 'tools/ci/policy.json'), policyBytes);
+  put(join(hubRoot, 'tools/ci/recovery.mjs'), 'fixture release recovery');
+  put(join(hubRoot, 'tools/testflight.mjs'), 'fixture release front door');
+  const tree = ['tools/ci/policy.json', 'tools/ci/recovery.mjs', 'tools/testflight.mjs'].map(path => ({ path, type: 'blob', mode: '100644', sha: blob(readFileSync(join(hubRoot, path))) }));
+  const git = args => execFileSync('git', ['--no-replace-objects', '-C', appDir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  git(['init', '-q']); git(['config', 'user.name', 'Recovery Fixture']); git(['config', 'user.email', 'fixture@example.invalid']); git(['config', 'core.hooksPath', join(root, 'no-hooks')]);
+  put(join(appDir, policy.callers.workflow), caller); put(join(appDir, policy.callers.manifest), manifest);
+  put(join(appDir, 'tools/store.mjs'), "throw Error('original hooks must never execute');\n");
+  put(join(appDir, 'tools/recovery.mjs'), "throw Error('unrepaired adapter');\n");
+  for (const [path, body] of Object.entries(originalDeps)) put(join(appDir, path), body);
+  git(['add', '--', '.']); git(['commit', '-qm', 'original dispatch fixture']);
+  const dispatchSha = git(['rev-parse', 'HEAD']).trim();
+  put(join(appDir, 'version.json'), '{"version":"1.2.3","build":"55"}');
+  git(['add', '--', 'version.json']); git(['commit', '-qm', 'post-bump original build fixture']);
+  const originalSha = git(['rev-parse', 'HEAD']).trim();
+  put(join(appDir, 'tools/recovery.mjs'), adapter);
+  for (const [path, body] of Object.entries(extra)) put(join(appDir, path), body);
+  put(join(appDir, 'tools/recovery.test.mjs'), 'throw Error("tests not executable overlay");');
+  git(['add', '--', '.']); git(['commit', '-qm', 'reviewed repair and excluded tests']);
+  const reviewedSha = git(['rev-parse', 'HEAD']).trim();
+  put(join(appDir, 'tools/recovery.mjs'), 'dirty local file must not execute');
+  const base = { repo, run_id: '123', run_attempt: '1', dry_run: false, dispatch_sha: dispatchSha, sha: originalSha, hub_ref: 'v1.2.48', policy: hash(policyBytes), version: '1.2.3', outcome: 'success' };
+  const ios = { ...base, lane: 'ios', outcome: 'failure', stage: 'deliver', reason: 'hook ios.store.assign failed (exit 1)', store: { status: 'failed', uploaded: 'run', version: '1.2.3', build: '55', groups: ['Owner Testing'] } };
+  const upload = { bundle, version: '1.2.3', build: '55', artifact_sha256: artifactHash };
+  if (modern) ios.store.receipt_sha256 = hash(JSON.stringify(upload));
+  const exported = { ...base, lane: 'ios-export', artifacts: [{ name: 'store.tgz', sha256: artifactHash }, { name: 'store-export.json', sha256: hash(JSON.stringify({ version: '1.2.3' })) }] };
+  const entries = {
+    'ios-out': { 'hub-receipt-ios.json': ios, ...(modern ? { 'testflight-upload.json': upload } : {}) },
+    'gate-out': { 'hub-receipt-gate.json': { ...base, lane: 'gate', gate: { caller: callerHash(caller) } } },
+    'plan-out': { 'hub-receipt-plan.json': { ...base, lane: 'plan', build: '55', ios_version: '1.2.3', testflight: { groups: ['Owner Testing'] } } },
+    'ios-receipt': { 'hub-receipt-ios-export.json': exported, 'store-export.json': { version: '1.2.3' } },
   };
-  const upload = JSON.stringify({ version: '1.2.3', build: '55', bundle: policy.apps[repo].ios.bundle, artifact_sha256: 'c'.repeat(64) });
-  writeFileSync(join(evidenceDir, 'testflight-upload.json'), upload);
-  const ios = { ...original, lane: 'ios', version: '1.2.3', outcome: 'failure', stage: 'deliver',
-    reason: 'hook ios.store.assign failed (exit 1)',
-    store: { status: 'failed', uploaded: 'run', version: '1.2.3', build: '55', groups: ['Owner Testing'], receipt_sha256: hash(upload) },
-    store_ipa: { name: 'store.ipa', sha256: 'c'.repeat(64) } };
-  const gate = { ...original, lane: 'gate', gate: { caller: callerHash(caller) } };
-  const plan = { ...original, lane: 'plan', version: '1.2.3', testflight: { groups: ['Owner Testing'] } };
-  const write = (name, data) => writeFileSync(join(evidenceDir, `hub-receipt-${name}.json`), JSON.stringify(data));
-  write('ios', ios); write('gate', gate); write('plan', plan);
-  execFileSync('zip', ['-q', archive, 'hub-receipt-ios.json', 'testflight-upload.json'], { cwd: evidenceDir });
-  execFileSync('zip', ['-q', gateArchive, 'hub-receipt-gate.json'], { cwd: evidenceDir });
-  execFileSync('zip', ['-q', planArchive, 'hub-receipt-plan.json'], { cwd: evidenceDir });
-  const run = { id: 123, repository: { full_name: repo }, status: 'completed', conclusion: 'failure', run_attempt: 1, event: 'workflow_dispatch', head_sha: sourceSha };
-  const artifact = { id: 456, workflow_run: { id: 123 }, name: 'ios-out', expired: false, digest: `sha256:${hash(readFileSync(archive))}` };
-  const gateArtifact = { id: 457, workflow_run: { id: 123 }, name: 'gate-out', expired: false, digest: `sha256:${hash(readFileSync(gateArchive))}` };
-  const planArtifact = { id: 458, workflow_run: { id: 123 }, name: 'plan-out', expired: false, digest: `sha256:${hash(readFileSync(planArchive))}` };
+  const remotes = new Map();
+  const artifacts = {};
+  const refresh = (name, custom) => {
+    const id = 456 + Object.keys(entries).indexOf(name);
+    const archive = join(root, `${name}.zip`);
+    const bytes = zipOf(custom ?? Object.entries(entries[name]).map(([name, value]) => ({ name, data: JSON.stringify(value) })));
+    writeFileSync(archive, bytes);
+    artifacts[name] = { id, archive };
+    remotes.set(id, { id, name, workflow_run: { id: 123 }, expired: false, digest: `sha256:${hash(bytes)}` });
+  };
+  Object.keys(entries).forEach(name => refresh(name));
+  const originalRun = { id: 123, repository: { full_name: repo }, status: 'completed', conclusion: 'failure', run_attempt: 1, event: 'workflow_dispatch', path: '.github/workflows/deploy.yml', head_branch: 'main', head_sha: dispatchSha, referenced_workflows: [{ path: `${hub}/.github/workflows/mobile-deploy.yml@refs/tags/v1`, sha: historical }] };
   const calls = [];
+  const responses = new Map([
+    [`repos/${repo}/actions/runs/123/attempts/1`, originalRun],
+    [`repos/${hub}/git/ref/tags/v1.2.48`, { object: { type: 'commit', sha: historical } }],
+    [`repos/${hub}/git/ref/tags/v9.0.0`, { object: { type: 'commit', sha: executing } }],
+    [`repos/${hub}/git/trees/${executing}?recursive=1`, { truncated: false, tree }],
+    ...[historical, executing].map(rev => [`repos/${hub}/contents/tools/ci/policy.json?ref=${rev}`, { type: 'file', encoding: 'base64', sha: blob(policyBytes), content: policyBytes.toString('base64') }]),
+  ]);
   const gh = args => {
-    calls.push(['gh', ...args]);
-    return JSON.stringify(args[1].endsWith('/artifacts/456') ? artifact : args[1].endsWith('/artifacts/457') ? gateArtifact : args[1].endsWith('/artifacts/458') ? planArtifact : run);
+    calls.push(args);
+    assert.equal(args[0], 'api', 'no gh mutations');
+    const match = /\/actions\/artifacts\/(\d+)$/.exec(args[1]);
+    const answer = match ? remotes.get(Number(match[1])) : responses.get(args[1]);
+    assert.ok(answer, `unexpected authenticated read ${args}`);
+    return JSON.stringify(answer);
   };
-  const git = args => {
-    calls.push(['git', ...args]);
-    if (args[0] === 'merge-base') return '';
-    if (args[0] === 'diff') return 'tools/store.mjs\n';
-    if (args[0] === 'show') {
-      const path = args[1].split(':')[1];
-      if (path === policy.callers.workflow) return caller;
-      if (path === policy.callers.manifest) return manifest;
-      if (path === 'tools/store.mjs') return args[1].startsWith(reviewedSha) ? 'reviewed state/assign' : 'old state/assign';
-    }
-    throw new Error(`unexpected git read ${args}`);
-  };
-  const arguments_ = { repo, runId: '123', attempt: 1, artifactId: 456, reviewedSha, files: ['tools/store.mjs'], appDir, evidenceDir, receiptDir, artifactArchive: archive, evidenceArtifacts: { 'gate-out': { id: 457, archive: gateArchive }, 'plan-out': { id: 458, archive: planArchive } }, gh, git, log: () => {} };
-  return { root, archive, evidenceDir, receiptDir, original, ios, run, artifact, gateArtifact, planArtifact, calls, arguments_, write,
+  const request = { repo, runId: '123', attempt: 1, reviewedSha, adapter: 'tools/recovery.mjs', files: ['tools/recovery.mjs'], executorRelease: 'v9.0.0', appDir, artifacts, receiptDir: join(root, 'exports') };
+  const env = { PATH: process.env.PATH, HUB_LOCK_DIR: join(root, 'locks') };
+  const options = { gh, git, hubRoot, env, log: () => {} };
+  return { root, appDir, originalSha, reviewedSha, entries, ios, exported, remotes, request, options, refresh, originalRun, calls, responses, git,
     cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
-
-test('a failed assignment recovers only the exact Apple build and original internal group; failed run stays failed', async () => {
-  const f = fixture();
+function appleFake({ present = false, edit = () => {}, onPost = null } = {}) {
   const calls = [];
+  let assigned = present;
+  const request = async (method, path, body) => {
+    calls.push({ method, path, body });
+    if (method === 'POST') {
+      assert.equal(path, '/v1/betaGroups/group-1/relationships/builds');
+      assert.deepEqual(body, { data: [{ type: 'builds', id: 'build-1' }] });
+      assigned = true;
+      return onPost?.();
+    }
+    let response;
+    if (path.startsWith('/v1/apps?')) response = { data: [{ id: 'app-1', type: 'apps', attributes: { bundleId: bundle } }] };
+    else if (path.startsWith('/v1/builds?')) response = { data: [{ id: 'build-1', type: 'builds', attributes: { version: '55', processingState: 'VALID', expired: false }, relationships: { app: { data: { id: 'app-1' } }, preReleaseVersion: { data: { id: 'train-1' } } } }], included: [{ id: 'train-1', type: 'preReleaseVersions', attributes: { version: '1.2.3', platform: 'IOS' } }] };
+    else if (path === '/v1/apps/app-1/betaGroups?include=app&limit=200') response = { data: [{ id: 'group-1', type: 'betaGroups', attributes: { name: 'Owner Testing', isInternalGroup: true }, relationships: { app: { data: { id: 'app-1' } } } }] };
+    else if (path === '/v1/betaGroups/group-1/relationships/builds?limit=200') response = { data: assigned ? [{ type: 'builds', id: 'build-1' }] : [] };
+    else throw Error(`unexpected provider operation ${path}`);
+    edit(response, path, calls);
+    return response;
+  };
+  return { provider: appleAssignment({ request }), calls, posts: () => calls.filter(c => c.method === 'POST'), setAssigned: value => { assigned = value; } };
+}
+const quiet = { log: () => {}, error: () => {} };
+const invoke = (f, apple, more = {}) => recoverTestflight(f.request, { ...f.options, provider: apple.provider, ...more });
+
+for (const modern of [true, false]) test(`AC-02/03/05/08 actual offline executor and Apple strategy, ${modern ? 'modern' : 'legacy without state/upload JSON'}`, async () => {
+  const f = fixture({ modern }); const apple = appleFake();
   try {
-    const state = ({ command, revision, env }) => {
-      calls.push(['state', command, revision, env.HUB_TESTFLIGHT_GROUPS]);
-      return JSON.stringify({ present: true, version: '1.2.3', build: '55', state: 'VALID' });
-    };
-    const assign = ({ command, revision }) => calls.push(['assign', command, revision]);
-    const result = await recoverTestflight({ ...f.arguments_, state, assign });
-    assert.equal(result.outcome, 'assigned');
-    assert.deepEqual(calls, [['state', 'node tools/store.mjs state', reviewedSha, 'Owner Testing'], ['assign', 'node tools/store.mjs assign', reviewedSha]]);
-    const receipt = JSON.parse(readFileSync(result.receipt, 'utf8'));
-    assert.equal(receipt.original_outcome, 'failure');
-    assert.equal(receipt.recovery_outcome, 'assigned');
-    assert.equal(receipt.tools_sha, reviewedSha);
-    assert.equal(receipt.policy_sha256, policyHash);
-    assert.deepEqual(receipt.dependencies.map(d => d.path), ['tools/store.mjs']);
-    assert.equal(JSON.parse(readFileSync(join(f.evidenceDir, 'hub-receipt-ios.json'), 'utf8')).outcome, 'failure');
-    await assert.rejects(recoverTestflight({ ...f.arguments_, state, assign }), /EEXIST/, 'no replay of same recovery receipt');
+    const originalArchive = readFileSync(f.request.artifacts['ios-out'].archive);
+    const result = await invoke(f, apple);
+    assert.equal(result.outcome, 'assigned'); assert.equal(apple.posts().length, 1);
+    assert.equal(apple.calls.filter(c => c.path.includes('/relationships/builds') && c.method === 'GET').length, 2);
+    const receipt = JSON.parse(readFileSync(result.receipt));
+    assert.equal(receipt.original_outcome, 'failure'); assert.equal(receipt.binding.upload.strategy, modern ? 'upload-intent-v1' : 'legacy-receipts-v1');
+    assert.notEqual(receipt.binding.original_hub.commit, receipt.binding.executing_hub.commit);
+    assert.ok(readFileSync(f.request.artifacts['ios-out'].archive).equals(originalArchive));
+    assert.deepEqual(receipt.binding.hooks, { upload: 'node tools/store.mjs upload', assign: 'node tools/store.mjs assign', state: null });
+    const again = await invoke(f, apple); assert.equal(again.outcome, 'already_assigned'); assert.equal(apple.posts().length, 1);
   } finally { f.cleanup(); }
 });
 
-test('an upload that may have reached Apple fails closed without positive state; no second upload', async () => {
-  const f = fixture();
-  let assigned = 0;
+test('AC-02 historical pre-operational policy authenticates independently without inventing new policy evidence', async () => {
+  const f = fixture({ modern: false }), apple = appleFake({ present: true });
   try {
-    f.ios.reason = 'hook ios.store.upload failed (exit 1)'; f.ios.store.uploaded = null;
-    f.write('ios', f.ios);
-    rmSync(f.archive);
-    execFileSync('zip', ['-q', f.archive, 'hub-receipt-ios.json', 'testflight-upload.json'], { cwd: f.evidenceDir });
-    f.artifact.digest = `sha256:${hash(readFileSync(f.archive))}`;
-    const result = await recoverTestflight({ ...f.arguments_, state: () => JSON.stringify({ present: false }), assign: () => assigned++ });
-    assert.equal(result.outcome, 'failed');
-    assert.equal(assigned, 0);
-    const receipt = JSON.parse(readFileSync(result.receipt, 'utf8'));
-    assert.equal(receipt.assignment, 'not_attempted');
-    assert.match(receipt.reason, /Apple does not confirm/);
-    assert.equal(JSON.parse(readFileSync(join(f.evidenceDir, 'hub-receipt-ios.json'), 'utf8')).outcome, 'failure');
+    const older = JSON.parse(policyBytes);
+    for (const key of ['registry', 'signals', 'capacity', 'api']) delete older[key];
+    const bytes = Buffer.from(JSON.stringify(older));
+    f.responses.set(`repos/${hub}/contents/tools/ci/policy.json?ref=${historical}`, { type: 'file', encoding: 'base64', sha: blob(bytes), content: bytes.toString('base64') });
+    for (const [name, entries] of Object.entries(f.entries)) {
+      for (const [path, value] of Object.entries(entries)) if (path.startsWith('hub-receipt-')) value.policy = hash(bytes);
+      f.refresh(name);
+    }
+    const result = await invoke(f, apple);
+    assert.equal(result.outcome, 'already_assigned'); assert.equal(apple.posts().length, 0);
+    const receipt = JSON.parse(readFileSync(result.receipt));
+    assert.equal(receipt.binding.original_hub.policy_sha256, hash(bytes));
+    assert.equal(receipt.binding.executing_hub.policy_sha256, hash(policyBytes));
   } finally { f.cleanup(); }
 });
 
-test('tampered run, caller, policy, artifact and dependency boundaries refuse before any hook', async () => {
-  for (const [label, mutate, error] of [
-    ['wrong attempt', f => { f.arguments_.attempt = 2; }, /attempt|receipt|original run/],
-    ['wrong run', f => { f.run.id = 124; }, /original run/],
-    ['green run', f => { f.run.conclusion = 'success'; }, /failed/],
-    ['foreign artifact', f => { f.artifact.workflow_run.id = 999; }, /artifact/],
-    ['corrupt zip', f => { writeFileSync(f.archive, 'changed'); }, /archive differs/],
-    ['caller mismatch', f => { f.write('gate', { ...f.original, gate: { caller: '0'.repeat(64) } }); }, /caller|authenticated .*artifact/],
-    ['policy mismatch', f => { f.write('ios', { ...f.ios, policy: '0'.repeat(64) }); }, /policy|authenticated .*artifact/],
-    ['missing dependency', f => { f.arguments_.files = ['tools/unrelated.mjs']; }, /dependency/],
-    ['changed manifest', f => { const git = f.arguments_.git; f.arguments_.git = args => args[1] === `${reviewedSha}:${policy.callers.manifest}` ? '{}' : git(args); }, /manifest/],
-    ['wrong apple upload evidence', f => { writeFileSync(join(f.evidenceDir, 'testflight-upload.json'), '{}'); }, /upload evidence|authenticated .*artifact/],
-    ['wrong internal group', f => { f.ios.store.groups = ['Client Review']; f.write('ios', f.ios); }, /groups|authenticated .*artifact/],
-    ['not a released hub', f => { f.ios.hub_ref = 'main'; f.write('ios', f.ios); }, /receipt|released|authenticated .*artifact/],
-  ]) {
-    const f = fixture();
-    let touched = 0;
+test('AC-07 restart with unreadable provider or corrupted canonical history never authorizes another write', async () => {
+  const f = fixture(), apple = appleFake({ onPost: () => { throw Error('timeout'); } });
+  try {
+    const first = await invoke(f, apple, { adapterExecutor: () => {} });
+    assert.equal(first.outcome, 'unknown');
+    assert.equal((await invoke(f, { provider: { read: () => { throw Error('offline'); }, assign: () => assert.fail('unexpected second write') } }, { adapterExecutor: () => {} })).outcome, 'unknown');
+    writeFileSync(first.receipt, '{torn');
+    await assert.rejects(invoke(f, apple, { adapterExecutor: () => {} }), /not JSON/);
+    assert.equal(apple.posts().length, 1);
+  } finally { f.cleanup(); }
+});
+
+test('AC-01/02/03/08 R1 all binding failures refuse before adapter/provider', async () => {
+  const cases = [
+    ['absent digest', f => { delete f.remotes.get(456).digest; }],
+    ['absent extra digest', f => { delete f.remotes.get(459).digest; }],
+    ['tampered archive', f => writeFileSync(f.request.artifacts['ios-out'].archive, 'replacement')],
+    ['duplicate entry', f => f.refresh('ios-out', [{ name: 'hub-receipt-ios.json', data: '{}' }, { name: 'hub-receipt-ios.json', data: '{}' }])],
+    ['traversal entry', f => f.refresh('ios-out', [{ name: '../escape', data: '{}' }])],
+    ['run conflict', f => { f.originalRun.id = 99; }],
+    ['attempt conflict', f => { f.entries['plan-out']['hub-receipt-plan.json'].run_attempt = 2; f.refresh('plan-out'); }],
+    ['workflow conflict', f => { f.originalRun.path = '.github/workflows/foreign.yml'; }],
+    ['manifest conflict', f => { const git = f.options.git; f.options.git = args => args[0] === 'show' && args[1] === `${f.reviewedSha}:${policy.callers.manifest}` ? '{}' : git(args); }],
+    ['caller conflict', f => { f.entries['gate-out']['hub-receipt-gate.json'].gate.caller = '0'.repeat(64); f.refresh('gate-out'); }],
+    ['policy conflict', f => { f.ios.policy = '0'.repeat(64); f.refresh('ios-out'); }],
+    ['release conflict', f => { f.originalRun.referenced_workflows[0].sha = 'f'.repeat(40); }],
+    ['unreleased executor', f => { f.request.executorRelease = 'main'; }],
+    ['modified executable', f => writeFileSync(join(f.options.hubRoot, 'tools/ci/recovery.mjs'), 'replacement')],
+    ['env string not release proof', f => { f.options.env.HUB_REF = 'v9.0.0'; f.request.executorRelease = 'main'; }],
+    ['policy env override', f => { f.options.env.HUB_POLICY_FILE = 'anything'; }],
+    ['foreign active workflow', f => Object.assign(f.options.env, { GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: repo, GITHUB_WORKFLOW_REF: `${repo}/.github/workflows/other.yml@main` })],
+    ['omitted adapter', f => { f.request.files = ['tools/store.mjs']; }],
+    ['bad store digest', f => { f.exported.artifacts[0].sha256 = 'bad'; f.refresh('ios-receipt'); }],
+    ['unbound upload', f => { f.ios.store.uploaded = 'earlier'; delete f.ios.store.receipt_sha256; delete f.entries['ios-out']['testflight-upload.json']; f.refresh('ios-out'); }],
+  ];
+  for (const [name, mutate] of cases) {
+    const f = fixture(); let touches = 0;
     try {
       mutate(f);
-      await assert.rejects(recoverTestflight({ ...f.arguments_, state: () => { touched++; return ''; }, assign: () => touched++ }), error, label);
-      assert.equal(touched, 0, label);
+      await assert.rejects(invoke(f, { provider: { read: () => { touches++; }, assign: () => touches++ } }, { adapterExecutor: () => { touches++; } }), undefined, name);
+      assert.equal(touches, 0, name);
     } finally { f.cleanup(); }
   }
 });
 
-test('assignment failures leave immutable failure receipt and do not rewrite the original attempt', async () => {
+test('AC-04 R2 exact Apple identities and complete internal membership required', async () => {
+  for (const [name, edit] of [
+    ['wrong bundle', (r, p) => { if (p.startsWith('/v1/apps?')) r.data[0].attributes.bundleId = 'wrong.bundle'; }],
+    ['wrong build id', (r, p) => { if (p.startsWith('/v1/builds?')) r.data[0].id = ''; }],
+    ['wrong app', (r, p) => { if (p.startsWith('/v1/builds?')) r.data[0].relationships.app.data.id = 'other'; }],
+    ['wrong version', (r, p) => { if (p.startsWith('/v1/builds?')) r.included[0].attributes.version = '1.2.4'; }],
+    ['processing', (r, p) => { if (p.startsWith('/v1/builds?')) r.data[0].attributes.processingState = 'PROCESSING'; }],
+    ['expired', (r, p) => { if (p.startsWith('/v1/builds?')) r.data[0].attributes.expired = true; }],
+    ['noninternal', (r, p) => { if (p.includes('/betaGroups?')) r.data[0].attributes.isInternalGroup = false; }],
+    ['foreign group', (r, p) => { if (p.includes('/betaGroups?')) r.data[0].relationships.app.data.id = 'other'; }],
+    ['ambiguous group', (r, p) => { if (p.includes('/betaGroups?')) r.data.push({ ...r.data[0], id: 'other' }); }],
+    ['malformed membership', (r, p) => { if (p.includes('/relationships/builds')) r.data = [{ type: 'apps', id: 'x' }]; }],
+    ['unreadable membership', (_r, p) => { if (p.includes('/relationships/builds')) throw Error('disconnect'); }],
+    ['incomplete membership', (r, p) => { if (p.includes('/relationships/builds')) r.links = { next: 'more' }; }],
+  ]) {
+    const f = fixture(), apple = appleFake({ edit });
+    try { assert.equal((await invoke(f, apple, { adapterExecutor: () => {} })).outcome, 'unknown', name); assert.equal(apple.posts().length, 0, name); }
+    finally { f.cleanup(); }
+  }
+});
+
+test('AC-05 already assigned is read only; exit zero without exact postreadback stays unknown', async () => {
+  for (const mode of ['present', 'absent-after', 'unreadable-after', 'id-changed-after']) {
+    const f = fixture();
+    const apple = appleFake({ present: mode === 'present', edit: (r, p, calls) => {
+      if (!calls.some(c => c.method === 'POST')) return;
+      if (p.includes('/relationships/builds') && mode === 'absent-after') r.data = [];
+      if (p.includes('/relationships/builds') && mode === 'unreadable-after') throw Error('read failed');
+      if (p.startsWith('/v1/builds?') && mode === 'id-changed-after') r.data[0].id = 'replacement';
+    } });
+    try {
+      assert.equal((await invoke(f, apple, { adapterExecutor: () => {} })).outcome, mode === 'present' ? 'already_assigned' : 'unknown');
+      assert.equal(apple.posts().length, mode === 'present' ? 0 : 1);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('AC-06/07 R3 uncertain effect, restart, changed receiptDir/repair revision and concurrency cannot duplicate', async () => {
+  for (const failure of ['timeout', 'after_intent', 'after_effect']) {
+    const f = fixture();
+    const apple = appleFake({ onPost: failure === 'timeout' ? () => { throw Error('response lost'); } : null });
+    try {
+      if (failure === 'timeout') assert.equal((await invoke(f, apple, { adapterExecutor: () => {} })).outcome, 'unknown');
+      else await assert.rejects(invoke(f, apple, { adapterExecutor: () => {}, checkpoint: point => { if (point === failure) throw Error('simulated process death'); } }), /process death/);
+      const firstFiles = readdirSync(join(f.options.env.HUB_LOCK_DIR, 'testflight-recovery')).flatMap(d => readdirSync(join(f.options.env.HUB_LOCK_DIR, 'testflight-recovery', d)).map(n => join(f.options.env.HUB_LOCK_DIR, 'testflight-recovery', d, n)));
+      const hashes = firstFiles.map(p => hash(readFileSync(p)));
+      f.request.receiptDir = join(f.root, 'other-receipts');
+      // A second reviewed revision is still the same original delivery.
+      writeFileSync(join(f.appDir, 'tools/recovery.mjs'), goodAdapter + '// second reviewed repair\n');
+      f.git(['add', '--', 'tools/recovery.mjs']); f.git(['commit', '-qm', 'second reviewed fixture']); f.request.reviewedSha = f.git(['rev-parse', 'HEAD']).trim();
+      const result = await invoke(f, apple, { adapterExecutor: () => {} });
+      assert.equal(result.outcome, failure === 'after_intent' ? 'unknown' : 'already_assigned');
+      assert.equal(apple.posts().length, failure === 'after_intent' ? 0 : 1);
+      assert.deepEqual(firstFiles.map(p => hash(readFileSync(p))), hashes);
+      apple.setAssigned(false);
+      const later = await invoke(f, apple, { adapterExecutor: () => {} });
+      assert.equal(later.outcome, 'unknown');
+      assert.equal(apple.posts().length, failure === 'after_intent' ? 0 : 1);
+    } finally { f.cleanup(); }
+  }
+  const f = fixture(), apple = appleFake();
+  try {
+    const results = await Promise.all([invoke(f, apple, { adapterExecutor: () => {} }), invoke(f, apple, { adapterExecutor: () => {} })]);
+    assert.deepEqual(results.map(r => r.outcome).sort(), ['already_assigned', 'assigned']); assert.equal(apple.posts().length, 1);
+  } finally { f.cleanup(); }
+});
+
+test('AC-03/09 R6 real executor blocks omitted imports, source writes, subprocess/upload, network and evidence mutation', async () => {
+  for (const adapter of [
+    `import './omitted.mjs';\n${goodAdapter}`,
+    `import {writeFileSync} from 'node:fs';writeFileSync(process.env.HUB_OUT+'/ios/store-export.json','changed');\n${goodAdapter}`,
+    `import {writeFileSync} from 'node:fs';writeFileSync('/app/tools/store.mjs','changed');\n${goodAdapter}`,
+    `import {execFileSync} from 'node:child_process';execFileSync('gh',['run','rerun','123']);\n${goodAdapter}`,
+    `import net from 'node:net';await new Promise((yes,no)=>net.connect(9012,'127.0.0.1').on('connect',yes).on('error',no));\n${goodAdapter}`,
+    `console.log(JSON.stringify({...${JSON.stringify(goodClaim)},build:'99'}));`,
+  ]) {
+    const f = fixture({ adapter, originalDeps: { 'tools/omitted.mjs': 'throw Error("undeclared dependency executed")' } }); const apple = appleFake();
+    try {
+      const before = hash(readFileSync(f.request.artifacts['ios-receipt'].archive));
+      await assert.rejects(invoke(f, apple)); assert.equal(apple.calls.length, 0);
+      assert.equal(hash(readFileSync(f.request.artifacts['ios-receipt'].archive)), before);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('actual front-door parser invokes real bind/executor/strategy and rejects unknown keys; symlink entrypoint gives usage exit 2', async () => {
+  const f = fixture(), apple = appleFake();
+  try {
+    const path = join(f.root, 'request.json'); writeFileSync(path, JSON.stringify(f.request));
+    assert.equal(await testflightMain(['recover', path], { ...quiet, options: { ...f.options, provider: apple.provider } }), 0);
+    assert.equal(apple.posts().length, 1);
+    writeFileSync(path, JSON.stringify({ ...f.request, policy: {} }));
+    assert.equal(await testflightMain(['recover', path], quiet), 1);
+    const entry = join(f.root, 'testflight.mjs'); symlinkSync(fileURLToPath(new URL('../testflight.mjs', import.meta.url)), entry);
+    const result = spawnSync(process.execPath, [entry], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+    assert.equal(result.status, 2); assert.match(result.stderr, /usage:/);
+  } finally { f.cleanup(); }
+});
+
+test('future normal-lane upload intent is durable before a failed hook and does not claim Apple acceptance', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-upload-intent-test-'));
+  try {
+    const path = join(dir, 'testflight-upload.json');
+    const store = { version: '1.2.3', build: '55', status: 'checked', uploaded: null };
+    const calls = [];
+    assert.throws(() => testflightStep({ spec: { store: { upload: 'upload-fixture', assign: 'assign-fixture' } }, config: { cwd: dir, dryRun: false, recoveryEvidence: { path, bundle, sha256: artifactHash } }, store, hooks: {}, log: () => {}, runHook: name => {
+      calls.push(name);
+      assert.equal(store.receipt_sha256, hash(readFileSync(path)));
+      throw Error('hook ios.store.upload failed (exit 1)');
+    } }), /upload failed/);
+    assert.deepEqual(calls, ['ios.store.upload']);
+    assert.equal(store.status, 'failed'); assert.equal(store.uploaded, null);
+    assert.deepEqual(JSON.parse(readFileSync(path)), { version: '1.2.3', build: '55', bundle, artifact_sha256: artifactHash });
+    assert.match(readFileSync(fileURLToPath(new URL('../../.github/workflows/mobile-deploy.yml', import.meta.url)), 'utf8'), /hub-out\/ios\/testflight-upload\.json/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('transport never retries uncertain POST and never follows redirects', async () => {
+  const key = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  let fetches = 0;
+  const transport = appleTransport({ read: ref => ref.endsWith('/credential') ? key : 'fixture', fetchImpl: async (_url, options) => {
+    fetches++;
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.method, 'POST');
+    throw Error('response lost');
+  } });
+  await assert.rejects(transport('POST', '/v1/betaGroups/x/relationships/builds', {}), /response lost/);
+  assert.equal(fetches, 1);
+});
+
+test('actual executable CLI with fake gh, real release byte gate and real offline executor reaches only injected Apple reads', () => {
   const f = fixture();
   try {
-    const result = await recoverTestflight({ ...f.arguments_, state: () => JSON.stringify({ present: true, version: '1.2.3', build: '55' }), assign: () => { throw new Error('Apple rejected assignment'); } });
-    assert.equal(result.outcome, 'failed');
-    const receipt = JSON.parse(readFileSync(result.receipt, 'utf8'));
-    assert.equal(receipt.assignment, 'started');
-    assert.equal(receipt.reason, 'Apple rejected assignment');
-    assert.equal(JSON.parse(readFileSync(join(f.evidenceDir, 'hub-receipt-ios.json'))).outcome, 'failure');
+    const sourceRoot = fileURLToPath(new URL('../../', import.meta.url));
+    const installation = join(f.root, 'installed');
+    cpSync(join(sourceRoot, 'tools'), join(installation, 'tools'), { recursive: true });
+    chmodSync(join(installation, 'tools/testflight.mjs'), 0o755);
+    const tree = [];
+    const walk = dir => { for (const name of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, name.name);
+      if (name.isDirectory()) walk(path);
+      else if (name.name.endsWith('.mjs') || path.endsWith('/tools/ci/policy.json')) tree.push({ path: path.slice(installation.length + 1), type: 'blob', mode: (name.name === 'testflight.mjs' || (spawnSync('test', ['-x', path]).status === 0)) ? '100755' : '100644', sha: blob(readFileSync(path)) });
+    } };
+    walk(join(installation, 'tools'));
+    f.responses.set(`repos/${hub}/git/trees/${executing}?recursive=1`, { truncated: false, tree });
+    const routes = Object.fromEntries(f.responses);
+    for (const [id, remote] of f.remotes) routes[`repos/${repo}/actions/artifacts/${id}`] = remote;
+    const routesFile = join(f.root, 'routes.json'); writeFileSync(routesFile, JSON.stringify(routes));
+    const bin = join(f.root, 'bin'); mkdirSync(bin);
+    const gh = join(bin, 'gh');
+    writeFileSync(gh, `#!${process.execPath}\nimport {readFileSync} from 'node:fs';const args=process.argv.slice(2);if(args[0]!=='api')process.exit(99);const x=JSON.parse(readFileSync(${JSON.stringify(routesFile)},'utf8'))[args[1]];if(!x)process.exit(98);console.log(JSON.stringify(x));`);
+    chmodSync(gh, 0o700);
+    const preload = join(f.root, 'offline.mjs');
+    writeFileSync(preload, `import {generateKeyPairSync} from 'node:crypto';import {syncBuiltinESMExports} from 'node:module';import cp from 'node:child_process';import {appendFileSync} from 'node:fs';
+const key=generateKeyPairSync('ec',{namedCurve:'prime256v1'}).privateKey.export({type:'pkcs8',format:'pem'});const spawn=cp.spawnSync;cp.spawnSync=(bin,args,...rest)=>bin==='op'?{status:0,stdout:args.at(-1).endsWith('/credential')?key:args.at(-1).endsWith('/key_id')?'FAKEKEY':'fake-issuer'}:spawn(bin,args,...rest);syncBuiltinESMExports();
+globalThis.fetch=async(url,options)=>{appendFileSync(${JSON.stringify(join(f.root, 'fetch.jsonl'))},JSON.stringify({url,method:options.method})+'\\n');if(options.method!=='GET')throw Error('forbidden mutation');return {ok:true,status:200,json:async()=>({data:[]})};};`);
+    const request = join(f.root, 'request.json'); writeFileSync(request, JSON.stringify(f.request));
+    const result = spawnSync(process.execPath, ['--import', preload, join(installation, 'tools/testflight.mjs'), 'recover', request], { cwd: f.appDir, encoding: 'utf8', env: { PATH: `${bin}:${process.env.PATH}`, HUB_LOCK_DIR: f.options.env.HUB_LOCK_DIR, TMPDIR: process.env.TMPDIR } });
+    assert.equal(result.status, 3, result.stderr + result.stdout);
+    assert.match(result.stdout, /"outcome":"unknown"/);
+    assert.deepEqual(readFileSync(join(f.root, 'fetch.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).map(r => r.method), ['GET']);
+  } finally { f.cleanup(); }
+});
+
+test('historical Tower absence remains blocked, never reconstructed from metadata', () => {
+  const f = fixture();
+  try {
+    f.request.artifacts = {};
+    assert.throws(() => bindRecovery(f.request, f.options), /missing ios-out archive/);
+    assert.equal(existsSync(join(f.options.env.HUB_LOCK_DIR, 'testflight-recovery')), false);
   } finally { f.cleanup(); }
 });
