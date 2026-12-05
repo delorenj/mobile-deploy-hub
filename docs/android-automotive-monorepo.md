@@ -415,31 +415,25 @@ inheriting every future production Resource. Committed inventory tests still
 explicitly verify the AAOS Resource/lock/capability and unchanged `[s24, s26]`
 phone Pool; shared AAOS routing/failure fixtures remain live code tests.
 
-**Live conformance is red, not waived.** Running the unchanged scanner against all
-seven policy apps reports `CONFORMANCE_OK` for the original six and exactly:
+**Adoption and conformance holds are resolved.** HOLOC-82 (Holocene adoption:
+canonical caller, schema-2 manifest, repo-root hooks, APK export, version
+authority) and HOLOC-85 (post-adoption conformance: the four `version:*` tasks
+now operate on the Auto Gradle authority, not the web `package.json`) are both
+**DONE** and no longer blocking.
 
-```text
-CONFORMANCE_FAIL delorenj/holocene mise task version:bump: the task would bump outside the hub
-CONFORMANCE_FAIL delorenj/holocene mise task version:bump-minor: the task would bump outside the hub
-CONFORMANCE_FAIL delorenj/holocene mise task version:bump-major: the task would bump outside the hub
-CONFORMANCE_FAIL delorenj/holocene mise task version:sync: the task would bump outside the hub
-```
+The only remaining steps to activate Holocene Auto are:
 
-These root managed tasks currently operate on web `package.json`, not the Auto
-Gradle authority, but the generic scanner intentionally still refuses them.
-**Holocene app-owner task renaming/scoping work is required before activation.**
-Renaming table headers alone is insufficient: `versioning.sh bump|sync` itself
-matches the guard. The owner must resolve the web-only interface and prove it
-cannot alter Auto version files, tags or releases; do not hide it behind a wrapper
-or add a Holocene exception. No scanner change/bypass was included. A permanent
-negative regression keeps all four generic bump/sync forms refused.
-
-**Host rollout is also held.** Installed `hub-device`, the `current` release
-symlink, the active Hub API unit and HTTP 200 `/health` all resolve to `v1.2.65`;
-that installed source has no `android_targets` routing. Parent must first roll
-out the reviewed target-aware six-app source via the existing host procedure,
-then verify installed catch-up/broker/Registry, before landing this policy. No
-host rollout, bucket-policy apply, board edit, main merge or tag was done here.
+1. **Land this policy** — merge the reviewed activation candidate into
+   `mobile-deploy-hub` main (this worktree).
+2. **Roll out target-aware host tooling** — run `mise run hosts:install` with
+   the target-aware source so the installed `hub-device`, Hub API, catch-up and
+   broker all route AAOS targets through `android_targets` declarations.
+3. **Run the hub release** — `mise run release -- X.Y.Z` (tags, moves `v1`,
+   proves the release with one strict dry run per app including Holocene Auto).
+4. **Run all-app strict dry runs** — the release procedure executes one
+   `--dry-handoff true` dry run for every policy app (Tower, Green In Between,
+   Gruvato, Navi, Earshot, Shortwave, Holocene Auto); a red proof rolls `v1`
+   back.
 
 Remote hub tags already include `v1.2.66` while `v1` still points to
 `2e579df` (`v1.2.65`). Recommend **v1.2.67** for the eventual release, after a
@@ -454,8 +448,8 @@ in-place installation are not claimed by this source candidate.
   main suite **2520 passed, 2 skipped, 0 failed** (2522 tests), 155947 ms;
   timing suite **2/2 passed**, 2130 ms (`mobi54-activation-check-final.log`).
 - Live `mise x node@24.15.0 -- node tools/conformance.mjs` checked all seven
-  apps: the original six passed, Holocene failed only on the four task findings
-  above (`mobi54-activation-conformance-final.log`). It is a release blocker.
+  apps: the original six passed; Holocene's four `version:*` task failures
+  (recorded above) are now resolved by HOLOC-85.
 - A baseline comparison confirmed every existing app and device field, every
   non-app policy rule and all accepted caller hashes are unchanged. No shared
   AAOS runtime implementation or conformance rule was changed for activation.
