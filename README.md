@@ -348,6 +348,36 @@ It never touches builds, TestFlight groups, in-app purchases or review submissio
 
 **The in-app purchase review screenshot.** Apple holds an in-app purchase at `MISSING_METADATA` until it has one App Review screenshot of the purchase as the app shows it. `node tools/iap-review-shot.mjs <bundle-id> <product-id>` prints the purchase's state and its screenshot; add a PNG to plan a replacement, and `--apply` deletes the old one, reserves, uploads, commits and waits until Apple has processed it, then prints the state again (`READY_TO_SUBMIT` once nothing else is missing). The app makes the PNG (Tower: `mise run iap:shot`). Apple refuses this write to the App Manager key, so the tool uses the Admin key unless `HUB_ASC_KEY` says otherwise. It never submits for review: attaching the purchase to a version and pressing Add for Review stay in App Store Connect.
 
+## The Play listing
+
+The Play store page is data too (one level up from a hand edit in Play Console: every hub app with a Play app, GreenInBetween first). Each app keeps `store/play/listing.json` in its own repo, and the hub writes it through the Play Developer API, keyless like the upload (the same Workload Identity Federation service account, no new secret):
+
+```jsonc
+{
+  "schema": 1,
+  "locale": "en-US",
+  "text": { "from": "docs/store-listing-en-US.json", "section": "google_play" },   // or inline: {"title": "...", "shortDescription": "...", "fullDescription": "..."}
+  "images": {
+    "featureGraphic": "assets/brand/pgs-feature-1024x500.jpg",
+    "icon": "assets/brand/pgs-icon-512.png",
+    "phoneScreenshots": ["store/play/phone-1.png", "store/play/phone-2.png"]
+  }
+}
+```
+
+A field the file leaves out is not managed (nothing is read, diffed or deleted for it). `text.from` points at the app's own store-copy JSON (`app_name` or `title`, `short_description`, `full_description`), so the copy lives in one place. Image types are Play's (`icon`, `featureGraphic`, `phoneScreenshots`, `sevenInchScreenshots`, `tenInchScreenshots`, `tvBanner`, `tvScreenshots`, `wearScreenshots`); every file is checked before any call (PNG or JPEG, the feature graphic exactly 1024x500, the icon 512x512, screenshots 320-3840 px and 16:9 or 9:16, Play's length limits on the text), and paths cannot leave the repo.
+
+Run it from the app's deploy workflow (one new caller input, `play_listing`; the app's `deploy.yml` is the template at the version that has it):
+
+```sh
+gh workflow run deploy.yml --repo delorenj/green-in-between --ref main -f play_listing=true -f dry_run=true     # diff only
+gh workflow run deploy.yml --repo delorenj/green-in-between --ref main -f play_listing=true -f dry_run=false    # commit what differs
+```
+
+Only the `play-listing` job runs (the gate and the deploy jobs skip). It opens a Play edit, lists each managed image type (`edits.images.list` returns each image's `sha256`) and reads the listing text, and compares them with the repo: an image set is unchanged when the ordered list of sha256 equals the files' (`HUB_PLAY_LISTING_UNCHANGED`); otherwise it is replaced whole (`deleteall`, then one upload per file in order). Text is compared field by field. Idempotent: Play already serving the repo's bytes is a no-op, no commit, no new listing version. A dry run (`dry_run=true`, the default) reports the diff (`HUB_PLAY_LISTING_CHANGE`), writes nothing and deletes its edit. A real run validates and commits, then reads Play back in a fresh edit and fails as `HUB_PLAY_LISTING_MISMATCH` unless the live sha256 equals the repo's (`HUB_PLAY_LISTING_VERIFIED`). A commit Play will not send for review by itself (managed publishing) is retried with `changesNotSentForReview=true` and logs `HUB_PLAY_LISTING_REVIEW_NOT_SENT`: the changes are committed and wait in Console, Publishing overview, to be sent. The request allowlist in `tools/ci/lib/play-listing.mjs` makes a track change, a bundle upload or any other write impossible, and a dry run cannot write at all. The receipt is the `play-listing` run artifact.
+
+**The service account needs store-listing permission, once per app.** In Play Console, Users and permissions, the service account (`service_account_email` of the app's publisher item) needs "Manage store presence" on the app; release permissions alone answer `403` on `edits:validate` and `edits:commit` of a listing change (`HUB_PLAY_LISTING` then fails with the Play message, and the edit is deleted).
+
 ## Hosts and checks
 
 For the iOS job's ephemeral token boundary and the authorized new TestFlight

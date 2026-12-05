@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { levels } from './version.mjs';
 import { defaultPlayStatus } from './play.mjs';
 
-export const commands = Object.freeze(['gate', 'preflight-ios', 'plan', 'android', 'play', 'release', 'ios-export', 'ios', 'deliver', 'announce', 'play-readback']);
+export const commands = Object.freeze(['gate', 'preflight-ios', 'plan', 'android', 'play', 'release', 'ios-export', 'ios', 'deliver', 'announce', 'play-readback', 'play-listing']);
 export const platforms = Object.freeze(['both', 'android', 'ios']);
 export const channels = Object.freeze(['sideload', 'play']);
 export const playStatuses = Object.freeze(['draft', 'completed', 'inProgress', 'halted']);
@@ -54,6 +54,7 @@ const flags = Object.freeze({
   '--mac-runner': 'macRunner',
   '--scope': 'scope',
   '--play-readback': 'playReadback',
+  '--play-listing': 'playListing',
 });
 
 const environment = Object.freeze({
@@ -89,6 +90,7 @@ const environment = Object.freeze({
   macRunner: 'HUB_MAC_RUNNER',
   scope: 'HUB_SCOPE',
   playReadback: 'HUB_PLAY_READBACK',
+  playListing: 'HUB_PLAY_LISTING',
 });
 
 function bool(name, value, fallback) {
@@ -193,6 +195,8 @@ export function parseConfig(argv, env = process.env) {
     scope: oneOf('scope', raw.scope || 'both', deliverScopes),
     // Set to a versionCode: the run is the read-only Play readback (the app's store state is read, never changed).
     playReadback: matching('play_readback', raw.playReadback, /^[1-9]\d{0,9}$/, 'a versionCode'),
+    // true: the run is the Play listing lane (the app's store/play/listing.json; dry_run decides diff-only or commit).
+    playListing: bool('play_listing', raw.playListing, false),
     cwd: process.cwd(),
   };
 }

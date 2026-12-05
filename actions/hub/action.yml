@@ -3,7 +3,7 @@ description: Runs tools/ci/hub.mjs from the hub repo against the checked-out app
 
 inputs:
   command:
-    description: gate, preflight-ios, plan, android, play, release, ios-export, ios, deliver, announce, play-readback. Inside a job every command runs only for the app's own .github/workflows/deploy.yml
+    description: gate, preflight-ios, plan, android, play, release, ios-export, ios, deliver, announce, play-readback, play-listing. Inside a job every command runs only for the app's own .github/workflows/deploy.yml
     required: true
   manifest:
     description: Path of the app manifest inside the checkout
@@ -97,7 +97,10 @@ inputs:
   play_sa:
     default: ''
   play_token:
-    description: Play access token from google-github-actions/auth, play and play-readback steps only
+    description: Play access token from google-github-actions/auth, play, play-readback and play-listing steps only
+    default: ''
+  play_listing:
+    description: Set to true for the play-listing command (the app's store/play/listing.json; dry_run true only diffs)
     default: ''
   play_readback:
     description: Set to a versionCode for the play-readback command (read-only; nothing else runs)
@@ -229,6 +232,7 @@ runs:
         HUB_WIF_PROVIDER: ${{ inputs.wif_provider }}
         HUB_PLAY_SA: ${{ inputs.play_sa }}
         HUB_PLAY_READBACK: ${{ inputs.play_readback }}
+        HUB_PLAY_LISTING: ${{ inputs.play_listing }}
         PLAY_TOKEN: ${{ inputs.play_token }}
         GH_TOKEN: ${{ inputs.github_token }}
       run: node "$HUB_TOOL" "$HUB_COMMAND"

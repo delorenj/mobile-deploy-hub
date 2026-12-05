@@ -4,6 +4,10 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.70
+
+- New: the Play store listing from the repo (MOBI-61). The caller template gains one input, `play_listing` (default false); dispatching an app's `deploy.yml` with `play_listing=true` runs only the new `play-listing` job: it reads the app's `store/play/listing.json`, compares each image's sha256 and the listing text with what Play serves, and on `dry_run=false` deletes + uploads what differs, validates, commits and reads Play back. `dry_run=true` only reports the diff. Idempotent. The new template's hash joins `callers.accept`; older callers keep working and gain the input when they copy the template. README, "The Play listing".
+
 ## v1.2.69
 
 v1.2.68 with no hub change. v1.2.68 was tagged and rolled back, never on `v1`: Tower was green, then Green-in-Between's release dry run went red in its own `ios.device` hook, because its Godot import refused `res://ui/screens/hall_screen.gd` (it used `BallAvatar` as a type without preloading it, from Green-in-Between `f9d456ee`, POOL-312; fixed in Green-in-Between `657114c`). The failed job rerun on the same commit was red the same way, so it was the app, not the runner. Everything in the v1.2.68 section below ships in this pin, and with it the v1.2.67 and v1.2.66 sections: the paused `mobile-deploy-hub-health` job (resume it only after `hosts:install` of this release), the probe smoke phase and the rollback: `candybar pause mobile-deploy-hub-health`, then `v1.2.65` (`mise run hosts:install -- --allow-downgrade` from a clean checkout at `v1.2.65`).

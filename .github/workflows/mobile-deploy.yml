@@ -98,6 +98,10 @@ on:
         description: Set to a versionCode and the run is the read-only Play readback for it (bundle sha256 + the Google-generated universal APK); every other job is skipped
         type: string
         default: ''
+      play_listing:
+        description: Run only the Play listing lane for the app's store/play/listing.json (images by sha256 and text); dry_run true diffs and writes nothing, false commits what differs; every other job is skipped
+        type: boolean
+        default: false
       build:
         description: v2 input, kept for the v1 interface; the gate refuses a value
         type: string
@@ -109,7 +113,7 @@ permissions:
 
 jobs:
   gate:
-    if: ${{ inputs.play_readback == '' }}
+    if: ${{ inputs.play_readback == '' && !inputs.play_listing }}
     runs-on: [self-hosted, Linux]
     timeout-minutes: 15
     permissions:
@@ -535,7 +539,7 @@ jobs:
 
   announce:
     needs: [gate, preflight-ios, plan, android, ios-export, ios, deliver-android, deliver-ios]
-    if: ${{ always() && inputs.play_readback == '' }}
+    if: ${{ always() && inputs.play_readback == '' && !inputs.play_listing }}
     runs-on: [self-hosted, Linux]
     timeout-minutes: 10
     permissions:
@@ -614,3 +618,48 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
           retention-days: 3
+
+  # One level up from a hand edit in Play Console (every hub app with a Play app): dispatched with play_listing=true through
+  # the app's deploy.yml, this is the only job that runs. It reads store/play/listing.json from the app checkout, compares
+  # the images (sha256) and text with what Play serves and, when dry_run is false, deletes + uploads what differs,
+  # validates and commits one Play edit. The request allowlist in tools/ci/lib/play-listing.mjs makes a track change, a
+  # bundle upload or any other write impossible. Same keyless auth as the android job (the WIF provider's condition binds
+  # it to this repository).
+  play-listing:
+    if: ${{ inputs.play_listing }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Authenticate to Google Cloud (keyless)
+        id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ inputs.wif_provider }}
+          service_account: ${{ inputs.play_sa }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/androidpublisher
+          create_credentials_file: false
+      - name: Sync the Play listing
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.66
+        with:
+          command: play-listing
+          manifest: ${{ inputs.manifest }}
+          dry_run: ${{ inputs.dry_run }}
+          play_listing: 'true'
+          play_token: ${{ steps.auth.outputs.access_token }}
+          github_token: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: play-listing
+          path: ${{ runner.temp }}/hub-out/play-listing/
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
