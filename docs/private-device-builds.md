@@ -124,13 +124,17 @@ app repo public never hands out what the bucket keeps private.
 
 For private device editions, the build page no longer links the private APK URL directly (which would 403). Instead, it
 links `GET /install/{slug}/android` on the Hub API, a tailnet-only endpoint that returns a fresh presigned URL for the
-current device APK.
+current device APK. The button's absolute link is `<delivery.install_base>/install/<slug>/android`; `install_base` is an
+optional policy key (an https origin, the tailnet name the Hub API is reached on). While it is unset a private page renders
+no Install APK button (a relative link would resolve against the bucket host and 404) and keeps the "download link arrives
+in the deploy notification" text. Setting it is a hub release, together with a tailnet-only Traefik route to the Hub API
+(not in this repo yet).
 
-- **Reachability:** Only accessible on the tailnet. The Hub API service binds to `127.0.0.1` (loopback), and Traefik on
-  big-chungus fronts it on the Tailscale interface. No public internet path exists.
+- **Reachability:** Only accessible on the tailnet. The Hub API service binds to `127.0.0.1` (loopback), and a Traefik
+  route on the Tailscale interface fronts it once one is added (not in this repo yet). No public internet path exists.
 - **Behavior:** Each tap produces a new short-lived presigned link (TTL 300s, `Cache-Control: private, no-store` on the
   presigned URL, and `Cache-Control: no-store` on the 302 redirect itself). The endpoint reads `latest.json` from the
-  bucket using the hub's writer credentials (enabled by `GITHUB_ACTIONS=true` and `HUB_S3_LOCAL=true` on the service),
+  bucket using the hub's writer credentials (read by the route itself with `writerCredentials`; the unit sets no job context),
   presigns the APK URL, and returns a 302 redirect.
 - **Error responses (problem+json, never a redirect to a 403 URL):**
   - 404 `HUB_INSTALL_NOT_FOUND` `reason: unknown` — slug not configured in policy

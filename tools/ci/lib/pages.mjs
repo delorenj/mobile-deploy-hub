@@ -88,13 +88,13 @@ ${body}
 // device edition (`apkLinks`, from lib/access.mjs). For private device editions, the page links the tailnet-only install
 // endpoint instead, which returns a fresh presigned URL on each tap. The S26 gets its APK from adb, Quickdrop, the
 // catch-up, or the presigned link in the notification; the page never links a URL that answers 403.
-function buttons(latest, { apkLinks = false, slug = '' } = {}) {
+function buttons(latest, { apkLinks = false, slug = '', installBase = null } = {}) {
   const parts = [];
   if (apkLinks && latest.android?.url) {
     parts.push(`<a class="button" href="${attr(latest.android.url)}">Install APK${latest.android.bytes ? ` (${megabytes(latest.android.bytes)})` : ''}</a>`);
-  } else if (!apkLinks && latest.android?.url && slug) {
+  } else if (!apkLinks && latest.android?.url && slug && installBase) {
     // Private device edition: link the tailnet-only install endpoint, not the private APK URL.
-    parts.push(`<a class="button" href="${attr(`/install/${slug}/android`)}">Install APK${latest.android.bytes ? ` (${megabytes(latest.android.bytes)})` : ''}</a>`);
+    parts.push(`<a class="button" href="${attr(`${installBase}/install/${slug}/android`)}">Install APK${latest.android.bytes ? ` (${megabytes(latest.android.bytes)})` : ''}</a>`);
   }
   if (latest.ios?.install_url) parts.push(`<a class="button" href="${attr(latest.ios.install_url)}">Install on iPad</a>`);
   return parts.length > 0 ? `<div class="buttons">${parts.join('')}</div>` : '';
@@ -121,7 +121,7 @@ function noteSections(note, { current = false } = {}) {
 
 // The device states come from latest.json, which deliver and the catch-up both keep current; the page never carries
 // a per-run list that a catch-up re-render would lose.
-export function appPage({ latest, history = [], releaseNotes = {}, access = null }) {
+export function appPage({ latest, history = [], releaseNotes = {}, access = null, installBase = null }) {
   const apkLinks = access?.devicePublic === true;
   const runLink = latest.run?.url ? `<a href="${attr(latest.run.url)}">run ${html(latest.run.id)}</a>` : `run ${html(latest.run?.id ?? '-')}`;
   const sizes = [
@@ -137,11 +137,11 @@ export function appPage({ latest, history = [], releaseNotes = {}, access = null
   const body = `<h1>${html(latest.name)}</h1>
 <p class="muted">Newest deploy ${html(latest.version)}, commit <code>${html(short(latest.commit))}</code>, ${runLink}${latest.hub_ref ? `, hub ${html(latest.hub_ref)}` : ''}</p>
 <div class="card">
-${buttons(latest, { apkLinks, slug: latest.slug })}
+${buttons(latest, { apkLinks, slug: latest.slug, installBase })}
 <ul>
 ${deviceItems(latest)}
 </ul>
-${latest.android && !apkLinks ? '<p class="muted">The Android build is private: it installs on the owner\'s phone through the deploy, and the Install APK button above links a tailnet-only endpoint that returns a fresh presigned URL on each tap.</p>' : ''}
+${latest.android && !apkLinks ? (installBase ? '<p class="muted">The Android build is private: it installs on the owner\'s phone through the deploy, and the Install APK button above links a tailnet-only endpoint that returns a fresh presigned URL on each tap.</p>' : '<p class="muted">The Android build is private: it installs on the owner\'s phone through the deploy, and a download link arrives in the deploy notification.</p>') : ''}
 ${sizes ? `<p class="muted">${html(sizes)}</p>` : ''}
 </div>
 <section class="card"><h2>Release notes · ${html(latest.version)}</h2>${noteSections(releaseNotes[latest.version], { current: true })}</section>
@@ -169,12 +169,12 @@ export function indexData(apps, { now = new Date(), access = openAccess } = {}) 
   };
 }
 
-export function indexPage(apps, { access = openAccess } = {}) {
+export function indexPage(apps, { access = openAccess, installBase = null } = {}) {
   const cards = apps.length === 0
     ? '<p class="muted">No builds yet. The first real deploy of each app publishes here.</p>'
     : apps.map(latest => `<div class="card">
 <h2>${access(latest.slug).pageOpen ? `<a href="${attr(`${latest.slug}/index.html`)}">${html(latest.name)}</a>` : html(latest.name)} ${html(latest.version)}</h2>
-${buttons(latest, { apkLinks: access(latest.slug).devicePublic, slug: latest.slug })}
+${buttons(latest, { apkLinks: access(latest.slug).devicePublic, slug: latest.slug, installBase })}
 <ul>
 ${deviceItems(latest)}
 </ul>

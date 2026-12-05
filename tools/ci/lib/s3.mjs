@@ -221,7 +221,7 @@ export async function publishPages({ s3, policy, slug, latest, currentNotes = nu
       releaseNotes[version] = document;
     }
   }
-  s3.putText(appPage({ latest, history, releaseNotes, access: accessFor(policy, slug) }), pageKey(slug));
+  s3.putText(appPage({ latest, history, releaseNotes, access: accessFor(policy, slug), installBase: policy.delivery.install_base ?? null }), pageKey(slug));
   await withLock('s3-index', async () => {
     const apps = [];
     for (const app of Object.values(policy.apps)) {
@@ -236,7 +236,7 @@ export async function publishPages({ s3, policy, slug, latest, currentNotes = nu
     }
     const accessBySlug = slug_ => accessFor(policy, slug_);
     s3.putText(`${JSON.stringify(indexData(apps, { access: accessBySlug }), null, 2)}\n`, 'index.json');
-    s3.putText(indexPage(apps, { access: accessBySlug }), 'index.html');
+    s3.putText(indexPage(apps, { access: accessBySlug, installBase: policy.delivery.install_base ?? null }), 'index.html');
   }, { env, timeoutMs: 10 * 60_000 });
 }
 

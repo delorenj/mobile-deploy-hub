@@ -235,7 +235,9 @@ export function parsePolicy(source) {
   positive('devices.android_wait_s', policy.devices.android_wait_s);
   positive('devices.ipad_wait_s', policy.devices.ipad_wait_s);
 
-  exact('delivery', policy.delivery, ['s3', 'quickdrop', 'release']);
+  exact('delivery', policy.delivery, ['s3', 'quickdrop', 'release'], ['install_base']);
+  // MOBI-59: the tailnet base URL of the Hub API's install route; unset, a private page shows no Install APK button.
+  if (policy.delivery.install_base !== undefined && !/^https:\/\/[A-Za-z0-9.-]+(:\d{2,5})?$/.test(policy.delivery.install_base)) fail('delivery.install_base must be an https origin with no path or trailing slash');
   exact('delivery.s3', policy.delivery.s3, ['bucket', 'public', 'write', 'keep_apk', 'keep_ipa']);
   if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(policy.delivery.s3.bucket ?? '')) fail('delivery.s3.bucket must be a bucket name');
   if (!/^https:\/\/[A-Za-z0-9.-]+(\/[A-Za-z0-9._-]+)*$/.test(policy.delivery.s3.public ?? '') || !policy.delivery.s3.public.endsWith(`/${policy.delivery.s3.bucket}`)) fail('delivery.s3.public must be the https URL of the bucket');

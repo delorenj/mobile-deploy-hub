@@ -229,7 +229,7 @@ export async function hostsInstall({ allowDowngrade = process.argv.includes('--a
     const s3 = createS3({ policy, credentials: keys });
     const access = slug => accessFor(policy, slug);
     s3.putText(`${JSON.stringify(indexData(apps, { access }), null, 2)}\n`, 'index.json');
-    s3.putText(indexPage(apps, { access }), 'index.html');
+    s3.putText(indexPage(apps, { access, installBase: policy.delivery.install_base ?? null }), 'index.html');
     return `rendered ${policy.delivery.s3.public}/index.html (${apps.length} apps)`;
   });
 

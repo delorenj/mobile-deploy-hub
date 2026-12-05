@@ -19,6 +19,8 @@ import { accessMarker, adminRefs, callerRef, check, committedFile, documentDiff,
 import { deviceRidesRelease } from './commands/android.mjs';
 
 const { policy } = loadPolicy();
+// MOBI-59: the Hub API's tailnet origin a private page links (policy `delivery.install_base`).
+const BASE = 'https://hub.example.ts.net';
 const policySource = readFileSync(fileURLToPath(new URL('./policy.json', import.meta.url)), 'utf8');
 const keys = { access: 'mobile-deploy-hub', secret: 'Wr1ter-secret-for-tests-only' };
 const at = new Date('2026-11-19T12:00:00Z');
@@ -278,11 +280,15 @@ const latestFor = (slug, name = slug) => validateLatest({
 test('pages: a page links the device APK only for a device-public app; otherwise it says the build is private', () => {
   const latest = latestFor('shortwave');
   const history = [{ version: '1.0.0', code: 3, bytes: 4_000_000, url: 'https://s3.delo.sh/builds/shortwave/1.0.0/shortwave-1.0.0-3.apk' }];
-  const privatePage = appPage({ latest, history, access: accessFor(policy, 'shortwave') });
+  const noBase = appPage({ latest, history, access: accessFor(policy, 'shortwave') });
+  // no install_base in the policy: no button (a relative link would resolve against the bucket host), and the page keeps the notification text
+  assert.doesNotMatch(noBase, /Install APK|\/install\//);
+  assert.match(noBase, /a download link arrives in the deploy notification/);
+  const privatePage = appPage({ latest, history, access: accessFor(policy, 'shortwave'), installBase: BASE });
   assert.doesNotMatch(privatePage, /\.apk/);
   assert.doesNotMatch(privatePage, /Download retained APK/);
   // MOBI-59: the private page's button is the tailnet-only install endpoint (a fresh presigned link per tap), never an APK URL.
-  assert.deepEqual([...privatePage.matchAll(/class="button" href="([^"]*)">Install APK/g)].map(match => match[1]), ['/install/shortwave/android']);
+  assert.deepEqual([...privatePage.matchAll(/class="button" href="([^"]*)">Install APK/g)].map(match => match[1]), [`${BASE}/install/shortwave/android`]);
   assert.doesNotMatch(privatePage, /X-Amz-/);
   assert.match(privatePage, /The Android build is private/);
   assert.match(privatePage, /Build history/);
@@ -291,6 +297,12 @@ test('pages: a page links the device APK only for a device-public app; otherwise
   assert.match(open, /Download retained APK/);
   assert.doesNotMatch(open, /The Android build is private/);
   assert.doesNotMatch(appPage({ latest }), /\.apk|X-Amz-/, 'a page rendered without an access model is the private one');
+});
+
+test('policy: delivery.install_base is an optional https origin', () => {
+  const doc = JSON.parse(policySource);
+  assert.equal(parsePolicy(JSON.stringify({ ...doc, delivery: { ...doc.delivery, install_base: BASE } })).delivery.install_base, BASE);
+  for (const bad of ['http://hub.ts.net', 'https://hub.ts.net/', 'https://hub.ts.net/x', 'hub.ts.net']) assert.throws(() => parsePolicy(JSON.stringify({ ...doc, delivery: { ...doc.delivery, install_base: bad } })), /install_base/, bad);
 });
 
 test('pages: the root index carries a device APK URL or a page link only for apps that publish them', () => {
@@ -311,11 +323,12 @@ test('pages: the root index carries a device APK URL or a page link only for app
 });
 
 test('publishPages: nothing the hub renders for a private device edition names its APK in an anonymous object', async () => {
+  const withBase = { ...policy, delivery: { ...policy.delivery, install_base: BASE } };
   for (const slug of ['shortwave', 'earshot', 'tower-of-lost-things', 'gruvato', 'navi', 'green-in-between']) {
     const captured = [];
     const s3 = createS3({ policy, credentials: keys, env: {}, runner: (command, args) => (args.includes('ls') ? { ok: true, status: 0, stdout: '', stderr: '' } : runnerCapture(captured)(command, args)) });
     const fetchImpl = async () => new Response('', { status: 404 });
-    await publishPages({ s3, policy, slug, latest: latestFor(slug), fetchImpl, credentials: keys, env: { HUB_LOCK_DIR: '/tmp/mobi17-locks' } });
+    await publishPages({ s3, policy: withBase, slug, latest: latestFor(slug), fetchImpl, credentials: keys, env: { HUB_LOCK_DIR: '/tmp/mobi17-locks' } });
     const written = Object.fromEntries(captured.map(item => [item.key, item.text]));
     assert.deepEqual(Object.keys(written).sort(), [`${slug}/index.html`, 'index.html', 'index.json'].sort(), slug);
     for (const [key, text] of Object.entries(written)) {
@@ -325,7 +338,7 @@ test('publishPages: nothing the hub renders for a private device edition names i
     assert.equal(/\.apk/.test(written['index.json']) && !accessFor(policy, slug).devicePublic, false, `${slug}: the root index names no private APK`);
     const buttons = [...written[`${slug}/index.html`].matchAll(/class="button" href="([^"]*)">Install APK/g)].map(match => match[1]);
     if (accessFor(policy, slug).devicePublic) assert.match(buttons[0], /\.apk$/);
-    else assert.deepEqual(buttons, [`/install/${slug}/android`], `${slug}: a private page links only the install endpoint`);
+    else assert.deepEqual(buttons, [`${BASE}/install/${slug}/android`], `${slug}: a private page links only the install endpoint`);
   }
 });
 
