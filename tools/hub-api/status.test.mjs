@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadDevices } from '../ci/lib/devices.mjs';
+import { loadPhoneDevices as loadDevices, phoneDevicesFile } from '../ci/phone-fixtures.mjs';
 import { appendEvent } from '../ci/lib/events.mjs';
 import { acquireLease, buildTicket, reserve, updateLease } from '../ci/lib/lock.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
@@ -32,7 +32,7 @@ const policy = loadPolicy().policy;
 
 function scratch({ qaList = [], settings = policy, hostKey = () => 'linux' } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hub-api-status-'));
-  const env = { PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_ADB_SERVER_PORT: '5037' };
+  const env = { HUB_DEVICES: phoneDevicesFile, PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_ADB_SERVER_PORT: '5037' };
   const clock = { t: T0 };
   const now = () => clock.t;
   const wire = fakeWire({ listed });

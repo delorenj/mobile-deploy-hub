@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { phoneDevicesFile } from '../ci/phone-fixtures.mjs';
 import { readEvents } from '../ci/lib/events.mjs';
 import { acquireLease, releaseLease } from '../ci/lib/lock.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
@@ -33,7 +34,7 @@ const until = async (check, what) => {
 
 function side() {
   const root = mkdtempSync(join(tmpdir(), 'phone-queue-'));
-  const env = { PATH: process.env.PATH, HOME: root, USER: 'tester', HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_DEVICE_POLL_MS: '5', HUB_DEVICE_PHONE_SLICE_MS: '50', HUB_ADB_SERVER_PORT: '5037' };
+  const env = { PATH: process.env.PATH, HOME: root, USER: 'tester', HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_DEVICE_POLL_MS: '5', HUB_DEVICE_PHONE_SLICE_MS: '50', HUB_ADB_SERVER_PORT: '5037', HUB_DEVICES: phoneDevicesFile };
   let clock = Date.now();
   const f = {
     root, env, advance: ms => { clock += ms; }, now: () => clock,

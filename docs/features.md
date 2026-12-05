@@ -2,7 +2,7 @@
 
 Repo: https://github.com/delorenj/mobile-deploy-hub (public). Local checkout: `~/code/mobile-deploy-hub`. pjangler project `mobile-deploy-hub`, Plane board `MOBI`. Full reference: [README.md](../README.md); design of record: [design-hub-v1.1.md](design-hub-v1.1.md).
 
-What it is: one shared deploy pipeline (a reusable GitHub workflow, a composite action, Node tools and one policy file) that every mobile app calls. The apps are Tower of Lost Things, Green In Between, Gruvato, Navi, Earshot and Shortwave. Each app carries only a thin caller (`.github/workflows/deploy.yml`), a manifest (`tools/ci/mobile-deploy.json`) and the `mise run deploy` task.
+What it is: one shared deploy pipeline (a reusable GitHub workflow, a composite action, Node tools and one policy file) that every mobile app calls. The policy apps are Tower of Lost Things, Green In Between, Gruvato, Navi, Earshot, Shortwave and Holocene Auto (activation candidate; [readiness holds](android-automotive-monorepo.md#mobi-54-activation-candidate-2026-11-30)). Each app carries only a thin caller (`.github/workflows/deploy.yml`), a manifest (`tools/ci/mobile-deploy.json`) and the `mise run deploy` task.
 
 ## Deploying
 
@@ -10,7 +10,7 @@ What it is: one shared deploy pipeline (a reusable GitHub workflow, a composite 
 - **Version bump:** patch, minor or major, committed and tagged on `main` by the hub only. A version is never reused, and a red run after its bump is finished with `gh run rerun <id> --failed`.
 - **Android:**
   - build and signer pin check;
-  - `adb install -r` on the S26, then readback of version, code and APK sha256;
+  - `adb install -r` on the S26, or the verified Resource/user selected by policy `android.target`, then readback of version, code and APK sha256;
   - Quickdrop copy (only when the S26 syncs from the LAN);
   - private GitHub Release `vX.Y.Z`.
 - **iPad:**
@@ -23,7 +23,7 @@ What it is: one shared deploy pipeline (a reusable GitHub workflow, a composite 
 - **Mac awareness:** home, metered or offline is decided at the gate. The iPad lane is skipped when the Mac is offline or a metered link would exceed its data budget. A watchdog cancels an iPad job stuck waiting for its runner.
 - **Downgrade guards:** never installs an older build over a newer one; never uninstalls or clears data.
 - **One Bloodbank event per run attempt** (`bloodbank.project.deployment.completed`/`.failed`) with each device's status. ntfy notifications carry the install links.
-- **`deploy:train`** (in the hub): deploys Tower, then Green In Between, then Gruvato, stopping at the first red run.
+- **`deploy:train`** (in the hub): follows policy order (Tower, Green In Between, Gruvato, Navi, Earshot, Shortwave, Holocene Auto), stopping at the first red run. Auto remains held until its documented activation prerequisites are complete.
 
 ## Rules (the policy)
 

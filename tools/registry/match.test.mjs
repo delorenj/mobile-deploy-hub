@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { canonical, match, parseQuery } from './match.mjs';
 import { seed } from './seed.mjs';
-import { loadDevices } from '../ci/lib/devices.mjs';
+import { loadPhoneDevices as loadDevices } from '../ci/phone-fixtures.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 
 const policy = loadPolicy().policy;

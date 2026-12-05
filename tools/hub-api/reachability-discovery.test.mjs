@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadDevices } from '../ci/lib/devices.mjs';
+import { loadPhoneDevices as loadDevices, phoneDevicesFile } from '../ci/phone-fixtures.mjs';
 import { readEvents } from '../ci/lib/events.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
@@ -38,7 +38,7 @@ const quickSleep = () => (ms, signal) => new Promise(done => {
 
 function scratch({ listed = seeded, wireOptions = {}, qa = [], inventory = serverUp, hostKey = () => 'linux', readings } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hub-api-reach-'));
-  const env = { PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_ADB_SERVER_PORT: '5037' };
+  const env = { HUB_DEVICES: phoneDevicesFile, PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_ADB_SERVER_PORT: '5037' };
   const devices = structuredClone(loadDevices({}));
   const wire = fakeWire({ listed, ...wireOptions });
   const log = quietLog();

@@ -6,7 +6,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadDevices } from '../ci/lib/devices.mjs';
+import { loadPhoneDevices as loadDevices } from '../ci/phone-fixtures.mjs';
+import { loadDevices as loadCommittedDevices } from '../ci/lib/devices.mjs';
 import { DEPLOY_TARGETS, SEED_RESOURCES, resourceOf } from '../ci/lib/lock.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
 import { fleetOf } from '../device/claims.mjs';
@@ -27,7 +28,7 @@ function scratch() {
   return { root, file: join(root, 'qa.json'), cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
-test('the committed devices.json seeds s24, s26, ios-lane and the emulator Pool, with s26 and ios-lane the deploy targets', () => {
+test('the phone-only fixture seeds s24, s26, ios-lane and the emulator Pool, with s26 and ios-lane the deploy targets', () => {
   const seeded = seed(devices(), { qaDevices: none });
   assert.deepEqual(ids(seeded), ['s24', 's26', 'ios-lane', 'emulator']);
   assert.deepEqual([...deployTargetIds(seeded)], ['s26', 'ios-lane']);
@@ -143,21 +144,28 @@ test('loadQaDevices: a broken file throws HUB_QA_DEVICES naming the file and the
   } finally { s.cleanup(); }
 });
 
-test('lock.mjs name maps equal what the seed derives from devices.json', () => {
-  const seeded = seed(loadDevices(), { qaDevices: none });
-  assert.deepEqual([...DEPLOY_TARGETS], deployTargetLocks(seeded));
-  assert.deepEqual({ ...SEED_RESOURCES }, Object.fromEntries(seeded.resources.filter(resource => resource.kind !== 'emulator-pool').map(resource => [resource.lock, resource.id])));
+test('lock.mjs base maps and generic Resource names cover the full committed seed', () => {
+  const seeded = seed(loadCommittedDevices({}), { qaDevices: none });
+  const targets = Object.keys(loadCommittedDevices({}).android_targets ?? {});
+  assert.deepEqual([...DEPLOY_TARGETS, ...targets], deployTargetLocks(seeded));
+  assert.deepEqual({ ...SEED_RESOURCES }, Object.fromEntries(seeded.resources.filter(resource => resource.kind !== 'emulator-pool' && !targets.includes(resource.id)).map(resource => [resource.lock, resource.id])));
   for (const resource of seeded.resources) assert.equal(resourceOf(resource.lock), resource.id);
+  const aaos = seeded.resources.find(resource => resource.id === 'res-holocene-auto');
+  assert.equal(aaos.lock, aaos.id);
+  assert.equal(aaos.deploy_target, true);
+  assert.equal(aaos.capabilities.automotive, true);
+  assert.deepEqual(seeded.pools.phone.members, ['s24', 's26']);
 });
 
-test('fleetOf is the seed\'s phones, and PHONE_POOL_SEED is frozen and is the fleet\'s device order', () => {
-  const d = loadDevices();
+test('the committed fleet includes AAOS but PHONE_POOL_SEED remains the two ordinary phones', () => {
+  const d = loadCommittedDevices({});
   const fleet = fleetOf(d);
   assert.deepEqual(fleet, seed(d, { qaDevices: none }).resources.filter(resource => resource.kind === 'phone')
-    .map(resource => ({ device: resource.id, lock: resource.lock, deploy: resource.deploy_target, name: resource.display_name, serial: resource.identity.serial, model: resource.identity.model })));
+    .map(resource => ({ device: resource.name, lock: resource.lock, deploy: resource.deploy_target, name: resource.display_name, serial: resource.identity.serial, model: resource.identity.model })));
   assert.deepEqual(fleet.map(phone => Object.keys(phone)), fleet.map(() => ['device', 'lock', 'deploy', 'name', 'serial', 'model']));
   assert.ok(Object.isFrozen(PHONE_POOL_SEED));
-  assert.deepEqual([...PHONE_POOL_SEED], fleet.map(phone => phone.device));
+  assert.deepEqual([...PHONE_POOL_SEED], ['s24', 's26']);
+  assert.deepEqual(seed(d, { qaDevices: none }).pools.phone.members, [...PHONE_POOL_SEED]);
 });
 
 test('hermetic() points HUB_QA_DEVICES at an existing temp file, and the loader opens only that path', () => {

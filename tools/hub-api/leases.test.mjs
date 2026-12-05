@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadDevices } from '../ci/lib/devices.mjs';
+import { loadPhoneDevices as loadDevices, phoneDevicesFile } from '../ci/phone-fixtures.mjs';
 import { readEvents } from '../ci/lib/events.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { readOwner } from '../ci/lib/lock.mjs';
@@ -30,7 +30,7 @@ const BODY = { resource: 's24', for_ms: 30 * MIN, holder: 'agent-a', why: 'proof
 
 function scratch() {
   const root = mkdtempSync(join(tmpdir(), 'hub-api-leases-'));
-  const env = { PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events') };
+  const env = { HUB_DEVICES: phoneDevicesFile, PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events') };
   const devices = structuredClone(loadDevices({}));
   const out = [];
   const err = [];

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadDevices } from '../ci/lib/devices.mjs';
+import { loadPhoneDevices as loadDevices, phoneDevicesFile } from '../ci/phone-fixtures.mjs';
 import { readEvents } from '../ci/lib/events.mjs';
 import { acquireLease, buildTicket } from '../ci/lib/lock.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
@@ -38,7 +38,7 @@ const adbWith = (...phones) => () => ({
 
 function scratch({ qa = [] } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hub-registered-phone-'));
-  const env = { PATH: process.env.PATH, HOME: root, USER: 'tester', HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_DEVICE_POLL_MS: '5', HUB_DEVICE_PHONE_SLICE_MS: '50', HUB_ADB_SERVER_PORT: '5037' };
+  const env = { PATH: process.env.PATH, HOME: root, USER: 'tester', HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_DEVICE_POLL_MS: '5', HUB_DEVICE_PHONE_SLICE_MS: '50', HUB_ADB_SERVER_PORT: '5037', HUB_DEVICES: phoneDevicesFile };
   // A clock that moves, so created_at orders the phones that were registered one after the other.
   let tick = Date.parse('2026-11-25T10:00:00Z');
   const apiCtx = { env, policy, routes: ROUTES, now: () => { tick += 1000; return tick; }, hostId: 'test-host', devices: structuredClone(loadDevices({})), qaDevices: () => qa, log: { out: () => {}, err: () => {} } };

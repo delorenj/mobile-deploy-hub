@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TICKET_FORMAT, acquireLease, acquirePool, localHost, processStart } from '../ci/lib/lock.mjs';
 import { readEvents } from '../ci/lib/events.mjs';
+import { phoneDevicesFile } from '../ci/phone-fixtures.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { call, request } from '../hub-client.mjs';
 import * as claims from './claims.mjs';
@@ -19,7 +20,7 @@ const S26 = { serial: 'R5GL43A7PCH', model: 'SM-S948U' };
 
 function side() {
   const root = mkdtempSync(join(tmpdir(), 'claims-'));
-  const env = { PATH: process.env.PATH, HOME: root, USER: 'tester', HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_DEVICE_POLL_MS: '5', HUB_ADB_SERVER_PORT: '5037' };
+  const env = { HUB_DEVICES: phoneDevicesFile, PATH: process.env.PATH, HOME: root, USER: 'tester', HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_DEVICE_POLL_MS: '5', HUB_ADB_SERVER_PORT: '5037' };
   const logs = [];
   const seams = { inventory: () => ({ adb_servers: [], emulators: [], xvfb: [] }), now: () => T0 };
   const ctx = claims.createContext({ env, now: () => T0, log: line => logs.push(line), adbFactory: undefined, inventory: seams.inventory, fleet: claims.loadFleet(env) });

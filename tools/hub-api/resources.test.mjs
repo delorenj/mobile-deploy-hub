@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadDevices } from '../ci/lib/devices.mjs';
+import { loadPhoneDevices as loadDevices, phoneDevicesFile } from '../ci/phone-fixtures.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
 import { applySeed, readRegistry, writeRegistry } from '../registry/store.mjs';
@@ -24,7 +24,7 @@ const qa = [{ name: 'S24', serial: S24_SERIAL, allowed_users: [0, 10] }, { name:
 
 function scratch() {
   const root = mkdtempSync(join(tmpdir(), 'hub-api-resources-'));
-  const env = { PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events') };
+  const env = { HUB_DEVICES: phoneDevicesFile, PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events') };
   const devices = structuredClone(loadDevices({}));
   const s = {
     root, env, devices,

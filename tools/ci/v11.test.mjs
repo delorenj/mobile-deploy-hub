@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { callerHash, checkCaller, normalizeCaller, templateFile } from './lib/caller.mjs';
 import { parseConfig } from './lib/config.mjs';
+import { loadDevices } from './lib/devices.mjs';
 import { loadPolicy, parsePolicy, policyFile, tagOf, tagOnlyOf } from './lib/policy.mjs';
 import * as hub from './hub.mjs';
 import { hermetic, sampleLatest } from './test-fixtures.mjs';
@@ -58,7 +59,7 @@ test('the policy parses strictly: unknown keys, a "none" bump, hosted runners an
   }
 });
 
-test('the policy names the six apps in Jarad\'s order with their lanes, and the front door\'s train agrees', async () => {
+test('the policy preserves the six-app train order and appends Holocene Auto, and the front door agrees', async () => {
   assert.deepEqual(Object.entries(policy.apps).map(([repo, app]) => [repo, app.slug, app.lanes.join('+')]), [
     ['delorenj/tower-of-lost-things', 'tower-of-lost-things', 'android+ios'],
     ['delorenj/green-in-between', 'green-in-between', 'android+ios'],
@@ -66,6 +67,7 @@ test('the policy names the six apps in Jarad\'s order with their lanes, and the 
     ['AutomaticAI-io/navi', 'navi', 'android+ios'],
     ['delorenj/earshot', 'earshot', 'android'],
     ['delorenj/shortwave', 'shortwave', 'android'],
+    ['delorenj/holocene', 'holocene-auto', 'android'],
   ]);
   // Earshot is Android-only: one lane, the S26, commit-versioned (version.properties), the key pinned in the policy.
   const earshot = policy.apps['delorenj/earshot'];
@@ -77,6 +79,17 @@ test('the policy names the six apps in Jarad\'s order with their lanes, and the 
   const navi = policy.apps['AutomaticAI-io/navi'];
   assert.deepEqual([tagOf(navi, '0.1.1'), tagOnlyOf(navi)], ['navi-v0.1.1', true]);
   assert.deepEqual([tagOf(policy.apps['delorenj/gruvato'], '0.2.4'), tagOnlyOf(policy.apps['delorenj/gruvato'])], ['v0.2.4', false]);
+  // MOBI-54: Holocene Auto is Android-only and the first policy-selected AAOS target app: its lane lands on the
+  // declared Resource (never the S26), its tags are auto-v* (a monorepo whose web versioning never mints v* tags),
+  // and its hook bump commits to main like every commit-versioned app.
+  const holocene = policy.apps['delorenj/holocene'];
+  assert.equal(holocene.android.signer_sha256, '90d276cb82ddb16e72386c5d07c32de35396dc12723c61d9b9e5329703bfca17', 'the real release APK certificate, not just an AAB');
+  assert.deepEqual([holocene.android.package, holocene.android.target, tagOf(holocene, '0.2.11'), tagOnlyOf(holocene), 'ios' in holocene], ['io.automaticai.holocene', 'res-holocene-auto', 'auto-v0.2.11', false, false]);
+  for (const [repo, app] of Object.entries(policy.apps)) if (repo !== 'delorenj/holocene') assert.equal(app.android.target, undefined, `${repo} keeps the default phone lane`);
+  const devices = loadDevices();
+  assert.deepEqual(devices.android_targets?.[holocene.android.target], {
+    name: 'Holocene Honda AAOS', serial: 'emulator-5554', model: 'IVI-SYSTEM', avd: 'HOLOC_9_Honda_API33', adb_port: 5037, user: 10,
+  }, 'the pinned AAOS target is declared once in devices.json (verified against the live AVD 2026-11-30)');
   const { train } = await import('../deploy.mjs');
   assert.deepEqual([...train], Object.keys(policy.apps));
   assert.equal(loadPolicy().short.length, 8);
@@ -310,8 +323,8 @@ function pinnedManifest(app) {
   };
 }
 
-test('the current policy passes the gate for all six apps, with one shared-bundle warning each for Tower, Gruvato and Navi', async () => {
-  assert.equal(Object.keys(policy.apps).length, 6);
+test('the current policy passes the gate for all seven apps, with one shared-bundle warning each for Tower, Gruvato and Navi', async () => {
+  assert.equal(Object.keys(policy.apps).length, 7);
   const warned = [];
   for (const [repo, app] of Object.entries(policy.apps)) {
     const f = await gateFixture({ manifest: pinnedManifest(app), repo });
@@ -753,6 +766,20 @@ test('conformance: the template caller and a clean app pass; uploads, bumps, tag
   }
   assert.deepEqual(miseTasks('[tasks."a:b"]\nrun = "x"\n[env]\nX = 1\n[tasks.c]\nrun = "y"\n').map(task => task.name), ['a:b', 'c']);
   assert.deepEqual(scriptsOf('run = "scripts/a.sh && node tools/b.mjs && \'{{config_root}}/.mise/scripts/v.sh\' x"'), ['scripts/a.sh', 'tools/b.mjs', '.mise/scripts/v.sh']);
+});
+
+test('conformance: package-only scaffold bump/sync tasks still refuse without an app exception', () => {
+  for (const [task, command] of [['version:bump', 'bump patch'], ['version:bump-minor', 'bump minor'], ['version:bump-major', 'bump major'], ['version:sync', 'sync']]) {
+    const files = {
+      '.github/workflows/deploy.yml': template,
+      'tools/ci/mobile-deploy.json': JSON.stringify(towerManifest()),
+      'mise.toml': `[tasks."${task}"]\nrun = "{{config_root}}/.mise/scripts/versioning.sh ${command}"\n`,
+      '.mise/version-files.conf': 'json package.json\n',
+    };
+    const open = { read: path => files[path], list: () => ['.github/workflows/deploy.yml'] };
+    const problems = checkApp({ repo: 'fixture/monorepo', app: policy.apps['delorenj/tower-of-lost-things'], policy, ...open });
+    assert.ok(problems.includes(`fixture/monorepo mise task ${task}: the task would bump outside the hub`), problems.join('\n'));
+  }
 });
 
 test('release flips every inner actions/hub ref to the exact tag in one edit', () => {

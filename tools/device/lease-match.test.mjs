@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readEvents } from '../ci/lib/events.mjs';
-import { loadDevices } from '../ci/lib/devices.mjs';
+import { loadPhoneDevices as loadDevices, phoneDevicesFile } from '../ci/phone-fixtures.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
 import { seed } from '../registry/seed.mjs';
@@ -37,7 +37,7 @@ const adbWith = (...phones) => () => ({
 
 function side({ wire = fakeWire({ listed: listing([S24], [S26]) }), inventory = serverUp, adbFactory = adbWith(S24, S26), qaDevices = qaS24, hostKey = linux, ...more } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'lease-match-'));
-  const env = { PATH: process.env.PATH, HOME: root, USER: 'tester', HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_DEVICE_POLL_MS: '5', HUB_DEVICE_PHONE_SLICE_MS: '50', HUB_ADB_SERVER_PORT: '5037' };
+  const env = { PATH: process.env.PATH, HOME: root, USER: 'tester', HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_DEVICE_POLL_MS: '5', HUB_DEVICE_PHONE_SLICE_MS: '50', HUB_ADB_SERVER_PORT: '5037', HUB_DEVICES: phoneDevicesFile };
   const cli = async (argv, extra = {}) => {
     const out = [];
     const err = [];
@@ -396,8 +396,8 @@ test('the USAGE text names --match', async () => {
 
 // ---- the library ----
 
-test('resolve("phone") takes its members from the matcher and equals [s24, s26] for the committed devices.json', () => {
-  const env = { HUB_LOCK_DIR: process.env.HUB_LOCK_DIR };
+test('resolve("phone") takes its two members from the matcher in the phone-only fixture', () => {
+  const env = { HUB_LOCK_DIR: process.env.HUB_LOCK_DIR, HUB_DEVICES: phoneDevicesFile };
   const fleet = claims.loadFleet(env);
   const target = claims.resolve('phone', { fleet, env, ids: false });
   assert.deepEqual(target.members.map(phone => phone.device), ['s24', 's26']);
@@ -407,7 +407,7 @@ test('resolve("phone") takes its members from the matcher and equals [s24, s26] 
 });
 
 test('matchTarget returns the Pool target with the canonical label, and the same policy the cap uses', () => {
-  const env = { HUB_LOCK_DIR: process.env.HUB_LOCK_DIR };
+  const env = { HUB_LOCK_DIR: process.env.HUB_LOCK_DIR, HUB_DEVICES: phoneDevicesFile };
   const fleet = claims.loadFleet(env);
   const ctx = { env, fleet, qaDevices: qaS24, policy: loadPolicy().policy };
   const target = claims.matchTarget('kind=phone,deploy_target=true', { forMs: 1_800_000 }, ctx);

@@ -43,8 +43,9 @@ required interface, not files this hub candidate creates in Holocene:
 ```
 
 Before adopting that signer, verify the **actual release APK** with `apksigner
-verify --print-certs`: the evidence below proves an existing AAB certificate, not
-an as-yet-unbuilt APK. Its package, versionName and versionCode must also match the
+verify --print-certs`: the original checkpoint below proved only an AAB; the
+activation evidence at the end of this document now verifies an existing APK.
+Its package, versionName and versionCode must also match the
 policy and planned version. `auto:hub-apk` must build and sign an APK without
 bumping, tagging, publishing or installing. The existing `auto:release-bundle`
 produces an AAB and cannot satisfy `android.artifact`. No `bundle`,
@@ -98,9 +99,11 @@ a second runtime Resource for the same device or create another lock directory.
 The policy app entry is Android-only (`lanes: ["android"]`), with the verified
 repository, agreed slug, APK package/certificate, and `android.target` naming that
 Resource. The policy parser accepts no extra app/Android keys. The manifest cannot
-override the target. There is intentionally **no enabled Holocene entry or target
-in this candidate**: a fictitious serial, user or port is not an onboarding proof.
-Both files must be reviewed and released together after the prerequisites below.
+override the target. The original shared-source checkpoint below deliberately
+had no Holocene entry or target. The [activation candidate](#mobi-54-activation-candidate-2026-11-30)
+now carries verified pins, **on a review branch only**. It must not land or reach
+an installed consumer until the conformance and host-rollout holds below clear.
+Both files must be reviewed and released together.
 
 The device's adb server must live on big-chungus under the runner account and use
 the existing `HUB_LOCK_DIR`, so broker Leases, gate Reservations, plan, Android
@@ -287,6 +290,13 @@ this is not completed onboarding or permission for a release/install.
 1. Review the source candidate and app adoption together. Keep the six existing
    policy entries and accepted caller hashes unchanged. Add only verified target
    and app pins; add release notes for the version selected by the release owner.
+   **Before landing the activation policy**, the parent must install the reviewed
+   target-aware shared-source checkpoint (with its original six-app policy) via
+   the existing `mise run hosts:install` procedure. It accepts a clean source
+   checkpoint as `main-<sha>`; no release tag or `v1` move is required for this
+   preparatory host rollout. Read back both services and inspect the installed
+   target-aware catch-up/broker code before allowing any activated policy to be
+   consumed. Do not install this activation branch over phone-only tooling.
 2. On Node 24 run `mise run check`, then `mise run conformance`. The latter must
    report every policy app, **including Holocene** once enabled. It must still
    reject a modified caller or a hub reference in the renamed web workflow.
@@ -322,3 +332,130 @@ AVD/feature/user refusal, no phone fallback, absent/busy target, Resource FIFO a
 Reservations, broker port isolation, delayed catch-up and QA/Quickdrop exclusion.
 Fixture APK/adb/signing tools are explicit fakes; they are not live Holocene build
 or device evidence.
+
+## MOBI-54 activation candidate (2026-11-30)
+
+Branch `mobi-54-activation-20261130`, based on hub
+`ec1b9a82e2835398d493155a36a66259462ade19`. This is a preservation candidate for
+independent review, **not enabled production onboarding**. Earlier checkpoint
+rows are historical; the observations below supersede their prerequisite status.
+
+### Verified adoption and APK
+
+Read-only GitHub API verification at **2026-11-30T13:27:22Z** resolved Holocene
+main to `ee815f5dec03f3fce0537cb4e7c33e1d65e1ac52` (newer than the handoff).
+
+- `.github/workflows/deploy.yml` is byte-identical to the hub template at
+  `2e579df483a907da88781458f55f307ecc1cc868` (remote `v1`). Raw SHA-256 is
+  `85454ab91739185c03893265ea18db8a10c0d8a8a95b98bd4cc0b73de58f9bd0`;
+  normalized caller hash is
+  `d7a728fbd3f75943033966796509f43dccde3e0bd8e24a552ba9580175974519`, already
+  accepted. No caller hash/template/workflow change is needed in the hub.
+- The remote schema-2 manifest has the exact shape above, including slug
+  `holocene-auto`, repo-root hooks and release APK export. Web automation is in
+  `deploy-web.yml`; live conformance found no extra hub caller/upload violation.
+- Remote hook and Gradle authority bytes matched local main. Running those hooks
+  in fresh scratch copies with a trap `git` executable read `0.2.11`/13; patch,
+  minor and major returned `0.2.12`, `0.3.0`, `1.0.0` respectively, all code 14,
+  changing only `apps/auto/app/build.gradle.kts`. Web `package.json` and the hook
+  stayed unchanged. An `-internal` authority was refused rather than normalized.
+- Existing real APK:
+  `/home/delorenj/code/33GOD/holocene/.worktrees/holoc82-hub/apps/auto/app/build/outputs/apk/release/app-release.apk`,
+  2343456 bytes, SHA-256
+  `043b6e8f5af4359e1430036af30d34a72abe360bd7f7862fda5e2974cd3ed15b`.
+  Android SDK build-tools 35.0.0 `apksigner verify --print-certs` succeeded with
+  signer `90d276cb82ddb16e72386c5d07c32de35396dc12723c61d9b9e5329703bfca17`;
+  `aapt dump badging` read package `io.automaticai.holocene`, version `0.2.11`,
+  code `13`, minSdk 32, targetSdk 35. It was not rebuilt or installed.
+- That clean artifact worktree is at `92990b84b1205860934d40510234de4034b65ed0`.
+  The APK proves package/certificate/version, **not a build of current main**.
+  Main has since added native device-credential injection and dependencies to
+  Gradle/export code (HOLOC-73); current-main signed export remains part of the
+  parent-controlled strict dry run. No secret values were read for this probe.
+- Remote Holocene tags contain no `auto-v*` collision. Policy uses `auto-v`,
+  separating Auto tags from the web workspace; hooks remain commit-versioned,
+  not tag-only. Existing six-app entries and accepted caller hashes are unchanged.
+
+### Actual target observation
+
+At **2026-11-30T12:43:36.980Z**, under runner `delorenj` on big-chungus:
+
+| Property | Actual readback |
+| --- | --- |
+| Resource / lock | `res-holocene-auto` / `res-holocene-auto` |
+| adb server | existing runner server `127.0.0.1:5037` |
+| adb id | `emulator-5554` |
+| AVD (`emu avd name`) | `HOLOC_9_Honda_API33` |
+| model (`ro.product.model`) | `IVI-SYSTEM` |
+| API (`ro.build.version.sdk`) | `33` |
+| automotive (`pm has-feature android.hardware.type.automotive`) | `true` |
+| foreground user (`am get-current-user`) | `10` |
+
+Preflight found no owner/waiter on that Resource, no process for the intended AVD
+and free intended console ports. A bounded probe took the existing broker
+Resource FIFO via `withLock`, booted only this existing AVD with `-read-only
+-no-snapshot -no-window -no-audio` and queried the identity. Its owned emulator
+process exited cleanly on SIGTERM; the Resource owner and queue were empty after
+cleanup. No persistent emulator service or scheduler was created. Phone adb was
+not restarted; unrelated Earshot AVD/server and phone leases were not touched.
+This observes the existing image/user without persisting userdata changes; it is
+not a promise that the emulator stays online. Normal absence remains pending.
+
+The image already contained `io.automaticai.holocene` code 13,
+`0.2.11-internal`, DEBUGGABLE, with user 10 installed. No release was installed or
+compared acoustically/UI-wise. The first normal patch would be code 14; an
+unbumped code-13 release with a conflicting versionName must still refuse.
+
+### Candidate scope and readiness holds
+
+The candidate adds only verified app/device pins, Auto as the last train member,
+the rendered bucket-policy pointer entries, regression fixtures and documentation.
+Phone-only Claims/API scenarios now use a fixed inventory fixture rather than
+inheriting every future production Resource. Committed inventory tests still
+explicitly verify the AAOS Resource/lock/capability and unchanged `[s24, s26]`
+phone Pool; shared AAOS routing/failure fixtures remain live code tests.
+
+**Live conformance is red, not waived.** Running the unchanged scanner against all
+seven policy apps reports `CONFORMANCE_OK` for the original six and exactly:
+
+```text
+CONFORMANCE_FAIL delorenj/holocene mise task version:bump: the task would bump outside the hub
+CONFORMANCE_FAIL delorenj/holocene mise task version:bump-minor: the task would bump outside the hub
+CONFORMANCE_FAIL delorenj/holocene mise task version:bump-major: the task would bump outside the hub
+CONFORMANCE_FAIL delorenj/holocene mise task version:sync: the task would bump outside the hub
+```
+
+These root managed tasks currently operate on web `package.json`, not the Auto
+Gradle authority, but the generic scanner intentionally still refuses them.
+**Holocene app-owner task renaming/scoping work is required before activation.**
+Renaming table headers alone is insufficient: `versioning.sh bump|sync` itself
+matches the guard. The owner must resolve the web-only interface and prove it
+cannot alter Auto version files, tags or releases; do not hide it behind a wrapper
+or add a Holocene exception. No scanner change/bypass was included. A permanent
+negative regression keeps all four generic bump/sync forms refused.
+
+**Host rollout is also held.** Installed `hub-device`, the `current` release
+symlink, the active Hub API unit and HTTP 200 `/health` all resolve to `v1.2.65`;
+that installed source has no `android_targets` routing. Parent must first roll
+out the reviewed target-aware six-app source via the existing host procedure,
+then verify installed catch-up/broker/Registry, before landing this policy. No
+host rollout, bucket-policy apply, board edit, main merge or tag was done here.
+
+Remote hub tags already include `v1.2.66` while `v1` still points to
+`2e579df` (`v1.2.65`). Recommend **v1.2.67** for the eventual release, after a
+fresh tag check and parent review; never overwrite/reuse an existing release tag.
+AC6 remains wholly parent-owned: all-seven strict dry runs, release/tag/v1
+transaction, current-main APK export, target-aware host proof and any later real
+in-place installation are not claimed by this source candidate.
+
+### Activation candidate checks
+
+- `heavy mise run --tool node@24.15.0 check` exited 0: actionlint passed;
+  main suite **2520 passed, 2 skipped, 0 failed** (2522 tests), 155947 ms;
+  timing suite **2/2 passed**, 2130 ms (`mobi54-activation-check-final.log`).
+- Live `mise x node@24.15.0 -- node tools/conformance.mjs` checked all seven
+  apps: the original six passed, Holocene failed only on the four task findings
+  above (`mobi54-activation-conformance-final.log`). It is a release blocker.
+- A baseline comparison confirmed every existing app and device field, every
+  non-app policy rule and all accepted caller hashes are unchanged. No shared
+  AAOS runtime implementation or conformance rule was changed for activation.

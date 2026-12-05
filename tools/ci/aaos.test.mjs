@@ -137,13 +137,15 @@ throw Error('unknown '+a.join(' '));`);
   return { root, app, out, env, git, config, install, put, policyPath, calls: () => existsSync(join(root, 'adb.log')) ? readFileSync(join(root, 'adb.log'), 'utf8').trim().split('\n').map(JSON.parse) : [] };
 }
 
-test('strict target policy preserves existing apps; no target is enabled without verified onboarding', () => {
+test('strict target policy preserves existing apps when a distinct fixture target is added', () => {
   const base = loadPolicy().policy;
-  const extended = JSON.parse(readFileSync(policyFile, 'utf8')); extended.apps[repo] = structuredClone(candidate);
+  const fixtureRepo = 'fixture/aaos-policy';
+  const fixtureApp = { ...structuredClone(candidate), slug: 'aaos-policy-fixture' };
+  const extended = JSON.parse(readFileSync(policyFile, 'utf8')); extended.apps[fixtureRepo] = fixtureApp;
   const p = parsePolicy(JSON.stringify(extended));
   for (const [name, app] of Object.entries(base.apps)) assert.deepEqual(p.apps[name], app);
-  assert.deepEqual(p.apps[repo], candidate);
-  assert.equal(base.apps[repo], undefined, 'Holocene target user/availability and adoption are still outside prerequisites');
+  assert.deepEqual(p.apps[fixtureRepo], fixtureApp);
+  assert.equal(base.apps[fixtureRepo], undefined);
   assert.equal(androidLockOf(candidate), resource);
   assert.equal(deployTargetCapMs(resource, { policy: p }), p.queue.deploy_target_lease_max_min * 60_000);
   for (const value of ['', 'adb', '../s26', 'res-X', ['res-x'], `res-${'x'.repeat(29)}`]) {

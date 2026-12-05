@@ -81,12 +81,12 @@ test('sigv4: a signed read never puts the secret in a header, and signs the loop
 
 test('access: the real policy opens public editions, two public device editions and the iPad lane, and nothing else', () => {
   const by = Object.fromEntries(Object.values(policy.apps).map(app => [app.slug, accessOf(app)]));
-  assert.deepEqual(Object.keys(by).sort(), ['earshot', 'gruvato', 'green-in-between', 'navi', 'shortwave', 'tower-of-lost-things'].sort());
+  assert.deepEqual(Object.keys(by).sort(), ['earshot', 'gruvato', 'green-in-between', 'holocene-auto', 'navi', 'shortwave', 'tower-of-lost-things'].sort());
   assert.deepEqual(by.earshot.publicEditions, ['beta']);
   assert.equal(by.earshot.devicePublic, false, 'an app that sells a public edition keeps its device edition private');
   assert.equal(by['green-in-between'].devicePublic, true);
   assert.equal(by.navi.devicePublic, true);
-  for (const slug of ['shortwave', 'earshot', 'tower-of-lost-things', 'gruvato']) assert.equal(by[slug].devicePublic, false, slug);
+  for (const slug of ['shortwave', 'earshot', 'tower-of-lost-things', 'gruvato', 'holocene-auto']) assert.equal(by[slug].devicePublic, false, slug);
   assert.equal(by['tower-of-lost-things'].ios, true);
   assert.equal(by.shortwave.pageOpen, false);
 });
@@ -96,7 +96,7 @@ test('access: no anonymous listing, no private device APK, receipt, notes or pag
   assert.equal(anonymousListing(doc), false);
   const open = key => isAnonymous(policy, key);
   // D1 + D2: a private app's device edition and everything beside it
-  for (const slug of ['shortwave', 'earshot', 'tower-of-lost-things', 'gruvato']) {
+  for (const slug of ['shortwave', 'earshot', 'tower-of-lost-things', 'gruvato', 'holocene-auto']) {
     assert.equal(open(`${slug}/1.0.0/${slug}-1.0.0-3.apk`), false, `${slug} apk`);
     assert.equal(open(`${slug}/1.0.0/${slug}-1.0.0-3.apk.sha256`), false);
     assert.equal(open(`${slug}/1.0.0/receipt.json`), false);
@@ -105,8 +105,9 @@ test('access: no anonymous listing, no private device APK, receipt, notes or pag
   }
   assert.equal(open('shortwave/index.html'), false);
   assert.equal(open('earshot/index.html'), false);
+  assert.equal(open('holocene-auto/index.html'), false);
   // every app's pointers name a build and never grant it: anonymous, so the catch-up's idle pass needs no DeLoSecrets read
-  for (const slug of ['shortwave', 'earshot', 'tower-of-lost-things', 'gruvato']) {
+  for (const slug of ['shortwave', 'earshot', 'tower-of-lost-things', 'gruvato', 'holocene-auto']) {
     assert.equal(open(`${slug}/latest.json`), true, `${slug} latest.json`);
     assert.equal(open(`${slug}/inflight.json`), true, `${slug} inflight.json`);
   }
@@ -440,7 +441,7 @@ test('bucket-policy: pages re-renders each app with a latest.json under its own 
     const logs = [];
     const failed = await rerenderPages({ policy, env: { HUB_LOCK_DIR: dir }, credentials: keys, s3: {}, publish, readLatest, log: line => logs.push(line) });
     assert.deepEqual(failed, ['gruvato']);
-    assert.deepEqual(published.sort(), ['earshot', 'green-in-between', 'navi', 'tower-of-lost-things']);
+    assert.deepEqual(published.sort(), ['earshot', 'green-in-between', 'holocene-auto', 'navi', 'tower-of-lost-things']);
     assert.ok(logs.some(line => line === 'BUCKET_POLICY_PAGES shortwave: no latest.json, no page'));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

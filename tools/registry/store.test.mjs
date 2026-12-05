@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadDevices } from '../ci/lib/devices.mjs';
+import { loadPhoneDevices as loadDevices, phoneDevicesFile } from '../ci/phone-fixtures.mjs';
 import { readEvents } from '../ci/lib/events.mjs';
 import { writeFileAtomic } from '../ci/lib/lock.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
@@ -22,7 +22,7 @@ const QA_SERIAL = 'QAZZ99SECRET';
 
 function scratch() {
   const root = mkdtempSync(join(tmpdir(), 'registry-store-'));
-  const env = { PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events') };
+  const env = { HUB_DEVICES: phoneDevicesFile, PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events') };
   const seeded = () => structuredClone(seed(loadDevices({}), { qaDevices: none }));
   const events = () => [...readEvents({ env })];
   const file = () => JSON.parse(readFileSync(registryPath(env), 'utf8'));

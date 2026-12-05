@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadDevices } from '../ci/lib/devices.mjs';
+import { loadPhoneDevices as loadDevices, phoneDevicesFile } from '../ci/phone-fixtures.mjs';
 import { readEvents } from '../ci/lib/events.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
 import { retirement, visibility } from './match.mjs';
@@ -26,7 +26,7 @@ const S24_SERIAL = 'R5CX31AEJDA';
 
 function scratch() {
   const root = mkdtempSync(join(tmpdir(), 'seed-apply-'));
-  const env = { PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events') };
+  const env = { HUB_DEVICES: phoneDevicesFile, PATH: process.env.PATH, HOME: root, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events') };
   let calls = 0;
   let entries = [{ name: 'S24', model: 'SM-S928U', serial: S24_SERIAL }, { name: 'Pixel-QA', model: 'Pixel 7', serial: QA_SERIAL, allowed_users: [0, 10] }];
   const s = {

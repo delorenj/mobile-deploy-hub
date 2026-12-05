@@ -9,7 +9,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadDevices } from '../ci/lib/devices.mjs';
+import { loadPhoneDevices as loadDevices, phoneDevicesFile } from '../ci/phone-fixtures.mjs';
 import { eta } from '../ci/lib/eta.mjs';
 import { appendEvent } from '../ci/lib/events.mjs';
 import { acquireLease, buildTicket, reserve } from '../ci/lib/lock.mjs';
@@ -53,7 +53,7 @@ function side({ wire = fakeWire({ listed: bothUp }), inventory = serverUp, devic
   const adbBinary = join(root, 'adb');
   writeFileSync(adbBinary, `#!/bin/sh\necho "$*" >> "${adbCalls}"\nexit 1\n`);
   chmodSync(adbBinary, 0o755);
-  const env = { PATH: process.env.PATH, HOME: root, USER: 'tester', HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_DEVICE_POLL_MS: '5', HUB_ADB_SERVER_PORT: '5037', HUB_ADB: adbBinary };
+  const env = { HUB_DEVICES: phoneDevicesFile, PATH: process.env.PATH, HOME: root, USER: 'tester', HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_DEVICE_POLL_MS: '5', HUB_ADB_SERVER_PORT: '5037', HUB_ADB: adbBinary };
   const factoryCalls = [];
   const adbFactory = (...args) => { factoryCalls.push(args); throw new Error('status must never build an adb client'); };
   const ctx = claims.createContext({ env, now: () => T0, sleep, adbFactory, adbWire: wire, devicectl, inventory, policy: settings, fleet: claims.loadFleet(env) });
