@@ -83,15 +83,16 @@ test('generated command through installed current symlink runs actual guard and 
   const command = signerMigrationGuidance('holocene-auto', { target: route, package: base.pkg }).command;
   const localEnv = { ...process.env, HOME: root, PATH: `${bin}:${process.env.PATH}`, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_QA_DEVICES: join(root, 'qa.json'), MIGRATION_LOG: log, HUB_DEVICE_POLL_MS: '5' };
   writeFileSync(localEnv.HUB_QA_DEVICES, '{"schema":1,"devices":[]}');
-  const [operatorStep, retryStep] = command.split(' &&\nnode "$HOME/.local/share/mobile-deploy-hub/current/tools/catchup/catchup.mjs" retry');
-  assert.ok(retryStep?.includes("'holocene-auto' android"));
-  const denied = spawnSync('/bin/sh', ['-c', operatorStep], { input: 'NO\n', env: localEnv, encoding: 'utf8' });
+  const retryBoundary = 'node() { case "$1" in */tools/catchup/catchup.mjs) shift; printf "retry %s\\n" "$*" >> "$MIGRATION_LOG";; *) command node "$@";; esac; };\n';
+  assert.ok(command.includes('node "$HOME/.local/share/mobile-deploy-hub/current/tools/catchup/catchup.mjs" retry'));
+  const denied = spawnSync('/bin/sh', ['-c', retryBoundary + command], { input: 'NO\n', env: localEnv, encoding: 'utf8' });
   assert.notEqual(denied.status, 0);
   assert.equal(existsSync(log), false);
-  const yes = spawnSync('/bin/sh', ['-c', operatorStep], { input: 'DELETE\n', env: localEnv, encoding: 'utf8', timeout: 20_000 });
+  const yes = spawnSync('/bin/sh', ['-c', retryBoundary + command], { input: 'DELETE\n', env: localEnv, encoding: 'utf8', timeout: 20_000 });
   assert.equal(yes.status, 0, yes.stderr);
   assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), [
     `adb -H 127.0.0.1 -P ${target.adb_port} -s emulator-5554 uninstall ${base.pkg}`,
+    'retry retry holocene-auto android',
   ]);
 });
 test('operator guard returns success only while same owner remains live at readback', async () => {
