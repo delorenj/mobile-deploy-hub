@@ -102,8 +102,6 @@ export const EXIT_CODES = Object.freeze({
   HUB_REGISTRY_DUPLICATE: 2,
   // Story 6.7: a retire or an identity or name edit of a seeded Resource (a hub release changes those).
   HUB_REGISTRY_SEEDED: 2,
-  // Story MOBI-8: device enrollment - a device with the same identity already exists
-  HUB_DEVICE_ALREADY_EXISTS: 2,
   // Story 6.8: the same-host client's two answers (tools/hub-client.mjs): never an HTTP answer. DOWN means nothing was sent; UNKNOWN that the write may have applied.
   HUB_API_DOWN: 1,
   HUB_API_UNKNOWN: 1,
@@ -123,7 +121,6 @@ export const HTTP_ANSWERS = Object.freeze({
   HUB_DEVICE_BUSY: Object.freeze({ status: 409, reason: 'busy' }),
   HUB_POOL_CROSS_HOST: Object.freeze({ status: 409 }),
   HUB_RESOURCE_RETIRED: Object.freeze({ status: 409 }),
-  HUB_DEVICE_ALREADY_EXISTS: Object.freeze({ status: 409 }),
   HUB_LEASE_CANCELLED: Object.freeze({ status: 409 }),
   HUB_LEASE_NOT_FOUND: Object.freeze({ status: 404 }),
   HUB_LEASE_EXTEND_REFUSED: Object.freeze({ status: 409 }),

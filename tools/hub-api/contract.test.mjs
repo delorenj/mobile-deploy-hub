@@ -1118,8 +1118,6 @@ function sampleLatestText({ slug = 'tower-of-lost-things', version = '0.2.2', co
 test('GET /install/{slug}/android returns 302 with presigned URL for valid private app', async () => {
   const s = scratch();
   const fakeCredentials = Object.freeze({ access: 'TESTACCESS', secret: 'testsecret123' });
-  let oldKeys = jobKeys;
-  jobKeys = null; // clear cache
   try {
     const latestText = sampleLatestText();
     const fetchImpl = createFakeS3({ latestText });
@@ -1156,19 +1154,16 @@ test('GET /install/{slug}/android presigned URL has TTL ~300s and Cache-Control:
 
 test('GET /install/{slug}/android second request produces different URL (fresh signature)', async () => {
   const s = scratch();
-  const fakeCredentials = Object.freeze({ access: 'TESTACCESS', secret: 'testsecret123' });
+  const credentials = Object.freeze({ access: 'TESTACCESS', secret: 'testsecret123' });
   try {
-    const latestText = sampleLatestText();
-    const fetchImpl = createFakeS3({ latestText });
-    const route = ROUTES.find(candidate => routeKey(candidate) === 'GET /install/{slug}/android');
-    const answer1 = await handle({ method: 'GET', url: '/install/tower-of-lost-things/android' }, { ...s.ctx, fetchImpl });
-    const answer2 = await handle({ method: 'GET', url: '/install/tower-of-lost-things/android' }, { ...s.ctx, fetchImpl });
+    const fetchImpl = createFakeS3({ latestText: sampleLatestText() });
+    // Two taps a second apart: the signature carries the signing time, so each tap's link is its own.
+    const tap = at => handle({ method: 'GET', url: '/install/tower-of-lost-things/android' }, { ...s.ctx, fetchImpl, credentials, now: () => at });
+    const [answer1, answer2] = [await tap(Date.UTC(2026, 11, 5, 12, 0, 0)), await tap(Date.UTC(2026, 11, 5, 12, 0, 1))];
     assert.equal(answer1.status, 302);
     assert.equal(answer2.status, 302);
-    // The signatures should be different (X-Amz-Signature changes each time)
-    const sig1 = new URL(answer1.headers.Location).searchParams.get('X-Amz-Signature');
-    const sig2 = new URL(answer2.headers.Location).searchParams.get('X-Amz-Signature');
-    assert.ok(sig1 !== sig2, 'second request should produce a different signature');
+    const sig = answer => new URL(answer.headers.Location).searchParams.get('X-Amz-Signature');
+    assert.ok(sig(answer1) !== sig(answer2), 'second request should produce a different signature');
   } finally { s.cleanup(); }
 });
 

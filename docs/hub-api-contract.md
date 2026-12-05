@@ -632,6 +632,15 @@ The answer is built from the capacity fold, which the service keeps in memory (n
 
 `waiters` lists tickets only (a deploy job's included), never a Reservation, and a queue with nobody left is the empty array `waiters: []`.
 
+### InstallApkRedirect
+
+`GET /install/{slug}/android` (MOBI-59) answers a redirect, not a JSON document, so it has no field list. For an app whose device APK edition is private it reads the app's `latest.json` with the hub's writer keys, presigns the current device APK for 300 seconds with `response-cache-control=private, no-store`, and answers `302` with that link in `Location` and `Cache-Control: no-store`. Each request signs afresh. The Hub API listens on loopback and only the tailnet reaches it; the link is never written into a page object.
+
+Refusals are `application/problem+json`, never a redirect to a URL that would answer 403:
+
+- A 404 `HUB_INSTALL_NOT_FOUND` with `reason` `unknown` (no app has this slug), `public` (the device edition is public: its page links the APK directly), `no-build` (no `latest.json`) or `no-apk` (the pointer has no Android build).
+- A 500 `HUB_API_ERROR` with `reason` `internal` (the hub's signing keys are unavailable) or `presign-failed`.
+
 ### Problem
 
 - `type` `urn:mobile-deploy-hub:problem:<code>`
@@ -655,19 +664,6 @@ An error of these codes carries the named members besides the `Problem` fields a
 | `HUB_API_RESTARTING` | `retry` | Always `requeue`: the service is stopping, so ask again (a wait is placed again with the same `id`). `hub-client` raises the same code, with `api: false`, for a connection reset during a wait (the service died). |
 | `HUB_FORCE_RELEASE_JOB` | `repo`, `run`, `job` | The run to cancel instead (`owner/name`, the run id, the job name); each is `null` when unknown (a local run, the catch-up). |
 | `HUB_REPLICA_GAP` | `size` | The settled size of the pushed month's replica file, so the agent adopts it and pushes again from it. |
-
-### InstallApkRedirect
-
-`GET /install/{slug}/android`: returns a 302 redirect to a presigned URL for the current device APK of the app identified by `slug`. The presigned URL has a short TTL (300s) and `Cache-Control: private, no-store`. The endpoint is only reachable on the tailnet (enforced by Traefik binding to the Tailscale interface).
-
-Success (302):
-- Status 302 with `Location` header set to the presigned URL for the current device APK
-- No response body
-
-Error responses (problem+json):
-- 404 `HUB_NO_ROUTE` when `slug` is not configured in policy (`reason: unknown-slug`)
-- 404 `HUB_RESOURCE_NOT_FOUND` when the app has no current device build (`reason: no-build`)
-- 500 `HUB_API_ERROR` when presigning fails (`reason: presign-failed`)
 
 ## Request bodies
 

@@ -395,7 +395,7 @@ test('deliver publishes a public edition to its own stable folder: APK, checksum
   } finally { await d.cleanup(); }
 });
 
-test('MOBI-17: a deliver that sells a public edition keeps the device edition private: no anonymous object names its APK, the pages carry no device link', async () => {
+test('MOBI-17: a deliver that sells a public edition keeps the device edition private: no anonymous object names its APK, the pages link only the install endpoint', async () => {
   const d = await deliverHost();
   try {
     await d.run(['--dry-run', 'false']);
@@ -413,7 +413,9 @@ test('MOBI-17: a deliver that sells a public edition keeps the device edition pr
       if (isAnonymous(synthetic, write.key) && !/(^|\/)(latest|inflight)\.json$/.test(write.key)) assert.doesNotMatch(write.text, /example-app-0\.2\.2-5\.apk/, `${write.key} is anonymous`);
     }
     const page = d.writes.find(write => write.key === 'example-app/index.html').text;
-    assert.doesNotMatch(page, /Install APK|\.apk/);
+    // MOBI-59: the button leads to the tailnet-only install endpoint, never to an APK object or a presigned link.
+    assert.doesNotMatch(page, /\.apk/);
+    assert.deepEqual([...page.matchAll(/class="button" href="([^"]*)">Install APK/g)].map(match => match[1]), ['/install/example-app/android']);
     assert.match(page, /The Android build is private/);
     const root = d.writes.filter(write => write.key === 'index.html' || write.key === 'index.json').map(write => write.text).join('\n');
     assert.doesNotMatch(root, /example-app[^"<]*\.apk|example-app\/index\.html/);

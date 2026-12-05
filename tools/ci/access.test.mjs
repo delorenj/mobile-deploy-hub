@@ -280,14 +280,17 @@ test('pages: a page links the device APK only for a device-public app; otherwise
   const history = [{ version: '1.0.0', code: 3, bytes: 4_000_000, url: 'https://s3.delo.sh/builds/shortwave/1.0.0/shortwave-1.0.0-3.apk' }];
   const privatePage = appPage({ latest, history, access: accessFor(policy, 'shortwave') });
   assert.doesNotMatch(privatePage, /\.apk/);
-  assert.doesNotMatch(privatePage, /Install APK|Download retained APK/);
+  assert.doesNotMatch(privatePage, /Download retained APK/);
+  // MOBI-59: the private page's button is the tailnet-only install endpoint (a fresh presigned link per tap), never an APK URL.
+  assert.deepEqual([...privatePage.matchAll(/class="button" href="([^"]*)">Install APK/g)].map(match => match[1]), ['/install/shortwave/android']);
+  assert.doesNotMatch(privatePage, /X-Amz-/);
   assert.match(privatePage, /The Android build is private/);
   assert.match(privatePage, /Build history/);
   const open = appPage({ latest: latestFor('navi'), history: history.map(item => ({ ...item, url: item.url.replace('shortwave', 'navi') })), access: accessFor(policy, 'navi') });
   assert.match(open, /Install APK \(5\.0 MB\)/);
   assert.match(open, /Download retained APK/);
   assert.doesNotMatch(open, /The Android build is private/);
-  assert.doesNotMatch(appPage({ latest }), /Install APK/, 'a page rendered without an access model is the private one');
+  assert.doesNotMatch(appPage({ latest }), /\.apk|X-Amz-/, 'a page rendered without an access model is the private one');
 });
 
 test('pages: the root index carries a device APK URL or a page link only for apps that publish them', () => {
@@ -320,8 +323,9 @@ test('publishPages: nothing the hub renders for a private device edition names i
       if (isAnonymous(policy, key) && !accessFor(policy, slug).devicePublic) assert.equal(new RegExp(`${slug}/\\d+\\.\\d+\\.\\d+/${slug}-\\d+\\.\\d+\\.\\d+-\\d+\\.apk`).test(text), false, `${slug}: anonymous ${key} names its device APK`);
     }
     assert.equal(/\.apk/.test(written['index.json']) && !accessFor(policy, slug).devicePublic, false, `${slug}: the root index names no private APK`);
-    if (accessFor(policy, slug).devicePublic) assert.match(written[`${slug}/index.html`], /Install APK/);
-    else assert.doesNotMatch(written[`${slug}/index.html`], /Install APK/);
+    const buttons = [...written[`${slug}/index.html`].matchAll(/class="button" href="([^"]*)">Install APK/g)].map(match => match[1]);
+    if (accessFor(policy, slug).devicePublic) assert.match(buttons[0], /\.apk$/);
+    else assert.deepEqual(buttons, [`/install/${slug}/android`], `${slug}: a private page links only the install endpoint`);
   }
 });
 
