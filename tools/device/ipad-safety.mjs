@@ -1,5 +1,5 @@
 // Safety boundaries shared only by the physical-iPad save and WDA helpers.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { lstatSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,7 +14,21 @@ export const fail = message => { throw new Error(message); };
 export const json = path => JSON.parse(readFileSync(path, 'utf8'));
 export const plainFile = path => { if (!lstatSync(path).isFile()) fail(`not a regular file: ${path}`); return readFileSync(path); };
 export const lifetime = pid => Number.isSafeInteger(pid) && pid > 0 ? processStart(pid) : null;
-export const alive = record => typeof record?.start === 'string' && lifetime(record.pid) === record.start;
+// A zombie still has its original start time until reaped. Refuse unknown states
+// as well as dead ones; a matching PID/start alone cannot authorize device input.
+export function alive(record) {
+  if (!Number.isSafeInteger(record?.pid) || record.pid <= 0 || typeof record.start !== 'string') return false;
+  try {
+    const stat = readFileSync(`/proc/${record.pid}/stat`, 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
+    return /^[RSDI]$/.test(fields[0]) && fields[19] === record.start;
+  } catch { if (process.platform === 'linux') return false; }
+  // One ps inquiry binds state and start to the same observation on macOS.
+  // processStart alone reports the old start for an unreaped zombie.
+  const result = spawnSync('ps', ['-o', 'stat=', '-o', 'lstart=', '-p', String(record.pid)], { encoding: 'utf8', timeout: 5000, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } });
+  const match = result.stdout?.trim().match(/^([^\s]+)\s+(.+)$/);
+  return !result.error && result.status === 0 && !!match && /^[RSDIU]/.test(match[1]) && `ps:${match[2]}` === record.start;
+}
 
 export function leaseFence({ env = process.env, platform = process.platform, now = Date.now } = {}) {
   if (platform !== 'darwin') fail('iPad helpers must run on hub-mac, beside its mac-ios lock');

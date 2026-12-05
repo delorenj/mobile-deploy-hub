@@ -7,7 +7,10 @@ import { alive, command, fail, guarded, leaseFence } from './ipad-safety.mjs';
 export async function runnerChild(args, { env = process.env, platform = process.platform, run = command } = {}) {
   const parent = JSON.parse(env.HUB_IPAD_SUPERVISOR ?? 'null');
   const lease = leaseFence({ env, platform });
-  const fence = { check: () => { lease.check(); if (!alive(parent)) fail('runner supervisor ended or PID was reused'); } };
+  const fence = { check: () => {
+    lease.check();
+    if (process.ppid !== parent?.pid || !alive(parent)) fail('runner supervisor ended, was reparented or PID was reused');
+  } };
   return guarded(fence, signal => run('xcodebuild', args, { env, signal, detached: false, group: process.pid, timeout: Math.max(1, Date.parse(lease.check().expires_at) - Date.now() - 5000), onOutput: text => process.stdout.write(text) }));
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

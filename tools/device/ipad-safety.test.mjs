@@ -8,7 +8,7 @@ import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { acquireLease, liveLease, processStart, releaseLease, reserve, withLock } from '../ci/lib/lock.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
-import { BUNDLE, UDID, FILES, command, context, guarded, leaseFence } from './ipad-safety.mjs';
+import { BUNDLE, UDID, FILES, alive, command, context, guarded, leaseFence } from './ipad-safety.mjs';
 import { loadBackup, saveMain } from './ipad-tower-save.mjs';
 import { wdaMain } from './ipad-wda.mjs';
 import { runnerChild } from './ipad-runner-child.mjs';
@@ -370,6 +370,17 @@ test('watchdog refuses absent/reused supervisor and aborts xcodebuild when its p
   } }));
 });
 
+test('watchdog refuses a live but unrelated supervisor before starting xcodebuild', async t => {
+  const f = await fixture(t);
+  const other = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)']);
+  t.after(() => other.kill('SIGKILL'));
+  const start = processStart(other.pid);
+  assert(start && alive({ pid: other.pid, start }));
+  let called = false;
+  await assert.rejects(runnerChild([], { ...f.options, env: { ...f.env, HUB_IPAD_SUPERVISOR: JSON.stringify({ pid: other.pid, start }) }, run: async () => { called = true; } }), /reparented/);
+  assert.equal(called, false);
+});
+
 test('real bounded subprocess is killed by fence and caller gets failure', async t => {
   const f = await fixture(t); const fence = leaseFence(f.options);
   let child;
@@ -437,10 +448,12 @@ const cliCases = [
   { label: 'nested watchdog retires authorization on launcher exit with inherited pipes (new launch)' },
   { label: 'nested watchdog retires authorization on launcher exit with inherited pipes (existing tap session)', existingSession: true },
   { label: 'native URL entrypoints stop exact escaped installed container before backup/restore and prove foreground', native: true },
+  { label: 'non-reaping parent zombie supervisor retires exact runner group and refuses touch', zombie: true },
+  { label: 'ps fallback rejects zombie supervisor and refuses touch', zombie: true, psFallback: true },
   ...launchFailurePhases.map(phase => ({ label: `real entrypoint end cleans owned session after post-create ${phase} failure`, phase })),
 ];
 for (const scenario of cliCases) {
-  test(scenario.label, { timeout: 25_000 }, async t => {
+  test(scenario.label, { timeout: scenario.zombie ? 45_000 : 30_000 }, async t => {
     if (process.platform !== 'linux' || spawnSync('bwrap', ['--version']).status !== 0) {
       t.skip('executable macOS-platform fixture needs Linux bubblewrap network isolation'); return;
     }
@@ -451,8 +464,18 @@ for (const scenario of cliCases) {
     const deviceDir = join(f.root, 'device'); mkdirSync(deviceDir);
     for (const [name, data] of f.device) writeFileSync(join(deviceDir, name), data);
     writeFileSync(join(f.root, 'model.json'), JSON.stringify({ running: !!scenario.native, pid: 1610 }));
-    writeFileSync(join(f.root, 'platform.mjs'), "Object.defineProperty(process, 'platform', { value: 'darwin' });\n");
+    writeFileSync(join(f.root, 'platform.mjs'), scenario.psFallback
+      ? "import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module'; Object.defineProperty(process, 'platform', { value: 'darwin' }); const read = fs.readFileSync; fs.readFileSync = function(path, ...args) { if (String(path).startsWith('/proc/')) throw Object.assign(new Error('macOS has no /proc'), { code: 'ENOENT' }); return read.call(this, path, ...args); }; syncBuiltinESMExports();\n"
+      : "Object.defineProperty(process, 'platform', { value: 'darwin' });\n");
     writeFileSync(join(f.root, 'settings.json'), JSON.stringify({ bundlePath: f.control.path ?? bundlePath, bundle: BUNDLE, png, source: resolve('tools/device/ipad-wda.mjs'), ...scenario }));
+    if (scenario.zombie) {
+      // Keep the foreground supervisor unreaped so its PID and start still match.
+      // Compile only a private fixture, never a helper or native device component.
+      const source = join(f.root, 'non-reaping.c'), binary = join(f.root, 'non-reaping');
+      writeFileSync(source, '#include <unistd.h>\n#include <stdlib.h>\nint main(int n,char **a) { if(n<3) return 64; pid_t p=fork(); if(p<0) return 70; if(p==0) { execv(a[1], &a[1]); _exit(127); } for(;;) pause(); }\n');
+      const cc = spawnSync('cc', [source, '-o', binary], { encoding: 'utf8', timeout: 5000 });
+      assert.equal(cc.status, 0, cc.stderr);
+    }
     // A real HTTP descendant deliberately inherits the launcher's stdout/stderr.
     async function fakeTools() {
       const { readFileSync, writeFileSync, appendFileSync } = await import('node:fs');
@@ -529,7 +552,7 @@ for (const scenario of cliCases) {
       const { join } = await import('node:path');
       const { setTimeout: sleep } = await import('node:timers/promises');
       const root = process.env.FIXTURE_ROOT;
-      const { source, existingSession, native, phase } = JSON.parse(readFileSync(join(root, 'settings.json')));
+      const { source, existingSession, native, phase, zombie } = JSON.parse(readFileSync(join(root, 'settings.json')));
       const state = join(root, 'touch'), receipt = join(state, 'runner.json');
       const modelPath = join(root, 'model.json');
       const model = () => JSON.parse(readFileSync(modelPath));
@@ -540,7 +563,9 @@ for (const scenario of cliCases) {
         assert(readFileSync(join(root, 'device.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).filter(e => e.kind === 'device copy from').every(e => !e.running));
       }
       let output = '', record;
-      const runner = spawn(process.execPath, [source, 'runner', state, join(root, 'S0'), '/fixture/WebDriverAgent.xcodeproj', '/fixture/dd']);
+      const runner = spawn(zombie ? join(root, 'non-reaping') : process.execPath,
+        zombie ? [process.execPath, source, 'runner', state, join(root, 'S0'), '/fixture/WebDriverAgent.xcodeproj', '/fixture/dd']
+          : [source, 'runner', state, join(root, 'S0'), '/fixture/WebDriverAgent.xcodeproj', '/fixture/dd']);
       runner.stdout.on('data', bytes => { output += bytes; }); runner.stderr.on('data', bytes => { output += bytes; });
       const done = new Promise(resolve => runner.once('close', (code, signal) => resolve({ code, signal })));
       const live = pid => {
@@ -552,8 +577,39 @@ for (const scenario of cliCases) {
         assert(predicate(), `bounded runner condition failed: ${output}`);
       };
       const cli = (...args) => spawnSync(process.execPath, [source, args[0], state, ...args.slice(1)], { encoding: 'utf8', timeout: 5000 });
+      const cliAsync = (...args) => new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [source, args[0], state, ...args.slice(1)], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', b => { stdout += b; }); child.stderr.on('data', b => { stderr += b; });
+        child.once('error', reject);
+        const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`bounded CLI ${args[0]} timed out: ${stderr}`)); }, 20_000);
+        child.once('close', status => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+      });
       try {
         await wait(() => existsSync(receipt)); record = JSON.parse(readFileSync(receipt));
+        if (zombie) {
+          const { alive } = await import(new URL('./ipad-safety.mjs', `file://${source}`));
+          const launcher = Number(readFileSync(join(root, 'launcher.pid')));
+          const server = Number(readFileSync(join(root, 'server.pid')));
+          const launched = await cliAsync('launch', join(root, 'before.png')); assert.equal(launched.status, 0, `launch: ${JSON.stringify(launched)}; runner: ${output}`);
+          const httpBefore = readFileSync(join(root, 'http.jsonl'), 'utf8');
+          process.kill(record.supervisor.pid, 'SIGKILL');
+          await wait(() => /^Z/.test(spawnSync('/bin/ps', ['-o', 'stat=', '-p', String(record.supervisor.pid)], { encoding: 'utf8' }).stdout.trim()));
+          assert.equal(alive(record.supervisor), false, 'unreaped supervisor must not authorize touch, including ps fallback');
+          const rejected = await cliAsync('tap', '7', '8', join(root, 'after-death.png'));
+          assert.equal(rejected.status, 1, rejected.stderr); assert(!existsSync(join(root, 'after-death.png')));
+          const retired = () => !live(record.child.pid) && !live(launcher) && !live(server);
+          const deadline = Date.now() + 4000;
+          while (!retired() && Date.now() < deadline) await sleep(20);
+          assert(retired(), `exact group not retired: watchdog=${live(record.child.pid)}, launcher=${live(launcher)}, server=${live(server)}, output=${output}`);
+          // SIGKILL cannot execute the supervisor's finally cleanup. A stale
+          // receipt may remain on disk but cannot grant input or a new launch.
+          const stale = await cliAsync('launch', join(root, 'after-death-launch.png'));
+          assert.equal(stale.status, 1, stale.stderr); assert(!existsSync(join(root, 'after-death-launch.png')));
+          assert.equal(readFileSync(join(root, 'http.jsonl'), 'utf8'), httpBefore, 'no HTTP/input after supervisor death');
+          assert.equal(spawnSync('/bin/ps', ['-o', 'stat=', '-p', String(process.pid)], { encoding: 'utf8' }).status, 0, 'unrelated fixture process survived exact-group teardown');
+          return;
+        }
         if (phase) {
           const capture = join(root, 'failure.png'); if (phase === 'capture-write') writeFileSync(capture, 'prior evidence');
           const launch = cli('launch', capture); assert.equal(launch.status, 1, launch.stdout);
@@ -570,7 +626,7 @@ for (const scenario of cliCases) {
         }
         if (existingSession || native) {
           for (const args of [['launch', join(root, 'before.png')], ['tap', '10', '20', join(root, 'healthy-tap.png')]]) {
-            const result = cli(...args); assert.equal(result.status, 0, result.stderr);
+            const result = await cliAsync(...args); assert.equal(result.status, 0, result.stderr);
           }
         }
         if (native) {
@@ -606,7 +662,7 @@ for (const scenario of cliCases) {
     const result = await command('bwrap', ['--ro-bind', '/', '/', '--bind', f.root, f.root, '--bind', f.root, '/tmp', '--dev-bind', '/dev/null', '/dev/null', '--unshare-net', '--clearenv',
       ...Object.entries({ PATH: bin, HOME: f.root, TMPDIR: f.root, FIXTURE_ROOT: f.root, NODE_OPTIONS: `--import=${join(f.root, 'platform.mjs')}`, LC_ALL: 'C', TZ: 'UTC',
         ...Object.fromEntries(Object.entries(f.env).filter(([key]) => key.startsWith('HUB_'))) }).flatMap(([key, value]) => ['--setenv', key, value]),
-      process.execPath, driver], { timeout: 15_000 });
+      process.execPath, driver], { timeout: scenario.zombie ? 40_000 : 25_000 });
     assert.equal(result, '');
   });
 }
