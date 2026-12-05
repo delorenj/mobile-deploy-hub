@@ -36,3 +36,7 @@ The shared deploy pipeline every mobile app calls: a reusable workflow (`.github
 - Take a lease as `vars="$(hub-device lease …)" && eval "$vars"`; never `eval` its output unchecked: on exit 75 the output is a `HUB_DEVICE_AWAY` line, which would run as a command.
 
 <!-- /bmad:context -->
+
+## Physical iPad touch
+
+Normal touch on the QA iPad works through WebDriverAgent on the Mac, under a `hub-device lease ipad`. "Timed out while enabling automation mode" is not a missing Enable UI Automation or Auto-Lock setting (both were already right; that was an unverified guess). Check the device state and follow `docs/ipad-touch-wda.md` before asking anyone for anything.
