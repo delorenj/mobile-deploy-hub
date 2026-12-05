@@ -56,7 +56,54 @@ re-check, or report that exact reading. Do not guess a setting.
 5. The side-button lock call (`/wda/lock`) times out on this iPad ("Timed out while
    waiting until the screen gets locked"), so do not use it to test lock behaviour.
 
+## Capture, fresh-launch identity, save backup and verified restore (Tower)
+
+Verified 2026-12-05 under hub Lease `l-e0ba184e2fcf` (MOBI-57 item 3). Tower
+(`io.lasertoast.tolt`) is the permitted test target. Nothing is reinstalled or erased;
+only five small files under `Documents/` are touched, and the iPad's progress ended
+byte for byte as it was found. The other app on the iPad (`io.automaticai.towerofdumbthings`)
+is never touched.
+
+Helpers (run on the Mac, copy with `scp`): `tools/device/ipad-tower-save.zsh` (backup,
+verify, restore: devicectl only, no keychain, no sudo) and `tools/device/ipad-wda.zsh`
+(launch, shot, tap, drag through a running WebDriverAgent).
+
+1. Lease and runner as above. Fresh launch records the identity: the WDA `POST /session`
+   with `bundleId` returns a session id, `POST /session/<id>/wda/apps/state` returns `4`
+   (running, foreground), and `xcrun devicectl device info processes --device <udid>`
+   lists a NEW pid whose bundle path is the one `xcrun devicectl device info apps
+   --device <udid> --bundle-id io.lasertoast.tolt --verbose` prints under
+   `url: file:///private/var/containers/Bundle/Application/<GUID>/TowerOfLostThings.app/`.
+   Two apps are both called `TowerOfLostThings`; match on that GUID, not the name.
+   Capture is `GET /screenshot` (raw device orientation, 2048x1536 on a landscape iPad;
+   Tower is portrait-only so it arrives rotated, rotate it 90 degrees clockwise).
+2. Back up with the app stopped (`xcrun devicectl device process terminate --device
+   <udid> --pid <pid>`), so nothing is mid-write:
+   `zsh ipad-tower-save.zsh backup /tmp/save-S0`. It copies
+   `progress.json discovery-identity.json native-launch-installation.json
+   native-launch-outbox.json diag.log` with `xcrun devicectl device copy from --device
+   <udid> --domain-type appDataContainer --domain-identifier io.lasertoast.tolt --source
+   Documents/<file> --destination <dir>/<file>`, writes `SHA256SUMS` (the journal) and
+   re-reads the device to confirm a second copy hashes the same. Keep a second copy off
+   the Mac (`scp -r`).
+3. A launch alone rewrites only `diag.log` and `native-launch-outbox.json`; a tap on Play
+   changes nothing. A won game changes `progress.json` (height +1, the game added to
+   `played`, next game picked). That is the ordinary progress change to test with.
+4. Restore with the app terminated: `zsh ipad-tower-save.zsh restore /tmp/save-S0`. It
+   terminates Tower if running, copies each file back with `xcrun devicectl device copy to
+   ... --source <dir>/<file> --destination Documents/<file>` (no `--remove-existing-content`),
+   then re-reads the device and diffs against the journal (`VERIFY OK` or `VERIFY DRIFT`,
+   exit 1). `zsh ipad-tower-save.zsh verify /tmp/save-S0` re-checks any time.
+5. Prove the in-game state too: fresh launch again and compare with the pre-change
+   screenshot (same title screen, and Play opens the same game with the same floor
+   counter). Launching rewrites the two bookkeeping files, so finish by terminating Tower
+   and running `restore` once more; then the device hashes equal the journal and the
+   household is exactly where it started.
+6. Stop the runner (`pkill -f "xcodebuild test-without-building"`) and release the Lease.
+
 ## Evidence
+
+Capture/backup/restore proof (MOBI-57 item 3): https://s3.delo.sh/projects/tower-of-lost-things/2026-12-05/mobi57-ipad-save-restore-proof/index.html
 
 Screenshots before and after one tap on Play (Tower 1.0.7 build 45, fresh launch,
 title screen to first game):
