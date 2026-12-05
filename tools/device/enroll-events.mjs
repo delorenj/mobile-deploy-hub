@@ -1,8 +1,7 @@
 // Bloodbank lifecycle events for MOBI-8 device enrollment
 // Handles emission of device enrollment events and related lifecycle tracking
 
-import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { bbEmit, uuidv5 } from '../ci/lib/announce.mjs';
 
 // Bloodbank event schema for device enrollment
 export const ENROLLMENT_EVENT_SCHEMA = {
@@ -125,18 +124,6 @@ const eventStorage = {
   }
 };
 
-// Get Bloodbank executable path
-function getBloodbankPath(env = process.env) {
-  // Check for custom bloodbank path in environment
-  if (env.HUB_BLOODBANK_PATH) {
-    return env.HUB_BLOODBANK_PATH;
-  }
-  
-  // Default path in user's local bin
-  const home = env.HOME || homedir();
-  return join(home, '.local/bin/bb-emit');
-}
-
 // Validate event against schema
 function validateEvent(event, schema) {
   const errors = [];
@@ -191,57 +178,22 @@ function validateEvent(event, schema) {
   return errors;
 }
 
-// Emit Bloodbank event
-export async function emitBloodbankEvent(event, { env = process.env, dryRun = false } = {}) {
+// Emit a Bloodbank event through the hub's one emitter (announce.mjs `bbEmit`, which runs bb-emit --strict). It never throws: an
+// enrollment that was written stands even when the bus is down, so the caller reads `{success, error}` and says so. `emit` is the
+// seam a test replaces; `dryRun` validates the envelope and publishes nothing.
+export async function emitBloodbankEvent(event, { env = process.env, dryRun = false, emit = bbEmit, runner } = {}) {
   try {
-    // Validate event
-    const schema = ENROLLMENT_EVENT_SCHEMA; // Default schema
-    if (event.type === 'bloodbank.project.device.verified') {
-      schema = VERIFICATION_EVENT_SCHEMA;
-    } else if (event.type === 'bloodbank.project.device.collision') {
-      schema = COLLISION_EVENT_SCHEMA;
-    }
-    
+    const schema = event.type === 'bloodbank.project.device.verified' ? VERIFICATION_EVENT_SCHEMA
+      : event.type === 'bloodbank.project.device.collision' ? COLLISION_EVENT_SCHEMA
+        : ENROLLMENT_EVENT_SCHEMA;
     const validationErrors = validateEvent(event, schema);
-    if (validationErrors.length > 0) {
-      throw new Error(`event validation failed: ${validationErrors.join(', ')}`);
-    }
-    
-    // Store event for debugging
+    if (validationErrors.length > 0) throw new Error(`event validation failed: ${validationErrors.join(', ')}`);
     eventStorage.add(event);
-    
-    if (dryRun) {
-      console.log('[DRY RUN] Would emit Bloodbank event:', JSON.stringify(event, null, 2));
-      return { success: true, event };
-    }
-    
-    // Get bb-emit path
-    const bbEmitPath = getBloodbankPath(env);
-    
-    // Import exec module and run bb-emit
-    const { runBounded } = await import('../ci/lib/exec.mjs');
-    
-    const eventJson = JSON.stringify([event]);
-    const result = await runBounded(bbEmitPath, [], {
-      input: eventJson,
-      timeout: 30000,
-      env
-    });
-    
-    return {
-      success: true,
-      event,
-      output: result
-    };
-    
+    if (dryRun) return { success: true, event, dryRun: true };
+    const output = emit({ type: event.type, data: event.published, correlation: uuidv5(event.correlation_id), env, ...(runner ? { runner } : {}) });
+    return { success: true, event, output };
   } catch (error) {
-    console.error('Failed to emit Bloodbank event:', error.message);
-    
-    return {
-      success: false,
-      event,
-      error: error.message
-    };
+    return { success: false, event, error: error.message };
   }
 }
 
@@ -302,21 +254,18 @@ export function createCollisionEvent(deviceName, collisions, action, correlation
 }
 
 // Emit device enrollment event
-export async function emitEnrollmentEvent(deviceRecord, { env = process.env, dryRun = false } = {}) {
-  const event = createEnrollmentEvent(deviceRecord);
-  return await emitBloodbankEvent(event, { env, dryRun });
+export async function emitEnrollmentEvent(deviceRecord, options = {}) {
+  return await emitBloodbankEvent(createEnrollmentEvent(deviceRecord), options);
 }
 
 // Emit device verification event
-export async function emitVerificationEvent(deviceRecord, result, { env = process.env, dryRun = false } = {}) {
-  const event = createVerificationEvent(deviceRecord, result);
-  return await emitBloodbankEvent(event, { env, dryRun });
+export async function emitVerificationEvent(deviceRecord, result, options = {}) {
+  return await emitBloodbankEvent(createVerificationEvent(deviceRecord, result), options);
 }
 
 // Emit device collision event
-export async function emitCollisionEvent(deviceName, collisions, action, { env = process.env, dryRun = false } = {}) {
-  const event = createCollisionEvent(deviceName, collisions, action);
-  return await emitBloodbankEvent(event, { env, dryRun });
+export async function emitCollisionEvent(deviceName, collisions, action, options = {}) {
+  return await emitBloodbankEvent(createCollisionEvent(deviceName, collisions, action), options);
 }
 
 // Get event history for debugging

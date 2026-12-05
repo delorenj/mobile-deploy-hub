@@ -28,7 +28,6 @@ export const SECURITY_CONSTRAINTS = {
 export const DEFAULT_CAPABILITIES = {
   android_wireless: true,
   usb_pairing: true,
-  deployment_target: true,
   identity_verification: true
 };
 
@@ -111,7 +110,8 @@ export function validateDeviceName(name) {
 }
 
 // Verify device identity through ADB
-export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPath } = {}) {
+// `run` is the seam a test replaces; the real one is bounded and read-only (`getprop` on the named serial, nothing installed or cleared).
+export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPath, run = runBounded } = {}) {
   const errors = [];
   
   try {
@@ -120,10 +120,7 @@ export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPa
     // Only verify serial for now (UDID would require different approach)
     if (identity.serial) {
       // Get device properties via ADB
-      const properties = await runBounded(adb, ['shell', 'getprop'], { 
-        timeout: 10000,
-        env 
-      });
+      const properties = await run(adb, ['-s', identity.serial, 'shell', 'getprop'], { timeout: 10_000, env });
       
       // Parse properties
       const modelMatch = properties.match(/\[ro.product.model\]:\s*\[(.+)\]/);
@@ -135,8 +132,8 @@ export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPa
       const detectedSerial = serialMatch ? serialMatch[1].trim() : null;
       
       // Verify serial matches
-      if (detectedSerial && detectedSerial !== identity.serial) {
-        errors.push(`serial mismatch: expected ${identity.serial}, detected ${detectedSerial}`);
+      if (detectedSerial !== identity.serial) {
+        errors.push(`serial mismatch: expected ${identity.serial}, detected ${detectedSerial ?? 'none'}`);
       }
       
       // Verify model if provided

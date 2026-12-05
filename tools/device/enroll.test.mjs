@@ -1,342 +1,186 @@
-// Tests for MOBI-8 device enrollment functionality
-// Tests the enroll command with validation, lifecycle events, and security constraints
-
+// MOBI-8: `hub-device enroll` through main(), with a fetchImpl that routes into the Hub API's handle() over a temp lock dir (the shape of
+// registry-verbs.test.mjs). No port is bound, no real adb or bb-emit runs and globalThis.fetch is never reached: the adb read and the
+// Bloodbank emitter are the two seams `main` takes as `enroll: {verify, emit}`.
 import test from 'node:test';
-import assert from 'node:assert';
-import { spawn } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdirSync, existsSync, chmodSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { loadDevices } from '../ci/lib/devices.mjs';
+import { loadPolicy } from '../ci/lib/policy.mjs';
+import { hermetic } from '../ci/test-fixtures.mjs';
+import { registryPath } from '../registry/store.mjs';
+import { ROUTES, handle } from '../hub-api/routes.mjs';
+import { clearEventHistory, createEnrollmentEvent, emitBloodbankEvent, getEventHistory } from './enroll-events.mjs';
+import { generateCapabilities, validateDeviceName, validateEnrollmentInput, verifyDeviceIdentity } from './enroll-validation.mjs';
+import { main } from './hub-device.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+hermetic();
 
-// Mock environment for testing
-const mockEnv = {
-  ...process.env,
-  HUB_DEVICE_HOME: '/tmp/test-hub-device',
-  HUB_ADB: '/tmp/mock-adb',
-  USER: 'test-user'
-};
+const policy = loadPolicy().policy;
+const NOW = () => Date.parse('2026-12-04T10:00:00Z');
+const GETPROP = '[ro.product.model]: [SM-S948U]\n[ro.product.manufacturer]: [Samsung]\n[ro.serialno]: [QAENROLL001]\n';
 
-// Mock ADB responses for device verification
-const mockAdbOutput = `
-[ro.product.model]: [SM-S948U]
-[ro.product.manufacturer]: [Samsung]
-[ro.serialno]: [R5GL43A7PCH]
-`;
-
-// Mock bb-emit for Bloodbank events
-const mockBloodbankEvents = [];
-
-function createMockRegistry() {
-  const registryDir = '/tmp/test-registry';
-  if (!existsSync(registryDir)) {
-    mkdirSync(registryDir, { recursive: true });
-  }
-  const registryFile = join(registryDir, 'registry.json');
-  const emptyRegistry = {
-    resources: [],
-    pools: []
+function scratch() {
+  const root = mkdtempSync(join(tmpdir(), 'hub-enroll-'));
+  const env = { PATH: process.env.PATH, HOME: root, USER: 'tester', HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events') };
+  const apiCtx = { env, policy, routes: ROUTES, now: NOW, hostId: 'test-host', devices: structuredClone(loadDevices({})), qaDevices: () => [], log: { out: () => {}, err: () => {} } };
+  const fetchImpl = async (url, init = {}) => {
+    const target = new URL(url);
+    const answer = await handle({ method: init.method, url: target.pathname + target.search, body: init.body === undefined ? undefined : JSON.parse(init.body) }, apiCtx);
+    return new Response(JSON.stringify(answer.body), { status: answer.status, headers: answer.headers });
   };
-  writeFileSync(registryFile, JSON.stringify(emptyRegistry, null, 2));
-  return registryFile;
+  const emitted = [];
+  const verified = [];
+  const seams = {
+    verify: async identity => { verified.push(identity); return { verified: identity.serial === 'QAENROLL001', details: {}, errors: identity.serial === 'QAENROLL001' ? [] : [`serial mismatch: expected ${identity.serial}, detected QAENROLL001`] }; },
+    emit: event => { emitted.push(event); return 'ok'; },
+  };
+  const run = async (argv, extra = {}) => {
+    const out = [];
+    const err = [];
+    const code = await main(argv, { env, stdout: line => out.push(line), stderr: line => err.push(line), policy, qaDevices: () => [], fetchImpl, hostKey: () => 'linux', enroll: seams, ...extra });
+    return { code, out, err };
+  };
+  return { root, env, run, emitted, verified, seams, file: () => JSON.parse(readFileSync(registryPath(env), 'utf8')), cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
-function createMockAdbScript() {
-  const adbScript = '/tmp/mock-adb';
-  const scriptContent = `#!/bin/bash
-if [ "$1" = "shell" ] && [ "$2" = "getprop" ]; then
-  echo '${mockAdbOutput}'
-else
-  echo "ADB command not mocked: $@"
-  exit 1
-fi`;
-  writeFileSync(adbScript, scriptContent);
-  chmodSync(adbScript, '755');
-  return adbScript;
-}
+const ENROLL = ['enroll', '--name', 'pixel-lab', '--model', 'SM-S948U', '--serial', 'QAENROLL001', '--holder', 'tester', '--why', 'lab phone'];
 
-test('MOBI-8: Device enrollment command validation', async () => {
-  // Test missing required parameters
-  const { stdout, stderr } = await runCommand(['enroll']);
-  assert(stderr.includes('enroll requires --name <device_name>'));
-
-  // Test invalid device name (security constraint)
-  const { stderr: stderr2 } = await runCommand(['enroll', '--name', 'test;rm -rf /']);
-  assert(stderr2.includes('device name contains invalid characters'));
-
-  // Test missing identity information
-  const { stderr: stderr3 } = await runCommand(['enroll', '--name', 'test-device']);
-  assert(stderr3.includes('enroll requires at least one of --model, --serial, or --udid'));
+test('MOBI-8: enroll refuses a missing name, a missing identity, an unsafe name and flags it does not take (exit 2, nothing written)', async () => {
+  const s = scratch();
+  try {
+    const cases = [
+      [['enroll'], /enroll requires --name <device_name>/],
+      [['enroll', '--name', 'pixel-lab', '--serial', 'ABC123'], /enroll requires --model <model>/],
+      [['enroll', '--name', 'pixel;rm -rf /', '--model', 'SM-X', '--serial', 'ABC123'], /name: device name contains invalid characters/],
+      [['enroll', '--name', 'root', '--model', 'SM-X', '--serial', 'ABC123'], /device name "root" is reserved/],
+      [['enroll', '--name', 'pixel-lab', '--model', 'SM-X', '--serial', 'AB;C'], /identity: identity\.serial contains invalid characters/],
+      [['enroll', '--name', 'pixel-lab', '--model', 'SM-X', '--serial', 'ABC123', '--wait', '5s'], /unknown flag --wait/],
+      [['enroll', '--name', 'pixel-lab', '--model', 'SM-X', '--serial', 'ABC123', '--kind', 'phone'], /unknown flag --kind/],
+    ];
+    for (const [argv, pattern] of cases) {
+      const answer = await s.run(argv);
+      assert.equal(answer.code, 2, argv.join(' '));
+      assert.match(answer.err.join('\n'), pattern, argv.join(' '));
+    }
+    assert.equal((await s.run(['enroll', '--name', 'pixel-lab', '--model', 'SM-X', '--udid', 'U-1', '--verify'])).code, 2, '--verify reads a phone by its serial');
+    assert.deepEqual([s.emitted.length, s.verified.length], [0, 0]);
+    assert.throws(() => s.file(), /ENOENT/, 'no registry file was written');
+  } finally { s.cleanup(); }
 });
 
-test('MOBI-8: Device identity verification', async () => {
-  createMockAdbScript();
-  
-  // Test successful device verification
-  const { stdout, stderr } = await runCommand([
-    'enroll', 
-    '--name', 'test-device',
-    '--serial', 'R5GL43A7PCH',
-    '--model', 'SM-S948U',
-    '--verify'
-  ]);
-  assert(stdout.includes('HUB_DEVICE_VERIFIED'));
-  assert(stderr.includes('HUB_DEVICE_VERIFIED R5GL43A7PCH'));
-  
-  // Test model mismatch
-  const { stderr: stderr2 } = await runCommand([
-    'enroll',
-    '--name', 'test-device2', 
-    '--serial', 'R5GL43A7PCH',
-    '--model', 'WRONG_MODEL',
-    '--verify'
-  ]);
-  assert(stderr2.includes('model mismatch'));
+test('MOBI-8: enroll adds a test-target phone through the Registry writer, reports it and emits the lifecycle event', async () => {
+  const s = scratch();
+  try {
+    const answer = await s.run(ENROLL);
+    assert.equal(answer.code, 0, answer.err.join('\n'));
+    assert.match(answer.out[0], /^HUB_DEVICE_ENROLLED pixel-lab res-pixel-lab$/);
+    assert.match(answer.out[1], /^HUB_DEVICE_REV \d+$/);
+    const record = s.file().resources.find(entry => entry.id === 'res-pixel-lab');
+    assert.deepEqual([record.kind, record.host, record.deploy_target, record.seeded], ['phone', 'linux', false, false]);
+    assert.deepEqual(record.identity, { model: 'SM-S948U', serial: 'QAENROLL001' });
+    assert.equal(record.capabilities.android_wireless, true);
+    assert.equal(record.capabilities.usb_pairing, true);
+    assert.equal(record.capabilities.samsung_wireless, true);
+    assert.equal(s.file().resources.find(entry => entry.id === 's26').deploy_target, true, 'the deploy target is still the S26');
+    assert.equal(s.file().resources.some(entry => entry.deploy_target && entry.id === 'res-pixel-lab'), false, 'an enrolled phone is a test target only');
+    assert.equal(s.emitted.length, 1);
+    assert.deepEqual([s.emitted[0].type, s.emitted[0].data.device_name, s.emitted[0].data.serial, s.emitted[0].data.device_id], ['bloodbank.project.device.enrolled', 'pixel-lab', 'QAENROLL001', 'res-pixel-lab']);
+    assert.match(s.emitted[0].correlation, /^[0-9a-f-]{36}$/);
+    const json = await s.run(['enroll', '--name', 'pixel-b', '--model', 'Pixel 8', '--udid', 'UDID-123', '--json', '--holder', 'tester']);
+    const body = JSON.parse(json.out[0]);
+    assert.deepEqual([body.enrolled, body.already_enrolled, body.event, body.resource.id], [true, false, true, 'res-pixel-b']);
+  } finally { s.cleanup(); }
 });
 
-test('MOBI-8: Device collision detection', async () => {
-  createMockRegistry();
-  
-  // Enroll first device
-  await runCommand([
-    'enroll',
-    '--name', 'unique-device',
-    '--serial', 'UNIQUE123',
-    '--why', 'test enrollment'
-  ]);
-  
-  // Try to enroll duplicate device
-  const { stderr } = await runCommand([
-    'enroll',
-    '--name', 'duplicate-device',
-    '--serial', 'UNIQUE123',
-    '--why', 'test duplicate'
-  ]);
-  assert(stderr.includes('device duplicate-device already exists'));
-  
-  // Test wait flag for existing device
-  const { stdout: stdout2 } = await runCommand([
-    'enroll',
-    '--name', 'duplicate-device',
-    '--serial', 'UNIQUE123',
-    '--wait'
-  ]);
-  assert(stdout2.includes('HUB_DEVICE_ALREADY_EXISTS'));
+test('MOBI-8: enrolling the same name and identity again is a no-op (exit 0, one record, one event); any other clash is the Registry\'s refusal', async () => {
+  const s = scratch();
+  try {
+    await s.run(ENROLL);
+    const rev = s.file().rev;
+    const again = await s.run(ENROLL);
+    assert.equal(again.code, 0, again.err.join('\n'));
+    assert.equal(again.out[0], 'HUB_DEVICE_ENROLLED pixel-lab res-pixel-lab already-enrolled');
+    assert.equal(s.file().rev, rev, 'nothing was written');
+    assert.equal(s.emitted.length, 1, 'nothing was announced');
+    assert.equal(s.file().resources.filter(entry => entry.identity?.serial === 'QAENROLL001').length, 1);
+    const other = await s.run(['enroll', '--name', 'pixel-two', '--model', 'SM-S948U', '--serial', 'QAENROLL001', '--holder', 'tester']);
+    assert.equal(other.code, 2);
+    assert.match(other.err.join('\n'), /^HUB_REGISTRY_DUPLICATE /);
+    const renamed = await s.run(['enroll', '--name', 'pixel-lab', '--model', 'SM-S948U', '--serial', 'OTHER999', '--holder', 'tester']);
+    assert.equal(renamed.code, 2);
+    assert.match(renamed.err.join('\n'), /^HUB_REGISTRY_NAME /);
+    assert.equal(s.file().rev, rev);
+    assert.equal(s.emitted.length, 1);
+  } finally { s.cleanup(); }
 });
 
-test('MOBI-8: Registry persistence', async () => {
-  createMockRegistry();
-  
-  // Enroll device
-  await runCommand([
-    'enroll',
-    '--name', 'persistent-device',
-    '--udid', 'UDID123',
-    '--host', 'linux',
-    '--why', 'test persistence'
-  ]);
-  
-  // Verify registry entry exists
-  const registryFile = '/tmp/test-registry/registry.json';
-  const registry = JSON.parse(readFileSync(registryFile, 'utf8'));
-  const device = registry.resources.find(r => r.name === 'persistent-device');
-  
-  assert(device, 'Device should be in registry');
-  assert(device.identity.udid === 'UDID123');
-  assert(device.capabilities.android_wireless === true);
-  assert(device.capabilities.usb_pairing === true);
+test('MOBI-8: --verify refuses a phone whose adb identity differs (exit 1, nothing written, nothing announced) and enrolls one that matches', async () => {
+  const s = scratch();
+  try {
+    const bad = await s.run(['enroll', '--name', 'ghost', '--model', 'SM-S948U', '--serial', 'WRONG123', '--verify', '--holder', 'tester']);
+    assert.equal(bad.code, 1);
+    assert.match(bad.err.join('\n'), /^HUB_DEVICE_UNVERIFIED ghost: serial mismatch: expected WRONG123, detected QAENROLL001$/);
+    assert.throws(() => s.file(), /ENOENT/);
+    assert.equal(s.emitted.length, 0);
+    const good = await s.run([...ENROLL, '--verify']);
+    assert.equal(good.code, 0, good.err.join('\n'));
+    assert.equal(s.verified.length, 2);
+    assert.ok(s.file().resources.some(entry => entry.id === 'res-pixel-lab'));
+  } finally { s.cleanup(); }
 });
 
-test('MOBI-8: Bloodbank lifecycle events', async () => {
-  // Mock bb-emit to capture events
-  mockBloodbankEvents.length = 0;
-  
-  await runCommand([
-    'enroll',
-    '--name', 'event-device',
-    '--serial', 'EVENT123',
-    '--why', 'test lifecycle events'
-  ]);
-  
-  // Verify Bloodbank event was emitted
-  assert(mockBloodbankEvents.length > 0);
-  const event = mockBloodbankEvents[0];
-  assert(event.type === 'bloodbank.project.device.enrolled');
-  assert(event.published.device_name === 'event-device');
-  assert(event.published.serial === 'EVENT123');
-  assert(event.correlation_id.startsWith('enroll-'));
+test('MOBI-8: a dead Bloodbank never undoes an enrollment: it is written, the failure is one stderr line, the exit is 0', async () => {
+  const s = scratch();
+  try {
+    const answer = await s.run(ENROLL, { enroll: { ...s.seams, emit: () => { throw new Error('bb-emit --strict refused the event:\nbus is down'); } } });
+    assert.equal(answer.code, 0, answer.err.join('\n'));
+    assert.deepEqual(answer.err, ['HUB_DEVICE_ENROLL_EVENT_FAILED res-pixel-lab: bb-emit --strict refused the event:']);
+    assert.ok(s.file().resources.some(entry => entry.id === 'res-pixel-lab'));
+    const json = await s.run(['enroll', '--name', 'pixel-b', '--model', 'Pixel 8', '--udid', 'U-1', '--json', '--holder', 'tester'], { enroll: { ...s.seams, emit: () => { throw new Error('down'); } } });
+    assert.equal(JSON.parse(json.out[0]).event, false);
+  } finally { s.cleanup(); }
 });
 
-test('MOBI-8: Security constraints', async () => {
-  // Test shell command injection prevention
-  const { stderr } = await runCommand([
-    'enroll',
-    '--name', 'test;echo "hacked"',
-    '--serial', 'SEC123'
-  ]);
-  assert(stderr.includes('device name contains invalid characters'));
-  
-  // Test environment variable protection
-  const { stderr: stderr2 } = await runCommand([
-    'enroll',
-    '--name', 'test-device',
-    '--serial', 'SEC123',
-    '--holder', '${USER}attacker'
-  ]);
-  // Should not allow environment variable expansion in holder
-  assert(!stderr2.includes('attacker'));
+test('MOBI-8: verifyDeviceIdentity reads one phone by serial (read-only getprop) and reports every mismatch', async () => {
+  const calls = [];
+  const run = async (command, args) => { calls.push([command, ...args]); return GETPROP; };
+  const env = { HUB_ADB: '/fake/adb' };
+  const ok = await verifyDeviceIdentity({ serial: 'QAENROLL001', model: 'SM-S948U' }, { env, run });
+  assert.deepEqual([ok.verified, ok.details.model, ok.details.manufacturer, ok.errors], [true, 'SM-S948U', 'Samsung', []]);
+  assert.deepEqual(calls, [['/fake/adb', '-s', 'QAENROLL001', 'shell', 'getprop']]);
+  const wrongModel = await verifyDeviceIdentity({ serial: 'QAENROLL001', model: 'Pixel 7' }, { env, run });
+  assert.deepEqual([wrongModel.verified, wrongModel.errors], [false, ['model mismatch: expected Pixel 7, detected SM-S948U']]);
+  const silent = await verifyDeviceIdentity({ serial: 'QAENROLL001' }, { env, run: async () => '' });
+  assert.deepEqual([silent.verified, silent.errors], [false, ['serial mismatch: expected QAENROLL001, detected none']]);
+  const broken = await verifyDeviceIdentity({ serial: 'QAENROLL001' }, { env, run: async () => { throw new Error('adb: device offline'); } });
+  assert.deepEqual([broken.verified, broken.errors], [false, ['device verification failed: adb: device offline']]);
 });
 
-test('MOBI-8: Device snapshot verification', async () => {
-  createMockRegistry();
-  
-  // Enroll device with snapshot
-  const { stdout, stderr } = await runCommand([
-    'enroll',
-    '--name', 'snapshot-device',
-    '--serial', 'SNAP123',
-    '--model', 'Pixel 7',
-    '--verify',
-    '--json'
-  ]);
-  
-  const result = JSON.parse(stdout);
-  assert(result.success === true);
-  assert(result.device_id);
-  assert(result.device_name === 'snapshot-device');
-  assert(result.message === 'Device enrolled successfully');
-  assert(result.timestamp);
-  
-  // Verify no destructive operations
-  const registryFile = '/tmp/test-registry/registry.json';
-  const registry = JSON.parse(readFileSync(registryFile, 'utf8'));
-  const device = registry.resources.find(r => r.name === 'snapshot-device');
-  
-  assert(device, 'Device should be preserved in registry');
-  assert(device.identity.serial === 'SNAP123');
-  assert(device.identity.model === 'Pixel 7');
+test('MOBI-8: the validation rules: names, identity, capabilities', () => {
+  assert.deepEqual(validateDeviceName('pixel-lab_2'), []);
+  for (const name of ['a b', 'a;b', 'a$(x)', 'a`x`', 'x'.repeat(65), 'Registry', '']) assert.ok(validateDeviceName(name).length > 0, name);
+  assert.deepEqual(validateEnrollmentInput({ name: 'pixel-lab', identity: { serial: 'ABC123' }, holder: 'tester', why: 'x' }), []);
+  assert.ok(validateEnrollmentInput({ name: 'pixel-lab', identity: { serial: 'a'.repeat(129) } }).some(error => /too long/.test(error)));
+  assert.ok(validateEnrollmentInput({ name: 'pixel-lab', identity: { imei: '123' } }).some(error => /unknown identity field/.test(error)));
+  const capabilities = generateCapabilities({ model: 'Pixel 7' });
+  assert.deepEqual([capabilities.google_services, 'deployment_target' in capabilities, 'deploy_target' in capabilities], [true, false, false], 'an enrolled phone is never a deploy target by capability');
 });
 
-test('MOBI-8: Re-enrollment idempotency', async () => {
-  createMockRegistry();
-  
-  // First enrollment
-  await runCommand([
-    'enroll',
-    '--name', 'idempotent-device',
-    '--serial', 'IDEMP123',
-    '--why', 'first enrollment'
-  ]);
-  
-  // Second enrollment with same serial should not create duplicate
-  const { stderr } = await runCommand([
-    'enroll',
-    '--name', 'idempotent-device2',
-    '--serial', 'IDEMP123',
-    '--why', 'second enrollment'
-  ]);
-  assert(stderr.includes('device idempotent-device2 already exists'));
-  
-  // Verify only one device exists in registry
-  const registryFile = '/tmp/test-registry/registry.json';
-  const registry = JSON.parse(readFileSync(registryFile, 'utf8'));
-  const devices = registry.resources.filter(r => r.identity?.serial === 'IDEMP123');
-  assert(devices.length === 1, 'Should have only one device with this serial');
+test('MOBI-8: the lifecycle event is validated, goes through the hub emitter and never throws', async () => {
+  clearEventHistory();
+  const record = { id: 'res-pixel-lab', name: 'pixel-lab', host: 'linux', identity: { model: 'SM-S948U', serial: 'QAENROLL001' } };
+  const seen = [];
+  const sent = await emitBloodbankEvent(createEnrollmentEvent(record), { emit: args => { seen.push(args); return 'ok'; } });
+  assert.equal(sent.success, true);
+  assert.deepEqual([seen[0].type, seen[0].data.device_id], ['bloodbank.project.device.enrolled', 'res-pixel-lab']);
+  const dry = await emitBloodbankEvent(createEnrollmentEvent(record), { dryRun: true, emit: () => assert.fail('a dry run publishes nothing') });
+  assert.deepEqual([dry.success, dry.dryRun], [true, true]);
+  const invalid = await emitBloodbankEvent({ type: 'bloodbank.project.device.enrolled', published: null, correlation_id: 'c' }, { emit: () => assert.fail('an invalid event is not sent') });
+  assert.equal(invalid.success, false);
+  assert.match(invalid.error, /event validation failed/);
+  const down = await emitBloodbankEvent(createEnrollmentEvent(record), { emit: () => { throw new Error('no bus'); } });
+  assert.deepEqual([down.success, down.error], [false, 'no bus']);
+  assert.equal(getEventHistory({ type: 'bloodbank.project.device.enrolled' }).length, 3);
 });
-
-test('MOBI-8: Real device testing simulation', async () => {
-  // Simulate real device enrollment workflow
-  createMockRegistry();
-  
-  // Step 1: Discover device
-  const { stdout: discover } = await runCommand(['discover', '--json']);
-  const discovered = JSON.parse(discover);
-  assert(Array.isArray(discovered));
-  
-  // Step 2: Enroll discovered device
-  if (discovered.length > 0) {
-    const device = discovered[0];
-    await runCommand([
-      'enroll',
-      '--name', `discovered-${device.id}`,
-      '--serial', device.id,
-      '--model', device.model || 'unknown',
-      '--verify'
-    ]);
-    
-    // Step 3: Verify enrollment
-    const { stdout: verify } = await runCommand(['status', '--json']);
-    const status = JSON.parse(verify);
-    assert(status.resources.some(r => r.identity?.serial === device.id));
-  }
-});
-
-// Helper function to run hub-device commands
-async function runCommand(args, options = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn('node', [
-      join(__dirname, 'hub-device.mjs'),
-      ...args
-    ], {
-      env: { ...mockEnv, ...options.env },
-      cwd: __dirname,
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    
-    let stdout = '';
-    let stderr = '';
-    
-    child.stdout.on('data', data => {
-      stdout += data.toString();
-    });
-    
-    child.stderr.on('data', data => {
-      stderr += data.toString();
-    });
-    
-    child.on('close', (code) => {
-      resolve({ 
-        stdout: stdout.trim(), 
-        stderr: stderr.trim(), 
-        exitCode: code 
-      });
-    });
-    
-    child.on('error', (error) => {
-      reject(error);
-    });
-  });
-}
-
-// Mock bb-emit function
-global.bbEmit = async (events, options) => {
-  mockBloodbankEvents.push(...events);
-  return { success: true };
-};
-
-// Mock registry functions
-global.readRegistry = (env) => {
-  const registryFile = '/tmp/test-registry/registry.json';
-  if (existsSync(registryFile)) {
-    return JSON.parse(readFileSync(registryFile, 'utf8'));
-  }
-  return { resources: [], pools: [] };
-};
-
-global.updateRegistry = async (params) => {
-  const registryFile = '/tmp/test-registry/registry.json';
-  const current = readRegistry(params.env);
-  
-  if (params.change) {
-    const changed = params.change(current);
-    writeFileSync(registryFile, JSON.stringify(changed, null, 2));
-    return { 
-      rev: (current.rev || 0) + 1,
-      change: changed
-    };
-  }
-  
-  return { rev: current.rev || 0 };
-};
