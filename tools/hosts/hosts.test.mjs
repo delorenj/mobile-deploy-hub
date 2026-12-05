@@ -16,7 +16,7 @@ import { main as hostAgentMain } from '../host-agent/server.mjs';
 import { inHeavy, onPath, which } from '../ci/lib/heavy.mjs';
 import { bootCommand } from '../device/emulator.mjs';
 import { onPath as serverOnPath } from '../hub-api/server.mjs';
-import { HOST_AGENT_LABEL, HUB_API_UNIT, commitRecord, hostsInstall, installHubApi, recordCommitLocally, servicesAgree } from '../hosts.mjs';
+import { HOST_AGENT_LABEL, HUB_API_UNIT, commitRecord, exposeInstallRoute, hostsInstall, installHubApi, recordCommitLocally, servicesAgree } from '../hosts.mjs';
 import { HOST_AGENT_SERVICE, HUB_API_CONTRACT, HUB_API_SERVICE } from '../hub-client.mjs';
 
 hermetic();
@@ -439,6 +439,12 @@ test('installHubApi: an installer or systemctl failure stops before anything els
 // `/health` through a fake sshImpl that runs the real relay against `macFetch` (the agent's own loopback); `macRelease` says whether the Mac already
 // has releases/<ref>/tools; `agentRef` is the release the agent reports (a function of the call number when it must change).
 const policy = loadPolicy().policy;
+const BASE = policy.delivery.install_base;
+const serveStatus = ({ funnel = false, path = '/install', other = true } = {}) => [
+  ...(other ? ['https://big-chungus.burro-salmon.ts.net:15001 (tailnet only)', '|-- / proxy http://127.0.0.1:15001', ''] : []),
+  `${BASE.replace(/^(https:\/\/[^:]+:\d+)$/, '$1')} (${funnel ? 'Funnel on' : 'tailnet only'})`,
+  `|-- ${path.padEnd(9)} proxy http://127.0.0.1:${policy.api.hub_api_port}/install`,
+].join('\n');
 const agentHealth = (ref, extra = {}) => ({ ok: true, service: HOST_AGENT_SERVICE, contract: HUB_API_CONTRACT, hub_version: ref, ...extra });
 function hostsRun({ release = false, healthRef = 'v1.2.3', macRelease = false, macFetch, sshImpl } = {}) {
   const home = scratch('hub-hosts-run-');
@@ -461,6 +467,7 @@ function hostsRun({ release = false, healthRef = 'v1.2.3', macRelease = false, m
       writeFileSync(join(dir, 'install.sh'), '#!/bin/sh\n');
     }
     if (command === 'rsync') return { ok: true, out: 'Total bytes sent: 10' };
+    if (command === 'tailscale' && args[1] === 'status') return { ok: true, out: serveStatus() };
     if (command === 'ssh' && /hosts\/units\/install\.sh/.test(args.at(-1))) return { ok: true, out: 'hosts agent: sh.delo.mobile-deploy-hub.host-agent bootstrapped into gui/501' };
     return { ok: true, out: 'ok' };
   };
@@ -704,4 +711,61 @@ test('hosts.mjs and the units installer never remove a release directory, and to
   const installer = code('tools/hosts/units/install.sh');
   assert.deepEqual(installer.split('\n').filter(line => /systemctl/.test(line)).map(line => line.trim()), ['systemctl --user daemon-reload'], 'its only systemctl call');
   assert.doesNotMatch(installer, /\bcp\b|\bln\b/, 'it copies no code and links nothing');
+});
+
+// ---- the tailnet install route (MOBI-59) ----
+
+const problem = (status, code) => new Response(JSON.stringify({ code }), { status, headers: { 'content-type': 'application/problem+json' } });
+const serveRun = (calls, { status = serveStatus(), fail = null } = {}) => (command, args) => {
+  calls.push([command, ...args]);
+  if (fail && fail(command, args)) return { ok: false, out: 'sending serve config: 401 Unauthorized: must be root, or be an operator and able to run \'sudo tailscale\'' };
+  if (command === 'tailscale' && args[1] === 'status') return { ok: true, out: status };
+  return { ok: true, out: 'ok' };
+};
+
+test('the policy names the tailnet origin of the Hub API install route, an https ts.net origin with no path', () => {
+  assert.match(BASE, /^https:\/\/[a-z0-9-]+\.burro-salmon\.ts\.net(:\d+)?$/);
+});
+
+test('exposeInstallRoute: tailscale serve puts only /install of the loopback API behind the https origin, then reads it back and probes it', async () => {
+  const calls = [];
+  const probes = [];
+  const summary = await exposeInstallRoute({ installBase: BASE, apiPort: 8794, run: serveRun(calls), fetchImpl: async (url, init) => { probes.push([String(url), init.redirect]); return problem(404, 'HUB_INSTALL_NOT_FOUND'); } });
+  assert.deepEqual(calls[0], ['tailscale', 'serve', '--bg', '--https=8794', '--set-path', '/install', 'http://127.0.0.1:8794/install']);
+  assert.deepEqual(probes, [[`${BASE}/install/hosts-install-probe/android`, 'manual']]);
+  assert.match(summary, /answers 404 for an unknown slug, tailnet only/);
+  assert.equal(calls.some(call => call.includes('funnel')), false);
+});
+
+test('exposeInstallRoute: not root and not an operator, it retries once with sudo -n', async () => {
+  const calls = [];
+  await exposeInstallRoute({ installBase: BASE, apiPort: 8794, run: serveRun(calls, { fail: command => command === 'tailscale' && calls.filter(call => call[0] === 'tailscale').length === 1 }), fetchImpl: async () => problem(404, 'X') });
+  assert.deepEqual(calls.map(call => call[0]), ['tailscale', 'sudo', 'tailscale']);
+  assert.deepEqual(calls[1].slice(0, 3), ['sudo', '-n', 'tailscale']);
+});
+
+test('exposeInstallRoute: no install_base exposes nothing; a name off the tailnet, a funnel and a root proxy are refused', async () => {
+  const calls = [];
+  assert.match(await exposeInstallRoute({ installBase: undefined, apiPort: 8794, run: serveRun(calls) }), /unset: nothing exposed/);
+  assert.equal(calls.length, 0);
+  await assert.rejects(exposeInstallRoute({ installBase: 'https://hub.example.com', apiPort: 8794, run: serveRun(calls) }), /not on a ts\.net name/);
+  assert.equal(calls.length, 0);
+  await assert.rejects(exposeInstallRoute({ installBase: BASE, apiPort: 8794, run: serveRun([], { status: serveStatus({ funnel: true }) }) }), /tailnet only \(a funnel would make it public\)/);
+  await assert.rejects(exposeInstallRoute({ installBase: BASE, apiPort: 8794, run: serveRun([], { status: serveStatus({ path: '/' }) }) }), /must proxy \/install to http:\/\/127\.0\.0\.1:8794\/install and nothing else/);
+});
+
+test('exposeInstallRoute: a Hub API with no install route (HUB_NO_ROUTE) or a 5xx behind the origin fails the step', async () => {
+  await assert.rejects(exposeInstallRoute({ installBase: BASE, apiPort: 8794, run: serveRun([]), fetchImpl: async () => problem(404, 'HUB_NO_ROUTE') }), /has no install route/);
+  await assert.rejects(exposeInstallRoute({ installBase: BASE, apiPort: 8794, run: serveRun([]), fetchImpl: async () => problem(502, 'X') }), /answered 502/);
+});
+
+test('hostsInstall: the install route step runs after the Hub API step and before the Mac', async () => {
+  const h = hostsRun();
+  try {
+    await hostsInstall(h.opts);
+    const names = h.log.map(line => line.split(':')[0]);
+    const order = ['HOSTS hub api on big-chungus', 'HOSTS install route on the tailnet', 'HOSTS catch-up on the Mac'].map(name => names.indexOf(name));
+    assert.ok(order.every((at, index) => at >= 0 && (index === 0 || at > order[index - 1])), `${order} in ${h.log.join('\n')}`);
+    assert.ok(h.calls.some(call => call[0] === 'tailscale' && call[1] === 'serve' && call.includes('--set-path')));
+  } finally { h.cleanup(); }
 });

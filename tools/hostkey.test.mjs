@@ -182,6 +182,7 @@ test('hostKeyScript refuses a key for the wrong platform, writing nothing, and a
 // for the ref the fake git gives (`main-ok`) to pass, and these tests are about the build directory and the host keys.
 const offline = async url => {
   if (String(url).endsWith('/health')) return new Response(JSON.stringify({ ok: true, service: HUB_API_SERVICE, contract: HUB_API_CONTRACT, hub_version: 'main-ok' }), { status: 200 });
+  if (String(url).includes('/install/')) return new Response('{"code":"HUB_INSTALL_NOT_FOUND"}', { status: 404 }); // MOBI-59: the tailnet install route's probe
   throw new Error('offline');
 };
 
@@ -206,6 +207,8 @@ function fakeHosts({ macOs = 'Darwin' } = {}) {
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, 'install.sh'), '');
     }
+    // MOBI-59: `tailscale serve status` lists the install origin as the step requires.
+    if (command === 'tailscale' && args[1] === 'status') { const { policy } = loadPolicy(); return { ok: true, out: `${policy.delivery.install_base} (tailnet only)\n|-- /install  proxy http://127.0.0.1:${policy.api.hub_api_port}/install` }; }
     return { ok: true, out: 'ok' };
   };
   const cleanup = () => { rmSync(linux.home, { recursive: true, force: true }); rmSync(mac.home, { recursive: true, force: true }); };

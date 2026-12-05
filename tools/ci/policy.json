@@ -57,7 +57,8 @@
   "delivery": {
     "s3": { "bucket": "builds", "public": "https://s3.delo.sh/builds", "write": "http://127.0.0.1:9012", "keep_apk": 5, "keep_ipa": 1 },
     "quickdrop": { "dir": "quickdrop/builds", "max_mb": 120, "keep": 1 },
-    "release": true
+    "release": true,
+    "install_base": "https://big-chungus.burro-salmon.ts.net:8794"
   },
   "mac": { "lan_cidr": "192.168.1.0/24", "metered_budget_mib": 150, "queue_limit_min": 15 },
   "catch_up": { "android_every_s": 120, "ios_every_s": 300, "max_failures": 3 },

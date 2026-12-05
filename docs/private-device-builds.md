@@ -124,14 +124,20 @@ app repo public never hands out what the bucket keeps private.
 
 For private device editions, the build page no longer links the private APK URL directly (which would 403). Instead, it
 links `GET /install/{slug}/android` on the Hub API, a tailnet-only endpoint that returns a fresh presigned URL for the
-current device APK. The button's absolute link is `<delivery.install_base>/install/<slug>/android`; `install_base` is an
-optional policy key (an https origin, the tailnet name the Hub API is reached on). While it is unset a private page renders
-no Install APK button (a relative link would resolve against the bucket host and 404) and keeps the "download link arrives
-in the deploy notification" text. Setting it is a hub release, together with a tailnet-only Traefik route to the Hub API
-(not in this repo yet).
+current device APK. The button's absolute link is `<delivery.install_base>/install/<slug>/android`; `install_base` is the
+policy key `delivery.install_base`, an https origin with no path; it is `https://big-chungus.burro-salmon.ts.net:8794`, set in `tools/ci/policy.json`. While it is unset a private
+page renders no Install APK button (a relative link would resolve against the bucket host) and keeps the "download link arrives in the deploy
+notification" text. Setting it is a hub release (every app's page is rendered by the release's code).
 
-- **Reachability:** Only accessible on the tailnet. The Hub API service binds to `127.0.0.1` (loopback), and a Traefik
-  route on the Tailscale interface fronts it once one is added (not in this repo yet). No public internet path exists.
+- **Reachability:** Only accessible on the tailnet. The Hub API service binds to `127.0.0.1` (loopback). `mise run hosts:install` puts the origin in
+  front of it with `tailscale serve --bg --https=8794 --set-path /install http://127.0.0.1:8794/install` on big-chungus (the step "install route on
+  the tailnet", `exposeInstallRoute` in `tools/hosts.mjs`): a persistent tailscaled serve config with a real `*.ts.net` certificate, tailnet only (no
+  funnel, no Cloudflare, no public DNS). Only `/install` is proxied, so `/health`, the Registry's writer routes, leases and status stay on loopback
+  (every other path on that origin answers 404 from tailscale). The step is idempotent and does not touch other `tailscale serve` entries; it needs
+  root or a tailscale operator and falls back to `sudo -n`. It then reads `tailscale serve status` back (must say `tailnet only`, `/install` and
+  nothing at `/`) and probes `<install_base>/install/hosts-install-probe/android`, which must be a coded problem that is not `HUB_NO_ROUTE` (a Hub
+  API from before MOBI-59 has no such route) and not a 5xx. Rebuilding the box: `mise run hosts:install` restores it. By hand:
+  `sudo tailscale serve --bg --https=8794 --set-path /install http://127.0.0.1:8794/install`; remove with `sudo tailscale serve --https=8794 off`.
 - **Behavior:** Each tap produces a new short-lived presigned link (TTL 300s, `Cache-Control: private, no-store` on the
   presigned URL, and `Cache-Control: no-store` on the 302 redirect itself). The endpoint reads `latest.json` from the
   bucket using the hub's writer credentials (read by the route itself with `writerCredentials`; the unit sets no job context),

@@ -342,6 +342,19 @@ test('publishPages: nothing the hub renders for a private device edition names i
   }
 });
 
+test('the committed policy sets the tailnet install origin, and every private page links <install_base>/install/<slug>/android with it', async () => {
+  assert.equal(policy.delivery.install_base, 'https://big-chungus.burro-salmon.ts.net:8794');
+  for (const slug of ['shortwave', 'earshot', 'tower-of-lost-things', 'gruvato', 'navi', 'green-in-between']) {
+    const captured = [];
+    const s3 = createS3({ policy, credentials: keys, env: {}, runner: (command, args) => (args.includes('ls') ? { ok: true, status: 0, stdout: '', stderr: '' } : runnerCapture(captured)(command, args)) });
+    await publishPages({ s3, policy, slug, latest: latestFor(slug), fetchImpl: async () => new Response('', { status: 404 }), credentials: keys, env: { HUB_LOCK_DIR: '/tmp/mobi17-locks' } });
+    const page = captured.find(item => item.key === `${slug}/index.html`).text;
+    const buttons = [...page.matchAll(/class="button" href="([^"]*)">Install APK/g)].map(match => match[1]);
+    if (accessFor(policy, slug).devicePublic) assert.match(buttons[0], /\.apk$/, slug);
+    else assert.deepEqual(buttons, [`${policy.delivery.install_base}/install/${slug}/android`], slug);
+  }
+});
+
 // ------------------------------------------------------------------------------------------ links in notifications
 
 test('links: private links are presigned for 7 days with a private no-store answer; public ones stay plain; no keys drops them', () => {

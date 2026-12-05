@@ -4,6 +4,13 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.73
+
+- New: private build pages get their Install APK button (MOBI-59). The policy gains `delivery.install_base`, `https://big-chungus.burro-salmon.ts.net:8794`, the tailnet-only origin of the Hub API's `GET /install/<slug>/android`. Every private app's page (Green In Between and any later private edition) links `<install_base>/install/<slug>/android` the next time its page is rendered, with no app change.
+- New: `mise run hosts:install` gains the step "install route on the tailnet": `tailscale serve --bg --https=8794 --set-path /install http://127.0.0.1:8794/install` on big-chungus (tailnet only, never funnel, only `/install`), read back and probed through the origin. docs/private-device-builds.md, "The tailnet-only install endpoint".
+- Also ships since v1.2.72: the install route itself (a Hub API from before this release answers HUB_NO_ROUTE there) and `hub-device` device enrollment (MOBI-8).
+- Roll back by moving `v1` to v1.2.72; remove the serve entry with `sudo tailscale serve --https=8794 off`.
+
 ## v1.2.71
 
 - Changed: TestFlight is owed by every deploy of an app with an App Store app (MOBI-52, the owner's rule "TestFlight for every deploy"): Tower, Green In Between, Gruvato and Navi, no per-app opt-out. The policy gains `completion: { required: { devices: never, testflight: store }, lane_unavailable: refuse, reruns: 0 }`. The caller's `--testflight` input is no longer read.

@@ -415,8 +415,9 @@ test('MOBI-17: a deliver that sells a public edition keeps the device edition pr
     const page = d.writes.find(write => write.key === 'example-app/index.html').text;
     // MOBI-59: the button leads to the tailnet-only install endpoint, never to an APK object or a presigned link.
     assert.doesNotMatch(page, /\.apk/);
-    // no delivery.install_base in this policy: no Install APK button (a relative link would resolve against the bucket host)
-    assert.deepEqual([...page.matchAll(/class="button" href="([^"]*)">Install APK/g)].map(match => match[1]), []);
+    // the committed policy sets delivery.install_base (the tailnet origin of the Hub API), so the button links <install_base>/install/<slug>/android;
+    // with it unset there is no button (a relative link would resolve against the bucket host), which access.test.mjs covers
+    assert.deepEqual([...page.matchAll(/class="button" href="([^"]*)">Install APK/g)].map(match => match[1]), [`${policy.delivery.install_base}/install/example-app/android`]);
     assert.match(page, /The Android build is private/);
     const root = d.writes.filter(write => write.key === 'index.html' || write.key === 'index.json').map(write => write.text).join('\n');
     assert.doesNotMatch(root, /example-app[^"<]*\.apk|example-app\/index\.html/);

@@ -8,6 +8,8 @@
 //   - the catch-up units, CATCHUP's tools/catchup/units/install.sh, on big-chungus and (through hub-mac) on the Mac;
 //   - the Hub API on big-chungus (Story 6.11, AD-45): tools/hosts/units/install.sh renders its unit for this release, then the
 //     service is enabled, restarted and /health read back (at most 10 s, one invocation) until it answers as this release;
+//   - the tailnet install route (MOBI-59): `tailscale serve` puts policy delivery.install_base (https://big-chungus.burro-salmon.ts.net:8794) in front
+//     of the Hub API's GET /install/... and nothing else of it, tailnet only (never funnel), then the origin is probed through its real cert;
 //   - the Host Agent on the Mac (Story 9.7, AD-45): the same installer, run on the Mac over ssh, renders and bootstraps its
 //     LaunchAgent (sh.delo.mobile-deploy-hub.host-agent) for this release, and its /health is read back through hub-client (at most
 //     20 s) until it answers as this release;
@@ -176,6 +178,36 @@ export async function installHostAgent({ ref, host, run = sh, seams = {}, sleep 
   throw new Error(`/health on the Mac (127.0.0.1:${port}, through ssh ${host}) did not report ${HOST_AGENT_SERVICE} ${ref} within ${AGENT_READBACK_MS / 1000}s (last: ${last}); see ${HOST_AGENT_ERR_LOG} on the Mac`);
 }
 
+// MOBI-59: the tailnet-only origin of the install route. Policy `delivery.install_base` (an https origin on this host's ts.net name) is put in front of
+// the Hub API with `tailscale serve --bg`, which persists across tailscaled restarts and gets a real *.ts.net certificate. Only `/install` is proxied
+// (--set-path with a target that keeps the prefix), so the Registry's writer routes, leases and status never leave loopback; there is no funnel and no
+// public DNS. Idempotent. The serve command needs root or a tailscale operator: it is tried as the user, then once more with `sudo -n`. Read back from
+// `tailscale serve status` (the line must say `tailnet only` and the /install proxy), then probed through the origin: an unknown slug must answer a coded
+// problem that is not HUB_NO_ROUTE (a Hub API from before MOBI-59 has no such route) and not a 5xx. Returns a one-line summary or throws.
+export async function exposeInstallRoute({ installBase, apiPort, run = sh, fetchImpl = fetch, log = () => {} } = {}) {
+  if (!installBase) return 'delivery.install_base is unset: nothing exposed (private pages show no Install APK button)';
+  const origin = new URL(installBase);
+  const port = origin.port || '443';
+  if (!/\.ts\.net$/.test(origin.hostname)) throw new Error(`install_base ${installBase} is not on a ts.net name: only the tailnet may reach the install route`);
+  const target = `http://127.0.0.1:${apiPort}/install`;
+  const args = ['serve', '--bg', `--https=${port}`, '--set-path', '/install', target];
+  let served = run('tailscale', args);
+  if (!served.ok && /root|operator|sudo/i.test(served.out)) { log('HOSTS install route: tailscale serve needs root, retrying with sudo -n'); served = run('sudo', ['-n', 'tailscale', ...args]); }
+  if (!served.ok) throw new Error(`tailscale ${args.join(' ')}: ${served.out.slice(-200)}`);
+  const status = run('tailscale', ['serve', 'status']);
+  const host = port === '443' ? origin.hostname : `${origin.hostname}:${port}`;
+  const lines = status.out.split('\n');
+  const at = lines.findIndex(line => line.startsWith(`https://${host} `));
+  const next = lines.findIndex((line, index) => index > at && /^https?:\/\//.test(line));
+  const section = at < 0 ? [] : lines.slice(at + 1, next < 0 ? undefined : next);
+  if (!status.ok || at < 0 || !/\(tailnet only\)/.test(lines[at])) throw new Error(`tailscale serve status does not list https://${host} as tailnet only (a funnel would make it public)`);
+  if (!section.some(line => line.includes('/install') && line.includes(target)) || section.some(line => /\|-- \/ /.test(line))) throw new Error(`tailscale serve status: https://${host} must proxy /install to ${target} and nothing else`);
+  const probe = await fetchImpl(`${installBase}/install/hosts-install-probe/android`, { redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+  const body = await probe.text().catch(() => '');
+  if (probe.status >= 500 || /HUB_NO_ROUTE/.test(body)) throw new Error(`${installBase}/install/<slug>/android answered ${probe.status} ${body.slice(0, 120)}: the Hub API behind it has no install route (a release from before MOBI-59?)`);
+  return `${installBase}/install/<slug>/android answers ${probe.status} for an unknown slug, tailnet only, proxying ${target}`;
+}
+
 // The two services run one release: /health read once from each, through `request` (a loopback fetch for this host's own service, ssh for the other's,
 // so the same check works from either host), each bounded at AGREE_MS. Each must name its own service; `contract` and `hub_version` must be equal.
 export async function servicesAgree({ seams = {} } = {}) {
@@ -281,6 +313,7 @@ export async function hostsInstall({ allowDowngrade = process.argv.includes('--a
   }
   // Always runs, after the big-chungus catch-up step (which puts releases/<ref> in place): a missing release copy fails loudly here.
   await step('hub api on big-chungus', () => installHubApi({ ref, run, fetchImpl, sleep, now, home, port: policy.api.hub_api_port, log }));
+  await step('install route on the tailnet', () => exposeInstallRoute({ installBase: policy.delivery.install_base, apiPort: policy.api.hub_api_port, run, fetchImpl, log }));
   if (existsSync(installer)) {
     await step('catch-up on the Mac', async () => {
       const release = `.local/share/mobile-deploy-hub/releases/${ref}`;
