@@ -37,6 +37,7 @@ Recover Tower's failed first TestFlight delivery through a general hub recovery 
 - Recovery is assignment-only: no upload, build, bump, tag, release, workflow dispatch/rerun, install, host restart, group creation, tester invitation, external review submission, policy edit or completion/event rewrite.
 - Only an existing policy-authorized internal group is eligible. Do not reinterpret an external group as internal or expand assignment scope; unsupported policy targets block without a write.
 - New hub code is Node 24 ESM. Tests use `hermetic()` and injected/fake providers; no live Apple, build bucket or host/device state. Reuse existing lock primitives if serialization is needed, not a second lock/queue/device store.
+- The offline adapter is a reviewed ESM protocol limited to declared files, data reads and path/URL helpers, frozen environment data and JSON output. VM, module-loader/process escape routes and equivalent dynamic-code facilities are excluded; runtime restrictions are defense in depth, not an absolute secure-JavaScript sandbox claim. Authenticate commit-to-tree-to-blob hashes, not a leaf blob against a trusted-local tree assumption.
 - Source changes are authorized in the owned worktree and may be committed as a scoped candidate. Independent specification/quality review gates landing; normal release/install and TOLT-128's same-candidate released-path proof are separately authorized phases. No push, merge, publication or live recovery is authorized in this worker turn.
 
 ## Non-goals

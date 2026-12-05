@@ -43,7 +43,7 @@ function fixture({ modern = true, adapter = goodAdapter, extra = {}, originalDep
   put(join(hubRoot, 'tools/ci/recovery.mjs'), 'fixture release recovery');
   put(join(hubRoot, 'tools/testflight.mjs'), 'fixture release front door');
   const tree = ['tools/ci/policy.json', 'tools/ci/recovery.mjs', 'tools/testflight.mjs'].map(path => ({ path, type: 'blob', mode: '100644', sha: blob(readFileSync(join(hubRoot, path))) }));
-  const git = args => execFileSync('git', ['--no-replace-objects', '-C', appDir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const git = args => execFileSync('git', ['--no-replace-objects', '-C', appDir, ...args], { encoding: args[0] === 'cat-file' ? null : 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   git(['init', '-q']); git(['config', 'user.name', 'Recovery Fixture']); git(['config', 'user.email', 'fixture@example.invalid']); git(['config', 'core.hooksPath', join(root, 'no-hooks')]);
   put(join(appDir, policy.callers.workflow), caller); put(join(appDir, policy.callers.manifest), appManifest);
   put(join(appDir, 'tools/store.mjs'), "throw Error('original hooks must never execute');\n");
@@ -239,7 +239,7 @@ test('AC-01/02/03/08 R1 all binding failures refuse before adapter/provider', as
     ['run conflict', f => { f.originalRun.id = 99; }],
     ['attempt conflict', f => { f.entries['plan-out']['hub-receipt-plan.json'].run_attempt = 2; f.refresh('plan-out'); }],
     ['workflow conflict', f => { f.originalRun.path = '.github/workflows/foreign.yml'; }],
-    ['manifest conflict', f => { const git = f.options.git; f.options.git = args => args[0] === 'show' && args[1] === `${f.reviewedSha}:${policy.callers.manifest}` ? '{}' : git(args); }],
+    ['manifest conflict', f => { const git = f.options.git, oid = git(['rev-parse', `${f.reviewedSha}:${policy.callers.manifest}`]).trim(); f.options.git = args => args[0] === 'cat-file' && args[1] === 'blob' && args[2] === oid ? Buffer.from('{}') : git(args); }],
     ['caller conflict', f => { f.entries['gate-out']['hub-receipt-gate.json'].gate.caller = '0'.repeat(64); f.refresh('gate-out'); }],
     ['policy conflict', f => { f.ios.policy = '0'.repeat(64); f.refresh('ios-out'); }],
     ['release conflict', f => { f.originalRun.referenced_workflows[0].sha = 'f'.repeat(40); }],
@@ -550,6 +550,96 @@ test('normal lane same-outdir retry requires reconciliation, preserves exact/con
     step({ store, spec: { store: { ...spec.store, state: 'state' } }, runOutput: () => JSON.stringify({ present: true, version: '1.2.3', build: '55' }) });
     assert.deepEqual(calls, ['ios.store.upload', 'ios.store.assign']); assert.equal(store.uploaded, 'earlier');
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+for (const [name, adapter, code] of [
+  ['VM context', `import vm from 'node:vm';vm.runInNewContext(data.code,{console});`, `console.log(JSON.stringify(${JSON.stringify(goodClaim)}));`],
+  ['VM compileFunction', `import vm from 'node:vm';console.log(JSON.stringify(vm.compileFunction(data.code)()));`, `return ${JSON.stringify(goodClaim)};`],
+  ['process.getBuiltinModule VM', `const vm=process.getBuiltinModule('vm');console.log(JSON.stringify(vm.runInNewContext(data.code)));`, `(${JSON.stringify(goodClaim)})`],
+]) test(`F1 actual CLI cannot execute evidence code via ${name}`, async () => {
+  const f = fixture({ adapter: `import {readFileSync} from 'node:fs';const data=JSON.parse(readFileSync(process.env.HUB_OUT+'/ios/store-export.json','utf8'));${adapter}` });
+  try {
+    const record = f.entries['ios-receipt']['store-export.json'];
+    record.code = code;
+    f.exported.artifacts.find(a => a.name === 'store-export.json').sha256 = hash(JSON.stringify(record));
+    f.refresh('ios-receipt');
+    const result = await executable(f);
+    assert.equal(result.status, 1, result.stderr + result.stdout);
+    assert.match(result.stderr, /bwrap failed/); assert.deepEqual(result.calls, []);
+  } finally { f.cleanup(); }
+});
+
+for (const [name, code] of [
+  ['module require', `import {createRequire} from 'node:module';createRequire(import.meta.url)('vm');`],
+  ['process import', `import process from 'node:process';process.getBuiltinModule('vm');`],
+  ['builtin binding', `process.binding('contextify');`],
+  ['global eval', `eval('1');`],
+  ['Function constructor', `new Function('return 1')();`],
+  ['async Function constructor', `await (async()=>{}).constructor('return 1')();`],
+  ['WebAssembly', `new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]));`],
+]) test(`F1 actual CLI excludes equivalent dynamic-code route ${name}`, async () => {
+  const f = fixture({ adapter: `${code}\n${goodAdapter}` });
+  try {
+    const result = await executable(f);
+    assert.equal(result.status, 1, result.stderr + result.stdout);
+    assert.match(result.stderr, /bwrap failed/); assert.deepEqual(result.calls, []);
+  } finally { f.cleanup(); }
+});
+
+test('F1 actual CLI permits only declared ESM plus data-read and pure helper builtins', async () => {
+  const f = fixture({ adapter: `import {join} from 'node:path';import {pathToFileURL} from 'node:url';
+if(join(process.env.HUB_OUT,'ios')!=='/evidence/ios'||pathToFileURL('/app').protocol!=='file:')throw Error('helpers');
+if(process.getBuiltinModule||process.binding||Object.getPrototypeOf(process)!==null||!Object.isFrozen(process.env))throw Error('broad process');
+${goodAdapter}` });
+  try {
+    const result = await executable(f);
+    assert.equal(result.status, 0, result.stderr + result.stdout); assert.equal(result.posts.length, 1);
+  } finally { f.cleanup(); }
+});
+
+// Corrupt private fixture objects under their original filenames, not the
+// repository running these tests. Git cat-file/ls-tree may return these bytes
+// without checking the content-addressed path; recovery must do that itself.
+const overwriteObject = (f, type, oid, bytes) => {
+  const path = join(f.appDir, '.git/objects', oid.slice(0, 2), oid.slice(2));
+  chmodSync(path, 0o600);
+  writeFileSync(path, deflateSync(Buffer.concat([Buffer.from(`${type} ${bytes.length}\0`), bytes])));
+};
+for (const level of ['original commit', 'reviewed commit', 'root tree', 'referenced subtree']) test(`F2 actual CLI authenticates ${level} before adapter/provider`, async () => {
+  const f = fixture(), apple = appleFake();
+  try {
+    if (level.endsWith('commit')) {
+      const revision = level.startsWith('original') ? f.originalSha : f.reviewedSha;
+      overwriteObject(f, 'commit', revision, Buffer.concat([f.git(['cat-file', 'commit', revision]), Buffer.from('\nsubstituted commit message\n')]));
+    } else {
+      const manifestOid = f.git(['rev-parse', `${f.originalSha}:${policy.callers.manifest}`]).trim();
+      const m = JSON.parse(manifest); m.ios.store.assign = 'changed historical hook from corrupt tree';
+      const replacement = execFileSync('git', ['-C', f.appDir, 'hash-object', '-w', '--stdin'], { input: JSON.stringify(m), encoding: 'utf8' }).trim();
+      const subtree = f.git(['rev-parse', `${f.originalSha}:tools/ci`]).trim();
+      assert.equal(subtree, f.git(['rev-parse', `${f.reviewedSha}:tools/ci`]).trim());
+      const raw = f.git(['cat-file', 'tree', subtree]);
+      const offset = raw.indexOf(Buffer.from(manifestOid, 'hex')); assert.ok(offset >= 0);
+      Buffer.from(replacement, 'hex').copy(raw, offset);
+      if (level === 'referenced subtree') overwriteObject(f, 'tree', subtree, raw);
+      else {
+        // Mutate a root entry to a valid different tree while retaining the
+        // original commit and root object IDs.
+        const root = f.git(['rev-parse', `${f.originalSha}^{tree}`]).trim();
+        const oldTools = f.git(['rev-parse', `${f.originalSha}:tools`]).trim();
+        const validTree = execFileSync('git', ['-C', f.appDir, 'hash-object', '-t', 'tree', '-w', '--stdin'], { input: raw, encoding: 'utf8' }).trim();
+        const rootBytes = f.git(['cat-file', 'tree', root]);
+        const at = rootBytes.indexOf(Buffer.from(oldTools, 'hex')); assert.ok(at >= 0);
+        Buffer.from(validTree, 'hex').copy(rootBytes, at);
+        overwriteObject(f, 'tree', root, rootBytes);
+      }
+    }
+    let adapterCalls = 0;
+    await assert.rejects(invoke(f, apple, { adapterExecutor: () => { adapterCalls++; } }), /corrupt source object/);
+    assert.equal(adapterCalls, 0); assert.deepEqual(apple.calls, []);
+    const result = await executable(f);
+    assert.equal(result.status, 1, result.stderr + result.stdout);
+    assert.match(result.stderr, /corrupt source object/); assert.deepEqual(result.calls, []);
+  } finally { f.cleanup(); }
 });
 
 test('historical Tower absence remains blocked, never reconstructed from metadata', () => {

@@ -29,15 +29,66 @@ const run = (bin, args, options = {}) => {
   need(!answer.error && answer.status === 0, `${bin} failed (exit ${answer.status ?? 'unknown'})`);
   return answer.stdout;
 };
-const gitRead = appDir => args => run('git', ['--no-replace-objects', '-C', appDir, ...args], { encoding: args[0] === 'show' ? null : 'utf8' });
+const gitRead = appDir => args => run('git', ['--no-replace-objects', '-C', appDir, ...args], { encoding: ['show', 'cat-file'].includes(args[0]) ? null : 'utf8' });
+const object = (git, type, oid) => {
+  need(sha.test(oid ?? ''), 'unbounded Git object identity');
+  const bytes = Buffer.from(git(['cat-file', type, oid]));
+  const actual = createHash('sha1').update(`${type} ${bytes.length}\0`).update(bytes).digest('hex');
+  need(actual === oid, `corrupt source object ${type} ${oid}`);
+  return bytes;
+};
+const commitTree = (git, revision) => {
+  const bytes = object(git, 'commit', revision);
+  const header = bytes.subarray(0, bytes.indexOf(0x0a)).toString('ascii');
+  need(/^tree [0-9a-f]{40}$/.test(header), 'invalid source commit tree');
+  return header.slice(5);
+};
+const treeEntries = (git, oid) => {
+  const bytes = object(git, 'tree', oid), entries = [];
+  const names = new Set();
+  let at = 0;
+  while (at < bytes.length) {
+    const space = bytes.indexOf(0x20, at), nul = bytes.indexOf(0, space + 1);
+    need(space > at && nul > space + 1 && nul + 21 <= bytes.length, 'invalid source tree entry');
+    const mode = bytes.subarray(at, space).toString('ascii');
+    const nameBytes = bytes.subarray(space + 1, nul), name = nameBytes.toString('utf8');
+    need(['40000', '100644', '100755', '120000', '160000'].includes(mode) && validPath(name) && !name.includes('/') && Buffer.from(name).equals(nameBytes) && !names.has(name), 'unsafe or duplicate source tree entry');
+    names.add(name);
+    entries.push({ name, mode, oid: bytes.subarray(nul + 1, nul + 21).toString('hex') });
+    at = nul + 21;
+  }
+  return entries;
+};
+// Authenticate the full commit -> root tree -> subtree -> leaf path. A blob
+// hash alone cannot authenticate a tree that was overwritten under its old OID.
 const source = (git, revision, path) => {
   need(sha.test(revision ?? '') && validPath(path), 'unbounded source revision/path');
-  const entry = git(['ls-tree', revision, '--', path]).trim().split(/\s+/);
-  need(entry.length > 1, `absent source dependency ${path}`);
-  need(['100644', '100755'].includes(entry[0]) && entry[1] === 'blob' && entry[3] === path, `nonregular source dependency ${path}`);
-  const bytes = Buffer.from(git(['show', `${revision}:${path}`]));
-  need(blobHash(bytes) === entry[2], `corrupt source object ${path}`);
-  return { bytes, mode: entry[0] };
+  let tree = commitTree(git, revision);
+  const parts = path.split('/');
+  for (let i = 0; i < parts.length; i++) {
+    const entry = treeEntries(git, tree).find(e => e.name === parts[i]);
+    need(entry, `absent source dependency ${path}`);
+    if (i < parts.length - 1) { need(entry.mode === '40000', `nonregular source dependency ${path}`); tree = entry.oid; }
+    else {
+      need(['100644', '100755'].includes(entry.mode), `nonregular source dependency ${path}`);
+      return { bytes: object(git, 'blob', entry.oid), mode: entry.mode };
+    }
+  }
+};
+const sourceTree = (git, revision) => {
+  const files = [];
+  let count = 0;
+  const walk = (tree, prefix, depth) => {
+    need(depth <= 64, 'unbounded source tree depth');
+    for (const entry of treeEntries(git, tree)) {
+      need(++count <= 100_000, 'unbounded source tree');
+      const path = prefix + entry.name;
+      if (entry.mode === '40000') walk(entry.oid, `${path}/`, depth + 1);
+      else files.push({ path, ...entry });
+    }
+  };
+  walk(commitTree(git, revision), '', 0);
+  return files;
 };
 const apiReader = gh => path => parse(gh(['api', path]), path);
 const ghDefault = args => run('gh', args);
@@ -232,7 +283,9 @@ export function bindRecovery(request, { gh = ghDefault, git = gitRead(request.ap
   }
   // Reviewed revisions may carry tests, but never overlay them or product inputs.
   for (const path of [policy.callers.manifest, policy.callers.workflow]) need(source(git, reviewedSha, path).bytes.equals(source(git, original.sha, path).bytes), 'reviewed revision changes manifest/caller contract');
-  const changed = git(['diff', '--name-only', original.sha, reviewedSha]).trim().split('\n').filter(Boolean);
+  const beforeFiles = new Map(sourceTree(git, original.sha).map(e => [e.path, e]));
+  const afterFiles = new Map(sourceTree(git, reviewedSha).map(e => [e.path, e]));
+  const changed = [...new Set([...beforeFiles.keys(), ...afterFiles.keys()])].filter(path => beforeFiles.get(path)?.oid !== afterFiles.get(path)?.oid || beforeFiles.get(path)?.mode !== afterFiles.get(path)?.mode);
   need(changed.every(p => files.includes(p) || /(?:\.test\.mjs|(?:^|\/)test(?:s|fixtures)?\/)/.test(p)), 'reviewed revision changes undeclared product/dependency inputs');
   need(!files.some(p => /\.test\.mjs$|(?:^|\/)tests?\//.test(p) || p === policy.callers.manifest), 'test/product inputs cannot be executable overlay');
   const dependencies = files.map(path => {
@@ -256,16 +309,15 @@ export function reviewedExecutor(binding) {
   try {
     const code = join(folder, 'app');
     const input = join(folder, 'input');
-    const listing = git(['ls-tree', '-rz', '--full-tree', originalSha]).split('\0').filter(Boolean);
-    need(listing.length > 0 && listing.length <= 100_000, 'unbounded original source tree');
+    const listing = sourceTree(git, originalSha);
+    need(listing.length > 0, 'empty original source tree');
     mkdirSync(code);
-    for (const line of listing) {
-      const match = /^(100644|100755) blob [0-9a-f]{40}\t(.+)$/.exec(line);
-      need(match && validPath(match[2]), 'original tree contains unsafe path/symlink/submodule escape');
-      const path = match[2];
-      const item = source(git, originalSha, path);
+    for (const entry of listing) {
+      need(['100644', '100755'].includes(entry.mode), 'original tree contains unsafe path/symlink/submodule escape');
+      const path = entry.path;
+      const bytes = object(git, 'blob', entry.oid);
       mkdirSync(dirname(join(code, path)), { recursive: true });
-      writeFileSync(join(code, path), item.bytes, { mode: item.mode === '100755' ? 0o500 : 0o400 });
+      writeFileSync(join(code, path), bytes, { mode: entry.mode === '100755' ? 0o500 : 0o400 });
     }
     mkdirSync(join(input, 'ios'), { recursive: true });
     for (const path of files) {
@@ -291,9 +343,21 @@ export function reviewedExecutor(binding) {
     args.push('--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--dir', '/app', '--ro-bind', code, '/app', '--dir', '/evidence', '--ro-bind', input, '/evidence', '--chdir', '/app');
     for (const [key, value] of Object.entries({ HUB_OUT: '/evidence', HUB_VERSION: identity.version, HUB_IOS_VERSION: identity.version, HUB_IOS_BUILD: identity.build, HUB_TESTFLIGHT_GROUPS: identity.groups.join(','), HUB_RECOVERY_ARTIFACT_SHA256: identity.upload.artifact.sha256 })) args.push('--setenv', key, value);
     const guard = join(folder, 'module-guard.mjs');
+    // This is a narrow reviewed-adapter protocol, not a general JavaScript
+    // security sandbox. Only data reads and pure path/URL helpers are needed.
+    // Resolution hooks alone cannot fence builtins: process.getBuiltinModule,
+    // binding and VM contexts bypass them (and VM ignores V8's string flag).
     writeFileSync(guard, `import {registerHooks} from 'node:module';
 const allowed=new Set(${JSON.stringify(files.map(path => `file:///app/${path}`))});
-registerHooks({resolve(specifier,context,next){const result=next(specifier,context);if(!result.url.startsWith('node:')&&!allowed.has(result.url))throw Error('undeclared adapter module');return result;},load(url,context,next){if(!url.startsWith('node:')&&!allowed.has(url))throw Error('undeclared adapter module');return next(url,context);}});`, { mode: 0o400 });
+const builtins=new Set(['node:fs','node:path','node:url']);
+const check=url=>{if(!allowed.has(url)&&!builtins.has(url))throw Error('undeclared adapter module or builtin');};
+const env=Object.freeze({...process.env});
+const view=Object.freeze(Object.assign(Object.create(null),{env}));
+Object.defineProperty(globalThis,'process',{value:view,writable:false,configurable:false});
+const log=console.log.bind(console);
+Object.defineProperty(globalThis,'console',{value:Object.freeze({log}),writable:false,configurable:false});
+Object.defineProperty(globalThis,'WebAssembly',{value:undefined,writable:false,configurable:false});
+registerHooks({resolve(specifier,context,next){const result=next(specifier,context);check(result.url);return result;},load(url,context,next){check(url);return next(url,context);}});`, { mode: 0o400 });
     args.push('--ro-bind', guard, '/module-guard.mjs');
     const permissions = files.map(path => `--allow-fs-read=/app/${path}`);
     args.push('--', node, '--permission', '--disallow-code-generation-from-strings', '--allow-fs-read=/module-guard.mjs', '--import=/module-guard.mjs', ...permissions, ...[...evidence.keys()].map(path => `--allow-fs-read=/evidence/ios/${path}`), `/app/${adapter}`);
