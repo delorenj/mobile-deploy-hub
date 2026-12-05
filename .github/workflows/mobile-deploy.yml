@@ -647,7 +647,7 @@ jobs:
           access_token_scopes: https://www.googleapis.com/auth/androidpublisher
           create_credentials_file: false
       - name: Sync the Play listing
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.66
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.69
         with:
           command: play-listing
           manifest: ${{ inputs.manifest }}
