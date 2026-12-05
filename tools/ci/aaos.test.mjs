@@ -123,7 +123,7 @@ if(a.join(' ')==='pm has-feature android.hardware.type.automotive'){if(existsSyn
 if(a.join(' ')==='am get-current-user'){console.log(existsSync(r+'/wrong-user')?'0':'10');process.exit(0);}
 if(a[0]==='getprop'){console.log(a[1]==='ro.product.model'?'Fixture AAOS':'emulator-5554');process.exit(0);}
 if(a[0]==='dumpsys'&&a[1]==='package'){if(existsSync(r+'/installed.apk')){const p=JSON.parse(readFileSync(r+'/installed.apk'));console.log(\`Packages:\\n  Package [\${p.package}] (1):\\n    versionCode=\${p.versionCode}\\n    versionName=\${p.versionName}\\n\`);}process.exit(0);}
-if(a[0]==='pm'&&a[1]==='path'){if(a[2]!=='--user'||a[3]!=='10'||a[4]!=='${pkg}')throw Error('wrong user/package query');if(existsSync(r+'/missing-user')||existsSync(r+'/persistent-missing-user'))process.exit(0);console.log('package:/data/app/fixture/base.apk');process.exit(0);}
+if(a[0]==='pm'&&a[1]==='path'){if(a[2]!=='--user'||!['10','0'].includes(a[3])||a[4]!=='${pkg}')throw Error('wrong user/package query');if(a[3]==='10'&&existsSync(r+'/unreadable-user-path'))process.exit(42);if(a[3]==='10'&&(existsSync(r+'/missing-user')||existsSync(r+'/persistent-missing-user')||existsSync(r+'/foreign-global')))process.exit(0);console.log('package:/data/app/fixture/base.apk');process.exit(0);}
 if(a[0]==='sha256sum'){if(!a[1])throw Error('null APK path');console.log(existsSync(r+'/wrong-readback-bytes')?'f'.repeat(64):createHash('sha256').update(readFileSync(r+'/installed.apk')).digest('hex'));process.exit(0);}
 if(a[0]==='dumpsys')process.exit(0);
 throw Error('unknown '+a.join(' '));`);
@@ -502,13 +502,44 @@ for (const state of ['missing-user', 'matching-user', 'other-bytes', 'persistent
     const done = await androidPass(ctx);
     const failed = ['persistent-missing-user', 'wrong-readback-bytes'].includes(state);
     assert.equal(done.errors, failed ? 1 : 0);
-    assert.equal(done.results[0].kind, failed ? 'failure' : state === 'matching-user' ? 'confirmed' : 'installed');
+    assert.equal(done.results[0].kind, failed ? 'failure' : state === 'matching-user' ? 'confirmed' : 'installed', JSON.stringify(done.results[0]));
     if (failed) assert.match(done.results[0].reason, state === 'persistent-missing-user' ? /readback: .*no package for Android user 10/ : /readback: base.apk .*sha256/);
     assert.equal(f.calls().filter(call => call.args.includes('install')).length, state === 'matching-user' ? 0 : 1);
     assert.ok(f.calls().every(call => call.port === '5045'));
-    for (const call of f.calls().filter(call => call.args.includes('path'))) assert.deepEqual(call.args.slice(4, 7), ['path', '--user', '10']);
+    for (const call of f.calls().filter(call => call.args.includes('path'))) assert.ok(['path,--user,10', 'path,--user,0'].includes(call.args.slice(4, 7).join(',')));
   });
 }
+
+test('MOBI-62: real ADB adapter treats an unreadable selected-user path as unknown, without spending attempt two', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t);
+  f.install(12, '0.2.10');
+  f.put(join(f.root, 'unreadable-user-path'), '');
+  latest.android.device.failures = 2;
+  ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
+  ctx.store = { latest: async () => latest, inflight: async () => null, url: () => block.url };
+  const done = await androidPass(ctx);
+  assert.deepEqual([done.errors, done.results[0].kind, latest.android.device.failures], [0, 'idle', 2]);
+  assert.match(done.results[0].message, /installed signer unknown/);
+  assert.equal(f.calls().filter(call => call.args.includes('install')).length, 0);
+  assert.equal(f.calls().filter(call => call.args.includes('path')).length, 1);
+});
+
+test('MOBI-62: foreign global package on user 0 blocks installing for absent target user 10', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t);
+  f.install(12, '0.2.10');
+  f.put(join(f.root, 'foreign-global'), '');
+  f.env.FIXTURE_SIGNER = '5887662f'.padEnd(64, 'a');
+  latest.android.device.failures = 2;
+  ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
+  ctx.store = { latest: async () => latest, inflight: async () => null, url: () => block.url };
+  const done = await androidPass(ctx);
+  assert.deepEqual([done.errors, done.results[0].kind, latest.android.device.failures], [1, 'signer-mismatch', 2]);
+  assert.equal(done.results[0].signer_mismatch.installed_sha256, f.env.FIXTURE_SIGNER);
+  const paths = f.calls().filter(call => call.args.includes('path')).map(call => call.args);
+  assert.deepEqual(paths.map(call => call.slice(4, 7)), [['path', '--user', '10'], ['path', '--user', '0']]);
+  assert.ok(f.calls().every(call => call.port === '5045'));
+  assert.equal(f.calls().filter(call => call.args.includes('install')).length, 0);
+});
 
 const newDeploy = () => ({ version: '0.2.12', run: 'new-deploy', started_at: new Date().toISOString(), platforms: ['android'] });
 

@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { signerMigrationGuidance } from './lib/signer-migration.mjs';
+import { loadDevices } from './lib/devices.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { acquireLease, releaseLease } from './lib/lock.mjs';
@@ -61,6 +65,34 @@ test('operator guard uses the real Resource lock: reclaimed owner and competing 
     await assert.rejects(guardedUninstall({ ...base, env: localEnv, spawnImpl: () => { spawned++; throw Error('unsafe'); } }), /not live and owned/);
     assert.equal(spawned, 0);
   } finally { releaseLease(base.lock, 'competing-holder', { env: localEnv }); rmSync(root, { recursive: true, force: true }); }
+});
+test('generated command through installed current symlink runs actual guard and ADB before retry', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'hub-migration-symlink-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin'); mkdirSync(bin);
+  const installed = join(root, '.local/share/mobile-deploy-hub'); mkdirSync(installed, { recursive: true });
+  symlinkSync(new URL('../../', import.meta.url).pathname, join(installed, 'current'));
+  const log = join(root, 'calls');
+  const script = (name, source) => { const file = join(bin, name); writeFileSync(file, `#!${process.execPath}\n${source}`); chmodSync(file, 0o755); };
+  const deviceUrl = pathToFileURL(new URL('../device/hub-device.mjs', import.meta.url).pathname).href;
+  const target = loadDevices({}).android_targets[base.lock];
+  script('hub-device', `import { main } from ${JSON.stringify(deviceUrl)}; import { appendFileSync } from 'node:fs'; appendFileSync(process.env.MIGRATION_LOG+'.hub','args='+JSON.stringify(process.argv.slice(2))+'\\n');process.exitCode = await main(process.argv.slice(2), { env: process.env, adbFactory: () => ({ startServer(){}, devices: () => [{id:'emulator-5554',state:'device'}], avd: () => ${JSON.stringify(target.avd)}, feature: () => 'true', currentUser: () => ${target.user}, prop: (_id,key) => key === 'ro.serialno' ? 'emulator-5554' : ${JSON.stringify(target.model)} }) }); appendFileSync(process.env.MIGRATION_LOG+'.hub','code='+process.exitCode+'\\n');`);
+  script('adb', `import { appendFileSync } from 'node:fs'; appendFileSync(process.env.MIGRATION_LOG, 'adb '+process.argv.slice(2).join(' ')+'\\n');`);
+  // Retry is a fake boundary; the guard runs via the installed symlink with the real Node binary.
+  const route = { lock: base.lock, adb_id: base.serial, adb_host: base.host, adb_port: target.adb_port, android_user: target.user };
+  const command = signerMigrationGuidance('holocene-auto', { target: route, package: base.pkg }).command;
+  const localEnv = { ...process.env, HOME: root, PATH: `${bin}:${process.env.PATH}`, HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_QA_DEVICES: join(root, 'qa.json'), MIGRATION_LOG: log, HUB_DEVICE_POLL_MS: '5' };
+  writeFileSync(localEnv.HUB_QA_DEVICES, '{"schema":1,"devices":[]}');
+  const [operatorStep, retryStep] = command.split(' &&\nnode "$HOME/.local/share/mobile-deploy-hub/current/tools/catchup/catchup.mjs" retry');
+  assert.ok(retryStep?.includes("'holocene-auto' android"));
+  const denied = spawnSync('/bin/sh', ['-c', operatorStep], { input: 'NO\n', env: localEnv, encoding: 'utf8' });
+  assert.notEqual(denied.status, 0);
+  assert.equal(existsSync(log), false);
+  const yes = spawnSync('/bin/sh', ['-c', operatorStep], { input: 'DELETE\n', env: localEnv, encoding: 'utf8', timeout: 20_000 });
+  assert.equal(yes.status, 0, yes.stderr);
+  assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), [
+    `adb -H 127.0.0.1 -P ${target.adb_port} -s emulator-5554 uninstall ${base.pkg}`,
+  ]);
 });
 test('operator guard returns success only while same owner remains live at readback', async () => {
   const child = new EventEmitter(); child.pid = 987654322;

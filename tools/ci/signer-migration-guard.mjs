@@ -1,5 +1,7 @@
 // Operator-only command guard. A `hub-device run` lease is finite: do not treat its exported id as
 // continuing authority after expiry or reclamation. No catch-up path imports or invokes this program.
+import { realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { liveLease } from './lib/lock.mjs';
 import { sleep } from './lib/pause.mjs';
@@ -60,7 +62,8 @@ export async function guardedUninstall({ lock, id, host, port, serial, pkg, env 
   });
 }
 
-if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+const entry = process.argv[1] ? pathToFileURL(realpathSync(process.argv[1])).href : null;
+if (entry === import.meta.url) {
   const [lock, id, host, port, serial, pkg] = process.argv.slice(2);
   guardedUninstall({ lock, id, host, port, serial, pkg })
     .catch(error => { console.error(error.message); process.exitCode = 1; });

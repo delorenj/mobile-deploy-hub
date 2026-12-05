@@ -444,15 +444,18 @@ async function readApps(ctx, platform, { skip = null } = {}) {
 
 // ---------------------------------------------------------------------------------------------------- the S26 pass
 
-// The signer check is shared by every policy-selected Android device, inside its own Resource hold.
-// A missing or unreadable certificate is unknown, never confirmation or an actionable mismatch.
+// A package installed for another Android user still has a device-global signer that can block -r.
+// Check the selected user's APK first; if absent, use user 0 as known global evidence. If neither is
+// readable while dumpsys says the package exists, fail closed as unknown, never presume absence.
 function signerState(adb, id, pkg, installed, expected, { lock, port, user }) {
-  if (!installed) return { state: 'absent' };
+  if (!installed) return { state: 'absent', userBase: null };
   try {
-    const sha = adb.installedSigner(id, pkg, user);
+    const userBase = user === null ? null : adb.baseApk(id, pkg, user);
+    const signerUser = user !== null && userBase === null ? 0 : user;
+    const sha = adb.installedSigner(id, pkg, signerUser);
     if (!sha256Pattern.test(sha ?? '')) throw new Error('the installed certificate SHA-256 is unreadable');
-    if (sha === expected) return { state: 'match' };
-    return { state: 'mismatch', metadata: {
+    if (sha === expected) return { state: 'match', userBase };
+    return { state: 'mismatch', userBase, metadata: {
       installed_sha256: sha, installed_version_code: installed.versionCode, package: pkg,
       target: { lock, adb_id: id, adb_host: '127.0.0.1', adb_port: port, android_user: user ?? 0 },
     } };
@@ -481,15 +484,13 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock 
   const plan = androidPlan(installed, block);
   try {
     if (plan.action === 'ahead') return outcome(item, 'android', 'ahead', { marker: 'HUB_CATCHUP_AHEAD', was: plan.was, reason: `${label} runs ${plan.was}, ahead of this build`, message: `${label} runs ${plan.was}; not touched` });
-    // A package installed for another Android user does not establish an installed signer for this target user.
-    const userBase = installed && user !== null ? ctx.adb.baseApk(id, pkg, user) : null;
-    const signature = signerState(ctx.adb, id, pkg, user !== null && userBase === null ? null : installed, item.app.android.signer_sha256, { lock, port, user });
+    const signature = signerState(ctx.adb, id, pkg, installed, item.app.android.signer_sha256, { lock, port, user });
     if (signature.state === 'unknown') return outcome(item, 'android', 'idle', { message: `${label} installed signer unknown (${signature.reason}); not touching it` });
     if (signature.state === 'mismatch') return signerMismatch(item, signature, label);
     if (plan.action === 'conflict') throw stageError('install', `${label} has versionCode ${block.code} as ${installed.versionName}, not ${block.version}; something else installed that code`);
     let reinstall = false;
-    if (plan.action === 'compare-bytes' && (user === null || userBase !== null)) {
-      const base = user === null ? ctx.adb.baseApk(id, pkg, user) : userBase;
+    if (plan.action === 'compare-bytes' && (user === null || signature.userBase !== null)) {
+      const base = user === null ? ctx.adb.baseApk(id, pkg, user) : signature.userBase;
       const onDevice = base === null ? null : ctx.adb.sha256(id, base);
       if (onDevice === block.sha256) {
         const mine = ctx.journal.mine(item.app.slug, 'android', block);
@@ -510,8 +511,7 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock 
     if (again.work.length === 0) return outcome(item, 'android', 'idle', { message: 'a deploy began publishing before the install; next pass' });
     const current = ctx.adb.installed(id, pkg);
     if (androidPlan(current, block).action !== plan.action) return outcome(item, 'android', 'idle', { message: `${label} changed while the APK was prepared; next pass` });
-    const currentBase = current && user !== null ? ctx.adb.baseApk(id, pkg, user) : null;
-    const currentSigner = signerState(ctx.adb, id, pkg, user !== null && currentBase === null ? null : current, item.app.android.signer_sha256, { lock, port, user });
+    const currentSigner = signerState(ctx.adb, id, pkg, current, item.app.android.signer_sha256, { lock, port, user });
     if (currentSigner.state === 'unknown') return outcome(item, 'android', 'idle', { message: `${label} installed signer unknown (${currentSigner.reason}); not touching it` });
     if (currentSigner.state === 'mismatch') return signerMismatch(item, currentSigner, label);
     try { ctx.adb.install(id, apk, user); } catch (error) { throw stageError('install', error.message); }
