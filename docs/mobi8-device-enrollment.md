@@ -37,8 +37,13 @@ The output is `HUB_DEVICE_ENROLLED <name> <id>` and `HUB_DEVICE_REV <n>`, or wit
 - **No HTTP enrollment route yet.** Holocene's add-device wizard (HOLOC-25) does not call one, and the Registry already has a writer
   route (`POST /registry/resources`). The interface stays unavailable until that consumer is ready, and when it is, it calls the
   Registry route with the validation of `enroll-validation.mjs` in front of it, not a second writer.
-- **Bloodbank schemas.** `bb-emit` holds an event to the schemas of the Bloodbank checkout (`schemas/bloodbank/project`). Until the
-  `bloodbank.project.device.*` types exist there, the emit fails closed and enrollment reports `HUB_DEVICE_ENROLL_EVENT_FAILED`.
+- **Bloodbank schemas.** `bb-emit` holds an event to the schemas of the Bloodbank checkout (`schemas/bloodbank/project`). The
+  `bloodbank.project.device.enrolled`, `.verified` and `.collision` types are registered there since Bloodbank `f751859` (schemas
+  `device.*.json`, `assert_project_device_invariants`): `data` is exactly the event's `published` object, the bucket is
+  `device:<device_name>` (bb-emit derives it), and `collision` is the one noun action the contract allows. The checkout is the
+  install, so a merged schema is live once the checkout is on that commit. Only `enrolled` is emitted by `enroll` today; `verified`
+  and `collision` have builders and schemas, ready for the callers that announce them. A dead bus still reports
+  `HUB_DEVICE_ENROLL_EVENT_FAILED` and the enrollment stands.
 
 ## Files
 
