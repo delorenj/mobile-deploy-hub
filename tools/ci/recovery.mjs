@@ -11,6 +11,7 @@ import { callerHash, checkCallerRef } from './lib/caller.mjs';
 import { parseManifest } from './lib/manifest.mjs';
 import { lockDir, withLock } from './lib/lock.mjs';
 import { keyRefs, opRead, token } from './lib/asc.mjs';
+import { storeProfileProblems } from './lib/apple.mjs';
 
 const HUB = 'delorenj/mobile-deploy-hub';
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -34,7 +35,9 @@ const source = (git, revision, path) => {
   const entry = git(['ls-tree', revision, '--', path]).trim().split(/\s+/);
   need(entry.length > 1, `absent source dependency ${path}`);
   need(['100644', '100755'].includes(entry[0]) && entry[1] === 'blob' && entry[3] === path, `nonregular source dependency ${path}`);
-  return { bytes: Buffer.from(git(['show', `${revision}:${path}`])), mode: entry[0] };
+  const bytes = Buffer.from(git(['show', `${revision}:${path}`]));
+  need(blobHash(bytes) === entry[2], `corrupt source object ${path}`);
+  return { bytes, mode: entry[0] };
 };
 const apiReader = gh => path => parse(gh(['api', path]), path);
 const ghDefault = args => run('gh', args);
@@ -104,32 +107,49 @@ function authenticatedArchive(api, repo, runId, descriptor, name) {
 
 // Two evidence strategies, one binding: new upload intent + original receipts,
 // or authenticated legacy ios/export receipts. Neither claims Apple acceptance.
-function uploadBinding({ original, exported, store, files, bundle, version, build }) {
+function uploadBinding({ original, exported, spec, files, bundle, version, build }) {
+  const store = spec.store;
+  need(typeof store.upload === 'string' && store.upload.trim() && original.store.uploaded === 'run' && /^hook ios\.store\.assign failed(?: \(exit \d+\))?$/.test(original.reason ?? ''), 'blocked_legacy_evidence: successful original upload hook followed by failed assignment required');
+  const metadata = (item, label) => {
+    need((item.bundle === undefined || item.bundle === bundle) && (item.version === undefined || item.version === version) && (item.build === undefined || String(item.build) === build) && (item.distribution === undefined || item.distribution === 'store') && (item.verified === undefined || item.verified === true), `${label} identity/verification conflict`);
+  };
   let artifact = original.store_ipa;
-  let exportRecord = null;
   if (store.receipt) {
     need(validPath(store.receipt) && validPath(store.archive), 'unsafe original store evidence paths');
+    need(exported.version === original.version && (exported.build == null || String(exported.build) === build), 'original hub export version/build conflict');
+    need(Array.isArray(exported.artifacts) && exported.artifacts.every(a => validPath(a.name) && hex.test(a.sha256 ?? '')) && new Set(exported.artifacts.map(a => a.name)).size === exported.artifacts.length, 'ambiguous or invalid export artifact identities');
     const bytes = files.get(store.receipt);
-    need(bytes && exported?.artifacts?.some(a => a.name === store.receipt && a.sha256 === hash(bytes)), 'blocked_legacy_evidence: original export receipt bytes/digest missing');
-    exportRecord = parse(bytes, 'original store export receipt');
-    need(exportRecord.version === original.version && (exportRecord.bundle === undefined || exportRecord.bundle === bundle) && (exportRecord.build === undefined || String(exportRecord.build) === build) && (exportRecord.distribution === undefined || exportRecord.distribution === 'store'), 'blocked_legacy_evidence: export version/build/bundle/distribution conflict');
+    need(bytes && exported.artifacts.some(a => a.name === store.receipt && a.sha256 === hash(bytes)), 'blocked_legacy_evidence: original export receipt bytes/digest missing');
+    const exportRecord = parse(bytes, 'original store export receipt');
+    need(exportRecord.version === original.version, 'blocked_legacy_evidence: export version conflict');
+    metadata(exportRecord, 'original store export');
     artifact = exported.artifacts.find(a => a.name === store.archive);
-    need(artifact?.name !== store.device_artifact, 'device artifact cannot be recovered');
-    if (exportRecord.tarball_sha256) need(exportRecord.tarball_sha256 === artifact?.sha256, 'original store export digest conflict');
+    need(artifact, 'blocked_legacy_evidence: original store export artifact missing');
+    metadata(artifact, 'original export artifact');
+    if (exportRecord.tarball_sha256 !== undefined) need(exportRecord.tarball_sha256 === artifact.sha256, 'original store export digest conflict');
+    if (exportRecord.artifact !== undefined) need(exportRecord.artifact === artifact.name, 'original store export artifact name conflict');
+    const device = exported.artifacts.find(a => a.name === spec.archive);
+    need(!device || device.sha256 !== artifact.sha256, 'store export equals device artifact');
+  } else {
+    need(store.build && artifact && artifact.bundle === bundle && artifact.version === version && String(artifact.build) === build && artifact.signer === store.signer_sha1 && Number.isSafeInteger(artifact.bytes) && artifact.bytes > 0, 'original store IPA identity/verification conflict');
+    metadata(artifact, 'original store IPA');
+    // receiptStoreIpa has no verified flag. The authenticated producer records
+    // inspection facts only after inspectStoreIpa succeeds; validate those facts,
+    // without inventing a mandatory historical field or re-signing/re-inspecting.
+    const p = artifact.profile;
+    need(p && Array.isArray(p.team) && p.team.length === 1 && Array.isArray(p.certificate_sha1s) && Array.isArray(p.devices) && typeof p.get_task_allow === 'boolean' && typeof p.provisions_all === 'boolean' && Number.isFinite(Date.parse(original.created_at ?? '')) && storeProfileProblems(p, { team: p.team[0], signer: store.signer_sha1, bundle, now: Date.parse(original.created_at) }).length === 0, 'original store IPA profile verification conflict');
   }
   need(artifact && hex.test(artifact.sha256 ?? '') && artifact.name === (store.archive ?? store.artifact), 'blocked_legacy_evidence: original store artifact identity/digest missing');
+  need(artifact.name !== spec.device_artifact && artifact.name !== spec.archive && artifact.name !== spec.receipt && (!original.ipa || original.ipa.sha256 !== artifact.sha256), 'store artifact must differ from device artifact');
   const modern = files.get('testflight-upload.json');
   if (modern) {
     need(original.store.receipt_sha256 === hash(modern), 'original upload evidence digest mismatch');
     const upload = parse(modern, 'upload evidence');
     need(upload.version === version && String(upload.build) === build && upload.bundle === bundle && upload.artifact_sha256 === artifact.sha256, 'upload artifact/version/build/bundle mismatch');
-    return { strategy: 'upload-intent-v1', artifact, upload_sha256: hash(modern) };
+    return { strategy: 'upload-intent-v1', artifact, upload_sha256: hash(modern), hook_result: 'success' };
   }
   need(!original.store.receipt_sha256, 'blocked_legacy_evidence: referenced upload evidence missing');
-  // Successful upload hook followed by failed assignment is an upload attempt
-  // bound to this source/export contract, NOT proof of acceptance or membership.
-  need(original.store.uploaded === 'run' && /^hook ios\.store\.assign failed/.test(original.reason ?? '') && (exportRecord || original.store_ipa), 'blocked_legacy_evidence: original artifact-to-upload attempt join missing');
-  return { strategy: 'legacy-receipts-v1', artifact, upload_sha256: null };
+  return { strategy: 'legacy-receipts-v1', artifact, upload_sha256: null, hook_result: 'success' };
 }
 
 export function bindRecovery(request, { gh = ghDefault, git = gitRead(request.appDir), hubRoot = root, env = process.env } = {}) {
@@ -169,7 +189,9 @@ export function bindRecovery(request, { gh = ghDefault, git = gitRead(request.ap
   const policy = parsePolicy(JSON.stringify({ ...historicalPolicy, ...parserOnly }));
   const exactAttempt = receipt => receipt.repo === repo && String(receipt.run_id) === String(runId) && Number(receipt.run_attempt) === attempt && receipt.dry_run === false && receipt.hub_ref === original.hub_ref && receipt.policy === original.policy && receipt.dispatch_sha === originalRun.head_sha;
   need([original, gate, plan].every(exactAttempt) && [original.lane, gate.lane, plan.lane].join() === 'ios,gate,plan', 'original receipt attempt/source/policy conflict');
-  need(sha.test(original.sha ?? '') && original.sha === plan.sha && plan.version === original.version && plan.outcome === 'success' && gate.outcome === 'success', 'blocked_legacy_evidence: original plan/build source missing or conflicting');
+  // gate runs before plan spends the bump: buildReceipt uses GITHUB_SHA there,
+  // and config.buildSha for plan and the downstream build lanes.
+  need(gate.sha === originalRun.head_sha && sha.test(original.sha ?? '') && original.sha === plan.sha && plan.version === original.version && plan.outcome === 'success' && gate.outcome === 'success', 'blocked_legacy_evidence: original gate/plan/build source missing or conflicting');
   need(original.outcome === 'failure' && original.stage === 'deliver' && original.store?.status === 'failed' && /^hook ios\.store\.(upload|assign) failed/.test(original.reason ?? ''), 'original failure was not TestFlight upload/assignment');
   const app = policy.apps[repo];
   const currentApp = executing.policy.apps[repo];
@@ -197,7 +219,17 @@ export function bindRecovery(request, { gh = ghDefault, git = gitRead(request.ap
   if (exported) need(exactAttempt(exported) && exported.lane === 'ios-export' && exported.sha === original.sha && exported.outcome === 'success', 'mixed attempt/source store export');
   const evidence = new Map(archives['ios-out'].files);
   for (const [path, bytes] of archives['ios-receipt']?.files ?? []) { need(!evidence.has(path), 'ambiguous evidence path'); evidence.set(path, bytes); }
-  const upload = uploadBinding({ original, exported, store, files: evidence, bundle, version, build });
+  const upload = uploadBinding({ original, exported, spec: manifest.ios, files: evidence, bundle, version, build });
+  // Archives are authenticated evidence, not reviewed code. Expose only the
+  // validated JSON receipt protocol, never arbitrary archive entries/modules.
+  const inputEvidence = new Map();
+  for (const path of ['hub-receipt-ios.json', ...(exported ? ['hub-receipt-ios-export.json', store.receipt] : []), ...(evidence.has('testflight-upload.json') ? ['testflight-upload.json'] : [])]) {
+    need(validPath(path) && path.endsWith('.json'), 'adapter evidence must be JSON data');
+    const bytes = evidence.get(path);
+    const value = parse(bytes, path);
+    need(value && typeof value === 'object' && !Array.isArray(value), 'adapter evidence must be a JSON object');
+    inputEvidence.set(path, bytes);
+  }
   // Reviewed revisions may carry tests, but never overlay them or product inputs.
   for (const path of [policy.callers.manifest, policy.callers.workflow]) need(source(git, reviewedSha, path).bytes.equals(source(git, original.sha, path).bytes), 'reviewed revision changes manifest/caller contract');
   const changed = git(['diff', '--name-only', original.sha, reviewedSha]).trim().split('\n').filter(Boolean);
@@ -212,7 +244,7 @@ export function bindRecovery(request, { gh = ghDefault, git = gitRead(request.ap
   need(dependencies.some(d => d.original_sha256 !== d.reviewed_sha256 || d.original_mode !== d.reviewed_mode), 'no reviewed repair delta');
   need(source(git, original.sha, policy.callers.manifest).mode === source(git, reviewedSha, policy.callers.manifest).mode && source(git, originalRun.head_sha, policy.callers.workflow).mode === source(git, reviewedSha, policy.callers.workflow).mode, 'reviewed revision changes manifest/caller mode');
   const identity = { repo, run_id: String(runId), attempt, dispatch_sha: originalRun.head_sha, build_sha: original.sha, original_hub: { ref: original.hub_ref, commit: originalHub, policy_sha256: original.policy }, executing_hub: { ref: executing.ref, commit: executing.commit, policy_sha256: executing.policy_sha256 }, caller_sha256: callerDigest, manifest_sha256: hash(manifestBytes), tools_sha: reviewedSha, adapter, dependencies, hooks: { upload: store.upload, assign: store.assign, state: store.state ?? null }, version, build, bundle, groups, upload, archives: Object.fromEntries(Object.entries(archives).map(([name, a]) => [name, { id: a.id, sha256: a.sha256 }])), original_receipt_sha256: hash(archives['ios-out'].files.get('hub-receipt-ios.json')) };
-  return { identity, evidence, appDir, originalSha: original.sha, reviewedSha, files, adapter, git };
+  return { identity, evidence: inputEvidence, appDir, originalSha: original.sha, reviewedSha, files, adapter, git };
 }
 
 // Secretless Strategy adapter: emits only an evidence claim, never performs a
@@ -258,8 +290,13 @@ export function reviewedExecutor(binding) {
     if (!node.startsWith('/usr/')) args.push('--ro-bind', dirname(node), dirname(node));
     args.push('--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--dir', '/app', '--ro-bind', code, '/app', '--dir', '/evidence', '--ro-bind', input, '/evidence', '--chdir', '/app');
     for (const [key, value] of Object.entries({ HUB_OUT: '/evidence', HUB_VERSION: identity.version, HUB_IOS_VERSION: identity.version, HUB_IOS_BUILD: identity.build, HUB_TESTFLIGHT_GROUPS: identity.groups.join(','), HUB_RECOVERY_ARTIFACT_SHA256: identity.upload.artifact.sha256 })) args.push('--setenv', key, value);
+    const guard = join(folder, 'module-guard.mjs');
+    writeFileSync(guard, `import {registerHooks} from 'node:module';
+const allowed=new Set(${JSON.stringify(files.map(path => `file:///app/${path}`))});
+registerHooks({resolve(specifier,context,next){const result=next(specifier,context);if(!result.url.startsWith('node:')&&!allowed.has(result.url))throw Error('undeclared adapter module');return result;},load(url,context,next){if(!url.startsWith('node:')&&!allowed.has(url))throw Error('undeclared adapter module');return next(url,context);}});`, { mode: 0o400 });
+    args.push('--ro-bind', guard, '/module-guard.mjs');
     const permissions = files.map(path => `--allow-fs-read=/app/${path}`);
-    args.push('--', node, '--permission', ...permissions, '--allow-fs-read=/evidence', `/app/${adapter}`);
+    args.push('--', node, '--permission', '--disallow-code-generation-from-strings', '--allow-fs-read=/module-guard.mjs', '--import=/module-guard.mjs', ...permissions, ...[...evidence.keys()].map(path => `--allow-fs-read=/evidence/ios/${path}`), `/app/${adapter}`);
     const claim = parse(run('bwrap', args, { timeout: 30_000, maxBuffer: 1024 * 1024 }), 'offline recovery adapter');
     const expected = { schema: 1, bundle: identity.bundle, version: identity.version, build: identity.build, artifact_sha256: identity.upload.artifact.sha256, groups: identity.groups };
     need(same(Object.keys(claim).sort(), Object.keys(expected).sort()) && Object.keys(expected).every(k => same(claim[k], expected[k])), 'reviewed adapter conflicts with original evidence');
@@ -292,7 +329,8 @@ export function appleAssignment({ request = appleTransport() } = {}) {
       const app = one(apps.data, 'app');
       need(app.type === 'apps' && app.attributes?.bundleId === target.bundle, 'unknown: Apple app bundle conflict');
       const builds = await list(`/v1/builds?filter[app]=${app.id}&filter[version]=${target.build}&include=preReleaseVersion,app&limit=200`);
-      const build = one(builds.data, 'build');
+      const matches = builds.data.filter(b => b.type === 'builds' && b.attributes?.version === target.build && b.relationships?.app?.data?.id === app.id && (builds.included ?? []).some(t => t.type === 'preReleaseVersions' && t.id === b.relationships?.preReleaseVersion?.data?.id && t.attributes?.version === target.version && t.attributes.platform === 'IOS'));
+      const build = one(matches, 'exact app/build/marketing version');
       const trainId = build.relationships?.preReleaseVersion?.data?.id;
       const train = one((builds.included ?? []).filter(t => t.type === 'preReleaseVersions' && t.id === trainId), 'marketing version');
       need(build.type === 'builds' && build.attributes?.version === target.build && build.attributes.processingState === 'VALID' && build.attributes.expired === false && build.relationships?.app?.data?.id === app.id && train.attributes?.version === target.version && train.attributes.platform === 'IOS', 'unknown: Apple build identity/eligibility conflict');

@@ -11,6 +11,8 @@ import { testflightMain } from '../testflight.mjs';
 import { loadPolicy } from './lib/policy.mjs';
 import { callerHash, templateFile } from './lib/caller.mjs';
 import { testflightStep } from './commands/ios.mjs';
+import { buildReceipt } from './lib/receipt.mjs';
+import { deflateSync } from 'node:zlib';
 import { hermetic, zipOf } from './test-fixtures.mjs';
 
 hermetic();
@@ -31,7 +33,7 @@ if(x.version!=='1.2.3'||process.env.GH_TOKEN||process.env.HOME)throw Error('layo
 console.log(JSON.stringify(${JSON.stringify(goodClaim)}));\n`;
 const manifest = JSON.stringify({ schema: 2, project: { slug: 'tower-of-lost-things', name: 'Tower' }, version: { read: 'false', bump: 'false' }, ios: { bundle, export: 'false', archive: 'device.tgz', receipt: 'device.json', device: 'false', device_artifact: 'device.xcarchive', store: { archive: 'store.tgz', receipt: 'store-export.json', upload: 'node tools/store.mjs upload', assign: 'node tools/store.mjs assign' } } });
 
-function fixture({ modern = true, adapter = goodAdapter, extra = {}, originalDeps = {} } = {}) {
+function fixture({ modern = true, adapter = goodAdapter, extra = {}, originalDeps = {}, appManifest = manifest } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hub-recovery-test-'));
   const appDir = join(root, 'app'), hubRoot = join(root, 'hub');
   mkdirSync(appDir); mkdirSync(join(hubRoot, 'tools/ci'), { recursive: true });
@@ -43,7 +45,7 @@ function fixture({ modern = true, adapter = goodAdapter, extra = {}, originalDep
   const tree = ['tools/ci/policy.json', 'tools/ci/recovery.mjs', 'tools/testflight.mjs'].map(path => ({ path, type: 'blob', mode: '100644', sha: blob(readFileSync(join(hubRoot, path))) }));
   const git = args => execFileSync('git', ['--no-replace-objects', '-C', appDir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   git(['init', '-q']); git(['config', 'user.name', 'Recovery Fixture']); git(['config', 'user.email', 'fixture@example.invalid']); git(['config', 'core.hooksPath', join(root, 'no-hooks')]);
-  put(join(appDir, policy.callers.workflow), caller); put(join(appDir, policy.callers.manifest), manifest);
+  put(join(appDir, policy.callers.workflow), caller); put(join(appDir, policy.callers.manifest), appManifest);
   put(join(appDir, 'tools/store.mjs'), "throw Error('original hooks must never execute');\n");
   put(join(appDir, 'tools/recovery.mjs'), "throw Error('unrepaired adapter');\n");
   for (const [path, body] of Object.entries(originalDeps)) put(join(appDir, path), body);
@@ -58,14 +60,16 @@ function fixture({ modern = true, adapter = goodAdapter, extra = {}, originalDep
   git(['add', '--', '.']); git(['commit', '-qm', 'reviewed repair and excluded tests']);
   const reviewedSha = git(['rev-parse', 'HEAD']).trim();
   put(join(appDir, 'tools/recovery.mjs'), 'dirty local file must not execute');
-  const base = { repo, run_id: '123', run_attempt: '1', dry_run: false, dispatch_sha: dispatchSha, sha: originalSha, hub_ref: 'v1.2.48', policy: hash(policyBytes), version: '1.2.3', outcome: 'success' };
+  const receiptEnv = { GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', GITHUB_SHA: dispatchSha, HUB_REF: 'v1.2.48' };
+  const config = { dryRun: false, buildSha: originalSha };
+  const base = buildReceipt({ lane: 'fixture', config, env: receiptEnv, version: '1.2.3' });
   const ios = { ...base, lane: 'ios', outcome: 'failure', stage: 'deliver', reason: 'hook ios.store.assign failed (exit 1)', store: { status: 'failed', uploaded: 'run', version: '1.2.3', build: '55', groups: ['Owner Testing'] } };
   const upload = { bundle, version: '1.2.3', build: '55', artifact_sha256: artifactHash };
   if (modern) ios.store.receipt_sha256 = hash(JSON.stringify(upload));
-  const exported = { ...base, lane: 'ios-export', artifacts: [{ name: 'store.tgz', sha256: artifactHash }, { name: 'store-export.json', sha256: hash(JSON.stringify({ version: '1.2.3' })) }] };
+  const exported = { ...base, lane: 'ios-export', build: '55', artifacts: [{ name: 'store.tgz', sha256: artifactHash }, { name: 'store-export.json', sha256: hash(JSON.stringify({ version: '1.2.3' })) }] };
   const entries = {
     'ios-out': { 'hub-receipt-ios.json': ios, ...(modern ? { 'testflight-upload.json': upload } : {}) },
-    'gate-out': { 'hub-receipt-gate.json': { ...base, lane: 'gate', gate: { caller: callerHash(caller) } } },
+    'gate-out': { 'hub-receipt-gate.json': buildReceipt({ lane: 'gate', config: { dryRun: false }, env: receiptEnv, gate: { caller: callerHash(caller) } }) },
     'plan-out': { 'hub-receipt-plan.json': { ...base, lane: 'plan', build: '55', ios_version: '1.2.3', testflight: { groups: ['Owner Testing'] } } },
     'ios-receipt': { 'hub-receipt-ios-export.json': exported, 'store-export.json': { version: '1.2.3' } },
   };
@@ -123,8 +127,58 @@ function appleFake({ present = false, edit = () => {}, onPost = null } = {}) {
     edit(response, path, calls);
     return response;
   };
-  return { provider: appleAssignment({ request }), calls, posts: () => calls.filter(c => c.method === 'POST'), setAssigned: value => { assigned = value; } };
+  return { provider: appleAssignment({ request }), request, calls, posts: () => calls.filter(c => c.method === 'POST'), setAssigned: value => { assigned = value; } };
 }
+const macManifest = JSON.parse(manifest);
+delete macManifest.ios.export; delete macManifest.ios.archive; delete macManifest.ios.receipt;
+macManifest.ios.store = { build: 'false', artifact: 'Store.ipa', signer_sha1: 'A'.repeat(40), upload: 'node tools/store.mjs upload', assign: 'node tools/store.mjs assign' };
+function macFixture(options = {}) {
+  const f = fixture({ ...options, appManifest: JSON.stringify(options.appManifest ?? macManifest), adapter: options.adapter ?? `console.log(JSON.stringify(${JSON.stringify(goodClaim)}));` });
+  f.ios.store_ipa = { name: 'Store.ipa', sha256: artifactHash, bytes: 12, bundle, version: '1.2.3', build: '55', signer: 'A'.repeat(40), profile: { name: 'Store', team: ['TEAM'], certificate_sha1s: ['A'.repeat(40)], devices: [], provisions_all: false, get_task_allow: false, application_identifier: `TEAM.${bundle}`, expires_at: '2099-01-01T00:00:00Z' } };
+  f.refresh('ios-out'); delete f.request.artifacts['ios-receipt'];
+  return f;
+}
+
+// Exercise the actual command process with real Git, ZIP parser, release byte
+// authentication and sandbox. Only gh/op/Apple are fixture transports.
+async function executable(f, apple = appleFake()) {
+  const installation = join(f.root, 'installed');
+  cpSync(fileURLToPath(new URL('../../tools', import.meta.url)), join(installation, 'tools'), { recursive: true });
+  const tree = [];
+  const walk = dir => { for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, e.name);
+    if (e.isDirectory()) walk(path);
+    else if (e.name.endsWith('.mjs') || path.endsWith('/tools/ci/policy.json')) tree.push({ path: path.slice(installation.length + 1), type: 'blob', mode: spawnSync('test', ['-x', path]).status === 0 ? '100755' : '100644', sha: blob(readFileSync(path)) });
+  } };
+  walk(join(installation, 'tools'));
+  f.responses.set(`repos/${hub}/git/trees/${executing}?recursive=1`, { truncated: false, tree });
+  const routes = Object.fromEntries(f.responses);
+  for (const [id, remote] of f.remotes) routes[`repos/${repo}/actions/artifacts/${id}`] = remote;
+  const providerRoutes = [];
+  for (const assigned of [false, true]) {
+    apple.setAssigned(assigned);
+    const phase = {};
+    for (const path of [`/v1/apps?filter[bundleId]=${encodeURIComponent(bundle)}&limit=200`, '/v1/builds?filter[app]=app-1&filter[version]=55&include=preReleaseVersion,app&limit=200', '/v1/apps/app-1/betaGroups?include=app&limit=200', '/v1/betaGroups/group-1/relationships/builds?limit=200']) phase[path] = await apple.request('GET', path);
+    providerRoutes.push(phase);
+  }
+  const routesFile = join(f.root, 'routes.json'); writeFileSync(routesFile, JSON.stringify({ routes, providerRoutes }));
+  const bin = join(f.root, 'bin'); mkdirSync(bin);
+  const gh = join(bin, 'gh');
+  writeFileSync(gh, `#!${process.execPath}\nimport{readFileSync}from'node:fs';const a=process.argv.slice(2);if(a[0]!=='api')process.exit(99);const x=JSON.parse(readFileSync(${JSON.stringify(routesFile)})).routes[a[1]];if(!x)process.exit(98);console.log(JSON.stringify(x));`); chmodSync(gh, 0o700);
+  const callsFile = join(f.root, 'provider.jsonl');
+  const preload = join(f.root, 'private-provider.mjs');
+  writeFileSync(preload, `import{generateKeyPairSync}from'node:crypto';import{syncBuiltinESMExports}from'node:module';import cp from'node:child_process';import{appendFileSync,readFileSync}from'node:fs';
+const key=generateKeyPairSync('ec',{namedCurve:'prime256v1'}).privateKey.export({type:'pkcs8',format:'pem'});const spawn=cp.spawnSync;cp.spawnSync=(bin,args,...rest)=>bin==='op'?{status:0,stdout:args.at(-1).endsWith('/credential')?key:'fixture'}:spawn(bin,args,...rest);syncBuiltinESMExports();let assigned=false;
+const routes=JSON.parse(readFileSync(${JSON.stringify(routesFile)})).providerRoutes;
+globalThis.fetch=async(url,options)=>{const u=new URL(url);appendFileSync(${JSON.stringify(callsFile)},JSON.stringify({method:options.method,url,body:options.body})+'\\n');
+if(options.method==='POST'){if(u.pathname!=='/v1/betaGroups/group-1/relationships/builds'||options.body!==JSON.stringify({data:[{type:'builds',id:'build-1'}]}))throw Error('forbidden mutation');assigned=true;return{ok:true,status:204};}
+if(options.method!=='GET')throw Error('forbidden method');const data=routes[assigned?1:0][u.pathname+u.search];if(!data)throw Error('unhandled private route');return{ok:true,status:200,json:async()=>data};};`);
+  const path = join(f.root, 'request.json'); writeFileSync(path, JSON.stringify(f.request));
+  const result = spawnSync(process.execPath, ['--import', preload, join(installation, 'tools/testflight.mjs'), 'recover', path], { cwd: f.appDir, encoding: 'utf8', timeout: 30_000, env: { PATH: `${bin}:${process.env.PATH}`, HUB_LOCK_DIR: f.options.env.HUB_LOCK_DIR, TMPDIR: process.env.TMPDIR } });
+  const calls = existsSync(callsFile) ? readFileSync(callsFile, 'utf8').trim().split('\n').map(JSON.parse) : [];
+  return { ...result, calls, posts: calls.filter(c => c.method === 'POST') };
+}
+
 const quiet = { log: () => {}, error: () => {} };
 const invoke = (f, apple, more = {}) => recoverTestflight(f.request, { ...f.options, provider: apple.provider, ...more });
 
@@ -370,6 +424,132 @@ globalThis.fetch=async(url,options)=>{appendFileSync(${JSON.stringify(join(f.roo
     assert.match(result.stdout, /"outcome":"unknown"/);
     assert.deepEqual(readFileSync(join(f.root, 'fetch.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).map(r => r.method), ['GET']);
   } finally { f.cleanup(); }
+});
+
+test('independent review: actual CLI accepts producer dispatch/build semantics and both store layouts', async () => {
+  for (const make of [fixture, macFixture]) {
+    const f = make();
+    try {
+      assert.equal(f.entries['gate-out']['hub-receipt-gate.json'].sha, f.originalRun.head_sha);
+      assert.notEqual(f.originalRun.head_sha, f.originalSha);
+      const result = await executable(f);
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      assert.equal(result.posts.length, 1);
+    } finally { f.cleanup(); }
+  }
+});
+
+for (const [name, make, mutate, why] of [
+  ['gate SHA unrelated', fixture, f => { f.entries['gate-out']['hub-receipt-gate.json'].sha = 'f'.repeat(40); f.refresh('gate-out'); }, /gate\/plan\/build source/],
+  ['gate SHA incorrectly post-bump', fixture, f => { f.entries['gate-out']['hub-receipt-gate.json'].sha = f.originalSha; f.refresh('gate-out'); }, /gate\/plan\/build source/],
+  ['hub export build', fixture, f => { f.exported.build = '999'; f.refresh('ios-receipt'); }, /export version\/build/],
+  ['hub export version', fixture, f => { f.exported.version = '9.9.9'; f.refresh('ios-receipt'); }, /export version\/build/],
+  ['export artifact metadata', fixture, f => { f.exported.artifacts[0].build = '999'; f.refresh('ios-receipt'); }, /artifact identity/],
+  ['duplicate artifact identity', fixture, f => { f.exported.artifacts.push({ ...f.exported.artifacts[0] }); f.refresh('ios-receipt'); }, /ambiguous/],
+  ['device/store export digest', fixture, f => { f.exported.artifacts.push({ name: 'device.tgz', sha256: artifactHash }); f.refresh('ios-receipt'); }, /equals device/],
+  ['device/store IPA digest', macFixture, f => { f.ios.ipa = { verified: true, sha256: artifactHash }; f.refresh('ios-out'); }, /differ from device/],
+  ['IPA bundle', macFixture, f => { f.ios.store_ipa.bundle = 'wrong.bundle'; f.refresh('ios-out'); }, /IPA identity/],
+  ['IPA version', macFixture, f => { f.ios.store_ipa.version = '9.9.9'; f.refresh('ios-out'); }, /IPA identity/],
+  ['IPA build', macFixture, f => { f.ios.store_ipa.build = '999'; f.refresh('ios-out'); }, /IPA identity/],
+  ['IPA unverified', macFixture, f => { f.ios.store_ipa.verified = false; f.refresh('ios-out'); }, /verification/],
+  ['IPA signer', macFixture, f => { f.ios.store_ipa.signer = 'B'.repeat(40); f.refresh('ios-out'); }, /verification/],
+  ['IPA private profile', macFixture, f => { f.ios.store_ipa.profile.devices = ['ipad']; f.refresh('ios-out'); }, /profile verification/],
+  ['IPA missing profile', macFixture, f => { delete f.ios.store_ipa.profile; f.refresh('ios-out'); }, /profile verification/],
+  ['modern failed upload', fixture, f => { f.ios.reason = 'hook ios.store.upload failed (exit 1)'; f.ios.store.uploaded = null; f.refresh('ios-out'); }, /successful original upload/],
+  ['modern absent upload result', fixture, f => { delete f.ios.store.uploaded; f.refresh('ios-out'); }, /successful original upload/],
+  ['legacy failed upload', () => fixture({ modern: false }), f => { f.ios.store.uploaded = null; f.refresh('ios-out'); }, /successful original upload/],
+]) test(`independent review actual CLI refuses ${name} before provider`, async () => {
+  const f = make();
+  try {
+    mutate(f);
+    const result = await executable(f);
+    assert.equal(result.status, 1, result.stderr + result.stdout);
+    assert.match(result.stderr, why);
+    assert.deepEqual(result.calls, []);
+  } finally { f.cleanup(); }
+});
+
+for (const layout of ['export', 'mac']) test(`independent review actual CLI rejects ${layout} store/device same pathname`, async () => {
+  const m = structuredClone(layout === 'mac' ? macManifest : JSON.parse(manifest));
+  if (layout === 'mac') m.ios.device_artifact = 'Store.ipa';
+  else m.ios.archive = 'store.tgz';
+  const f = layout === 'mac' ? macFixture({ appManifest: m }) : fixture({ appManifest: JSON.stringify(m) });
+  try {
+    const result = await executable(f);
+    assert.equal(result.status, 1, result.stderr + result.stdout);
+    assert.match(result.stderr, /differ from device|must differ from ios.archive/); assert.equal(result.calls.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('independent review actual CLI refuses missing original upload hook, not a fabricated hook result', async () => {
+  const m = JSON.parse(manifest); delete m.ios.store.upload;
+  const f = fixture({ appManifest: JSON.stringify(m) });
+  try {
+    const result = await executable(f);
+    assert.equal(result.status, 1, result.stderr + result.stdout);
+    assert.match(result.stderr, /ios.store.upload is required|successful original upload/); assert.equal(result.calls.length, 0);
+  } finally { f.cleanup(); }
+});
+
+for (const [name, adapter, extra] of [
+  ['archive ESM', `import {claim} from '/evidence/ios/not-reviewed.mjs'; console.log(JSON.stringify(claim));`, [{ name: 'not-reviewed.mjs', data: `export const claim=${JSON.stringify(goodClaim)};` }]],
+  ['validated JSON import', `import x from '/evidence/ios/store-export.json' with {type:'json'};console.log(JSON.stringify(${JSON.stringify(goodClaim)}));`, []],
+  ['data URL module', `await import('data:text/javascript,export default 1');console.log(JSON.stringify(${JSON.stringify(goodClaim)}));`, []],
+]) test(`independent review actual CLI blocks undeclared ${name}`, async () => {
+  const f = fixture({ adapter });
+  try {
+    f.refresh('ios-out', [...Object.entries(f.entries['ios-out']).map(([name, value]) => ({ name, data: JSON.stringify(value) })), ...extra]);
+    const result = await executable(f);
+    assert.equal(result.status, 1, result.stderr + result.stdout);
+    assert.match(result.stderr, /bwrap failed/); assert.equal(result.calls.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('independent review actual CLI refuses corrupted local Git object bytes', async () => {
+  const f = fixture();
+  try {
+    const oid = f.git(['rev-parse', `${f.originalSha}:${policy.callers.manifest}`]).trim();
+    const path = join(f.appDir, '.git/objects', oid.slice(0, 2), oid.slice(2));
+    const m = JSON.parse(manifest); m.ios.store.assign = 'changed historical hook';
+    const bytes = Buffer.from(JSON.stringify(m)); chmodSync(path, 0o600);
+    writeFileSync(path, deflateSync(Buffer.concat([Buffer.from(`blob ${bytes.length}\0`), bytes])));
+    const result = await executable(f);
+    assert.equal(result.status, 1, result.stderr + result.stdout);
+    assert.match(result.stderr, /corrupt source object/); assert.equal(result.calls.length, 0);
+  } finally { f.cleanup(); }
+});
+
+for (const duplicate of [false, true]) test(`independent review actual CLI selects exact marketing train; duplicate exact=${duplicate}`, async () => {
+  const f = fixture(), apple = appleFake({ edit: (r, p) => {
+    if (!p.startsWith('/v1/builds?')) return;
+    r.data.push({ ...r.data[0], id: 'older-build', relationships: { ...r.data[0].relationships, preReleaseVersion: { data: { id: 'older-train' } } } });
+    r.included.push({ id: 'older-train', type: 'preReleaseVersions', attributes: { version: duplicate ? '1.2.3' : '1.2.2', platform: 'IOS' } });
+  } });
+  try {
+    const result = await executable(f, apple);
+    assert.equal(result.status, duplicate ? 3 : 0, result.stderr + result.stdout);
+    assert.equal(result.posts.length, duplicate ? 0 : 1);
+  } finally { f.cleanup(); }
+});
+
+test('normal lane same-outdir retry requires reconciliation, preserves exact/conflicting intent, and state-present skips upload', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hub-intent-retry-'));
+  try {
+    const path = join(root, 'intent.json'), calls = [];
+    const spec = { store: { upload: 'upload', assign: 'assign' } };
+    const config = { cwd: root, dryRun: false, recoveryEvidence: { path, bundle, sha256: artifactHash } };
+    const runHook = name => { calls.push(name); if (name.endsWith('upload')) throw Error('hook ios.store.upload failed (exit 1)'); };
+    const step = (extra = {}) => testflightStep({ spec, config, store: { version: '1.2.3', build: '55' }, hooks: {}, log: () => {}, runHook, ...extra });
+    assert.throws(() => step(), /upload failed/);
+    const before = readFileSync(path);
+    assert.throws(() => step(), /HUB_TESTFLIGHT_UPLOAD_RECONCILE/);
+    assert.deepEqual(calls, ['ios.store.upload']); assert.ok(readFileSync(path).equals(before));
+    assert.throws(() => step({ store: { version: '1.2.4', build: '56' } }), /HUB_TESTFLIGHT_UPLOAD_INTENT_CONFLICT/);
+    assert.ok(readFileSync(path).equals(before)); assert.equal(calls.length, 1);
+    const store = { version: '1.2.3', build: '55' };
+    step({ store, spec: { store: { ...spec.store, state: 'state' } }, runOutput: () => JSON.stringify({ present: true, version: '1.2.3', build: '55' }) });
+    assert.deepEqual(calls, ['ios.store.upload', 'ios.store.assign']); assert.equal(store.uploaded, 'earlier');
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('historical Tower absence remains blocked, never reconstructed from metadata', () => {

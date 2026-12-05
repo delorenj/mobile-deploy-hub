@@ -12,7 +12,7 @@
 // by default) and the iOS marketing version of its train (HUB_IOS_VERSION), and an app that declares ios.store.review is
 // asked, after assign, where Apple's beta review stands (waiting, in review, approved, rejected), so "uploaded" and
 // "testers can install" are told apart in the receipt.
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -206,7 +206,14 @@ export function testflightStep({ spec, config, store, storeIpa = null, hooks, up
       // positive read for this exact build before it may assign.
       if (config.recoveryEvidence) {
         const evidence = JSON.stringify({ version: store.version, build: String(store.build), bundle: config.recoveryEvidence.bundle, artifact_sha256: config.recoveryEvidence.sha256 }) + '\n';
-        writeFileSync(config.recoveryEvidence.path, evidence, { flag: 'wx', mode: 0o600 });
+        try { writeFileSync(config.recoveryEvidence.path, evidence, { flag: 'wx', mode: 0o600 }); }
+        catch (error) {
+          if (error.code !== 'EEXIST') throw error;
+          const info = lstatSync(config.recoveryEvidence.path);
+          if (!info.isFile() || info.isSymbolicLink() || readFileSync(config.recoveryEvidence.path, 'utf8') !== evidence) throw new Error('HUB_TESTFLIGHT_UPLOAD_INTENT_CONFLICT existing output differs; preserve it and reconcile the original attempt before upload');
+          store.receipt_sha256 = createHash('sha256').update(evidence).digest('hex');
+          throw new Error('HUB_TESTFLIGHT_UPLOAD_RECONCILE identical prior intent; confirm exact Apple state through ios.store.state before retry, or use assignment-only recovery with authenticated successful upload evidence; no upload called');
+        }
         store.receipt_sha256 = createHash('sha256').update(evidence).digest('hex');
       }
       runHook('ios.store.upload', spec.store.upload, { cwd: config.cwd, env: uploadHooks });

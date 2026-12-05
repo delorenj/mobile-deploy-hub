@@ -32,7 +32,7 @@ Recover Tower's failed first TestFlight delivery through a general hub recovery 
 
 ## Constraints
 
-- Preserve exact original run **and attempt**, dispatch SHA versus post-bump build SHA, manifest bytes and hook command strings, original released hub revision and policy digest, artifact identities/digests, upload provenance and the reviewed app-tool revision. See `acceptance.md` for joins and legacy evidence.
+- Preserve exact original run **and attempt**, gate dispatch SHA versus plan/iOS post-bump build SHA (per `buildReceipt`), manifest bytes and original upload/assignment hook command strings, successful original upload-hook result rather than intent alone, original released hub revision and policy digest, store/device artifact identities/digests and the reviewed app-tool revision. For export and Mac-only store layouts, every present export field or inspected IPA fact must agree with the bound bundle/version/build/signing profile. See `acceptance.md` for joins and legacy evidence. Authenticated evidence is data, not executable adapter code; only declared reviewed ESM dependencies may load.
 - Never require evidence introduced after the historical run. An absent new `testflight-upload.json` is not itself a blocker; unresolved original provenance is. Never fabricate missing receipts or silently weaken a join.
 - Recovery is assignment-only: no upload, build, bump, tag, release, workflow dispatch/rerun, install, host restart, group creation, tester invitation, external review submission, policy edit or completion/event rewrite.
 - Only an existing policy-authorized internal group is eligible. Do not reinterpret an external group as internal or expand assignment scope; unsupported policy targets block without a write.
