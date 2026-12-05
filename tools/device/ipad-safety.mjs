@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { lstatSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { liveLease, localHost, lockDir, processStart, sameHost } from '../ci/lib/lock.mjs';
 import { sleep } from '../ci/lib/pause.mjs';
 
@@ -125,9 +125,27 @@ export function context({ env = process.env, platform = process.platform, device
   return { env, fence, call, request, run };
 }
 
+// Device paths are remote identities, never host filesystem paths. Decode only
+// canonical local file URLs; reject URL parser rewrites instead of hiding them.
+const devicePath = value => {
+  if (typeof value !== 'string') fail('unreadable native device path');
+  let path = value;
+  if (value.startsWith('file:///')) {
+    try {
+      const url = new URL(value);
+      if (url.host || url.search || url.hash) fail('non-local or decorated device file URL');
+      path = fileURLToPath(url);
+      const canonicalEscapes = text => text.replace(/%[0-9a-f]{2}/gi, escape => escape.toUpperCase());
+      if (canonicalEscapes(pathToFileURL(path).href) !== canonicalEscapes(value)) fail('non-canonical device file URL');
+    } catch { fail('unreadable native device file URL'); }
+  }
+  if (!path.startsWith('/') || /[\x00-\x1f\x7f-\x9f\\]/.test(path) || path.includes('//')
+    || path.split('/').some(part => part === '.' || part === '..')) fail('unrecognized native device path');
+  return path;
+};
 const appPath = url => {
-  const path = url?.startsWith('file://') ? fileURLToPath(url) : url;
-  if (typeof path !== 'string' || !/^\/private\/var\/containers\/Bundle\/Application\/[A-Fa-f0-9-]+\/[^/]+\.app\/?$/.test(path)) fail('installed app has no unambiguous bundle container identity');
+  const path = devicePath(url);
+  if (!/^\/private\/var\/containers\/Bundle\/Application\/[A-Fa-f0-9-]+\/[^/]+\.app\/?$/.test(path)) fail('installed app has no unambiguous bundle container identity');
   return path.replace(/\/$/, '');
 };
 export async function identity(ctx, signal) {
@@ -146,7 +164,13 @@ export async function processes(ctx, app, signal) {
   const doc = await ctx.call(['device', 'info', 'processes', '--device', UDID], signal);
   const rows = doc?.result?.runningProcesses;
   if (!Array.isArray(rows) || rows.some(row => typeof row.executable !== 'string' || !Number.isSafeInteger(row.processIdentifier) || row.processIdentifier <= 0)) fail('unreadable process inquiry');
-  return rows.filter(row => row.executable.startsWith(`${app.path}/`));
+  const target = appPath(app.path);
+  const normalized = rows.map(row => {
+    const executable = devicePath(row.executable);
+    if (executable.endsWith('/')) fail('native process executable is not a file path');
+    return { ...row, executable };
+  });
+  return normalized.filter(row => row.executable.startsWith(`${target}/`));
 }
 export async function stopped(ctx, app, signal) {
   sameIdentity(app, await identity(ctx, signal));

@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { acquireLease, liveLease, processStart, releaseLease, reserve, withLock } from '../ci/lib/lock.mjs';
@@ -36,11 +37,11 @@ async function fixture(t) {
     if (control.outcome === kind) return { info: { outcome: 'failed' } };
     if (kind === 'device info apps') {
       if (control.badApps) return ok({ apps: [] });
-      return ok({ apps: [{ bundleIdentifier: BUNDLE, version: '1.0.7', bundleVersion: '45', url: control.path ?? `file://${bundlePath}/` }] });
+      return ok({ apps: [{ bundleIdentifier: BUNDLE, version: '1.0.7', bundleVersion: '45', url: pathToFileURL(`${control.path ?? bundlePath}/`).href }] });
     }
     if (kind === 'device info processes') {
       if (control.badProcesses) return ok({});
-      return ok({ runningProcesses: control.running ? [{ processIdentifier: control.pid, executable: `${control.path ?? bundlePath}/TowerOfLostThings` }] : [] });
+      return ok({ runningProcesses: [...(control.running ? [{ processIdentifier: control.pid, executable: control.executable ?? pathToFileURL(`${control.path ?? bundlePath}/TowerOfLostThings`).href }] : []), ...(control.otherProcesses ?? [])] });
     }
     if (kind === 'device process terminate') { if (!control.wontStop) control.running = false; return ok({}); }
     if (kind === 'device copy from') {
@@ -124,6 +125,100 @@ test('healthy stopped PRE-LAUNCH backup, installed identity, normal tap/drag, en
   assert.deepEqual(bytes(f), original);
   assert.equal(f.control.running, false);
 });
+
+for (const appName of ['TowerOfLostThings', 'Tower of Lost Things #1 % café']) {
+  test(`native file URL process identity fences stop/backup/verify/restore/foreground: ${appName}`, async t => {
+    const f = await fixture(t); f.control.path = bundlePath.replace('TowerOfLostThings', appName);
+    // Redacted Xcode 27.2 shapes include system binaries and the same app name
+    // in another installation. Only the exact installed container is ours.
+    f.control.otherProcesses = [
+      { executable: 'file:///sbin/launchd', processIdentifier: 1 },
+      { executable: pathToFileURL(`${f.control.path.replace('AAAAAAAA', 'BBBBBBBB')}/TowerOfLostThings`).href, processIdentifier: 1700 },
+      { executable: pathToFileURL(`${f.control.path}.other/TowerOfLostThings`).href, processIdentifier: 1701 },
+    ];
+    await f.backup();
+    assert.equal(f.control.running, false);
+    assert.deepEqual(f.calls.filter(a => a[2] === 'terminate').map(a => a.at(-1)), ['1610']);
+    assert.equal(loadBackup(f.backupDir).journal.identity.path, f.control.path);
+    f.control.running = true; f.control.wontStop = true; f.calls.length = 0;
+    await assert.rejects(f.save('verify', f.backupDir), /still running/);
+    await assert.rejects(f.save('restore', f.backupDir), /still running/);
+    assert.equal(f.writes().length, 0);
+    f.control.wontStop = false; await f.save('restore', f.backupDir);
+    assert.equal(f.control.running, false); f.writeRunner();
+    await f.wda('launch', f.shot('native-before')); await f.wda('tap', '1', '2', f.shot('native-after')); await f.wda('end');
+  });
+}
+for (const executable of ['relative/Target', 'https://example.invalid/Target', 'file://foreign/private/Target', 'file:///private/Target?query', 'file:///private/Target#fragment', 'file:///private/Target%2fchild', 'file:///private/Target%00', 'file:///private/%ZZ', 'file:///private/../Target', '/private//Target', '/private/./Target', '/private/../Target', 'file:/private/Target', 'file:///private/Target\\name']) {
+  test(`unrecognized process path aborts before backup copy or restore mutation: ${executable}`, async t => {
+    const f = await fixture(t); await f.backup();
+    f.control.otherProcesses = [{ executable, processIdentifier: 1700 }]; f.calls.length = 0;
+    await assert.rejects(f.save('restore', f.backupDir));
+    await assert.rejects(f.save('backup', join(f.root, 'invalid-S0')));
+    assert(!f.calls.some(a => a[2] === 'terminate' || a[1] === 'copy'));
+  });
+}
+
+const launchFailurePhases = ['process-inquiry', 'no-process', 'ambiguous-process', 'identity', 'identity-changed', 'state', 'active-app', 'screenshot-http', 'screenshot', 'final-identity', 'capture-write'];
+for (const phase of launchFailurePhases) {
+  test(`post-create ${phase} failure retains owned cleanup-only session without input authority`, async t => {
+    const f = await fixture(t); await f.backup(); f.writeRunner();
+    f.control.onRequest = path => {
+      if (path === '/session') {
+        if (phase === 'process-inquiry') f.control.fail = 'device info processes';
+        if (phase === 'identity') f.control.fail = 'device info apps';
+        if (phase === 'no-process') f.control.onCall = args => { if (args[2] === 'processes') f.control.running = false; };
+        if (phase === 'ambiguous-process') f.control.otherProcesses = [{ executable: pathToFileURL(`${bundlePath}/SecondProcess`).href, processIdentifier: 1700 }];
+        if (phase === 'identity-changed') f.control.path = bundlePath.replace('AAAAAAAA', 'BBBBBBBB');
+      }
+      if (phase === 'screenshot-http' && path.endsWith('/screenshot')) f.control.httpError = path;
+      if (phase === 'state' && path.endsWith('/wda/apps/state')) f.control.background = true;
+      if (phase === 'active-app' && path.endsWith('/wda/activeAppInfo')) f.control.foreign = true;
+      if (phase === 'screenshot' && path.endsWith('/screenshot')) f.control.badPng = true;
+      if (phase === 'final-identity' && path.endsWith('/screenshot')) f.control.fail = 'device info apps';
+    };
+    if (phase === 'capture-write') writeFileSync(f.shot('failure'), 'prior evidence');
+    await assert.rejects(f.wda('launch', f.shot('failure')));
+    const receipt = JSON.parse(readFileSync(join(f.state, 'session.json')));
+    assert.equal(receipt.id, 'fixture-session'); assert.equal(receipt.cleanup_only, true);
+    const httpCount = f.http.length;
+    for (const args of [['shot', f.shot('bad')], ['tap', '1', '2', f.shot('bad')], ['drag', '1', '2', '3', '4', f.shot('bad')]]) await assert.rejects(f.wda(...args), /cleanup/);
+    assert.equal(f.http.length, httpCount, 'cleanup receipt grants no foreground/input/capture requests');
+    // Cleanup deliberately does not require the failed identity inquiry.
+    await f.wda('end'); assert.equal(f.http.at(-1)[1], 'DELETE');
+    assert.equal(JSON.parse(readFileSync(join(f.state, 'session.json'))).ended, true);
+    await assert.rejects(f.wda('end'), /stale/);
+  });
+}
+for (const defect of ['lease-expired-on-reply', 'runner-reused-on-reply']) {
+  test(`successful creation is journaled before post-response authority refusal: ${defect}`, async t => {
+    const f = await fixture(t); await f.backup(); const runner = f.writeRunner();
+    f.control.onRequest = path => {
+      if (path !== '/session') return;
+      if (defect === 'lease-expired-on-reply') f.owner({ expires_at: new Date(0).toISOString() });
+      else { runner.child.start = 'reused'; writeFileSync(join(f.state, 'runner.json'), JSON.stringify(runner)); }
+    };
+    await assert.rejects(f.wda('launch', f.shot('failure')));
+    const receipt = JSON.parse(readFileSync(join(f.state, 'session.json')));
+    assert.equal(receipt.id, 'fixture-session'); assert.equal(receipt.cleanup_only, true);
+    const before = f.http.length;
+    await assert.rejects(f.wda('end')); assert.equal(f.http.length, before, 'journal is not a lifetime/Lease bypass');
+  });
+}
+for (const defect of ['foreign-lease', 'reused-runner', 'foreign-receipt', 'delete-error']) {
+  test(`cleanup-only session still requires live ownership and acknowledged deletion: ${defect}`, async t => {
+    const f = await fixture(t); await f.backup(); const runner = f.writeRunner();
+    f.control.onRequest = path => { if (path === '/session') f.control.fail = 'device info processes'; };
+    await assert.rejects(f.wda('launch', f.shot('failure'))); const httpCount = f.http.length;
+    if (defect === 'foreign-lease') f.owner({ lease_id: 'l-foreign' });
+    if (defect === 'reused-runner') { runner.child.start = 'reused'; writeFileSync(join(f.state, 'runner.json'), JSON.stringify(runner)); }
+    if (defect === 'foreign-receipt') { const p = join(f.state, 'session.json'); const s = JSON.parse(readFileSync(p)); s.lease.id = 'l-foreign'; writeFileSync(p, JSON.stringify(s)); }
+    if (defect === 'delete-error') f.control.wdaError = '/session/fixture-session';
+    await assert.rejects(f.wda('end'));
+    assert.notEqual(JSON.parse(readFileSync(join(f.state, 'session.json'))).ended, true);
+    if (defect !== 'delete-error') assert.equal(f.http.length, httpCount);
+  });
+}
 
 test('backup retry refuses existing complete or partial destination without losing original bytes/journal', async t => {
   const f = await fixture(t); await f.backup();
@@ -338,22 +433,31 @@ test('launcher death tears down a descendant retaining stdout before the deadlin
 
 // These run unchanged CLIs/watchdog in a private network namespace; no Mac,
 // device tools, live lock root or shared listening port is reachable.
-for (const existingSession of [false, true]) {
-  test(`nested watchdog retires authorization on launcher exit with inherited pipes (${existingSession ? 'existing tap session' : 'new launch'})`, { timeout: 20_000 }, async t => {
+const cliCases = [
+  { label: 'nested watchdog retires authorization on launcher exit with inherited pipes (new launch)' },
+  { label: 'nested watchdog retires authorization on launcher exit with inherited pipes (existing tap session)', existingSession: true },
+  { label: 'native URL entrypoints stop exact escaped installed container before backup/restore and prove foreground', native: true },
+  ...launchFailurePhases.map(phase => ({ label: `real entrypoint end cleans owned session after post-create ${phase} failure`, phase })),
+];
+for (const scenario of cliCases) {
+  test(scenario.label, { timeout: 25_000 }, async t => {
     if (process.platform !== 'linux' || spawnSync('bwrap', ['--version']).status !== 0) {
       t.skip('executable macOS-platform fixture needs Linux bubblewrap network isolation'); return;
     }
-    const f = await fixture(t); await f.backup();
+    const f = await fixture(t);
+    if (scenario.native) f.control.path = bundlePath.replace('TowerOfLostThings', 'Tower of Lost Things #1 % café');
+    if (!scenario.native) await f.backup();
     const bin = join(f.root, 'bin'); mkdirSync(bin);
     const deviceDir = join(f.root, 'device'); mkdirSync(deviceDir);
     for (const [name, data] of f.device) writeFileSync(join(deviceDir, name), data);
-    writeFileSync(join(f.root, 'model.json'), JSON.stringify({ running: false, pid: 1610 }));
+    writeFileSync(join(f.root, 'model.json'), JSON.stringify({ running: !!scenario.native, pid: 1610 }));
     writeFileSync(join(f.root, 'platform.mjs'), "Object.defineProperty(process, 'platform', { value: 'darwin' });\n");
-    writeFileSync(join(f.root, 'settings.json'), JSON.stringify({ bundlePath, bundle: BUNDLE, png, source: resolve('tools/device/ipad-wda.mjs'), existingSession }));
+    writeFileSync(join(f.root, 'settings.json'), JSON.stringify({ bundlePath: f.control.path ?? bundlePath, bundle: BUNDLE, png, source: resolve('tools/device/ipad-wda.mjs'), ...scenario }));
     // A real HTTP descendant deliberately inherits the launcher's stdout/stderr.
     async function fakeTools() {
-      const { readFileSync, writeFileSync } = await import('node:fs');
+      const { readFileSync, writeFileSync, appendFileSync } = await import('node:fs');
       const { join, basename } = await import('node:path');
+      const { pathToFileURL } = await import('node:url');
       const { spawn } = await import('node:child_process');
       const root = process.env.FIXTURE_ROOT;
       const settings = JSON.parse(readFileSync(join(root, 'settings.json')));
@@ -365,12 +469,22 @@ for (const existingSession of [false, true]) {
         const kind = args.slice(args.indexOf('device'), args.indexOf('device') + 3).join(' ');
         const value = key => args[args.indexOf(key) + 1];
         const state = model(); let result = {};
-        if (kind === 'device info apps') result = { apps: [{ bundleIdentifier: settings.bundle, version: '1.0.7', bundleVersion: '45', url: `file://${settings.bundlePath}/` }] };
-        else if (kind === 'device info processes') result = { runningProcesses: state.running ? [{ processIdentifier: state.pid, executable: `${settings.bundlePath}/TowerOfLostThings` }] : [] };
-        else if (kind === 'device process terminate') { state.running = false; writeFileSync(modelPath, JSON.stringify(state)); }
+        appendFileSync(join(root, 'device.jsonl'), `${JSON.stringify({ kind, args, running: state.running })}\n`);
+        if (state.created && ((settings.phase === 'process-inquiry' && kind === 'device info processes') || (['identity', 'final-identity'].includes(settings.phase) && state.failIdentity && kind === 'device info apps'))) process.exit(17);
+        const installedPath = state.created && settings.phase === 'identity-changed' ? settings.bundlePath.replace('AAAAAAAA', 'BBBBBBBB') : settings.bundlePath;
+        if (kind === 'device info apps') result = { apps: [{ bundleIdentifier: settings.bundle, version: '1.0.7', bundleVersion: '45', url: pathToFileURL(`${installedPath}/`).href }] };
+        else if (kind === 'device info processes') result = { runningProcesses: [
+          { executable: 'file:///sbin/launchd', processIdentifier: 1 },
+          { executable: pathToFileURL(`${settings.bundlePath.replace('AAAAAAAA', 'BBBBBBBB')}/TowerOfLostThings`).href, processIdentifier: 1700 },
+          ...(state.running ? [{ processIdentifier: state.pid, executable: pathToFileURL(`${settings.bundlePath}/TowerOfLostThings`).href }] : []),
+          ...(state.created && settings.phase === 'ambiguous-process' ? [{ processIdentifier: 1701, executable: pathToFileURL(`${settings.bundlePath}/SecondProcess`).href }] : []),
+        ] };
+        else if (kind === 'device process terminate') { assertStoppedPid(value('--pid')); state.running = false; writeFileSync(modelPath, JSON.stringify(state)); }
         else if (kind === 'device copy from') writeFileSync(value('--destination'), readFileSync(join(root, 'device', value('--source').split('/').at(-1))));
+        else if (kind === 'device copy to') writeFileSync(join(root, 'device', value('--destination').split('/').at(-1)), readFileSync(value('--source')));
         else throw new Error(`unexpected device command: ${args}`);
         writeFileSync(value('--json-output'), JSON.stringify({ info: { outcome: 'success' }, result })); return;
+        function assertStoppedPid(pid) { if (Number(pid) !== state.pid) throw new Error('unrelated process termination'); }
       }
       if (name === 'xcodebuild') {
         writeFileSync(join(root, 'launcher.pid'), String(process.pid));
@@ -391,14 +505,17 @@ for (const existingSession of [false, true]) {
       createServer(async (req, res) => {
         for await (const chunk of req) { /* consume the complete request */ }
         appendFileSync(join(root, 'http.jsonl'), `${req.url}\n`);
-        const state = JSON.parse(readFileSync(join(root, 'model.json'))); let value;
-        if (req.url === '/session') { state.running = true; state.pid++; writeFileSync(join(root, 'model.json'), JSON.stringify(state)); value = { sessionId: 'nested-fixture' }; }
-        else if (req.url.endsWith('/wda/apps/state')) value = 4;
-        else if (req.url.endsWith('/wda/activeAppInfo')) value = { bundleId: settings.bundle, pid: state.pid };
-        else if (req.url.endsWith('/screenshot')) value = settings.png;
+        const modelPath = join(root, 'model.json');
+        const state = JSON.parse(readFileSync(modelPath)); let value;
+        if (req.url === '/session') { state.running = settings.phase !== 'no-process'; state.created = true; state.failIdentity = settings.phase === 'identity'; state.pid++; value = { sessionId: 'nested-fixture' }; }
+        else if (req.method === 'DELETE' && req.url === '/session/nested-fixture') { state.deleted = true; value = null; }
+        else if (req.url.endsWith('/wda/apps/state')) value = settings.phase === 'state' ? 3 : 4;
+        else if (req.url.endsWith('/wda/activeAppInfo')) value = { bundleId: settings.phase === 'active-app' ? 'foreign.bundle' : settings.bundle, pid: state.pid };
+        else if (req.url.endsWith('/screenshot')) { value = settings.phase === 'screenshot' ? 'bm90LWltYWdl' : settings.png; if (settings.phase === 'final-identity') state.failIdentity = true; }
         else if (req.url.endsWith('/actions')) value = null;
         else throw new Error(`unexpected WDA route: ${req.url}`);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ value }));
+        writeFileSync(modelPath, JSON.stringify(state));
+        res.writeHead(settings.phase === 'screenshot-http' && req.url.endsWith('/screenshot') ? 500 : 200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ value }));
       }).listen(8100, '127.0.0.1', () => console.log('ServerURLHere->http://127.0.0.1:8100<-ServerURLHere'));
     }
     const fake = join(f.root, 'fake.mjs');
@@ -412,8 +529,16 @@ for (const existingSession of [false, true]) {
       const { join } = await import('node:path');
       const { setTimeout: sleep } = await import('node:timers/promises');
       const root = process.env.FIXTURE_ROOT;
-      const { source, existingSession } = JSON.parse(readFileSync(join(root, 'settings.json')));
+      const { source, existingSession, native, phase } = JSON.parse(readFileSync(join(root, 'settings.json')));
       const state = join(root, 'touch'), receipt = join(state, 'runner.json');
+      const modelPath = join(root, 'model.json');
+      const model = () => JSON.parse(readFileSync(modelPath));
+      const save = (...args) => spawnSync(process.execPath, [source.replace('ipad-wda.mjs', 'ipad-tower-save.mjs'), ...args, join(root, 'S0')], { encoding: 'utf8', timeout: 8000 });
+      if (native) {
+        const backup = save('backup'); assert.equal(backup.status, 0, backup.stderr);
+        assert.equal(model().running, false, 'actual backup must stop native file-URL target');
+        assert(readFileSync(join(root, 'device.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).filter(e => e.kind === 'device copy from').every(e => !e.running));
+      }
       let output = '', record;
       const runner = spawn(process.execPath, [source, 'runner', state, join(root, 'S0'), '/fixture/WebDriverAgent.xcodeproj', '/fixture/dd']);
       runner.stdout.on('data', bytes => { output += bytes; }); runner.stderr.on('data', bytes => { output += bytes; });
@@ -429,10 +554,33 @@ for (const existingSession of [false, true]) {
       const cli = (...args) => spawnSync(process.execPath, [source, args[0], state, ...args.slice(1)], { encoding: 'utf8', timeout: 5000 });
       try {
         await wait(() => existsSync(receipt)); record = JSON.parse(readFileSync(receipt));
-        if (existingSession) {
+        if (phase) {
+          const capture = join(root, 'failure.png'); if (phase === 'capture-write') writeFileSync(capture, 'prior evidence');
+          const launch = cli('launch', capture); assert.equal(launch.status, 1, launch.stdout);
+          const session = JSON.parse(readFileSync(join(state, 'session.json')));
+          assert.equal(session.id, 'nested-fixture'); assert.equal(session.cleanup_only, true);
+          const httpBefore = readFileSync(join(root, 'http.jsonl'), 'utf8');
+          for (const args of [['shot', join(root, 'bad.png')], ['tap', '1', '2', join(root, 'bad.png')], ['drag', '1', '2', '3', '4', join(root, 'bad.png')]]) {
+            const rejected = cli(...args); assert.equal(rejected.status, 1); assert.match(rejected.stderr, /cleanup/);
+          }
+          assert.equal(readFileSync(join(root, 'http.jsonl'), 'utf8'), httpBefore);
+          const end = cli('end'); assert.equal(end.status, 0, end.stderr); assert.equal(model().deleted, true);
+          assert.equal(JSON.parse(readFileSync(join(state, 'session.json'))).ended, true);
+          return;
+        }
+        if (existingSession || native) {
           for (const args of [['launch', join(root, 'before.png')], ['tap', '10', '20', join(root, 'healthy-tap.png')]]) {
             const result = cli(...args); assert.equal(result.status, 0, result.stderr);
           }
+        }
+        if (native) {
+          const end = cli('end'); assert.equal(end.status, 0, end.stderr);
+          const restore = save('restore'); assert.equal(restore.status, 0, restore.stderr);
+          assert.equal(model().running, false);
+          const events = readFileSync(join(root, 'device.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+          assert.equal(events.filter(e => e.kind === 'device copy to').length, 5);
+          assert(events.filter(e => e.kind === 'device copy to').every(e => !e.running));
+          return;
         }
         const launcher = Number(readFileSync(join(root, 'launcher.pid'))), server = Number(readFileSync(join(root, 'server.pid')));
         const httpBefore = existsSync(join(root, 'http.jsonl')) ? readFileSync(join(root, 'http.jsonl'), 'utf8') : '';

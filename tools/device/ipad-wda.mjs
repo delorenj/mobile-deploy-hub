@@ -24,7 +24,7 @@ function runnerFence(ctx, dir) {
     return current;
   } };
 }
-export async function wda(ctx, runner, path, body, signal) {
+export async function wda(ctx, runner, path, body, signal, onReply = () => {}) {
   signal.throwIfAborted(); ctx.fence.check();
   const response = await ctx.request(`${runner.url.replace(/\/$/, '')}${path}`, {
     method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json' },
@@ -33,8 +33,11 @@ export async function wda(ctx, runner, path, body, signal) {
   });
   if (!response.ok) fail(`WDA HTTP ${response.status}: ${path}`);
   const doc = await response.json();
-  signal.throwIfAborted(); ctx.fence.check();
   if (!doc || !Object.hasOwn(doc, 'value') || (doc.status !== undefined && doc.status !== 0) || doc.value?.error) fail(`WDA failed ${path}: ${doc?.value?.error ?? 'invalid response'}`);
+  // Record successful creation before any post-response fence can refuse it.
+  // This local receipt preserves recovery evidence, never extends authority.
+  onReply(doc);
+  signal.throwIfAborted(); ctx.fence.check();
   return doc;
 }
 async function foreground(ctx, runner, session, signal) {
@@ -118,12 +121,17 @@ export async function wdaMain(args, options = {}) {
       sameIdentity(backup.journal.identity, await identity(ctx, signal));
       await stop(ctx, backup.journal.identity, signal);
       await verifyBackup(ctx, backup, signal);
-      const reply = await wda(ctx, runner, '/session', { capabilities: { alwaysMatch: { bundleId: BUNDLE, shouldWaitForQuiescence: false } } }, signal);
-      const id = reply.sessionId ?? reply.value?.sessionId;
-      if (typeof id !== 'string' || !/^[A-Za-z0-9-]{1,128}$/.test(id)) fail('WDA did not create a valid session');
+      let cleanup;
+      await wda(ctx, runner, '/session', { capabilities: { alwaysMatch: { bundleId: BUNDLE, shouldWaitForQuiescence: false } } }, signal, reply => {
+        const id = reply.sessionId ?? reply.value?.sessionId;
+        if (typeof id !== 'string' || !/^[A-Za-z0-9-]{1,128}$/.test(id)) fail('WDA did not create a valid session');
+        // This receipt grants DELETE only until all fresh-session checks succeed.
+        cleanup = { id, cleanup_only: true, lease: runner.lease, supervisor: runner.supervisor, child: runner.child, created_at: new Date().toISOString() };
+        writeFileSync(sessionPath, `${JSON.stringify(cleanup, null, 2)}\n`, { mode: 0o600 });
+      });
       const rows = await processes(ctx, backup.journal.identity, signal);
       if (rows.length !== 1) fail('fresh launch has no unique installed target process');
-      const session = { id, identity: backup.journal.identity, pid: rows[0].processIdentifier, lease: runner.lease, supervisor: runner.supervisor, child: runner.child, created_at: new Date().toISOString() };
+      const session = { ...cleanup, cleanup_only: false, identity: backup.journal.identity, pid: rows[0].processIdentifier };
       await foreground(ctx, runner, session, signal);
       await screenshot(ctx, runner, session, resolve(out), signal);
       writeFileSync(sessionPath, `${JSON.stringify(session, null, 2)}\n`, { mode: 0o600 });
@@ -141,6 +149,7 @@ export async function wdaMain(args, options = {}) {
       writeFileSync(sessionPath, `${JSON.stringify({ ...session, ended: true })}\n`, { mode: 0o600 });
       return;
     }
+    if (session.cleanup_only !== false || !session.identity || !Number.isSafeInteger(session.pid) || session.pid <= 0) fail('session is cleanup-only; end it before stopping the runner');
     const count = action === 'tap' ? 3 : action === 'drag' ? 5 : 1;
     if (rest.length !== count) fail(`${action} has wrong argument count`);
     const out = resolve(rest.at(-1));

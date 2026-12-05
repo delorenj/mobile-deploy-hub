@@ -8,6 +8,12 @@ save safety, or current exclusive ownership. Source regressions are not physical
 acceptance. MOBI-57 still needs independent candidate review and a fresh supervised
 physical proof; gameplay belongs to TOLT-258 / TOLT PM.
 
+The native attempt against `16c9b4f` was rejected and independently recovered:
+its raw executable-URL comparison missed a live process, so that S0 is **not a
+qualified stopped baseline**, despite byte equality. Post-create identity failure
+also exposed missing cleanup receipts. Do not reuse that attempt/session as proof;
+the fixes below require a new reviewed candidate and fresh stopped S0.
+
 This route controls only the installed `io.lasertoast.tolt` on QA iPad
 `00008112-000138390CFB401E`. It never installs, builds the game, changes versions,
 erases data, or touches `io.automaticai.towerofdumbthings`. It uses Node 24 ESM on
@@ -91,8 +97,11 @@ node tools/device/ipad-tower-save.mjs verify "$PROOF/S0"
 ```
 
 The helper freshly resolves the bundle id to its installed container/version/build,
-terminates only processes in that exact bundle path, **confirms stopped**, copies
-all five save/bookkeeping files, hashes them, and confirms a second device read
+normalizes native `file:///...` executable URLs (including escaped names) to
+validated absolute device paths, and terminates only processes in that exact bundle
+path. Unrecognized/decorated/non-local paths refuse the whole inquiry, never imply
+stopped. It **confirms stopped**, copies all five save/bookkeeping files, hashes
+them, and confirms a second device read
 while stopped before publishing `journal.json` and `SHA256SUMS`.
 Files are `progress.json`, `discovery-identity.json`,
 `native-launch-installation.json`, `native-launch-outbox.json`, `diag.log` under
@@ -143,8 +152,12 @@ rotated portrait app image. Determine orientation from the fresh image, not an o
 coordinate. Normal W3C touch actions use pointer type `touch`; `/wda/tap/0` was not
 available in the historical runner.
 
-`launch` checks the stopped S0 before session creation. It records the fresh
-installed bundle container/version/build and new process in `touch/session.json`.
+`launch` checks the stopped S0 before session creation. On successful creation it
+immediately records the valid session id and current Lease/runner lifetimes as a
+**cleanup-only** `touch/session.json`. Failed later identity/foreground/capture
+checks leave that receipt usable by `end`, but never by input or capture commands.
+Only after all launch checks/capture succeed is it promoted to a ready receipt
+with fresh installed bundle container/version/build and process identity.
 Every gesture/capture checks that same process, WDA app state `4`, and active app
 bundle/PID. Transport, HTTP, JSON, WDA protocol/session/gesture or foreground errors
 are failures; a later screenshot cannot mask them. Evidence filenames must be new.
@@ -157,6 +170,11 @@ bookkeeping, even if no gesture succeeds. TOLT-258 alone owns gameplay acceptanc
 ```sh
 node tools/device/ipad-wda.mjs end "$PROOF/touch"
 ```
+
+Run `end` even when `launch` failed after session creation: it deletes only the
+recorded owned session, without requiring the identity checks that just failed.
+It still requires the same live Lease and runner lifetimes and acknowledged WDA
+deletion; an empty/invalid receipt is not cleanup authority.
 
 Then Ctrl-C the supervisor in shell A and wait for it to exit; the expected
 `REFUSED: ... interrupted` is a nonzero shutdown, not touch success. Never kill
