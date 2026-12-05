@@ -336,6 +336,133 @@ test('launcher death tears down a descendant retaining stdout before the deadlin
   if (processStart(pid)) assert.match(readFileSync(`/proc/${pid}/stat`, 'utf8'), /\) Z /);
 });
 
+// These run unchanged CLIs/watchdog in a private network namespace; no Mac,
+// device tools, live lock root or shared listening port is reachable.
+for (const existingSession of [false, true]) {
+  test(`nested watchdog retires authorization on launcher exit with inherited pipes (${existingSession ? 'existing tap session' : 'new launch'})`, { timeout: 20_000 }, async t => {
+    if (process.platform !== 'linux' || spawnSync('bwrap', ['--version']).status !== 0) {
+      t.skip('executable macOS-platform fixture needs Linux bubblewrap network isolation'); return;
+    }
+    const f = await fixture(t); await f.backup();
+    const bin = join(f.root, 'bin'); mkdirSync(bin);
+    const deviceDir = join(f.root, 'device'); mkdirSync(deviceDir);
+    for (const [name, data] of f.device) writeFileSync(join(deviceDir, name), data);
+    writeFileSync(join(f.root, 'model.json'), JSON.stringify({ running: false, pid: 1610 }));
+    writeFileSync(join(f.root, 'platform.mjs'), "Object.defineProperty(process, 'platform', { value: 'darwin' });\n");
+    writeFileSync(join(f.root, 'settings.json'), JSON.stringify({ bundlePath, bundle: BUNDLE, png, source: resolve('tools/device/ipad-wda.mjs'), existingSession }));
+    // A real HTTP descendant deliberately inherits the launcher's stdout/stderr.
+    async function fakeTools() {
+      const { readFileSync, writeFileSync } = await import('node:fs');
+      const { join, basename } = await import('node:path');
+      const { spawn } = await import('node:child_process');
+      const root = process.env.FIXTURE_ROOT;
+      const settings = JSON.parse(readFileSync(join(root, 'settings.json')));
+      const modelPath = join(root, 'model.json');
+      const args = process.argv.slice(2), name = basename(process.argv[1]);
+      const model = () => JSON.parse(readFileSync(modelPath));
+      if (name === 'ioreg') { console.log('"IOPlatformUUID" = "PRIVATE-FIXTURE"'); return; }
+      if (name === 'xcrun') {
+        const kind = args.slice(args.indexOf('device'), args.indexOf('device') + 3).join(' ');
+        const value = key => args[args.indexOf(key) + 1];
+        const state = model(); let result = {};
+        if (kind === 'device info apps') result = { apps: [{ bundleIdentifier: settings.bundle, version: '1.0.7', bundleVersion: '45', url: `file://${settings.bundlePath}/` }] };
+        else if (kind === 'device info processes') result = { runningProcesses: state.running ? [{ processIdentifier: state.pid, executable: `${settings.bundlePath}/TowerOfLostThings` }] : [] };
+        else if (kind === 'device process terminate') { state.running = false; writeFileSync(modelPath, JSON.stringify(state)); }
+        else if (kind === 'device copy from') writeFileSync(value('--destination'), readFileSync(join(root, 'device', value('--source').split('/').at(-1))));
+        else throw new Error(`unexpected device command: ${args}`);
+        writeFileSync(value('--json-output'), JSON.stringify({ info: { outcome: 'success' }, result })); return;
+      }
+      if (name === 'xcodebuild') {
+        writeFileSync(join(root, 'launcher.pid'), String(process.pid));
+        spawn(process.execPath, [process.argv[1], 'http-server'], { stdio: ['ignore', 1, 2] });
+        process.once('SIGUSR1', () => process.exit(7));
+        await new Promise(() => { setInterval(() => {}, 1000); });
+      }
+      throw new Error(`unexpected fixture tool: ${name}`);
+    }
+    // Dispatch the HTTP role before tool-name handling to avoid launcher recursion.
+    async function httpServer() {
+      const { readFileSync, writeFileSync, appendFileSync } = await import('node:fs');
+      const { join } = await import('node:path');
+      const { createServer } = await import('node:http');
+      const root = process.env.FIXTURE_ROOT;
+      const settings = JSON.parse(readFileSync(join(root, 'settings.json')));
+      writeFileSync(join(root, 'server.pid'), String(process.pid));
+      createServer(async (req, res) => {
+        for await (const chunk of req) { /* consume the complete request */ }
+        appendFileSync(join(root, 'http.jsonl'), `${req.url}\n`);
+        const state = JSON.parse(readFileSync(join(root, 'model.json'))); let value;
+        if (req.url === '/session') { state.running = true; state.pid++; writeFileSync(join(root, 'model.json'), JSON.stringify(state)); value = { sessionId: 'nested-fixture' }; }
+        else if (req.url.endsWith('/wda/apps/state')) value = 4;
+        else if (req.url.endsWith('/wda/activeAppInfo')) value = { bundleId: settings.bundle, pid: state.pid };
+        else if (req.url.endsWith('/screenshot')) value = settings.png;
+        else if (req.url.endsWith('/actions')) value = null;
+        else throw new Error(`unexpected WDA route: ${req.url}`);
+        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ value }));
+      }).listen(8100, '127.0.0.1', () => console.log('ServerURLHere->http://127.0.0.1:8100<-ServerURLHere'));
+    }
+    const fake = join(f.root, 'fake.mjs');
+    writeFileSync(fake, `#!${process.execPath}\nif (process.argv[2] === 'http-server') await (${httpServer.toString()})(); else await (${fakeTools.toString()})();\n`, { mode: 0o700 });
+    for (const name of ['xcrun', 'xcodebuild', 'ioreg']) symlinkSync(fake, join(bin, name));
+    symlinkSync('/bin/ps', join(bin, 'ps'));
+    async function probe() {
+      const assert = (await import('node:assert/strict')).default;
+      const { spawn, spawnSync } = await import('node:child_process');
+      const { existsSync, readFileSync, writeFileSync } = await import('node:fs');
+      const { join } = await import('node:path');
+      const { setTimeout: sleep } = await import('node:timers/promises');
+      const root = process.env.FIXTURE_ROOT;
+      const { source, existingSession } = JSON.parse(readFileSync(join(root, 'settings.json')));
+      const state = join(root, 'touch'), receipt = join(state, 'runner.json');
+      let output = '', record;
+      const runner = spawn(process.execPath, [source, 'runner', state, join(root, 'S0'), '/fixture/WebDriverAgent.xcodeproj', '/fixture/dd']);
+      runner.stdout.on('data', bytes => { output += bytes; }); runner.stderr.on('data', bytes => { output += bytes; });
+      const done = new Promise(resolve => runner.once('close', (code, signal) => resolve({ code, signal })));
+      const live = pid => {
+        try { return !/\) Z /.test(readFileSync(`/proc/${pid}/stat`, 'utf8')); } catch { return false; }
+      };
+      const wait = async predicate => {
+        const deadline = Date.now() + 3000;
+        while (!predicate() && Date.now() < deadline) await sleep(10);
+        assert(predicate(), `bounded runner condition failed: ${output}`);
+      };
+      const cli = (...args) => spawnSync(process.execPath, [source, args[0], state, ...args.slice(1)], { encoding: 'utf8', timeout: 5000 });
+      try {
+        await wait(() => existsSync(receipt)); record = JSON.parse(readFileSync(receipt));
+        if (existingSession) {
+          for (const args of [['launch', join(root, 'before.png')], ['tap', '10', '20', join(root, 'healthy-tap.png')]]) {
+            const result = cli(...args); assert.equal(result.status, 0, result.stderr);
+          }
+        }
+        const launcher = Number(readFileSync(join(root, 'launcher.pid'))), server = Number(readFileSync(join(root, 'server.pid')));
+        const httpBefore = existsSync(join(root, 'http.jsonl')) ? readFileSync(join(root, 'http.jsonl'), 'utf8') : '';
+        process.kill(launcher, 'SIGUSR1');
+        await wait(() => !live(launcher));
+        // Regresses M57-R1: nested detached:false used to wait indefinitely for
+        // the live server's inherited pipes, keeping this receipt authorized.
+        await wait(() => !live(server) && !existsSync(receipt) && runner.exitCode !== null);
+        assert.equal((await done).code, 1, output);
+        for (const args of [['launch', join(root, 'stale-launch.png')], ['tap', '10', '20', join(root, 'stale-tap.png')]]) {
+          const result = cli(...args); assert.equal(result.status, 1, result.stdout);
+        }
+        assert(!existsSync(join(root, 'stale-launch.png'))); assert(!existsSync(join(root, 'stale-tap.png')));
+        assert.equal(existsSync(join(root, 'http.jsonl')) ? readFileSync(join(root, 'http.jsonl'), 'utf8') : '', httpBefore, 'no WDA work after launcher exit');
+        assert(live(process.pid), 'unrelated fixture process must survive exact-group teardown');
+      } finally {
+        if (record) { try { process.kill(-record.child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; } }
+        if (runner.exitCode === null) runner.kill('SIGKILL');
+        await done; writeFileSync(join(root, 'runner-output.txt'), output);
+      }
+    }
+    const driver = join(f.root, 'probe.mjs'); writeFileSync(driver, `await (${probe.toString()})();\n`);
+    const result = await command('bwrap', ['--ro-bind', '/', '/', '--bind', f.root, f.root, '--bind', f.root, '/tmp', '--dev-bind', '/dev/null', '/dev/null', '--unshare-net', '--clearenv',
+      ...Object.entries({ PATH: bin, HOME: f.root, TMPDIR: f.root, FIXTURE_ROOT: f.root, NODE_OPTIONS: `--import=${join(f.root, 'platform.mjs')}`, LC_ALL: 'C', TZ: 'UTC',
+        ...Object.fromEntries(Object.entries(f.env).filter(([key]) => key.startsWith('HUB_'))) }).flatMap(([key, value]) => ['--setenv', key, value]),
+      process.execPath, driver], { timeout: 15_000 });
+    assert.equal(result, '');
+  });
+}
+
 test('restoration stages validated snapshot instead of re-reading a backup modified after preflight', async t => {
   const f = await fixture(t); await f.backup(); const original = bytes(f); mutable(f);
   f.control.onCall = args => { if (args[2] === 'apps') writeFileSync(join(f.backupDir, FILES[0]), 'changed after validation'); };
