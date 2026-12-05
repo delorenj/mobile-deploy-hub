@@ -12,7 +12,8 @@
 // by default) and the iOS marketing version of its train (HUB_IOS_VERSION), and an app that declares ios.store.review is
 // asked, after assign, where Apple's beta review stands (waiting, in review, approved, rejected), so "uploaded" and
 // "testers can install" are told apart in the receipt.
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -200,6 +201,14 @@ export function testflightStep({ spec, config, store, storeIpa = null, hooks, up
       store.uploaded = 'earlier';
       log(`HUB_TESTFLIGHT_ALREADY_UPLOADED ${store.version} (${store.build}) is in App Store Connect${known.state ? ` (${known.state})` : ''}; upload skipped, assign runs`);
     } else {
+      // Record what the original attempt tried, even when the hook exits red.
+      // The hub receipt binds these bytes; recovery will still demand Apple's
+      // positive read for this exact build before it may assign.
+      if (config.recoveryEvidence) {
+        const evidence = JSON.stringify({ version: store.version, build: String(store.build), bundle: config.recoveryEvidence.bundle, artifact_sha256: config.recoveryEvidence.sha256 }) + '\n';
+        writeFileSync(config.recoveryEvidence.path, evidence, { flag: 'wx', mode: 0o600 });
+        store.receipt_sha256 = createHash('sha256').update(evidence).digest('hex');
+      }
       runHook('ios.store.upload', spec.store.upload, { cwd: config.cwd, env: uploadHooks });
       store.uploaded = 'run';
     }
@@ -436,6 +445,11 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
       // Publishing, not the device: a failed upload or assign is reported at stage deliver and the iPad keeps its status.
       track.stage = 'deliver';
       track.receipt.store = storeRecord({ config, env, policy, storeIpa });
+      // The exact exported store project is already checked by ios-export.
+      // The Mac-only IPA is checked by buildStoreIpa above.
+      const storeArchive = !config.dryRun && spec.store.archive && readFileSync(join(out, 'hub-receipt-ios-export.json'), 'utf8');
+      const storeArtifact = storeIpa ? { sha256: storeIpa.sha256 } : (storeArchive ? JSON.parse(storeArchive).artifacts?.find(item => item.name === spec.store.archive) : null);
+      if (!config.dryRun && storeArtifact) config.recoveryEvidence = { path: join(out, 'testflight-upload.json'), bundle: spec.store.bundle ?? spec.bundle, sha256: storeArtifact.sha256 };
       testflight = testflightStep({ spec, config, store: track.receipt.store, storeIpa, hooks, uploadHooks, log });
       notes.push(`TestFlight: ${testflight}`);
       if (storeIpa) log(`HUB_TESTFLIGHT ${config.dryRun ? 'DRY RUN' : 'UPLOADED'} ${storeIpa.bundle} ${storeIpa.version} (${storeIpa.build}) sha256=${short(storeIpa.sha256)}`);

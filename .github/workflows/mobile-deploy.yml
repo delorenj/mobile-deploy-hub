@@ -444,6 +444,7 @@ jobs:
           name: ios-out
           path: |
             ${{ runner.temp }}/hub-out/ios/hub-receipt-ios.json
+            ${{ runner.temp }}/hub-out/ios/testflight-upload.json
           if-no-files-found: ignore
           overwrite: true
           retention-days: ${{ inputs.dry_run && 1 || 7 }}
