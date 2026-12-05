@@ -1,115 +1,217 @@
-# Physical iPad touch route (WebDriverAgent over Wi-Fi)
+# Physical iPad touch (WebDriverAgent, existing hub Lease)
 
-Verified 2026-12-05 under hub Lease `l-3dbb3081f4a2` (MOBI-57). Normal touch works
-on the shared QA iPad over the wireless (`localNetwork`) connection. No setting on
-the iPad had to be changed, and none is asked of anyone.
+## Status and limits
 
-## Read this before blaming the iPad
+Historical normal touch worked over Wi-Fi on 2026-12-05. The published proof below
+used unsafe older helpers: it **does not qualify this repaired route**, pre-launch
+save safety, or current exclusive ownership. Source regressions are not physical
+acceptance. MOBI-57 still needs independent candidate review and a fresh supervised
+physical proof; gameplay belongs to TOLT-258 / TOLT PM.
 
-On 2026-12-04 two runs failed with `Timed out while enabling automation mode`. An
-agent guessed the cause was Settings > Developer > Enable UI Automation and
-Auto-Lock, and that guess was copied into tickets and agent memory as fact. It was
-never checked. The owner confirms both were already correct, and on 2026-12-05 the
-same iPad, same boot, same `testmanagerd` process, ran WebDriverAgent with nothing
-changed on it (five launches in a row, 10 to 28 s each). Do not ask for either
-setting unless you have shown it is off. What the failed run actually recorded: the
-runner started on the iPad ("Running tests...") and the 60 s wait for automation
-mode then expired with no device-side message. That is the signature of a device
-that was not in an interactive state at that moment, not of a missing setting.
+This route controls only the installed `io.lasertoast.tolt` on QA iPad
+`00008112-000138390CFB401E`. It never installs, builds the game, changes versions,
+erases data, or touches `io.automaticai.towerofdumbthings`. It uses Node 24 ESM on
+hub-mac and the **existing Mac-disk `mac-ios` Lease** from `hub-device lease ipad`.
+There is no new lock or queue. The helpers read `liveLease` from
+`tools/ci/lib/lock.mjs`, check Lease id/holder/local host/expiry/inode, and fence
+in-flight calls and runner/session process lifetimes. Exported variables alone
+are not authority. Do not copy just a shell script; use a reviewed hub checkout
+with its `tools/ci/lib` dependencies. The `.zsh` files are thin compatibility
+entrypoints with the same new arguments as the `.mjs` files.
 
-## Check the device state first (read-only, no lease needed)
+## Diagnose first (read-only, no Lease required)
 
 ```sh
-ssh hub-mac 'D=00008112-000138390CFB401E
-xcrun devicectl device info displays --device $D | grep -E "backlightState"
-xcrun devicectl device info lockState --device $D | grep -E "passcodeRequired|unlockedSinceBoot"
-xcrun devicectl device info details --device $D | grep -E "Device State|Transport Type"'
+ssh -o BatchMode=yes -o ConnectTimeout=8 hub-mac '
+  xcode-select -p
+  xcodebuild -version
+  xcodebuild -checkFirstLaunchStatus
+  D=00008112-000138390CFB401E
+  xcrun devicectl device info displays --device "$D"
+  xcrun devicectl device info lockState --device "$D"
+  xcrun devicectl device info details --device "$D"
+'
+hub-device status --json
 ```
 
-Healthy: `backlight is on and active`, `Device State: connected`. If the backlight is
-off or the state is not `connected`, the device is not interactive: wait and
-re-check, or report that exact reading. Do not guess a setting.
+Healthy historical readings were `backlight is on and active` and device state
+`connected`. Pairing/listing alone does not prove a working tunnel or app inquiry.
+If disconnected, report the actual CoreDevice/tunnel error and stop. If first
+launch/setup is incomplete, record the exact status; do **not** run
+`-runFirstLaunch`, accept licenses, install packages, change signing/keychain,
+pairing, permissions, credentials, Developer Mode or any iPad setting under this
+handoff. Build/sign/setup is outside the already-built runner route below.
 
-## Run it
+`Timed out while enabling automation mode` was previously blamed on Enable UI
+Automation and Auto-Lock without checking either. Both settings were already
+correct. Do not repeat that guess or claim a specific cause from that timeout
+alone. `/wda/lock` also timed out historically; do not use it as a lock test.
+Device-side diagnostics, if already captured: `xcrun xcresulttool export diagnostics
+--path <Test-*.xcresult> --output-path <private-dir>` includes `testmanagerd.log`.
 
-1. Take the Lease (it is the `mac-ios` lock on the Mac):
-   `vars="$(hub-device lease ipad --for 40m --wait 2m --why '<ticket> touch proof' --holder <you>)" && eval "$vars"`.
-   Release with `hub-device release "$HUB_LEASE_ID" --resource ios-lane --holder <you>`.
-2. WebDriverAgent lives on the Mac at `~/code/_tools/WebDriverAgent` (team
-   `YJ7W7Z36FP`, runner bundle `io.automaticai.wda.runner`, derived data
-   `/tmp/wda-dd`). Over ssh the login keychain must be unlocked in the same session
-   first (`security unlock-keychain`, password from the `op://` ref over stdin, never
-   a file or argv) or signing fails with `errSecInternalComponent`. Put the commands
-   in a script on the Mac and pipe only the password in.
-3. Build once (or after a WDA change), then start the runner:
-   `xcodebuild build-for-testing ... -derivedDataPath /tmp/wda-dd DEVELOPMENT_TEAM=YJ7W7Z36FP PRODUCT_BUNDLE_IDENTIFIER=io.automaticai.wda.runner -allowProvisioningUpdates`
-   then `xcodebuild test-without-building` with the same project, scheme
-   `WebDriverAgentRunner`, `-destination id=<iPad UDID>` and those settings. Run it
-   in the background; it prints `ServerURLHere->http://<ipad-ip>:8100<-ServerURLHere`
-   within about 10 s. Stop it with `pkill -f "xcodebuild test-without-building"`.
-4. Drive it from the Mac with `curl` (the iPad is on the LAN): `POST /session` with
-   `{"capabilities":{"alwaysMatch":{"bundleId":"io.lasertoast.tolt","shouldWaitForQuiescence":false}}}`
-   launches the installed app fresh (no install), `GET /screenshot`, and taps go
-   through W3C actions (`POST /session/<id>/actions`, pointer type `touch`);
-   `/wda/tap/0` does not exist in this WDA. Coordinates are points: the window
-   reported 768x1024 and screenshots came back 1536x2048.
-5. The side-button lock call (`/wda/lock`) times out on this iPad ("Timed out while
-   waiting until the screen gets locked"), so do not use it to test lock behaviour.
+## Safe executable order (TOLT PM handoff)
 
-## Capture, fresh-launch identity, save backup and verified restore (Tower)
+Use the reviewed candidate on **hub-mac**. No device mutation is authorized merely
+by reading this document: the parent arranges independent review before live proof.
+The prebuilt WDA project is `~/code/_tools/WebDriverAgent/WebDriverAgent.xcodeproj`,
+scheme `WebDriverAgentRunner`, historically derived data `/tmp/wda-dd`. If that
+prebuilt runner is missing or demands setup/signing changes, stop and report it;
+do not rebuild/reinstall or use `-allowProvisioningUpdates` as a workaround.
 
-Verified 2026-12-05 under hub Lease `l-e0ba184e2fcf` (MOBI-57 item 3). Tower
-(`io.lasertoast.tolt`) is the permitted test target. Nothing is reinstalled or erased;
-only five small files under `Documents/` are touched, and the iPad's progress ended
-byte for byte as it was found. The other app on the iPad (`io.automaticai.towerofdumbthings`)
-is never touched.
+### 1. Acquire the existing iPad Lease, then transfer the successful exports
 
-Helpers (run on the Mac, copy with `scp`): `tools/device/ipad-tower-save.zsh` (backup,
-verify, restore: devicectl only, no keychain, no sudo) and `tools/device/ipad-wda.zsh`
-(launch, shot, tap, drag through a running WebDriverAgent).
+On the operator host, after checking status:
 
-1. Lease and runner as above. Fresh launch records the identity: the WDA `POST /session`
-   with `bundleId` returns a session id, `POST /session/<id>/wda/apps/state` returns `4`
-   (running, foreground), and `xcrun devicectl device info processes --device <udid>`
-   lists a NEW pid whose bundle path is the one `xcrun devicectl device info apps
-   --device <udid> --bundle-id io.lasertoast.tolt --verbose` prints under
-   `url: file:///private/var/containers/Bundle/Application/<GUID>/TowerOfLostThings.app/`.
-   Two apps are both called `TowerOfLostThings`; match on that GUID, not the name.
-   Capture is `GET /screenshot` (raw device orientation, 2048x1536 on a landscape iPad;
-   Tower is portrait-only so it arrives rotated, rotate it 90 degrees clockwise).
-2. Back up with the app stopped (`xcrun devicectl device process terminate --device
-   <udid> --pid <pid>`), so nothing is mid-write:
-   `zsh ipad-tower-save.zsh backup /tmp/save-S0`. It copies
-   `progress.json discovery-identity.json native-launch-installation.json
-   native-launch-outbox.json diag.log` with `xcrun devicectl device copy from --device
-   <udid> --domain-type appDataContainer --domain-identifier io.lasertoast.tolt --source
-   Documents/<file> --destination <dir>/<file>`, writes `SHA256SUMS` (the journal) and
-   re-reads the device to confirm a second copy hashes the same. Keep a second copy off
-   the Mac (`scp -r`).
-3. A launch alone rewrites only `diag.log` and `native-launch-outbox.json`; a tap on Play
-   changes nothing. A won game changes `progress.json` (height +1, the game added to
-   `played`, next game picked). That is the ordinary progress change to test with.
-4. Restore with the app terminated: `zsh ipad-tower-save.zsh restore /tmp/save-S0`. It
-   terminates Tower if running, copies each file back with `xcrun devicectl device copy to
-   ... --source <dir>/<file> --destination Documents/<file>` (no `--remove-existing-content`),
-   then re-reads the device and diffs against the journal (`VERIFY OK` or `VERIFY DRIFT`,
-   exit 1). `zsh ipad-tower-save.zsh verify /tmp/save-S0` re-checks any time.
-5. Prove the in-game state too: fresh launch again and compare with the pre-change
-   screenshot (same title screen, and Play opens the same game with the same floor
-   counter). Launching rewrites the two bookkeeping files, so finish by terminating Tower
-   and running `restore` once more; then the device hashes equal the journal and the
-   household is exactly where it started.
-6. Stop the runner (`pkill -f "xcodebuild test-without-building"`) and release the Lease.
+```sh
+vars="$(hub-device lease ipad --for 40m --wait 2m --why 'MOBI-57 reviewed physical touch proof' --holder YOUR_HOLDER)" && eval "$vars"
+```
 
-## Evidence
+Do not evaluate output on failure (exit 75 is `HUB_DEVICE_AWAY`, not shell code).
+Forward the successful `HUB_LEASE_ID` and `HUB_DEVICE` to each Mac shell; do not
+acquire a second Lease on the Mac. In **both** Mac shells use the exact holder:
 
-Capture/backup/restore proof (MOBI-57 item 3): https://s3.delo.sh/projects/tower-of-lost-things/2026-12-05/mobi57-ipad-save-restore-proof/index.html
+```sh
+export HUB_LEASE_ID='SUCCESSFUL_LEASE_ID' HUB_DEVICE=ios-lane HUB_IPAD_HOLDER='YOUR_HOLDER'
+# cd to the reviewed mobile-deploy-hub checkout on hub-mac
+export PROOF="$HOME/.local/state/mobile-deploy-hub/ipad-proof-$(date +%Y%m%d-%H%M%S)"
+umask 077
+mkdir -p "$PROOF"
+```
 
-Screenshots before and after one tap on Play (Tower 1.0.7 build 45, fresh launch,
-title screen to first game):
-https://s3.delo.sh/projects/tolt/2026-12-05/mobi57-ipad-touch-proof/index.html
+Use the **same absolute `PROOF`** value in both shells. Keep private save bytes and
+journals off public artifact storage and out of git. Do not override `HUB_LOCK_DIR`:
+the Mac helpers must read the same root as the Mac hub runner/host agent. If the
+installed runner uses an explicit root, use that exact root, never a new one.
 
-Where a failed run's device-side log lives: `xcrun xcresulttool export diagnostics
---path <Test-*.xcresult> --output-path <dir>` yields the iPad's `testmanagerd.log`
-and the runner's session log. Use that, not a theory, before asking anyone for
-anything.
+### 2. PRE-LAUNCH baseline — before WDA, session creation, launch or input
+
+```sh
+node tools/device/ipad-tower-save.mjs backup "$PROOF/S0"
+node tools/device/ipad-tower-save.mjs verify "$PROOF/S0"
+```
+
+The helper freshly resolves the bundle id to its installed container/version/build,
+terminates only processes in that exact bundle path, **confirms stopped**, copies
+all five save/bookkeeping files, hashes them, and confirms a second device read
+while stopped before publishing `journal.json` and `SHA256SUMS`.
+Files are `progress.json`, `discovery-identity.json`,
+`native-launch-installation.json`, `native-launch-outbox.json`, `diag.log` under
+`Documents/`; content caches are untouched. Successful S0 is read-only, and **any
+existing destination (even incomplete) is refused**. Never retry into S0 or remove
+it. A failed backup leaves its partial directory for diagnosis; choose a new path
+only after the failure is understood. No usable journal means no launch.
+
+If any original file is absent/unreadable, the route refuses before WDA starts.
+Absence is preserved by **not launching and not restoring/deleting anything**;
+it does not synthesize an empty file or guess that a copy error means absence.
+A target requiring absent-file restoration is not qualified by this helper; stop
+and retain the error instead of creating a save or deleting household data.
+
+Keep a second private copy **off the Mac before continuing**, preserving S0 bytes
+and verifying `SHA256SUMS` there (for example `scp -r` to a new private operator
+path, then `shasum -a 256 -c SHA256SUMS` in that copy). Never replace the original
+with the off-host copy as part of a routine retry.
+
+### 3. Start one fenced foreground runner (Mac shell A)
+
+```sh
+node tools/device/ipad-wda.mjs runner "$PROOF/touch" "$PROOF/S0" \
+  "$HOME/code/_tools/WebDriverAgent/WebDriverAgent.xcodeproj" /tmp/wda-dd
+```
+
+This starts only `xcodebuild test-without-building` after verifying S0 again.
+Wait for `RUNNER READY`. Keep shell A open; no raw background xcodebuild, `pkill`,
+global `/tmp/ipad-wda.sid`, URL override or unowned existing runner is supported.
+A supervisor plus child watchdog kills its exact xcodebuild process group on
+Lease expiry/replacement, signal or supervisor death. Runner records bind the
+Lease and process start times, so stale state/PID reuse cannot authorize input.
+The monitor is bounded to this invocation/Lease, not a recurring scheduler.
+
+### 4. Fresh installed identity and physical before/action/after (Mac shell B)
+
+```sh
+node tools/device/ipad-wda.mjs launch "$PROOF/touch" "$PROOF/before.png"
+# Inspect the private image and choose a normal, non-destructive point.
+node tools/device/ipad-wda.mjs tap "$PROOF/touch" X Y "$PROOF/after-tap.png"
+# Only if a drag is part of the approved physical proof:
+# node tools/device/ipad-wda.mjs drag "$PROOF/touch" X1 Y1 X2 Y2 "$PROOF/after-drag.png"
+```
+
+Replace X/Y with integer **window points**, not pixels. Historical window was
+768x1024 and screenshots were 1536x2048 (2x); a landscape iPad may return a
+rotated portrait app image. Determine orientation from the fresh image, not an old
+coordinate. Normal W3C touch actions use pointer type `touch`; `/wda/tap/0` was not
+available in the historical runner.
+
+`launch` checks the stopped S0 before session creation. It records the fresh
+installed bundle container/version/build and new process in `touch/session.json`.
+Every gesture/capture checks that same process, WDA app state `4`, and active app
+bundle/PID. Transport, HTTP, JSON, WDA protocol/session/gesture or foreground errors
+are failures; a later screenshot cannot mask them. Evidence filenames must be new.
+There is one launch per runner state; to repeat, finish restoration first and use
+a new runner directory with the same untouched S0. A launch itself can rewrite
+bookkeeping, even if no gesture succeeds. TOLT-258 alone owns gameplay acceptance.
+
+### 5. End session, stop runner, restore S0, verify BEFORE releasing Lease
+
+```sh
+node tools/device/ipad-wda.mjs end "$PROOF/touch"
+```
+
+Then Ctrl-C the supervisor in shell A and wait for it to exit; the expected
+`REFUSED: ... interrupted` is a nonzero shutdown, not touch success. Never kill
+unrelated xcodebuilds. In shell B, while the **same Lease is still valid**:
+
+```sh
+node tools/device/ipad-tower-save.mjs restore "$PROOF/S0"
+node tools/device/ipad-tower-save.mjs verify "$PROOF/S0"
+```
+
+Restoration validates the entire original file set/journal/hashes **before any
+termination or save write**, rechecks installed identity, requires confirmed
+termination, writes only validated snapshot bytes (no content removal), and reads
+every file back while stopped. `VERIFY OK` requires equality for all five files.
+Do not fresh-launch after this final verification: launch changes bookkeeping.
+If a visual comparison is needed, perform it before a final stop/restore/verify.
+
+On **any** failure after launch: stop input, retain S0, end session if possible,
+stop this runner, and restore/verify while owned. If ownership expired/changed,
+helpers refuse further writes: coordinate a fresh normal queued Lease, recheck
+installed identity and restore the validated original before any further test.
+Never force-release a new owner, override a Reservation, delete files, reinstall,
+or silently call a partial restore success. Device I/O cannot be transactional;
+a failed copy may leave a partial restore, requiring the original S0 and retry
+under exclusive ownership. Leave this visible to the parent/next operator.
+
+Only after stopped verification and runner shutdown, release from the operator
+host:
+
+```sh
+hub-device release "$HUB_LEASE_ID" --resource ios-lane --holder YOUR_HOLDER
+hub-device status --json
+```
+
+## Independent/live proof still required
+
+- Review the exact candidate and run `mise x node@24 -- node --test
+  tools/device/ipad-safety.test.mjs`; full `heavy mise run check` must pass.
+- Before and during the proof, retain redacted `hub-device status --json` showing
+  the same Mac `mac-ios` Lease. Demonstrate supported deploy/Reservation exclusion
+  through the hub's existing queue (no actual deploy/reinstall/version bump; no
+  bare mkdir/second root/forced release). Source FIFO tests alone are not live proof.
+- Retain fresh installed identity/session receipt, physical before/normal-touch/after
+  images, pre-launch private S0 and a second off-host copy, and stopped final
+  verification. Keep save bytes private; publish only redacted evidence through the
+  normal artifact route. Independently compare the final journal/readback.
+- Give TOLT PM the reviewed hub SHA, this executable sequence, device/bundle/Lease
+  names, private recovery location and safe failure procedure. Do not hand off a
+  reusable stale session or claim TOLT-258 gameplay passed.
+
+## Historical evidence (not repaired-route acceptance)
+
+- https://s3.delo.sh/projects/tower-of-lost-things/2026-12-05/mobi57-ipad-save-restore-proof/index.html
+- https://s3.delo.sh/projects/tolt/2026-12-05/mobi57-ipad-touch-proof/index.html
+
+These show earlier captures/restoration claims. Independent review found the old
+backup retry, identity/termination, lease and WDA error boundaries unsafe, and
+its launch preceded S0. Do not use those assets as proof of the repaired sequence.
