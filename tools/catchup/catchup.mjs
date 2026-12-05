@@ -50,6 +50,7 @@ import { sha256File } from '../ci/lib/receipt.mjs';
 import { awayHint, dedicatedPhones, foreignHolders, qaAdbEnv, reapIfFree, reapQaServer } from '../ci/lib/qa-phones.mjs';
 import { createS3, publishPages, writerCredentials } from '../ci/lib/s3.mjs';
 import { presign } from '../ci/lib/sigv4.mjs';
+import { signerMigrationGuidance } from '../ci/lib/signer-migration.mjs';
 import { catchupEvent, sendCatchupEvent } from './report.mjs';
 import { createStore, downloadVerified } from './store.mjs';
 
@@ -259,7 +260,7 @@ export function defaultLog(env = process.env) {
 // ---------------------------------------------------------------------------------------------------- outcomes
 
 const markerOf = { installed: 'HUB_CATCHUP_INSTALLED', confirmed: 'HUB_CATCHUP_CONFIRMED', repaired: 'HUB_CATCHUP_REPAIRED' };
-const statusOf = { installed: 'installed', confirmed: 'installed', repaired: 'repaired', ahead: 'skipped', failure: 'failure' };
+const statusOf = { installed: 'installed', confirmed: 'installed', repaired: 'repaired', ahead: 'skipped', failure: 'failure', 'signer-mismatch': 'signer-mismatch' };
 
 function outcome(item, platform, kind, fields) {
   const { app, latest, block } = item;
@@ -287,6 +288,7 @@ export function factsOf(result) {
     status: statusOf[result.kind],
     by: result.kind === 'installed' || result.kind === 'repaired' ? 'catch-up' : result.kind === 'confirmed' ? 'manual' : null,
     reason: result.reason ?? null,
+    signer_mismatch: result.signer_mismatch ?? null,
     stage: result.stage ?? null,
     commit: block.commit,
     run: { ...block.run },
@@ -345,11 +347,15 @@ async function settle(ctx, result) {
   const who = result.kind === 'ahead' ? whoInstalled(ctx, result) : null;
   const named = who ? `; ${installedByText(who)}` : '';
   if (ctx.mode !== 'live') {
-    const would = { installed: 'record installed (HUB_CATCHUP_INSTALLED)', confirmed: 'record installed by a person (HUB_CATCHUP_CONFIRMED)', ahead: `record skipped (${result.marker})`, failure: 'count a failed attempt', 'would-install': 'install', 'would-repair': 'repair the displaced build (reinstall in place)' }[result.kind];
+    const would = { installed: 'record installed (HUB_CATCHUP_INSTALLED)', confirmed: 'record installed by a person (HUB_CATCHUP_CONFIRMED)', ahead: `record skipped (${result.marker})`, failure: 'count a failed attempt', 'signer-mismatch': 'record signer-mismatch without spending an attempt', 'would-install': 'install', 'would-repair': 'repair the displaced build (reinstall in place)' }[result.kind];
     ctx.log(`HUB_CATCHUP_WATCH ${where}: would ${would}: ${result.message ?? result.reason}${named}`);
     return true;
   }
-  if (result.kind === 'failure') ctx.log(`HUB_CATCHUP_PENDING ${where}: attempt failed at ${result.stage}: ${result.reason}`);
+  if (result.kind === 'signer-mismatch') {
+    const guidance = signerMigrationGuidance(result.slug, result.signer_mismatch);
+    ctx.log(`HUB_CATCHUP_SIGNER_MISMATCH ${where}: ${result.reason}`);
+    ctx.log(`HUB_CATCHUP_OPERATOR ${where}: ${guidance.context}; ${guidance.warning}`);
+  } else if (result.kind === 'failure') ctx.log(`HUB_CATCHUP_PENDING ${where}: attempt failed at ${result.stage}: ${result.reason}`);
   else ctx.log(`${result.marker ?? markerOf[result.kind]} ${where}: ${result.message}${named}`);
   // Story 11.4 (AD-58): an installed or confirmed build closes its pending delivery in the Event Log with one `delivered`
   // event on the device's lock. Written before the record, because the device runs the build whatever the recording does;
@@ -378,7 +384,7 @@ async function settle(ctx, result) {
       noteRefused(who.lock, { delivery: who.delivery, installed: result.was, installedBy: who.holders, since: who.since, from: who.from }, { env: ctx.env });
     } catch { /* the Event Log is never fatal (AD-9) */ }
   }
-  return result.kind !== 'failure';
+  return result.kind !== 'failure' && result.kind !== 'signer-mismatch';
 }
 
 // ---------------------------------------------------------------------------------------------------- reading
@@ -438,9 +444,32 @@ async function readApps(ctx, platform, { skip = null } = {}) {
 
 // ---------------------------------------------------------------------------------------------------- the S26 pass
 
+// The signer check is shared by every policy-selected Android device, inside its own Resource hold.
+// A missing or unreadable certificate is unknown, never confirmation or an actionable mismatch.
+function signerState(adb, id, pkg, installed, expected, { lock, port, user }) {
+  if (!installed) return { state: 'absent' };
+  try {
+    const sha = adb.installedSigner(id, pkg);
+    if (!sha256Pattern.test(sha ?? '')) throw new Error('the installed certificate SHA-256 is unreadable');
+    if (sha === expected) return { state: 'match' };
+    return { state: 'mismatch', metadata: {
+      installed_sha256: sha, installed_version_code: installed.versionCode, package: pkg,
+      target: { lock, adb_id: id, adb_host: '127.0.0.1', adb_port: port, android_user: user ?? 0 },
+    } };
+  } catch (error) { return { state: 'unknown', reason: oneLine(error) }; }
+}
+
+function signerMismatch(item, state, label) {
+  const { installed_sha256, installed_version_code, package: pkg } = state.metadata;
+  return outcome(item, 'android', 'signer-mismatch', {
+    signer_mismatch: state.metadata,
+    reason: `signer-mismatch: ${label} has ${pkg} versionCode ${installed_version_code} signed ${installed_sha256}, not the policy signer ${item.app.android.signer_sha256}; operator migration required`,
+  });
+}
+
 // One app's build against the device the pass found: in place only, never over a newer build, always read back.
 // `label` and `user` carry the selected device's display name and Android user.
-async function androidApp(ctx, item, id, { label = 'the S26', user = null } = {}) {
+async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock = 'adb', port = 5037 } = {}) {
   const { block } = item;
   const pkg = block.package;
   let installed;
@@ -452,6 +481,9 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null } = {}
   const plan = androidPlan(installed, block);
   try {
     if (plan.action === 'ahead') return outcome(item, 'android', 'ahead', { marker: 'HUB_CATCHUP_AHEAD', was: plan.was, reason: `${label} runs ${plan.was}, ahead of this build`, message: `${label} runs ${plan.was}; not touched` });
+    const signature = signerState(ctx.adb, id, pkg, installed, item.app.android.signer_sha256, { lock, port, user });
+    if (signature.state === 'unknown') return outcome(item, 'android', 'idle', { message: `${label} installed signer unknown (${signature.reason}); not touching it` });
+    if (signature.state === 'mismatch') return signerMismatch(item, signature, label);
     if (plan.action === 'conflict') throw stageError('install', `${label} has versionCode ${block.code} as ${installed.versionName}, not ${block.version}; something else installed that code`);
     let reinstall = false;
     if (plan.action === 'compare-bytes') {
@@ -474,6 +506,11 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null } = {}
     const again = await notInFlight(ctx, [item], 'android');
     if (again.errors) throw stageError('install', 'cannot recheck inflight.json; not touching the device');
     if (again.work.length === 0) return outcome(item, 'android', 'idle', { message: 'a deploy began publishing before the install; next pass' });
+    const current = ctx.adb.installed(id, pkg);
+    if (androidPlan(current, block).action !== plan.action) return outcome(item, 'android', 'idle', { message: `${label} changed while the APK was prepared; next pass` });
+    const currentSigner = signerState(ctx.adb, id, pkg, current, item.app.android.signer_sha256, { lock, port, user });
+    if (currentSigner.state === 'unknown') return outcome(item, 'android', 'idle', { message: `${label} installed signer unknown (${currentSigner.reason}); not touching it` });
+    if (currentSigner.state === 'mismatch') return signerMismatch(item, currentSigner, label);
     try { ctx.adb.install(id, apk, user); } catch (error) { throw stageError('install', error.message); }
     const after = ctx.adb.installed(id, pkg);
     if (!after || after.versionCode !== block.code || after.versionName !== block.version) throw stageError('verify', `readback: ${label} reports ${after ? describe(after.versionName, after.versionCode) : 'no package'}, expected ${describe(block.version, block.code)}`);
@@ -622,7 +659,7 @@ export async function androidPass(ctx) {
   const results = [];
   const phoneWork = groups.get(null) ?? [];
   if (phoneWork.length > 0) {
-    const done = await androidBatch(ctx, phoneWork, { lock: 'adb', label: 'the S26', open: async () => ({ ctx, id: await ctx.findPhone(), label: 'the S26', user: null }) });
+    const done = await androidBatch(ctx, phoneWork, { lock: 'adb', label: 'the S26', open: async () => ({ ctx, id: await ctx.findPhone(), label: 'the S26', user: null, lock: 'adb', port: Number(ctx.env.ANDROID_ADB_SERVER_PORT) || 5037 }) });
     errors += done.errors;
     results.push(...done.results);
   }
@@ -642,7 +679,7 @@ export async function androidPass(ctx) {
         const adb = ctx.targetAdb(target);
         const routed = { ...target, resource };
         const id = await ctx.targetFind(routed, adb);
-        return { ctx: { ...ctx, adb, devices: { ...ctx.devices, android: routed } }, id, label, user: target.user ?? null };
+        return { ctx: { ...ctx, adb, devices: { ...ctx.devices, android: routed } }, id, label, user: target.user ?? null, lock: resource, port: target.adb_port };
       },
     });
     errors += done.errors;
@@ -1094,6 +1131,11 @@ export function transition(device, facts, { maxFailures, now }) {
     if (device.status === 'installed') return null;
     return { change: { status: 'installed', since, by: facts.by, reason: null, event_pending: true }, event: true };
   }
+  if (facts.status === 'signer-mismatch') {
+    if (device.status !== 'pending') return null;
+    const unchanged = device.signer_mismatch && JSON.stringify(device.signer_mismatch) === JSON.stringify(facts.signer_mismatch);
+    return { change: { status: 'signer-mismatch', since, by: null, reason: String(facts.reason).slice(0, 300), signer_mismatch: facts.signer_mismatch, ...(unchanged ? {} : { event_pending: true }) }, event: !unchanged };
+  }
   if (device.status !== 'pending') return null;
   if (facts.status === 'skipped') return { change: { status: 'skipped', since, by: null, reason: String(facts.reason ?? 'skipped').slice(0, 300) }, event: false };
   const failures = (Number.isSafeInteger(device.failures) ? device.failures : 0) + 1;
@@ -1190,10 +1232,12 @@ export async function retry(ctx, slug, platform) {
     const latest = await ctx.store.latest(slug, { fresh: true });
     const block = latest?.[platform];
     if (!block) throw new Error(`builds/${latestKey(slug)} has no ${platform} build`);
-    if (!['failed', 'pending'].includes(block.device.status)) throw new Error(`${slug} ${platform} is ${block.device.status}; retry starts over a failed or pending device only`);
-    const { event_pending: unsent, ...device } = block.device;
+    if (!['failed', 'pending', 'signer-mismatch'].includes(block.device.status)) throw new Error(`${slug} ${platform} is ${block.device.status}; retry starts over a failed, pending or signer-mismatch device only`);
+    if (block.device.status === 'signer-mismatch' && platform !== 'android') throw new Error('signer-mismatch is Android only');
+    if (block.device.status === 'signer-mismatch' && block.device.event_pending && !await flushEvent(ctx, slug, latest, platform)) throw new Error('the mismatch event is still unsent; retry after the next resend');
+    const { event_pending: unsent, ...device } = latest[platform].device;
     if (unsent) ctx.log(`HUB_CATCHUP_REPORTED ${slug} ${platform}: the unsent ${device.status} event is dropped by the retry`);
-    const next = validateLatest({ ...latest, [platform]: { ...block, device: { ...device, status: 'pending', since: stamp(ctx.now()), by: null, reason: 'catch-up retry requested', failures: 0 } } });
+    const next = validateLatest({ ...latest, [platform]: { ...block, device: { ...device, status: 'pending', since: stamp(ctx.now()), by: null, reason: 'catch-up retry requested', failures: block.device.status === 'signer-mismatch' ? block.device.failures : 0 } } });
     await ctx.store.writeLatest(slug, next);
     ctx.log(`HUB_CATCHUP_REPORTED ${slug} ${platform} ${describe(block.version, buildOf(block, platform))}: back to pending; the next pass tries again`);
     try { await ctx.pages(slug, next); } catch (error) { ctx.log(`HUB_CATCHUP_PAGES ${slug}: not re-rendered (${oneLine(error).slice(0, 160)})`); }

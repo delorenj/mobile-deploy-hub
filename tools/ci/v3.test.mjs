@@ -694,7 +694,13 @@ test('the hub never removes an app, clears its data or downgrades it', () => {
       for (const [pattern, name] of forbidden) if (pattern.test(line)) own.push(`${relative(repoRoot, file)}:${index + 1} ${name}: ${line.trim().slice(0, 120)}`);
     });
     if (own.length > 0 && file.startsWith(verifyDir)) assert.ok(emulatorOnly(text), `${relative(repoRoot, file)} removes or clears an app but does not refuse a non-emulator serial and device`);
-    else hits.push(...own);
+    else if (relative(repoRoot, file) === 'tools/ci/lib/signer-migration.mjs') {
+      // MOBI-62: text-only, operator-authorized guidance. This module must never gain an executor;
+      // catchup.test.mjs exercises the generated command under fake binaries and a consent prompt.
+      assert.match(text, /export function signerMigrationGuidance\(/);
+      assert.doesNotMatch(text, /\b(?:spawn|exec|runBounded|attempt|fetch)\s*\(|\b(?:from|import)\s*['"](?:node:child_process|\.\/exec)/);
+      assert.ok(own.every(hit => / uninstall: /.test(hit)), 'operator guidance cannot add another destructive command');
+    } else hits.push(...own);
   }
   assert.deepEqual(hits, []);
   // The one install each device gets: in place (a dedicated QA phone's `--user N` only narrows it to one Android user).

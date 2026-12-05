@@ -2,9 +2,10 @@
 // ro.serialno, not by the adb id (the mDNS suffix of a wireless id changes). The hub only ever runs
 // `install -r`, which updates in place and keeps the app's data; a test greps the hub for the commands that
 // would not (removing the app, clearing its data, or allowing a downgrade).
-import { homedir } from 'node:os';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { androidSdk } from './android.mjs';
+import { androidSdk, findApksigner, parseSigners, signerEnvironment } from './android.mjs';
 import { isCredentialVariable } from './config.mjs';
 import { runBounded } from './exec.mjs';
 import { pause, sleep as realSleep } from './pause.mjs';
@@ -137,6 +138,23 @@ export function createAdb({ env: given = process.env, home = homedir(), runner =
         // `pm path` of a package that user does not have exits 1 with no output: that is an answer (null), not a phone that is silent.
         if (user !== null && /\(exit 1\)$/.test(String(error?.message ?? ''))) return null;
         throw error;
+      }
+    },
+    // Read the installed APK's certificate, not dumpsys' short Java signature hash. Ambiguous or unreadable
+    // certificates throw; callers must never infer either a match or a mismatch from missing evidence.
+    installedSigner: (id, pkg) => {
+      const path = parseBaseApk(call(['-s', id, 'shell', 'pm', 'path', pkg]));
+      if (!path) throw new Error('installed package has no readable base.apk');
+      const scratch = mkdtempSync(join(tmpdir(), 'hub-installed-signer-'));
+      try {
+        const apk = join(scratch, 'base.apk');
+        call(['-s', id, 'pull', path, apk], 120_000);
+        const output = runner(findApksigner(env, home), ['verify', '--print-certs', apk], { env: signerEnvironment(env, home), timeout: 120_000, label: 'installed APK certificate' });
+        const signers = parseSigners(output);
+        if (signers.length !== 1) throw new Error(`installed APK must have exactly one readable signer, found ${signers.length}`);
+        return signers[0];
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
       }
     },
     sha256: (id, path) => parseSha256(call(['-s', id, 'shell', 'sha256sum', path], 120_000)),
