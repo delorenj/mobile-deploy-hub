@@ -325,6 +325,17 @@ test('runner process group teardown kills descendants, not unrelated jobs', asyn
   assert(processStart(process.pid), 'fixture process outside detached group survived');
 });
 
+test('launcher death tears down a descendant retaining stdout before the deadline', async t => {
+  const f = await fixture(t);
+  const childFile = join(f.root, 'orphan.pid');
+  const script = `const {spawn}=require('node:child_process'); const fs=require('node:fs'); const p=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore',1,2]}); fs.writeFileSync(process.argv[1],String(p.pid)); process.exit(7);`;
+  const start = Date.now();
+  await assert.rejects(command(process.execPath, ['-e', script, childFile], { timeout: 5000 }), /failed \(7\)/);
+  assert(Date.now() - start < 3000, 'must not wait for inherited pipes until the command deadline');
+  const pid = Number(readFileSync(childFile));
+  if (processStart(pid)) assert.match(readFileSync(`/proc/${pid}/stat`, 'utf8'), /\) Z /);
+});
+
 test('restoration stages validated snapshot instead of re-reading a backup modified after preflight', async t => {
   const f = await fixture(t); await f.backup(); const original = bytes(f); mutable(f);
   f.control.onCall = args => { if (args[2] === 'apps') writeFileSync(join(f.backupDir, FILES[0]), 'changed after validation'); };

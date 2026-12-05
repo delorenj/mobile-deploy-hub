@@ -83,6 +83,11 @@ export function command(program, args, { env = process.env, signal, timeout = 60
     child.stdout.on('data', read);
     child.stderr.on('data', read);
     child.once('error', error => { cause ??= error; });
+    // 'close' waits for inherited pipes. Kill remaining descendants at launcher
+    // exit, even if one of them still has stdout open after the launcher died.
+    child.once('exit', () => {
+      if (detached) { try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') cause ??= error; } }
+    });
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
     child.once('close', code => {
