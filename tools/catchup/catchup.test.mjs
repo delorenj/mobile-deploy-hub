@@ -12,6 +12,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createAdb } from '../ci/lib/adb.mjs';
+import { signerMigrationGuidance } from '../ci/lib/signer-migration.mjs';
+import { appPage, deviceLine } from '../ci/lib/pages.mjs';
 import { isAnonymous } from '../ci/lib/access.mjs';
 import { bbEmitPath, uuidv5 } from '../ci/lib/announce.mjs';
 import { loadDevices } from '../ci/lib/devices.mjs';
@@ -132,6 +135,8 @@ case "$1" in
     apk="$1"
     [ -f "$st/refuse" ] && { echo "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Package signatures do not match]"; exit 1; }
     set -- $(cat "$apk"); cp "$apk" "$st/apps/$1.apk"; [ -z "$user" ] || touch "$st/user-$user-$1"; echo Success; exit 0 ;;
+  pull)
+    p=\${2#/data/app/}; p=\${p%/base.apk}; cp "$st/apps/$p.apk" "$3"; exit $? ;;
   shell)
     shift
     case "$1 $2" in
@@ -208,6 +213,28 @@ function publish(s3, { latest, apk, ipa }) {
 
 const latestOf = s3 => s3.json(`${slug}/latest.json`);
 
+const foreignSigner = '5887662f'.padEnd(64, 'a');
+function targeted(host, name, { lock, port, id, user = 10 }) {
+  const target = { name, serial: id, model: name, adb_port: port, user };
+  host.ctx.devices = { ...host.ctx.devices, android_targets: { ...host.ctx.devices.android_targets, [lock]: target } };
+  host.ctx.targetAdb = () => createAdb({ env: { ...host.env, ANDROID_ADB_SERVER_PORT: String(port) }, home: host.root });
+  host.ctx.targetFind = async () => id;
+  return target;
+}
+function targetLatest(app, { version = '0.2.12', code = 12, failures = 0 } = {}) {
+  const packageName = app.android.package;
+  const apk = `${packageName} ${version} ${code} ${app.android.signer_sha256} published`;
+  const doc = latestDoc({ android: androidBlock() });
+  const block = {
+    ...doc.android, package: packageName, version, code, sha256: sha(apk), bytes: Buffer.byteLength(apk), signer_sha256: app.android.signer_sha256,
+    key: `${app.slug}/${version}/${app.slug}-${version}-${code}.apk`,
+    url: `https://s3.delo.sh/builds/${app.slug}/${version}/${app.slug}-${version}-${code}.apk`,
+    quickdrop: `builds/${app.slug}-${version}-${code}.apk`,
+    device: { ...doc.android.device, name: 'Target', model: 'Target', failures },
+  };
+  return { apk, doc: validateLatest({ ...doc, slug: app.slug, name: app.slug, version, android: block }) };
+}
+
 // ---------------------------------------------------------------------------------------------------- decisions
 
 test('versions: semver first, then the build as a number or a dotted version; unknown shapes cannot be compared', () => {
@@ -251,6 +278,170 @@ test('latest.json is held to the contract before anything acts on it', () => {
   assert.deepEqual(settings.apps.map(app => app.slug), ['tower-of-lost-things', 'green-in-between', 'gruvato', 'navi', 'earshot', 'shortwave', 'holocene-auto']);
   assert.deepEqual([settings.loopbackRoot, settings.publicRoot, settings.maxFailures, settings.lanCidr], ['http://127.0.0.1:9012/builds', 'https://s3.delo.sh/builds', 3, '192.168.1.0/24']);
   assert.match(settings.digest, /^[0-9a-f]{8}$/, 'read from tools/ci/policy.json through the hub\'s strict parser');
+});
+
+test('MOBI-62: Holocene policy target holds a foreign signer without spending attempts, then one failed event and guarded operator guidance', async () => {
+  const host = linuxHost();
+  const app = host.ctx.settings.apps.find(entry => entry.slug === 'holocene-auto');
+  try {
+    targeted(host, 'Holocene Honda AAOS', { lock: app.android.target, port: 5060, id: 'emulator-5554' });
+    const { apk, doc } = targetLatest(app, { failures: 2 });
+    host.s3.put(doc.android.key, apk);
+    host.s3.put(`${app.slug}/latest.json`, doc);
+    host.qa.install(`${app.android.package} 0.2.11-internal 11 ${foreignSigner} installed`, { users: [10] });
+    const first = await androidPass(host.ctx);
+    const stored = host.s3.json(`${app.slug}/latest.json`);
+    assert.equal(first.errors, 1);
+    assert.deepEqual([stored.android.device.status, stored.android.device.failures, stored.android.device.signer_mismatch.installed_version_code], ['signer-mismatch', 2, 11]);
+    assert.equal(stored.android.device.signer_mismatch.installed_sha256, foreignSigner);
+    assert.deepEqual(stored.android.device.signer_mismatch.target, { lock: app.android.target, adb_id: 'emulator-5554', adb_host: '127.0.0.1', adb_port: 5060, android_user: 10 });
+    assert.deepEqual([stored.android.key, stored.android.sha256, stored.android.run, stored.correlation], [doc.android.key, doc.android.sha256, doc.android.run, doc.correlation]);
+    assert.doesNotMatch(host.qa.calls(), /\binstall -r\b/);
+    assert.equal(host.phone.calls(), '', 'never falls back to the S26');
+    assert.equal(host.events.length, 1);
+    assert.deepEqual([host.events[0].type, host.events[0].correlation, host.events[0].data.run.id, host.events[0].data.target.id, host.events[0].data.deliveries[0].status], ['bloodbank.project.deployment.failed', doc.correlation, runId, 'emulator-5554', 'failed']);
+    assert.match(host.events[0].data.reason, /signer-mismatch/);
+    assert.match(host.events[0].data.summary, /operator authorization required, removal deletes app data/);
+    const guidance = signerMigrationGuidance(app.slug, stored.android.device.signer_mismatch);
+    assert.match(guidance.command, /hub-device run 'res-holocene-auto'/);
+    assert.match(guidance.command, /emulator-5554/);
+    assert.match(guidance.command, /io\.automaticai\.holocene/);
+    assert.match(guidance.command, /catchup\.mjs.*retry 'holocene-auto' android/);
+    assert.match(guidance.context, /Android user 10/);
+    assert.match(guidance.warning, /ALL Android users.*Explicit operator authorization/);
+    assert.match(appPage({ latest: stored }), /operator only[\s\S]*app data for ALL Android users/);
+    assert.match(deviceLine('android', stored.android), /signer-mismatch.*versionCode 11/);
+    host.qa.clearCalls();
+    await androidPass(host.ctx);
+    assert.equal(host.qa.calls(), '', 'settled mismatch does not probe or install again');
+    assert.equal(host.events.length, 1, 'repeated mismatch never notifies again');
+  } finally { host.cleanup(); }
+});
+
+test('MOBI-62: another policy-selected app uses its own target; unreadable signer is unknown and does not consume budget', async () => {
+  const host = linuxHost();
+  try {
+    const app = host.ctx.settings.apps.find(entry => entry.slug === slug);
+    app.android = { ...app.android, target: 'res-other-target' };
+    targeted(host, 'Another target', { lock: 'res-other-target', port: 5060, id: 'other-device', user: 7 });
+    const doc = latestDoc({ android: androidBlock({ failures: 2 }) });
+    publish(host.s3, { latest: doc, apk: apkText() });
+    host.qa.install(apkText({ version: '0.2.1', code: 3, signerSha: foreignSigner }), { users: [7] });
+    await androidPass(host.ctx);
+    const mismatch = latestOf(host.s3).android.device;
+    assert.deepEqual([mismatch.status, mismatch.failures, mismatch.signer_mismatch.target.lock, mismatch.signer_mismatch.target.android_user], ['signer-mismatch', 2, 'res-other-target', 7]);
+    assert.equal(host.phone.calls(), '');
+    assert.doesNotMatch(host.qa.calls(), /\binstall -r\b/);
+  } finally { host.cleanup(); }
+  const unknown = linuxHost();
+  try {
+    publish(unknown.s3, { latest: latestDoc({ android: androidBlock({ failures: 2 }) }), apk: apkText() });
+    unknown.phone.install(apkText({ version: '0.2.1', code: 3, signerSha: 'unreadable' }));
+    await androidPass(unknown.ctx);
+    assert.deepEqual([latestOf(unknown.s3).android.device.status, latestOf(unknown.s3).android.device.failures], ['pending', 2]);
+    assert.equal(unknown.events.length, 0);
+    assert.doesNotMatch(unknown.phone.calls(), /\binstall -r\b/);
+    assert.match(unknown.lines(/installed signer unknown/)[0], /installed signer unknown/);
+  } finally { unknown.cleanup(); }
+});
+
+test('MOBI-62: retry keeps evidence until readback; unchanged foreign signer remains protected, then simulated removal installs in place', async () => {
+  const host = linuxHost();
+  try {
+    publish(host.s3, { latest: latestDoc({ android: androidBlock({ failures: 2 }) }), apk: apkText() });
+    host.phone.install(apkText({ version: '0.2.1', code: 3, signerSha: foreignSigner }));
+    await androidPass(host.ctx);
+    const initial = latestOf(host.s3).android.device;
+    assert.equal(initial.status, 'signer-mismatch');
+    const pending = await retry(host.ctx, slug, 'android');
+    assert.deepEqual([pending.status, pending.failures, pending.signer_mismatch], ['pending', 2, initial.signer_mismatch]);
+    await androidPass(host.ctx);
+    assert.deepEqual([latestOf(host.s3).android.device.status, latestOf(host.s3).android.device.failures], ['signer-mismatch', 2]);
+    assert.equal(host.events.length, 1);
+    assert.doesNotMatch(host.phone.calls(), /\binstall -r\b/);
+    await retry(host.ctx, slug, 'android');
+    rmSync(join(host.root, 'phone/apps', `${pkg}.apk`)); // simulated external operator migration; hub never executes removal
+    await androidPass(host.ctx);
+    assert.equal(host.phone.installed(), apkText());
+    assert.match(host.phone.calls(), /install -r /);
+    assert.deepEqual([latestOf(host.s3).android.device.status, latestOf(host.s3).android.device.signer_mismatch], ['installed', undefined]);
+    assert.equal(host.events.length, 2);
+  } finally { host.cleanup(); }
+});
+
+test('MOBI-62: failed mismatch emission is retained for one resend; retry refuses to discard an unsent event', async () => {
+  const host = linuxHost();
+  try {
+    publish(host.s3, { latest: latestDoc(), apk: apkText() });
+    host.phone.install(apkText({ version: '0.2.1', code: 3, signerSha: foreignSigner }));
+    host.bus.down = true;
+    await androidPass(host.ctx);
+    assert.equal(latestOf(host.s3).android.device.event_pending, true);
+    await assert.rejects(retry(host.ctx, slug, 'android'), /still unsent/);
+    assert.equal(latestOf(host.s3).android.device.status, 'signer-mismatch');
+    host.bus.down = false;
+    await androidPass(host.ctx);
+    assert.equal(host.events.length, 1);
+    assert.equal(latestOf(host.s3).android.device.event_pending, undefined);
+    await androidPass(host.ctx);
+    assert.equal(host.events.length, 1);
+  } finally { host.cleanup(); }
+});
+
+test('MOBI-62: retry confirms a policy-signed build placed externally and removes stale guidance', async () => {
+  const host = linuxHost();
+  try {
+    publish(host.s3, { latest: latestDoc(), apk: apkText() });
+    host.phone.install(apkText({ version: '0.2.1', code: 3, signerSha: foreignSigner }));
+    await androidPass(host.ctx);
+    await retry(host.ctx, slug, 'android');
+    host.phone.install(apkText());
+    host.phone.clearCalls();
+    await androidPass(host.ctx);
+    assert.doesNotMatch(host.phone.calls(), /\binstall -r\b/);
+    assert.deepEqual([latestOf(host.s3).android.device.status, latestOf(host.s3).android.device.by, latestOf(host.s3).android.device.signer_mismatch], ['installed', 'manual', undefined]);
+    assert.doesNotMatch(appPage({ latest: latestOf(host.s3) }), /Android signer migration/);
+    assert.equal(host.events.length, 2);
+  } finally { host.cleanup(); }
+});
+
+test('MOBI-62: watch identifies a mismatch without publishing, notifying or fetching an APK', async () => {
+  const host = linuxHost({ mode: 'watch' });
+  try {
+    publish(host.s3, { latest: latestDoc(), apk: apkText() });
+    host.phone.install(apkText({ version: '0.2.1', code: 3, signerSha: foreignSigner }));
+    await androidPass(host.ctx);
+    assert.equal(latestOf(host.s3).android.device.status, 'pending');
+    assert.equal(host.events.length, 0);
+    assert.equal(host.s3.requests.filter(request => request.key.endsWith('.apk')).length, 0);
+    assert.doesNotMatch(host.phone.calls(), /\binstall -r\b/);
+    assert.match(host.lines(/HUB_CATCHUP_WATCH.*signer-mismatch/)[0], /signer-mismatch/);
+  } finally { host.cleanup(); }
+});
+
+test('MOBI-62: generated operator command routes only its named target and requires consent before uninstall then retry', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hub-migration-command-'));
+  try {
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const log = join(root, 'calls');
+    script(join(bin, 'hub-device'), 'while [ "$1" != -- ]; do shift; done; shift; export ANDROID_SERIAL=emulator-5554 ANDROID_ADB_SERVER_PORT=5060 HUB_LEASE_ID=run-fixture; exec "$@"');
+    script(join(bin, 'adb'), 'printf "adb %s\\n" "$*" >> "$MIGRATION_LOG"');
+    script(join(bin, 'node'), 'printf "node %s\\n" "$*" >> "$MIGRATION_LOG"');
+    const mismatch = { package: 'io.automaticai.holocene', target: { lock: 'res-holocene-auto', adb_id: 'emulator-5554', adb_host: '127.0.0.1', adb_port: 5060, android_user: 10 } };
+    const command = signerMigrationGuidance('holocene-auto', mismatch).command;
+    assert.ok(command.indexOf('read -r consent') < command.indexOf('hub-device run'), 'authorization precedes lease acquisition');
+    const env = { ...process.env, HOME: root, PATH: `${bin}:${process.env.PATH}`, MIGRATION_LOG: log };
+    const no = spawnSync('sh', ['-c', command], { env, input: 'NO\n', encoding: 'utf8' });
+    assert.notEqual(no.status, 0);
+    assert.equal(existsSync(log), false, 'no authorization means no uninstall or retry');
+    const yes = spawnSync('sh', ['-c', command], { env, input: 'DELETE\n', encoding: 'utf8' });
+    assert.equal(yes.status, 0, yes.stderr);
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), [
+      `node ${root}/.local/share/mobile-deploy-hub/current/tools/ci/signer-migration-guard.mjs res-holocene-auto run-fixture 127.0.0.1 5060 emulator-5554 io.automaticai.holocene`,
+      `node ${root}/.local/share/mobile-deploy-hub/current/tools/catchup/catchup.mjs retry holocene-auto android`,
+    ]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 // ---------------------------------------------------------------------------------------------------- the S26 pass

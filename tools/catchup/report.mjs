@@ -21,7 +21,8 @@ export function catchupEvent({ name, slug, platform, block, device, run, commit,
   const android = platform === 'android';
   const known = devices[platform];
   const build = buildOf(block, platform);
-  const failed = device.status === 'failed';
+  const failed = ['failed', 'signer-mismatch'].includes(device.status);
+  const mismatch = device.status === 'signer-mismatch';
   const reason = sanitizeReason(device.reason, failed ? 'the catch-up install failed' : 'installed');
   const delivery = {
     platform,
@@ -52,7 +53,7 @@ export function catchupEvent({ name, slug, platform, block, device, run, commit,
   const links = [...(page ? [{ rel: 'page', label: 'Builds', url: page }] : []), ...(failed && runUrl ? [{ rel: 'run', label: 'Run', url: runUrl }] : [])];
   if (links.length > 0) data.links = links;
   if (failed) {
-    data.summary = `${label}: ${known.name} catch-up failed at ${delivery.stage}: ${reason}`.slice(0, 200);
+    data.summary = mismatch ? `${label}: ${known.name} signer-mismatch; operator authorization required, removal deletes app data` : `${label}: ${known.name} catch-up failed at ${delivery.stage}: ${reason}`.slice(0, 200);
     Object.assign(data, { stage: delivery.stage, reason, failed_at: stamp(now) });
   } else {
     // A displaced build put back (TOLT-152): the device's reason reads "repaired: displaced by <what replaced it>".

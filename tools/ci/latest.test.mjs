@@ -48,6 +48,38 @@ test('an iPad installed over a metered link has no over-the-air copy: key, url a
   assert.throws(() => validateLatest(doc, { base }), /must be null when ios\.key is null/);
 });
 
+test('MOBI-62 signer evidence is strict, Android-only, and survives pending retry until readback', () => {
+  const mismatch = { installed_sha256: 'b'.repeat(64), installed_version_code: 11, package: sampleLatest().android.package, target: { lock: 'res-holocene-auto', adb_id: 'emulator-5554', adb_host: '127.0.0.1', adb_port: 5037, android_user: 10 } };
+  const doc = structuredClone(sampleLatest());
+  Object.assign(doc.android.device, { status: 'signer-mismatch', by: null, reason: 'signer-mismatch: operator migration required', signer_mismatch: mismatch });
+  validateLatest(doc);
+  assert.deepEqual(parseLatest(serializeLatest(doc)).android.device.signer_mismatch, mismatch);
+  const invalid = [
+    d => { delete d.android.device.signer_mismatch; },
+    d => { d.android.device.signer_mismatch.installed_sha256 = 'b'.repeat(63); },
+    d => { d.android.device.signer_mismatch.installed_sha256 = d.android.signer_sha256; },
+    d => { d.android.device.signer_mismatch.installed_version_code = -1; },
+    d => { d.android.device.signer_mismatch.package = 'foreign.app'; },
+    d => { d.android.device.signer_mismatch.target.adb_id = 'x;rm'; },
+    d => { d.android.device.signer_mismatch.target.adb_host = 'other-adb.example.invalid'; },
+    d => { d.android.device.signer_mismatch.target.adb_host = 'localhost'; },
+    d => { d.android.device.signer_mismatch.target.adb_port = 65536; },
+    d => { d.android.device.signer_mismatch.target.android_user = -1; },
+    d => { d.android.device.signer_mismatch.target.extra = 1; },
+    d => { d.ios.device.status = 'signer-mismatch'; },
+  ];
+  for (const mutate of invalid) {
+    const bad = structuredClone(doc);
+    mutate(bad);
+    assert.throws(() => validateLatest(bad), /latest.json/);
+  }
+  const retry = structuredClone(doc);
+  Object.assign(retry.android.device, { status: 'pending', reason: 'catch-up retry requested' });
+  validateLatest(retry);
+  const installed = updateDevice(retry, 'android', { version: doc.android.version, code: doc.android.code }, { status: 'installed', by: 'catch-up', reason: null });
+  assert.equal(installed.doc.android.device.signer_mismatch, undefined);
+});
+
 test('the catch-up marker event_pending is the reporter\'s own and is allowed on a device', () => {
   const doc = structuredClone(sampleLatest());
   doc.android.device.event_pending = { type: 'bloodbank.project.deployment.completed' };

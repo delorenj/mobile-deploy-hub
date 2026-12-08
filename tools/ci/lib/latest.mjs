@@ -15,7 +15,7 @@ const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 const isoPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 const keyPattern = /^[a-z0-9][a-z0-9.-]*\/\d+\.\d+\.\d+\/[A-Za-z0-9._-]+$/;
 
-export const statuses = Object.freeze(['installed', 'pending', 'skipped', 'failed']);
+export const statuses = Object.freeze(['installed', 'pending', 'skipped', 'failed', 'signer-mismatch']);
 // The one public wording of a delivery that waited for a busy device and ran out of wait (FR-30): coarse, never a holder. A
 // pending device shows it as its reason, possibly followed by the catch-up note (`; catch-up off ...`).
 export const busyReason = name => `${name} busy`;
@@ -116,9 +116,24 @@ function validateRun(where, run) {
   text(`${where}.url`, run.url, { max: 300, nullable: true, pattern: httpsUrl });
 }
 
+export function validateSignerMismatch(where, mismatch) {
+  exactKeys(where, mismatch, ['installed_sha256', 'installed_version_code', 'package', 'target']);
+  text(`${where}.installed_sha256`, mismatch.installed_sha256, { pattern: sha256Pattern });
+  count(`${where}.installed_version_code`, mismatch.installed_version_code, { min: 1 });
+  text(`${where}.package`, mismatch.package, { max: 200, pattern: /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/ });
+  const target = mismatch.target;
+  exactKeys(`${where}.target`, target, ['lock', 'adb_id', 'adb_host', 'adb_port', 'android_user']);
+  text(`${where}.target.lock`, target.lock, { max: 100, pattern: /^(adb|res-[a-z0-9][a-z0-9-]*)$/ });
+  text(`${where}.target.adb_id`, target.adb_id, { max: 200, pattern: /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/ });
+  if (target.adb_host !== '127.0.0.1') fail(`${where}.target.adb_host must be the local hub ADB server (127.0.0.1)`);
+  count(`${where}.target.adb_port`, target.adb_port, { min: 1 });
+  if (target.adb_port > 65535) fail(`${where}.target.adb_port must be <= 65535`);
+  count(`${where}.target.android_user`, target.android_user);
+}
+
 export function validateDevice(where, device) {
   // event_pending is the catch-up reporter's marker (an event to resend on its next pass); its shape is its own.
-  exactKeys(where, device, ['name', 'model', 'status', 'since', 'by', 'reason', 'failures'], ['event_pending']);
+  exactKeys(where, device, ['name', 'model', 'status', 'since', 'by', 'reason', 'failures'], ['event_pending', 'signer_mismatch']);
   text(`${where}.name`, device.name, { max: 40 });
   text(`${where}.model`, device.model, { max: 120 });
   if (!statuses.includes(device.status)) fail(`${where}.status must be one of ${statuses.join(', ')}`);
@@ -126,6 +141,13 @@ export function validateDevice(where, device) {
   if (device.by !== null && !installers.includes(device.by)) fail(`${where}.by must be null or one of ${installers.join(', ')}`);
   text(`${where}.reason`, device.reason, { max: 300, nullable: true });
   count(`${where}.failures`, device.failures);
+  if (device.status === 'signer-mismatch') {
+    if (device.by !== null || !device.reason?.startsWith('signer-mismatch:')) fail(`${where} signer-mismatch needs by null and a signer-mismatch reason`);
+    validateSignerMismatch(`${where}.signer_mismatch`, device.signer_mismatch);
+  } else if ('signer_mismatch' in device) {
+    if (device.status !== 'pending' || device.reason !== 'catch-up retry requested') fail(`${where}.signer_mismatch is only valid for signer-mismatch status or its pending retry`);
+    validateSignerMismatch(`${where}.signer_mismatch`, device.signer_mismatch);
+  }
 }
 
 function validateBlockRun(where, block) {
@@ -148,6 +170,12 @@ export function validateAndroid(where, block, base) {
   text(`${where}.signer_sha256`, block.signer_sha256, { pattern: sha256Pattern });
   text(`${where}.quickdrop`, block.quickdrop, { max: 300, nullable: true, pattern: /^builds\/[A-Za-z0-9._-]+\.apk$/ });
   validateDevice(`${where}.device`, block.device);
+  const mismatch = block.device.signer_mismatch;
+  if (block.device.status === 'signer-mismatch' && !mismatch) fail(`${where}.device.signer_mismatch is required`);
+  if (mismatch) {
+    if (mismatch.package !== block.package) fail(`${where}.device.signer_mismatch.package must match android.package`);
+    if (mismatch.installed_sha256 === block.signer_sha256) fail(`${where}.device.signer_mismatch must differ from the policy signer`);
+  }
   validateBlockRun(where, block);
 }
 
@@ -172,6 +200,7 @@ export function validateIos(where, block, base) {
     if (block.install_url !== installUrl(block.manifest_url)) fail(`${where}.install_url must point at ${where}.manifest_url`);
   }
   validateDevice(`${where}.device`, block.device);
+  if (block.device.status === 'signer-mismatch' || 'signer_mismatch' in block.device) fail(`${where}.device signer-mismatch evidence is Android only`);
   validateBlockRun(where, block);
 }
 
@@ -226,6 +255,7 @@ export function updateDevice(doc, platform, release, change) {
   const same = block && block.version === release.version && (platform === 'android' ? Number(block.code) === Number(release.code) : String(block.build) === String(release.build));
   if (!same) return { doc, updated: false };
   const device = { ...block.device, ...change };
+  if (device.status !== 'signer-mismatch' && !(device.status === 'pending' && device.reason === 'catch-up retry requested')) delete device.signer_mismatch;
   validateDevice(`${platform}.device`, device);
   const next = { ...doc, [platform]: { ...block, device } };
   return { doc: validateLatest(next), updated: true };

@@ -3,6 +3,7 @@
 // builds/index.html lists every app; builds/<slug>/index.html is one app's page: Install APK, Install on iPad, each
 // device's state, sizes, commit, run and the APK history. builds/index.json carries the same as data.
 import { isBusyPending } from './latest.mjs';
+import { signerMigrationGuidance } from './signer-migration.mjs';
 import { notesRange, validateNotes } from './release-notes.mjs';
 
 const html = text => String(text ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
@@ -34,6 +35,10 @@ export function deviceLine(platform, block) {
   const device = block.device;
   const head = `${device.name} ${releaseLabel(block.version, platform === 'android' ? block.code : block.build)}`;
   const why = device.reason ? ` (${device.reason})` : '';
+  if (device.status === 'signer-mismatch') {
+    const mismatch = device.signer_mismatch;
+    return `${head}: signer-mismatch; installed ${mismatch.package} versionCode ${mismatch.installed_version_code}, signer SHA-256 ${mismatch.installed_sha256}; operator authorization required; removal deletes app data`;
+  }
   if (device.status === 'installed') return `${head}: installed${device.by ? ` by ${device.by}` : ''}`;
   if (device.status === 'pending') return `${head}: pending${/catch-up off/.test(device.reason ?? '') ? '' : isBusyPending(device) ? ', installs when it is free' : ', installs when it is back'}${why}`;
   return `${head}: ${device.status}${why}`;
@@ -55,7 +60,7 @@ p, li { margin: 4px 0; }
 .button.secondary { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
 .status-installed { color: var(--accent); }
 .status-pending, .status-skipped { color: var(--warn); }
-.status-failed { color: var(--bad); }
+.status-failed, .status-signer-mismatch { color: var(--bad); }
 ul { padding-left: 20px; }
 a { color: var(--accent); }
 code { font-size: 0.85rem; overflow-wrap: anywhere; }
@@ -98,6 +103,13 @@ function buttons(latest, { apkLinks = false, slug = '', installBase = null } = {
   }
   if (latest.ios?.install_url) parts.push(`<a class="button" href="${attr(latest.ios.install_url)}">Install on iPad</a>`);
   return parts.length > 0 ? `<div class="buttons">${parts.join('')}</div>` : '';
+}
+
+function migrationSection(latest) {
+  const device = latest.android?.device;
+  if (device?.status !== 'signer-mismatch') return '';
+  const guidance = signerMigrationGuidance(latest.slug, device.signer_mismatch);
+  return `<section class="card status-signer-mismatch"><h2>Android signer migration · operator only</h2><p>${html(guidance.warning)}</p><p>${html(guidance.context)}</p><p>After verifying the target and explicitly authorizing app-data loss, an operator on the hub Linux host can use this guarded sequence. The hub does not execute it.</p><pre><code>${html(guidance.command)}</code></pre></section>`;
 }
 
 function deviceItems(latest) {
@@ -144,6 +156,7 @@ ${deviceItems(latest)}
 ${latest.android && !apkLinks ? (installBase ? '<p class="muted">The Android build is private: it installs on the owner\'s phone through the deploy, and the Install APK button above links a tailnet-only endpoint that returns a fresh presigned URL on each tap.</p>' : '<p class="muted">The Android build is private: it installs on the owner\'s phone through the deploy, and a download link arrives in the deploy notification.</p>') : ''}
 ${sizes ? `<p class="muted">${html(sizes)}</p>` : ''}
 </div>
+${migrationSection(latest)}
 <section class="card"><h2>Release notes · ${html(latest.version)}</h2>${noteSections(releaseNotes[latest.version], { current: true })}</section>
 ${offered}
 ${older}
