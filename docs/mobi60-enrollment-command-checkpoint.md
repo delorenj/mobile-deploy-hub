@@ -89,23 +89,19 @@ Do not put a code in JetStream, argv, an env file, a fixture receipt or the
 command journal while deciding. No device permissions or pairing were changed
 for this investigation.
 
-### 2. Mismatch before registration (blocking for lifecycle acceptance)
+### 2. Mismatch before registration (Bloodbank implementation work)
 
 MOBI-8 verifies **before** writing. On serial/model mismatch it returns exit 1
 and emits nothing; its existing tests require zero writes and zero facts.
-AC1 wants a correlated mismatch lifecycle fact. The existing `verified` schema
-allows `result: failure` but describes an enrolled device and requires its live
-Registry id. A refused new enrollment has no such id. Minting `res-<name>` for
-that event would assert an inventory identity the Registry never accepted;
-registering the mismatched phone first would weaken the existing safety gate.
-`collision` is not an equivalent fact: it names a clash with an existing record,
-not a difference between claimed and observed identity.
+The existing `verified` schema describes an enrolled device and requires its
+Registry id; `collision` means a clash with an existing record. Neither should
+be repurposed for a refused new enrollment or supplied an invented device id.
 
-Bloodbank owner decision: either explicitly extend the existing verification
-semantic to **attempted** enrollments (including a truthful id/attempt identity
-contract), register a rejection fact under an owner-selected legal action, or
-amend acceptance to put this pre-registration mismatch in the command reply
-only. Do not repurpose an existing fact just because its JSON shape validates.
+Independent review confirmed this is not a second owner question: contract
+registration is already in the ticket's scope. The Bloodbank contract worker
+must select and register the legal rejection fact, document its truthful
+attempt identity, and add schema/invariant/negative tests before publishing.
+The unregistered literal `device.mismatch` must not be emitted as-is.
 
 ### Additional adapter gaps (implementation work, not separate blockers)
 
@@ -196,3 +192,24 @@ restart proof or pairing proof in this checkpoint. Do not close MOBI-60 or tell
 HOLOC-83 that the command is ready. No Plane mutations, release, deploy, tag,
 installation, production Registry write, live bus publish or device action was
 performed.
+
+## Reviewed handback and resumption
+
+Independent reviewer (not the author) reproduced the enrollment baseline and
+canonical contract diagnostics, confirmed the pairing custody conflict, and
+corrected the mismatch disposition above. Existing hub full checks and
+Bloodbank schema/naming checks are baseline evidence only. No MOBI-60
+acceptance criterion is claimed complete; AC4 has proposed addresses only.
+
+Responsible decision owner: Jarad for approving the new secret-ingress
+boundary; Bloodbank owns its transport contract. Recommendation: define a
+Bloodbank-owned authenticated, memory-only one-use ingress and place only its
+opaque non-secret handle in the durable enrollment command. Do not silently
+narrow away the required pairing journey.
+
+Executable next action after that decision is recorded on MOBI-60:
+`wt switch mobi-60-command-20261207` from the hub checkout, then resume the
+implementation plan above with a supervised coding worker. Re-read live ticket
+state/labels/comments and the approved ingress contract before editing. The
+checkpoint branch preserves only this document, not a functional candidate.
+Shared historical consumer drafts and all unrelated edits remain untouched.
