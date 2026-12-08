@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "repository": "https://github.com/mjmirza/app-store-compliance",
+  "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+  "version_label": "2.5.1",
+  "license": "LicenseRef-OpenRoots-ORA-2.3",
+  "license_hold": true,
+  "files": {
+    "agent-os/hooks/app-store-compliance-guard.sh": "33ffd591ad0b9cad3cbda89f24bd5c1c193e94247debb5d81cbf263f87efc08c",
+    "scripts/validate-privacy-manifest.py": "f213cf65347472524aaffa57bda4adaaded757b590fb93fb7318b55379de3e00",
+    "VERSION": "99600f6a7bfe6c33ebd1a2518f44a861a67afc40c25da42bc622595716529584",
+    "data/regulatory-deadlines.json": "af3a72183dc653218b83e0c7bb866c2531141327d6ab2f6af79dd5b2091cebac",
+    "data/rejection-patterns.json": "dc57070733a09c5aa26908d7058c9f2285d0f54093ce1c0d632e95bbeb045c4d",
+    "data/detection-recipes.json": "58921b398f83d47b9b0267f49f869b37086d88d95629ab453a2ba27b29ad9df3",
+    "data/ruling-register.json": "89ce7de2db4b2d6c9fbf40f9670a8f4a4e0aae76a4c782696940f388b76dd831",
+    "LICENSE": "051105554c75e13b4a8217140312022a7c88889a6efbc1341617c7ceac019fd8",
+    "NOTICE": "c022f72aab65473e40ee81dc17199ba3c3a53c67258416c15fadf3ad3f9e577b"
+  }
+}

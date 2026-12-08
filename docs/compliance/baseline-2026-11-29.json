@@ -1,0 +1,914 @@
+{
+  "schema": 1,
+  "kind": "license-held-source-inventory-baseline",
+  "captured_at": "2026-11-29T03:56:58.055Z",
+  "node": "v24.15.0",
+  "mapping_sha256": "34d544bd1a67f320263fd232f51550f6bc0796aa576f902f4a47833b6204c2af",
+  "scope": "hub-policy-only",
+  "receipts": [
+    {
+      "schema": 1,
+      "mode": "advisory",
+      "authority": "supplementary_static_analysis_only",
+      "repo": "delorenj/tower-of-lost-things",
+      "platform": "android",
+      "target_revision": "61c6c8933a604f47055e77875b8a302cbef423ff",
+      "source_binding": "captured_bytes_digest; HEAD is context, not export freshness or artifact identity",
+      "policy_sha256": "05091ff5287e18c92274756e901f3e675c077f20a4ba1260b3eab6f3fe2e5a1f",
+      "upstream": {
+        "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+        "version_label": "2.5.1",
+        "manifest_sha256": "76aecfc60ae01c75225c53f436f241adc939edafec0660c06a7bf949ee328d9f",
+        "license": "LicenseRef-OpenRoots-ORA-2.3",
+        "verification": {
+          "status": "verified",
+          "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+          "files": {
+            "agent-os/hooks/app-store-compliance-guard.sh": "33ffd591ad0b9cad3cbda89f24bd5c1c193e94247debb5d81cbf263f87efc08c",
+            "scripts/validate-privacy-manifest.py": "f213cf65347472524aaffa57bda4adaaded757b590fb93fb7318b55379de3e00",
+            "VERSION": "99600f6a7bfe6c33ebd1a2518f44a861a67afc40c25da42bc622595716529584",
+            "data/regulatory-deadlines.json": "af3a72183dc653218b83e0c7bb866c2531141327d6ab2f6af79dd5b2091cebac",
+            "data/rejection-patterns.json": "dc57070733a09c5aa26908d7058c9f2285d0f54093ce1c0d632e95bbeb045c4d",
+            "data/detection-recipes.json": "58921b398f83d47b9b0267f49f869b37086d88d95629ab453a2ba27b29ad9df3",
+            "data/ruling-register.json": "89ce7de2db4b2d6c9fbf40f9670a8f4a4e0aae76a4c782696940f388b76dd831",
+            "LICENSE": "051105554c75e13b4a8217140312022a7c88889a6efbc1341617c7ceac019fd8",
+            "NOTICE": "c022f72aab65473e40ee81dc17199ba3c3a53c67258416c15fadf3ad3f9e577b"
+          }
+        }
+      },
+      "status": "unknown",
+      "reason": "license_hold",
+      "readiness": "unknown",
+      "store_applicability": "unknown",
+      "findings": [],
+      "execution": {
+        "isolation": "not_started",
+        "exit_code": null,
+        "signal": null,
+        "stdout": "",
+        "stderr": "",
+        "timeout_ms": 30000,
+        "failure": "license_hold"
+      },
+      "effect": {
+        "blocks_build": false,
+        "uploads": false,
+        "versions": false,
+        "compliance_state_changed": false
+      },
+      "inventory": {
+        "roots": [
+          {
+            "root": "game/android/build",
+            "gaps": [
+              "missing_or_linked_root"
+            ],
+            "markers": [],
+            "native_files": 0,
+            "implementation_files": {
+              "ios": 0,
+              "android": 0
+            },
+            "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "coverage": "uninspected",
+            "file_count": 0,
+            "bytes": 0
+          }
+        ],
+        "configuration": [],
+        "gaps": [
+          "configuration_not_declared"
+        ],
+        "coverage": "uninspected",
+        "digest": "a2489833640bbe74b089be15fb0720752c6af97539c1c0e955b16436e4cf0574"
+      }
+    },
+    {
+      "schema": 1,
+      "mode": "advisory",
+      "authority": "supplementary_static_analysis_only",
+      "repo": "delorenj/tower-of-lost-things",
+      "platform": "ios",
+      "target_revision": "61c6c8933a604f47055e77875b8a302cbef423ff",
+      "source_binding": "captured_bytes_digest; HEAD is context, not export freshness or artifact identity",
+      "policy_sha256": "05091ff5287e18c92274756e901f3e675c077f20a4ba1260b3eab6f3fe2e5a1f",
+      "upstream": {
+        "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+        "version_label": "2.5.1",
+        "manifest_sha256": "76aecfc60ae01c75225c53f436f241adc939edafec0660c06a7bf949ee328d9f",
+        "license": "LicenseRef-OpenRoots-ORA-2.3",
+        "verification": {
+          "status": "verified",
+          "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+          "files": {
+            "agent-os/hooks/app-store-compliance-guard.sh": "33ffd591ad0b9cad3cbda89f24bd5c1c193e94247debb5d81cbf263f87efc08c",
+            "scripts/validate-privacy-manifest.py": "f213cf65347472524aaffa57bda4adaaded757b590fb93fb7318b55379de3e00",
+            "VERSION": "99600f6a7bfe6c33ebd1a2518f44a861a67afc40c25da42bc622595716529584",
+            "data/regulatory-deadlines.json": "af3a72183dc653218b83e0c7bb866c2531141327d6ab2f6af79dd5b2091cebac",
+            "data/rejection-patterns.json": "dc57070733a09c5aa26908d7058c9f2285d0f54093ce1c0d632e95bbeb045c4d",
+            "data/detection-recipes.json": "58921b398f83d47b9b0267f49f869b37086d88d95629ab453a2ba27b29ad9df3",
+            "data/ruling-register.json": "89ce7de2db4b2d6c9fbf40f9670a8f4a4e0aae76a4c782696940f388b76dd831",
+            "LICENSE": "051105554c75e13b4a8217140312022a7c88889a6efbc1341617c7ceac019fd8",
+            "NOTICE": "c022f72aab65473e40ee81dc17199ba3c3a53c67258416c15fadf3ad3f9e577b"
+          }
+        }
+      },
+      "status": "unknown",
+      "reason": "license_hold",
+      "readiness": "unknown",
+      "store_applicability": "unknown",
+      "findings": [],
+      "execution": {
+        "isolation": "not_started",
+        "exit_code": null,
+        "signal": null,
+        "stdout": "",
+        "stderr": "",
+        "timeout_ms": 30000,
+        "failure": "license_hold"
+      },
+      "effect": {
+        "blocks_build": false,
+        "uploads": false,
+        "versions": false,
+        "compliance_state_changed": false
+      },
+      "inventory": {
+        "roots": [
+          {
+            "root": "artifacts/testflight",
+            "gaps": [
+              "missing_or_linked_root"
+            ],
+            "markers": [],
+            "native_files": 0,
+            "implementation_files": {
+              "ios": 0,
+              "android": 0
+            },
+            "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "coverage": "uninspected",
+            "file_count": 0,
+            "bytes": 0
+          }
+        ],
+        "configuration": [],
+        "gaps": [],
+        "coverage": "uninspected",
+        "digest": "040bf0b958a8d4300fd255ea8cadab02bcaedaeb52aa2c464b41eeca38830dba"
+      }
+    },
+    {
+      "schema": 1,
+      "mode": "advisory",
+      "authority": "supplementary_static_analysis_only",
+      "repo": "delorenj/green-in-between",
+      "platform": "android",
+      "target_revision": "742331db999bd37227fc42184e0aba8e9bad394c",
+      "source_binding": "captured_bytes_digest; HEAD is context, not export freshness or artifact identity",
+      "policy_sha256": "05091ff5287e18c92274756e901f3e675c077f20a4ba1260b3eab6f3fe2e5a1f",
+      "upstream": {
+        "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+        "version_label": "2.5.1",
+        "manifest_sha256": "76aecfc60ae01c75225c53f436f241adc939edafec0660c06a7bf949ee328d9f",
+        "license": "LicenseRef-OpenRoots-ORA-2.3",
+        "verification": {
+          "status": "verified",
+          "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+          "files": {
+            "agent-os/hooks/app-store-compliance-guard.sh": "33ffd591ad0b9cad3cbda89f24bd5c1c193e94247debb5d81cbf263f87efc08c",
+            "scripts/validate-privacy-manifest.py": "f213cf65347472524aaffa57bda4adaaded757b590fb93fb7318b55379de3e00",
+            "VERSION": "99600f6a7bfe6c33ebd1a2518f44a861a67afc40c25da42bc622595716529584",
+            "data/regulatory-deadlines.json": "af3a72183dc653218b83e0c7bb866c2531141327d6ab2f6af79dd5b2091cebac",
+            "data/rejection-patterns.json": "dc57070733a09c5aa26908d7058c9f2285d0f54093ce1c0d632e95bbeb045c4d",
+            "data/detection-recipes.json": "58921b398f83d47b9b0267f49f869b37086d88d95629ab453a2ba27b29ad9df3",
+            "data/ruling-register.json": "89ce7de2db4b2d6c9fbf40f9670a8f4a4e0aae76a4c782696940f388b76dd831",
+            "LICENSE": "051105554c75e13b4a8217140312022a7c88889a6efbc1341617c7ceac019fd8",
+            "NOTICE": "c022f72aab65473e40ee81dc17199ba3c3a53c67258416c15fadf3ad3f9e577b"
+          }
+        }
+      },
+      "status": "unknown",
+      "reason": "license_hold",
+      "readiness": "unknown",
+      "store_applicability": "unknown",
+      "findings": [],
+      "execution": {
+        "isolation": "not_started",
+        "exit_code": null,
+        "signal": null,
+        "stdout": "",
+        "stderr": "",
+        "timeout_ms": 30000,
+        "failure": "license_hold"
+      },
+      "effect": {
+        "blocks_build": false,
+        "uploads": false,
+        "versions": false,
+        "compliance_state_changed": false
+      },
+      "inventory": {
+        "roots": [
+          {
+            "root": "native/godot/android/build",
+            "gaps": [
+              "pruned_directory",
+              "excluded_build_properties",
+              "unsupported_source_type"
+            ],
+            "markers": [
+              "android"
+            ],
+            "native_files": 2,
+            "implementation_files": {
+              "ios": 0,
+              "android": 2
+            },
+            "digest": "f9fe6a5debbecb557f43c5bc172c207137864fcf25d8c1a9b180211b5e1a3397",
+            "coverage": "uninspected",
+            "file_count": 63,
+            "bytes": 626102
+          }
+        ],
+        "configuration": [],
+        "gaps": [
+          "configuration_not_declared"
+        ],
+        "coverage": "uninspected",
+        "digest": "0855e5e3a0e1359a0d5a2ee6c4d31e07a303af76364dddaf2b7657b5861c6ea9"
+      }
+    },
+    {
+      "schema": 1,
+      "mode": "advisory",
+      "authority": "supplementary_static_analysis_only",
+      "repo": "delorenj/green-in-between",
+      "platform": "ios",
+      "target_revision": "742331db999bd37227fc42184e0aba8e9bad394c",
+      "source_binding": "captured_bytes_digest; HEAD is context, not export freshness or artifact identity",
+      "policy_sha256": "05091ff5287e18c92274756e901f3e675c077f20a4ba1260b3eab6f3fe2e5a1f",
+      "upstream": {
+        "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+        "version_label": "2.5.1",
+        "manifest_sha256": "76aecfc60ae01c75225c53f436f241adc939edafec0660c06a7bf949ee328d9f",
+        "license": "LicenseRef-OpenRoots-ORA-2.3",
+        "verification": {
+          "status": "verified",
+          "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+          "files": {
+            "agent-os/hooks/app-store-compliance-guard.sh": "33ffd591ad0b9cad3cbda89f24bd5c1c193e94247debb5d81cbf263f87efc08c",
+            "scripts/validate-privacy-manifest.py": "f213cf65347472524aaffa57bda4adaaded757b590fb93fb7318b55379de3e00",
+            "VERSION": "99600f6a7bfe6c33ebd1a2518f44a861a67afc40c25da42bc622595716529584",
+            "data/regulatory-deadlines.json": "af3a72183dc653218b83e0c7bb866c2531141327d6ab2f6af79dd5b2091cebac",
+            "data/rejection-patterns.json": "dc57070733a09c5aa26908d7058c9f2285d0f54093ce1c0d632e95bbeb045c4d",
+            "data/detection-recipes.json": "58921b398f83d47b9b0267f49f869b37086d88d95629ab453a2ba27b29ad9df3",
+            "data/ruling-register.json": "89ce7de2db4b2d6c9fbf40f9670a8f4a4e0aae76a4c782696940f388b76dd831",
+            "LICENSE": "051105554c75e13b4a8217140312022a7c88889a6efbc1341617c7ceac019fd8",
+            "NOTICE": "c022f72aab65473e40ee81dc17199ba3c3a53c67258416c15fadf3ad3f9e577b"
+          }
+        }
+      },
+      "status": "unknown",
+      "reason": "license_hold",
+      "readiness": "unknown",
+      "store_applicability": "unknown",
+      "findings": [],
+      "execution": {
+        "isolation": "not_started",
+        "exit_code": null,
+        "signal": null,
+        "stdout": "",
+        "stderr": "",
+        "timeout_ms": 30000,
+        "failure": "license_hold"
+      },
+      "effect": {
+        "blocks_build": false,
+        "uploads": false,
+        "versions": false,
+        "compliance_state_changed": false
+      },
+      "inventory": {
+        "roots": [
+          {
+            "root": "native/out/ios",
+            "gaps": [
+              "missing_or_linked_root"
+            ],
+            "markers": [],
+            "native_files": 0,
+            "implementation_files": {
+              "ios": 0,
+              "android": 0
+            },
+            "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "coverage": "uninspected",
+            "file_count": 0,
+            "bytes": 0
+          }
+        ],
+        "configuration": [],
+        "gaps": [],
+        "coverage": "uninspected",
+        "digest": "c2058d307d643a61b38f8f7bc52dcab45e57324a1b5a3cfdc33d6f85a8b11939"
+      }
+    },
+    {
+      "schema": 1,
+      "mode": "advisory",
+      "authority": "supplementary_static_analysis_only",
+      "repo": "delorenj/gruvato",
+      "platform": "android",
+      "target_revision": "1a8f88d3afdee429245a58148998e54bbe1ba8c3",
+      "source_binding": "captured_bytes_digest; HEAD is context, not export freshness or artifact identity",
+      "policy_sha256": "05091ff5287e18c92274756e901f3e675c077f20a4ba1260b3eab6f3fe2e5a1f",
+      "upstream": {
+        "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+        "version_label": "2.5.1",
+        "manifest_sha256": "76aecfc60ae01c75225c53f436f241adc939edafec0660c06a7bf949ee328d9f",
+        "license": "LicenseRef-OpenRoots-ORA-2.3",
+        "verification": {
+          "status": "verified",
+          "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+          "files": {
+            "agent-os/hooks/app-store-compliance-guard.sh": "33ffd591ad0b9cad3cbda89f24bd5c1c193e94247debb5d81cbf263f87efc08c",
+            "scripts/validate-privacy-manifest.py": "f213cf65347472524aaffa57bda4adaaded757b590fb93fb7318b55379de3e00",
+            "VERSION": "99600f6a7bfe6c33ebd1a2518f44a861a67afc40c25da42bc622595716529584",
+            "data/regulatory-deadlines.json": "af3a72183dc653218b83e0c7bb866c2531141327d6ab2f6af79dd5b2091cebac",
+            "data/rejection-patterns.json": "dc57070733a09c5aa26908d7058c9f2285d0f54093ce1c0d632e95bbeb045c4d",
+            "data/detection-recipes.json": "58921b398f83d47b9b0267f49f869b37086d88d95629ab453a2ba27b29ad9df3",
+            "data/ruling-register.json": "89ce7de2db4b2d6c9fbf40f9670a8f4a4e0aae76a4c782696940f388b76dd831",
+            "LICENSE": "051105554c75e13b4a8217140312022a7c88889a6efbc1341617c7ceac019fd8",
+            "NOTICE": "c022f72aab65473e40ee81dc17199ba3c3a53c67258416c15fadf3ad3f9e577b"
+          }
+        }
+      },
+      "status": "unknown",
+      "reason": "license_hold",
+      "readiness": "unknown",
+      "store_applicability": "unknown",
+      "findings": [],
+      "execution": {
+        "isolation": "not_started",
+        "exit_code": null,
+        "signal": null,
+        "stdout": "",
+        "stderr": "",
+        "timeout_ms": 30000,
+        "failure": "license_hold"
+      },
+      "effect": {
+        "blocks_build": false,
+        "uploads": false,
+        "versions": false,
+        "compliance_state_changed": false
+      },
+      "inventory": {
+        "roots": [
+          {
+            "root": "src-tauri/gen/android",
+            "gaps": [
+              "pruned_directory",
+              "excluded_path",
+              "symlink_not_followed",
+              "excluded_build_properties"
+            ],
+            "markers": [
+              "android"
+            ],
+            "native_files": 35,
+            "implementation_files": {
+              "ios": 0,
+              "android": 35
+            },
+            "digest": "366cb9fe5213e503cee75b810c0d51adc9c51de1180eb67494272c8e176773bb",
+            "coverage": "uninspected",
+            "file_count": 58,
+            "bytes": 841029
+          }
+        ],
+        "configuration": [],
+        "gaps": [
+          "configuration_not_declared"
+        ],
+        "coverage": "uninspected",
+        "digest": "b25ffa294c35a65fe3b16e26fceca9a6f57249d5c548824d79cfe2bc59785326"
+      }
+    },
+    {
+      "schema": 1,
+      "mode": "advisory",
+      "authority": "supplementary_static_analysis_only",
+      "repo": "delorenj/gruvato",
+      "platform": "ios",
+      "target_revision": "1a8f88d3afdee429245a58148998e54bbe1ba8c3",
+      "source_binding": "captured_bytes_digest; HEAD is context, not export freshness or artifact identity",
+      "policy_sha256": "05091ff5287e18c92274756e901f3e675c077f20a4ba1260b3eab6f3fe2e5a1f",
+      "upstream": {
+        "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+        "version_label": "2.5.1",
+        "manifest_sha256": "76aecfc60ae01c75225c53f436f241adc939edafec0660c06a7bf949ee328d9f",
+        "license": "LicenseRef-OpenRoots-ORA-2.3",
+        "verification": {
+          "status": "verified",
+          "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+          "files": {
+            "agent-os/hooks/app-store-compliance-guard.sh": "33ffd591ad0b9cad3cbda89f24bd5c1c193e94247debb5d81cbf263f87efc08c",
+            "scripts/validate-privacy-manifest.py": "f213cf65347472524aaffa57bda4adaaded757b590fb93fb7318b55379de3e00",
+            "VERSION": "99600f6a7bfe6c33ebd1a2518f44a861a67afc40c25da42bc622595716529584",
+            "data/regulatory-deadlines.json": "af3a72183dc653218b83e0c7bb866c2531141327d6ab2f6af79dd5b2091cebac",
+            "data/rejection-patterns.json": "dc57070733a09c5aa26908d7058c9f2285d0f54093ce1c0d632e95bbeb045c4d",
+            "data/detection-recipes.json": "58921b398f83d47b9b0267f49f869b37086d88d95629ab453a2ba27b29ad9df3",
+            "data/ruling-register.json": "89ce7de2db4b2d6c9fbf40f9670a8f4a4e0aae76a4c782696940f388b76dd831",
+            "LICENSE": "051105554c75e13b4a8217140312022a7c88889a6efbc1341617c7ceac019fd8",
+            "NOTICE": "c022f72aab65473e40ee81dc17199ba3c3a53c67258416c15fadf3ad3f9e577b"
+          }
+        }
+      },
+      "status": "unknown",
+      "reason": "license_hold",
+      "readiness": "unknown",
+      "store_applicability": "unknown",
+      "findings": [],
+      "execution": {
+        "isolation": "not_started",
+        "exit_code": null,
+        "signal": null,
+        "stdout": "",
+        "stderr": "",
+        "timeout_ms": 30000,
+        "failure": "license_hold"
+      },
+      "effect": {
+        "blocks_build": false,
+        "uploads": false,
+        "versions": false,
+        "compliance_state_changed": false
+      },
+      "inventory": {
+        "roots": [
+          {
+            "root": "src-tauri/gen/apple",
+            "gaps": [
+              "unsupported_source_type"
+            ],
+            "markers": [
+              "ios"
+            ],
+            "native_files": 0,
+            "implementation_files": {
+              "ios": 0,
+              "android": 0
+            },
+            "digest": "af526cac0c381d917eaf8ade7c373e744b42977f8ca64e6554014b104e5d582d",
+            "coverage": "uninspected",
+            "file_count": 11,
+            "bytes": 43565
+          }
+        ],
+        "configuration": [],
+        "gaps": [],
+        "coverage": "uninspected",
+        "digest": "3fd9ac317bc96517950923785b0707234d37515f9036bd4e165c3da1c78fd2bb"
+      }
+    },
+    {
+      "schema": 1,
+      "mode": "advisory",
+      "authority": "supplementary_static_analysis_only",
+      "repo": "AutomaticAI-io/navi",
+      "platform": "android",
+      "target_revision": "4f5da1d3bb675cdb9092da211a2a3f7c5f880a56",
+      "source_binding": "captured_bytes_digest; HEAD is context, not export freshness or artifact identity",
+      "policy_sha256": "05091ff5287e18c92274756e901f3e675c077f20a4ba1260b3eab6f3fe2e5a1f",
+      "upstream": {
+        "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+        "version_label": "2.5.1",
+        "manifest_sha256": "76aecfc60ae01c75225c53f436f241adc939edafec0660c06a7bf949ee328d9f",
+        "license": "LicenseRef-OpenRoots-ORA-2.3",
+        "verification": {
+          "status": "verified",
+          "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+          "files": {
+            "agent-os/hooks/app-store-compliance-guard.sh": "33ffd591ad0b9cad3cbda89f24bd5c1c193e94247debb5d81cbf263f87efc08c",
+            "scripts/validate-privacy-manifest.py": "f213cf65347472524aaffa57bda4adaaded757b590fb93fb7318b55379de3e00",
+            "VERSION": "99600f6a7bfe6c33ebd1a2518f44a861a67afc40c25da42bc622595716529584",
+            "data/regulatory-deadlines.json": "af3a72183dc653218b83e0c7bb866c2531141327d6ab2f6af79dd5b2091cebac",
+            "data/rejection-patterns.json": "dc57070733a09c5aa26908d7058c9f2285d0f54093ce1c0d632e95bbeb045c4d",
+            "data/detection-recipes.json": "58921b398f83d47b9b0267f49f869b37086d88d95629ab453a2ba27b29ad9df3",
+            "data/ruling-register.json": "89ce7de2db4b2d6c9fbf40f9670a8f4a4e0aae76a4c782696940f388b76dd831",
+            "LICENSE": "051105554c75e13b4a8217140312022a7c88889a6efbc1341617c7ceac019fd8",
+            "NOTICE": "c022f72aab65473e40ee81dc17199ba3c3a53c67258416c15fadf3ad3f9e577b"
+          }
+        }
+      },
+      "status": "unknown",
+      "reason": "license_hold",
+      "readiness": "unknown",
+      "store_applicability": "unknown",
+      "findings": [],
+      "execution": {
+        "isolation": "not_started",
+        "exit_code": null,
+        "signal": null,
+        "stdout": "",
+        "stderr": "",
+        "timeout_ms": 30000,
+        "failure": "license_hold"
+      },
+      "effect": {
+        "blocks_build": false,
+        "uploads": false,
+        "versions": false,
+        "compliance_state_changed": false
+      },
+      "inventory": {
+        "roots": [
+          {
+            "root": "android",
+            "gaps": [
+              "unsupported_source_type",
+              "pruned_directory",
+              "unreadable_or_changed_input",
+              "excluded_path",
+              "excluded_build_properties"
+            ],
+            "markers": [
+              "android"
+            ],
+            "native_files": 2,
+            "implementation_files": {
+              "ios": 0,
+              "android": 2
+            },
+            "digest": "7a7eb14a96d07d3af5bd0e7b0e0b41b5df7d26f1ee0ec32a7ae1c198c6b3ee5e",
+            "coverage": "uninspected",
+            "file_count": 119,
+            "bytes": 849301
+          }
+        ],
+        "configuration": [],
+        "gaps": [
+          "configuration_not_declared"
+        ],
+        "coverage": "uninspected",
+        "digest": "da948d9c4e681a5e87096795a4af31512bb05ca36c279d23048a62a2afe7b875"
+      }
+    },
+    {
+      "schema": 1,
+      "mode": "advisory",
+      "authority": "supplementary_static_analysis_only",
+      "repo": "AutomaticAI-io/navi",
+      "platform": "ios",
+      "target_revision": "4f5da1d3bb675cdb9092da211a2a3f7c5f880a56",
+      "source_binding": "captured_bytes_digest; HEAD is context, not export freshness or artifact identity",
+      "policy_sha256": "05091ff5287e18c92274756e901f3e675c077f20a4ba1260b3eab6f3fe2e5a1f",
+      "upstream": {
+        "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+        "version_label": "2.5.1",
+        "manifest_sha256": "76aecfc60ae01c75225c53f436f241adc939edafec0660c06a7bf949ee328d9f",
+        "license": "LicenseRef-OpenRoots-ORA-2.3",
+        "verification": {
+          "status": "verified",
+          "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+          "files": {
+            "agent-os/hooks/app-store-compliance-guard.sh": "33ffd591ad0b9cad3cbda89f24bd5c1c193e94247debb5d81cbf263f87efc08c",
+            "scripts/validate-privacy-manifest.py": "f213cf65347472524aaffa57bda4adaaded757b590fb93fb7318b55379de3e00",
+            "VERSION": "99600f6a7bfe6c33ebd1a2518f44a861a67afc40c25da42bc622595716529584",
+            "data/regulatory-deadlines.json": "af3a72183dc653218b83e0c7bb866c2531141327d6ab2f6af79dd5b2091cebac",
+            "data/rejection-patterns.json": "dc57070733a09c5aa26908d7058c9f2285d0f54093ce1c0d632e95bbeb045c4d",
+            "data/detection-recipes.json": "58921b398f83d47b9b0267f49f869b37086d88d95629ab453a2ba27b29ad9df3",
+            "data/ruling-register.json": "89ce7de2db4b2d6c9fbf40f9670a8f4a4e0aae76a4c782696940f388b76dd831",
+            "LICENSE": "051105554c75e13b4a8217140312022a7c88889a6efbc1341617c7ceac019fd8",
+            "NOTICE": "c022f72aab65473e40ee81dc17199ba3c3a53c67258416c15fadf3ad3f9e577b"
+          }
+        }
+      },
+      "status": "unknown",
+      "reason": "license_hold",
+      "readiness": "unknown",
+      "store_applicability": "unknown",
+      "findings": [],
+      "execution": {
+        "isolation": "not_started",
+        "exit_code": null,
+        "signal": null,
+        "stdout": "",
+        "stderr": "",
+        "timeout_ms": 30000,
+        "failure": "license_hold"
+      },
+      "effect": {
+        "blocks_build": false,
+        "uploads": false,
+        "versions": false,
+        "compliance_state_changed": false
+      },
+      "inventory": {
+        "roots": [
+          {
+            "root": "ios",
+            "gaps": [
+              "missing_or_linked_root"
+            ],
+            "markers": [],
+            "native_files": 0,
+            "implementation_files": {
+              "ios": 0,
+              "android": 0
+            },
+            "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "coverage": "uninspected",
+            "file_count": 0,
+            "bytes": 0
+          }
+        ],
+        "configuration": [],
+        "gaps": [],
+        "coverage": "uninspected",
+        "digest": "74f1f07e43223fcfaa53745985e7aa7d9f69ca67608d221eaf445c3d6a12d966"
+      }
+    },
+    {
+      "schema": 1,
+      "mode": "advisory",
+      "authority": "supplementary_static_analysis_only",
+      "repo": "delorenj/earshot",
+      "platform": "android",
+      "target_revision": "eba761d7f8034cbac43a35313aeb85d38ad7cf34",
+      "source_binding": "captured_bytes_digest; HEAD is context, not export freshness or artifact identity",
+      "policy_sha256": "05091ff5287e18c92274756e901f3e675c077f20a4ba1260b3eab6f3fe2e5a1f",
+      "upstream": {
+        "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+        "version_label": "2.5.1",
+        "manifest_sha256": "76aecfc60ae01c75225c53f436f241adc939edafec0660c06a7bf949ee328d9f",
+        "license": "LicenseRef-OpenRoots-ORA-2.3",
+        "verification": {
+          "status": "verified",
+          "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+          "files": {
+            "agent-os/hooks/app-store-compliance-guard.sh": "33ffd591ad0b9cad3cbda89f24bd5c1c193e94247debb5d81cbf263f87efc08c",
+            "scripts/validate-privacy-manifest.py": "f213cf65347472524aaffa57bda4adaaded757b590fb93fb7318b55379de3e00",
+            "VERSION": "99600f6a7bfe6c33ebd1a2518f44a861a67afc40c25da42bc622595716529584",
+            "data/regulatory-deadlines.json": "af3a72183dc653218b83e0c7bb866c2531141327d6ab2f6af79dd5b2091cebac",
+            "data/rejection-patterns.json": "dc57070733a09c5aa26908d7058c9f2285d0f54093ce1c0d632e95bbeb045c4d",
+            "data/detection-recipes.json": "58921b398f83d47b9b0267f49f869b37086d88d95629ab453a2ba27b29ad9df3",
+            "data/ruling-register.json": "89ce7de2db4b2d6c9fbf40f9670a8f4a4e0aae76a4c782696940f388b76dd831",
+            "LICENSE": "051105554c75e13b4a8217140312022a7c88889a6efbc1341617c7ceac019fd8",
+            "NOTICE": "c022f72aab65473e40ee81dc17199ba3c3a53c67258416c15fadf3ad3f9e577b"
+          }
+        }
+      },
+      "status": "unknown",
+      "reason": "license_hold",
+      "readiness": "unknown",
+      "store_applicability": "unknown",
+      "findings": [],
+      "execution": {
+        "isolation": "not_started",
+        "exit_code": null,
+        "signal": null,
+        "stdout": "",
+        "stderr": "",
+        "timeout_ms": 30000,
+        "failure": "license_hold"
+      },
+      "effect": {
+        "blocks_build": false,
+        "uploads": false,
+        "versions": false,
+        "compliance_state_changed": false
+      },
+      "inventory": {
+        "roots": [
+          {
+            "root": "app/src/main",
+            "gaps": [
+              "excluded_path"
+            ],
+            "markers": [
+              "android"
+            ],
+            "native_files": 59,
+            "implementation_files": {
+              "ios": 0,
+              "android": 59
+            },
+            "digest": "527058e02a6e160d4223e8f3816c903921ac8c3077c982b24bdfdd5d383f66d1",
+            "coverage": "uninspected",
+            "file_count": 70,
+            "bytes": 391105
+          },
+          {
+            "root": "supportkit/src/main",
+            "gaps": [],
+            "markers": [
+              "android"
+            ],
+            "native_files": 4,
+            "implementation_files": {
+              "ios": 0,
+              "android": 4
+            },
+            "digest": "0366c614e45352c57126e55dce3f05e6268f294baf120733297ddda7f2b4885d",
+            "coverage": "native_candidate",
+            "file_count": 5,
+            "bytes": 11469
+          }
+        ],
+        "configuration": [
+          {
+            "alternatives": [
+              "app/build.gradle.kts",
+              "app/build.gradle"
+            ],
+            "files": [
+              {
+                "path": "app/build.gradle.kts",
+                "sha256": "a318ce7c71943d08dde0877670c4cd81c5c6cb6f830470461e46687e07ba722e",
+                "bytes": 5789
+              }
+            ]
+          },
+          {
+            "alternatives": [
+              "supportkit/build.gradle.kts",
+              "supportkit/build.gradle"
+            ],
+            "files": [
+              {
+                "path": "supportkit/build.gradle.kts",
+                "sha256": "4370179d5d136b0f8c1aa5485c7b61c3dc12a8dc9d1059ad6d48a7e45f78d744",
+                "bytes": 722
+              }
+            ]
+          },
+          {
+            "alternatives": [
+              "build.gradle.kts",
+              "build.gradle"
+            ],
+            "files": [
+              {
+                "path": "build.gradle.kts",
+                "sha256": "d58e4f7becd94b4566a39a8c53ea046a336d88bdc872f67ea9a7c59a7a614894",
+                "bytes": 200
+              }
+            ]
+          },
+          {
+            "alternatives": [
+              "settings.gradle.kts",
+              "settings.gradle"
+            ],
+            "files": [
+              {
+                "path": "settings.gradle.kts",
+                "sha256": "f44146d555206619867856c2c05d81620e2cc03be59b46d9358a56acf2541de3",
+                "bytes": 348
+              }
+            ]
+          },
+          {
+            "alternatives": [
+              "gradle/libs.versions.toml"
+            ],
+            "files": []
+          }
+        ],
+        "gaps": [
+          "missing_configuration",
+          "excluded_build_properties"
+        ],
+        "coverage": "uninspected",
+        "digest": "df273ebc9884d739cd97378fee2b9d48dd477c66273eff5241450b6d9eccb46a"
+      }
+    },
+    {
+      "schema": 1,
+      "mode": "advisory",
+      "authority": "supplementary_static_analysis_only",
+      "repo": "delorenj/shortwave",
+      "platform": "android",
+      "target_revision": "57a86ee997b7f363f98e02265e14ff77e8d038a0",
+      "source_binding": "captured_bytes_digest; HEAD is context, not export freshness or artifact identity",
+      "policy_sha256": "05091ff5287e18c92274756e901f3e675c077f20a4ba1260b3eab6f3fe2e5a1f",
+      "upstream": {
+        "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+        "version_label": "2.5.1",
+        "manifest_sha256": "76aecfc60ae01c75225c53f436f241adc939edafec0660c06a7bf949ee328d9f",
+        "license": "LicenseRef-OpenRoots-ORA-2.3",
+        "verification": {
+          "status": "verified",
+          "revision": "ad76746e6304a7f623ecd50dbf9da91117a7d6f7",
+          "files": {
+            "agent-os/hooks/app-store-compliance-guard.sh": "33ffd591ad0b9cad3cbda89f24bd5c1c193e94247debb5d81cbf263f87efc08c",
+            "scripts/validate-privacy-manifest.py": "f213cf65347472524aaffa57bda4adaaded757b590fb93fb7318b55379de3e00",
+            "VERSION": "99600f6a7bfe6c33ebd1a2518f44a861a67afc40c25da42bc622595716529584",
+            "data/regulatory-deadlines.json": "af3a72183dc653218b83e0c7bb866c2531141327d6ab2f6af79dd5b2091cebac",
+            "data/rejection-patterns.json": "dc57070733a09c5aa26908d7058c9f2285d0f54093ce1c0d632e95bbeb045c4d",
+            "data/detection-recipes.json": "58921b398f83d47b9b0267f49f869b37086d88d95629ab453a2ba27b29ad9df3",
+            "data/ruling-register.json": "89ce7de2db4b2d6c9fbf40f9670a8f4a4e0aae76a4c782696940f388b76dd831",
+            "LICENSE": "051105554c75e13b4a8217140312022a7c88889a6efbc1341617c7ceac019fd8",
+            "NOTICE": "c022f72aab65473e40ee81dc17199ba3c3a53c67258416c15fadf3ad3f9e577b"
+          }
+        }
+      },
+      "status": "unknown",
+      "reason": "license_hold",
+      "readiness": "unknown",
+      "store_applicability": "unknown",
+      "findings": [],
+      "execution": {
+        "isolation": "not_started",
+        "exit_code": null,
+        "signal": null,
+        "stdout": "",
+        "stderr": "",
+        "timeout_ms": 30000,
+        "failure": "license_hold"
+      },
+      "effect": {
+        "blocks_build": false,
+        "uploads": false,
+        "versions": false,
+        "compliance_state_changed": false
+      },
+      "inventory": {
+        "roots": [
+          {
+            "root": "app/src/main",
+            "gaps": [],
+            "markers": [
+              "android"
+            ],
+            "native_files": 6,
+            "implementation_files": {
+              "ios": 0,
+              "android": 6
+            },
+            "digest": "b602f5174abbbfdbe47e65174bb80394d4ae87b0ccb85d70182c2a8b55ffa48d",
+            "coverage": "native_candidate",
+            "file_count": 13,
+            "bytes": 64893
+          }
+        ],
+        "configuration": [
+          {
+            "alternatives": [
+              "app/build.gradle.kts",
+              "app/build.gradle"
+            ],
+            "files": [
+              {
+                "path": "app/build.gradle.kts",
+                "sha256": "f2e44f24eb48a3a89a1b7d91493174892a1d29457d12904824bf226f81dc3c1f",
+                "bytes": 2919
+              }
+            ]
+          },
+          {
+            "alternatives": [
+              "build.gradle.kts",
+              "build.gradle"
+            ],
+            "files": [
+              {
+                "path": "build.gradle.kts",
+                "sha256": "329036499b58c82966a8dabcbc172c4e2804bbb96b775fb656770e6555da3084",
+                "bytes": 142
+              }
+            ]
+          },
+          {
+            "alternatives": [
+              "settings.gradle.kts",
+              "settings.gradle"
+            ],
+            "files": [
+              {
+                "path": "settings.gradle.kts",
+                "sha256": "f7dbeada5cac35127b1f81a89ec7d27925d2f9a59a10f652bd0f2d160751d5fc",
+                "bytes": 327
+              }
+            ]
+          },
+          {
+            "alternatives": [
+              "gradle/libs.versions.toml"
+            ],
+            "files": []
+          }
+        ],
+        "gaps": [
+          "missing_configuration",
+          "excluded_build_properties"
+        ],
+        "coverage": "uninspected",
+        "digest": "728ee710dfd56154879947dd9a46586a78ab2e22eb5734b23d9f0a1576b0157b"
+      }
+    }
+  ]
+}
