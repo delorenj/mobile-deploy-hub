@@ -74,6 +74,8 @@ export function writeMonthOfEvents(dir, { now = Date.now(), lines = 15_000 } = {
 
 export function hermetic() {
   for (const name of Object.keys(process.env)) if (jobVariable(name)) delete process.env[name];
+  // MOBI-53: status reads the host's USB devices from sysfs; a test never sees the real phones (a path that is never there reads as null).
+  process.env.HUB_USB_SYSFS = '/nonexistent/hub-test-usb-sysfs';
   if (!eventScratch) {
     eventScratch = mkdtempSync(join(tmpdir(), 'hub-test-events-'));
     process.on('exit', () => { try { rmSync(eventScratch, { recursive: true, force: true }); } catch { /* temp */ } });

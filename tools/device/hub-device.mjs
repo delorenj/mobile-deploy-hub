@@ -584,7 +584,7 @@ async function status(parsed, context) {
           return `LEASE ${phone.lease_id}  holder=${phone.holder}  ${left > 0 ? `expires in ${age(left)}` : `EXPIRED ${age(-left)} ago`}${phone.adb_id ? `  adb=${phone.adb_id}` : ''}`;
         })()
         : `JOB LOCK  ${phone.repo ?? 'a local run'} run ${phone.run ?? '-'}`;
-    stdout(`  ${phone.device}  ${held}  ${phone.presence}  ${phone.model ?? '-'}  serial ${phone.serial ?? '-'}  lock ${phone.lock}${phone.deploy ? '  (the deploy phone)' : ''}`);
+    stdout(`  ${phone.device}  ${held}  ${phone.presence}${claims.usbText(phone.usb)}  ${phone.model ?? '-'}  serial ${phone.serial ?? '-'}  lock ${phone.lock}${phone.deploy ? '  (the deploy phone)' : ''}`);
   }
   stdout('LOCKS');
   if (locks.length === 0) stdout('  none held');

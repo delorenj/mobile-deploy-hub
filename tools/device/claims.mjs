@@ -29,7 +29,7 @@ import { loadDevices } from '../ci/lib/devices.mjs';
 import { CLAIMANT_KINDS, MAX_LEASE_MS, RESERVABLE, SEED_RESOURCES, acquireLease, acquirePool, cachedProcessStart, cancelRequest, capText, checkActor, deployTargetCapMs, etaHistory, extendLease, forceRelease, forceReleaseJobError, heldText, isLease, isReservable, listLocks, lockDir, newLeaseId as newLockLeaseId, queueView, readOwner, releaseLease, releaseReservation, resourceOf, updateLease, waiterEtas } from '../ci/lib/lock.mjs';
 import { sleep as realSleep } from '../ci/lib/pause.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
-import { awayHint, dedicatedPhoneOfLock, foreignHolders, qaAdbEnv, reapQaServer } from '../ci/lib/qa-phones.mjs';
+import { awayHint, dedicatedPhoneOfLock, foreignHolders, giveUsbBack, qaAdbEnv, reapQaServer, takeUsb } from '../ci/lib/qa-phones.mjs';
 import { createAdbWire } from './adb-wire.mjs';
 import { findAndroid, targetEnv } from '../ci/lib/android-target.mjs';
 import { createAsyncAdb } from './async-adb.mjs';
@@ -41,7 +41,7 @@ import { readRegistry, readRegistryFile } from '../registry/store.mjs';
 import { deployTargetIds, loadQaDevices, seed } from '../registry/seed.mjs';
 import { viewPools, viewRecord } from '../registry/view.mjs';
 import { call } from '../hub-client.mjs';
-import { inventory as realInventory } from './inventory.mjs';
+import { inventory as realInventory, usbSerials as realUsbSerials } from './inventory.mjs';
 
 export const PHONE = 'phone';
 export const EMULATOR = 'emulator';
@@ -538,12 +538,15 @@ function dedicatedOf(phone, ctx) {
   try { return dedicatedPhoneOfLock(phone.lock, { devices: ctx.devices ?? loadDevices(ctx.env), env: ctx.env }); } catch { return null; }
 }
 
-// The end of a dedicated phone's hold stops its server, before the lock is freed so the next holder's own server is never the one stopped.
+// The end of a dedicated phone's hold stops its server, before the lock is freed so the next holder's own server is never the one stopped,
+// then gives the phone's USB interface back to each server that let go of it for this hold (MOBI-53), still under the lock.
 function reapQaServerOf(lock, ctx) {
   try {
     const dedicated = dedicatedOf({ lock }, ctx);
-    if (dedicated) reapQaServer({ port: dedicated.port, env: ctx.env });
-  } catch { /* the next take and the catch-up's free-lock sweep stop it */ }
+    if (!dedicated) return;
+    reapQaServer({ port: dedicated.port, env: ctx.env });
+    giveUsbBack(dedicated, { env: ctx.env, inventoryOf: ctx.inventory ?? realInventory, log: ctx.log ?? (() => {}) });
+  } catch { /* the next take and the catch-up's free-lock sweep stop it and give the phone back */ }
 }
 
 async function connectPhone(phone, lease, options, ctx) {
@@ -554,8 +557,12 @@ async function connectPhone(phone, lease, options, ctx) {
   const device = { phone: phone.device, serial: null, adb_id: null, adb_port: Number(port) };
   if (options.noConnect) return device;
   try {
-    // Holding the phone's lock, any server already on the hub's QA port is a leftover of an earlier hold: start from none.
-    if (dedicated) reapQaServer({ port: dedicated.port, env });
+    // Holding the phone's lock, any server already on the hub's QA port is a leftover of an earlier hold: start from none. Then every
+    // other server holding the phone's USB interface is asked to let go of it (MOBI-53), so the hub's server takes the phone.
+    if (dedicated) {
+      reapQaServer({ port: dedicated.port, env });
+      takeUsb(dedicated, { env, inventoryOf: ctx.inventory ?? realInventory, log });
+    }
     const adbEnv = target ? targetEnv(env, target) : dedicated ? qaAdbEnv(env, port) : { ...env, ANDROID_ADB_SERVER_PORT: port };
     delete adbEnv.ANDROID_SERIAL;
     const adb = ctx.adbFactory
@@ -1680,6 +1687,40 @@ export async function phoneReadings(phones, ctx) {
   return new Map(phones.map(phone => [phone.device, phoneReachability(observed.get(phone.device) ?? null)]));
 }
 
+// MOBI-53: a phone on USB that the hub's server does not have reads `absent` or `detached` there, which says nothing about where it is.
+// Each phone row gets `usb`: null when this host cannot read sysfs, else `{attached, holders, unread}`. `attached` is the phone's serial
+// among the host's USB devices; for an attached phone the hub's server does not list as a device, `holders` are the adb servers that hold
+// its USB interface (`[{port, pid}]`, from each running server's own listing over the read-only wire, never started) and `unread` the
+// ports nobody could read (a service answers only for the servers its gather observed). Read only.
+async function addUsbEvidence(phones, found, ctx) {
+  const sysRoot = ctx.env?.HUB_USB_SYSFS ?? process.env.HUB_USB_SYSFS;
+  const attached = ctx.usbSerials ? ctx.usbSerials() : realUsbSerials(sysRoot ? { sysRoot } : {});
+  const listings = new Map();
+  const listingOf = async port => {
+    if (!listings.has(port)) listings.set(port, (ctx.adbQuery ?? queryAdb)({ port, running: true, wire: ctx.adbWire ?? createAdbWire, sleep: ctx.timing.sleep }));
+    return listings.get(port);
+  };
+  for (const phone of phones) {
+    const usb = { attached: attached === null || !phone.serial ? null : attached.has(phone.serial), holders: [], unread: [] };
+    if (usb.attached) {
+      for (const server of found.adb_servers) {
+        const adb = await listingOf(server.port);
+        if (adb.note !== null) usb.unread.push(server.port);
+        else if (adb.listed.some(device => device.id === phone.serial && device.state !== 'detached')) usb.holders.push({ port: server.port, pid: server.pid });
+      }
+    }
+    phone.usb = usb;
+  }
+}
+
+// How a phone's USB evidence reads in a status line: nothing when it is not attached or the hub's server has it.
+export function usbText(usb) {
+  if (!usb?.attached) return '';
+  if (usb.holders.length > 0) return `  on USB, held by ${usb.holders.map(holder => `the adb server on port ${holder.port} (pid ${holder.pid})`).join(' and ')}`;
+  if (usb.unread.length > 0) return `  on USB (could not read the adb server${usb.unread.length > 1 ? 's' : ''} on port ${usb.unread.join(', ')})`;
+  return '  on USB, held by no adb server';
+}
+
 // What `presence` has always said for an observation: adb's own word for a state, `reachable` for `device`, `absent` for none.
 const presenceOf = observed => (observed === 'device' ? 'reachable' : observed === null ? 'absent' : observed);
 
@@ -1821,6 +1862,8 @@ export async function statusView(key, options, ctx) {
       presence: presenceOf(observed.get(phone.device) ?? null),
     };
   });
+  if (key === 'linux') await addUsbEvidence(phones, found, ctx);
+  else for (const phone of phones) phone.usb = { attached: null, holders: [], unread: [] };
   // The pool's own processes are managed and carry their lease id: a pid counts only while it is still the recorded process.
   const emulators = emulatorStatus(env, { ...(ctx.liveStart ? { liveStart: ctx.liveStart } : {}), onReadError });
   const owners = new Map(emulators.flatMap(entry => entry.pids.filter(pid => pid.alive).map(pid => [pid.pid, entry.lease_id])));

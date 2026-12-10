@@ -104,11 +104,12 @@ test('statusView keeps today\'s root keys and every v1a key in place, then adds 
     };
     for (const [list, keys] of Object.entries(v1a)) {
       assert.ok(view[list].length > 0, `${list} has a row to check`);
-      for (const row of view[list]) assert.deepEqual(Object.keys(row), [...keys, 'resource', 'deploy_target', 'reachability', ...(list === 'locks' ? ['expected_end'] : [])], `${list} row keys`);
+      for (const row of view[list]) assert.deepEqual(Object.keys(row), [...keys, ...(list === 'phones' ? ['usb'] : []), 'resource', 'deploy_target', 'reachability', ...(list === 'locks' ? ['expected_end'] : [])], `${list} row keys`);
     }
-    const strip = ({ resource, deploy_target, reachability, ...rest }) => rest;
+    const strip = ({ usb, resource, deploy_target, reachability, ...rest }) => rest;
     const [s24, s26] = view.phones;
     assert.deepEqual(strip(s24), { device: 's24', lock: 's24', deploy: false, name: 'S24', model: 'SM-S928U', serial: S24, held: 'free', holder: null, lease_id: null, why: null, expires_at: null, adb_id: null, repo: null, run: null, presence: 'reachable' });
+    assert.deepEqual(s24.usb, { attached: null, holders: [], unread: [] }, 'a host whose USB devices cannot be read says attached: null');
     assert.deepEqual([s26.device, s26.held, s26.holder, s26.lease_id, s26.presence, s26.resource, s26.reachability.state], ['s26', 'lease', 'agent-a', 'held', 'reachable', 's26', 'reachable']);
     const adb = view.locks.find(entry => entry.lock === 'adb');
     assert.deepEqual([adb.device, adb.kind, adb.lease_id, adb.holder, adb.why, adb.stale, adb.resource], ['s26', 'lease', 'held', 'agent-a', 'device proof', false, 's26']);
@@ -985,4 +986,45 @@ test('fleetOf, statusView and status --json never read the QA file: a sentinel o
     s.cleanup();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// MOBI-53: a phone on the host's USB that the hub's server does not list names the adb server that holds it. The USB evidence comes
+// from sysfs; each other running server is asked over the read-only wire, and only a USB transport (id = serial) that is not
+// `detached` makes a holder. A server that does not answer is listed as unread, never as a holder.
+test('usb evidence: an attached phone the hub server does not list names the foreign server that holds its USB interface', async () => {
+  const listings = {
+    5037: [phone(S26)],                                  // the hub's server sees only the S26, over wireless
+    5038: [{ id: S24, state: 'device' }],                // a foreign server holds the S24's USB interface
+    5039: null,                                          // a server that does not answer
+    5040: [{ id: S24, state: 'detached' }, phone(S24)],  // a server that let go (detached) and lists it over wireless only
+  };
+  const wire = (port, options) => {
+    if (listings[port] === null) return fakeWire({ fail: 'devices' })(port, options);
+    return fakeWire({ listed: listings[port] })(port, options);
+  };
+  const servers = [{ port: 5037, pid: 4242 }, { port: 5038, pid: 777 }, { port: 5039, pid: 888 }, { port: 5040, pid: 999 }].map(server => ({ ...server, cwd: null }));
+  const s = side({ wire, inventory: () => ({ adb_servers: servers, emulators: [], xvfb: [] }) });
+  try {
+    const sys = join(s.root, 'sysfs');
+    for (const [entry, serial] of [['1-1', S24], ['1-2', ''], ['usb1', 'xhci-hcd']]) { mkdirSync(join(sys, entry), { recursive: true }); if (serial) writeFileSync(join(sys, entry, 'serial'), `${serial}\n`); }
+    s.env.HUB_USB_SYSFS = sys;
+    const phones = s.rows(await s.view('linux'), 'phones');
+    assert.equal(phones.s24.presence, 'absent');
+    assert.deepEqual(phones.s24.usb, { attached: true, holders: [{ port: 5038, pid: 777 }], unread: [5039] });
+    assert.deepEqual(phones.s26.usb, { attached: false, holders: [], unread: [] }, 'a phone not on USB asks no server');
+    assert.equal(claims.usbText(phones.s24.usb), '  on USB, held by the adb server on port 5038 (pid 777)');
+    assert.equal(claims.usbText(phones.s26.usb), '');
+    assert.equal(claims.usbText({ attached: true, holders: [], unread: [5039] }), '  on USB (could not read the adb server on port 5039)');
+    assert.equal(claims.usbText({ attached: true, holders: [], unread: [] }), '  on USB, held by no adb server');
+    assert.equal(claims.usbText({ attached: null, holders: [], unread: [] }), '');
+    // reachable on the hub's server over wireless while a foreign server holds its USB interface: still named (the two are different
+    // transports, so reachability never hides the holder)
+    listings[5037] = [phone(S24), phone(S26)];
+    const wireless = s.rows(await s.view('linux'), 'phones');
+    assert.deepEqual([wireless.s24.presence, wireless.s24.usb.holders], ['reachable', [{ port: 5038, pid: 777 }]]);
+    // the hub's own server holds it over USB and the others let go: the holder is the hub's server
+    Object.assign(listings, { 5037: [{ id: S24, state: 'device' }, phone(S26)], 5038: [{ id: S24, state: 'detached' }], 5039: [] });
+    const own = s.rows(await s.view('linux'), 'phones');
+    assert.deepEqual([own.s24.presence, own.s24.usb], ['reachable', { attached: true, holders: [{ port: 5037, pid: 4242 }], unread: [] }]);
+  } finally { s.cleanup(); }
 });

@@ -178,7 +178,7 @@ case "$1" in
 esac`;
 
 // big-chungus: fake adb and build tools, a lock folder the "deploy" shares, and a linux context over the fake S3.
-function linuxHost({ mode = 'live', s3 = fakeS3(), emit, writer, pages = async () => {}, settings = settingsFrom(policy), lockWaitMs = 300, qaUsers = [0] } = {}) {
+function linuxHost({ mode = 'live', s3 = fakeS3(), emit, writer, pages = async () => {}, settings = settingsFrom(policy), lockWaitMs = 300, qaUsers = [0], qaServers = { adb_servers: [], emulators: [], xvfb: [] } } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hub-catchup-'));
   const state = join(root, 'phone');
   const bin = join(root, 'bin');
@@ -198,7 +198,7 @@ function linuxHost({ mode = 'live', s3 = fakeS3(), emit, writer, pages = async (
     env, home: root, log: line => logs.push(line), now, devices, fetchImpl: s3.fetchImpl, writer: writer ? writer({ env, home: root }) : s3.writer,
     settings,
     emit: emit ?? (event => { if (bus.down) throw new Error('bb-emit --strict refused the event:\nNATS 127.0.0.1:4222 refused the connection'); events.push(event); }),
-    pages: pages ?? undefined, adbWaitMs: 300, lockWaitMs,
+    pages: pages ?? undefined, adbWaitMs: 300, lockWaitMs, inventoryOf: () => qaServers,
   });
   ctx.launchSmoke = async () => ({ status: 'passed' });
   const phone = {

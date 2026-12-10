@@ -58,7 +58,7 @@ test('the default lock root is the OS account home, not either process HOME; sel
   } finally { f.cleanup(); }
 });
 
-test('an explicit root wins in both HOME environments, including the QA lock reader', () => {
+test('an explicit root wins in both HOME environments, including the QA lock reader', async () => {
   const f = fixture();
   try {
     for (const env of f.envs) assert.equal(lockDir(env), env.HUB_LOCK_DIR);
@@ -66,7 +66,7 @@ test('an explicit root wins in both HOME environments, including the QA lock rea
     for (const env of f.envs) {
       assert.equal(lockIsFree('adb', env), false);
       let called = false;
-      assert.equal(reapIfFree({ lock: 'adb', port: 5060 }, { env, home: env.HOME, runner: () => { called = true; } }), false);
+      assert.equal(await reapIfFree({ lock: 'adb', port: 5060 }, { env, home: env.HOME, runner: () => { called = true; }, inventoryOf: () => ({ adb_servers: [{ port: 5060, pid: 1 }], emulators: [], xvfb: [] }) }), false);
       assert.equal(called, false, 'a profile must not mistake the shared hold for a free lock');
     }
   } finally { f.cleanup(); }

@@ -226,6 +226,9 @@ The age rule: a reader on the service's host computes `age_ms = age_ms_at_receip
 - `hosts.{host}.phones[].repo` the repo of a Job Hold, or `null`
 - `hosts.{host}.phones[].run` the run of a Job Hold, or `null`
 - `hosts.{host}.phones[].presence` what adb says: `reachable`, `unauthorized`, `offline` or `absent`
+- `hosts.{host}.phones[].usb.attached` the phone's USB evidence (MOBI-53): `true` when the phone's serial is among the host's USB devices (sysfs), whatever any adb server says, `false` when it is not, `null` when the host cannot read its USB devices (a Mac) or the phone has no serial
+- `hosts.{host}.phones[].usb.holders` for an attached phone: every running adb server that holds its USB interface (lists its serial as an id, not `detached`; the hub's own server included), each `{port, pid}` (`.usb.holders[].port`, `.usb.holders[].pid`; read over the read-only wire, never started); empty otherwise
+- `hosts.{host}.phones[].usb.unread` the ports of the running adb servers that could not be read for `holders` (a service reads only the servers its gather observed)
 - `hosts.{host}.phones[].resource` the Resource id
 - `hosts.{host}.phones[].deploy_target` `true` for a Resource deploys install to
 - `hosts.{host}.phones[].reachability.state` `reachable`, `unauthorized`, `offline`, `absent` or `unknown`
@@ -947,6 +950,9 @@ Base URL: `http://127.0.0.1:8795`, loopback only, no path prefix. The port is `a
 - `phones[].repo` the repo of a Job Hold, or `null`
 - `phones[].run` the run of a Job Hold, or `null`
 - `phones[].presence` what adb says: `reachable`, `unauthorized`, `offline` or `absent`
+- `phones[].usb.attached` the phone's USB evidence (MOBI-53): `true` when the phone's serial is among the host's USB devices (sysfs), whatever any adb server says, `false` when it is not, `null` when the host cannot read its USB devices (a Mac) or the phone has no serial
+- `phones[].usb.holders` for an attached phone: every running adb server that holds its USB interface (lists its serial as an id, not `detached`; the hub's own server included), each `{port, pid}` (`.usb.holders[].port`, `.usb.holders[].pid`; read over the read-only wire, never started); empty otherwise
+- `phones[].usb.unread` the ports of the running adb servers that could not be read for `holders` (a service reads only the servers its gather observed)
 - `phones[].resource` the Resource id
 - `phones[].deploy_target` `true` for a Resource deploys install to
 - `phones[].reachability.state` `reachable`, `unauthorized`, `offline`, `absent` or `unknown`

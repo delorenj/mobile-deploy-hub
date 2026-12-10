@@ -48,7 +48,8 @@ import { apkKey, compareRelease, compareSemver, inflightKey, ipaKey, isBusyPendi
 import { checkDelivery, deliveryPendingEvent, leaseHoldersSince, noteDelivered, noteRefused, withLock } from '../ci/lib/lock.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { sha256File } from '../ci/lib/receipt.mjs';
-import { awayHint, dedicatedPhones, foreignHolders, qaAdbEnv, reapIfFree, reapQaServer } from '../ci/lib/qa-phones.mjs';
+import { inventory } from '../device/inventory.mjs';
+import { awayHint, dedicatedPhones, foreignHolders, giveUsbBack, qaAdbEnv, reapIfFree, reapQaServer, takeUsb } from '../ci/lib/qa-phones.mjs';
 import { createS3, publishPages, writerCredentials } from '../ci/lib/s3.mjs';
 import { presign } from '../ci/lib/sigv4.mjs';
 import { hubOwnedTarget, signerMigrationGuidance } from '../ci/lib/signer-migration.mjs';
@@ -970,7 +971,7 @@ async function qaResend(ctx, phone) {
 // One dedicated phone's pass. Never throws for a phone that is away or busy.
 async function qaPhonePass(ctx, phone) {
   // Nobody holds the phone's lock: whatever hub QA server is still up is a leftover (a lease that expired, a pass that was killed).
-  ctx.qaReapIfFree(phone);
+  await ctx.qaReapIfFree(phone);
   let errors = await qaResend(ctx, phone);
   const { work: listed, quiet, errors: readErrors, unreadable } = await readApps(ctx, 'android', { skip: qaSkip(ctx, phone) });
   errors += readErrors;
@@ -993,6 +994,7 @@ async function qaPhonePass(ctx, phone) {
     results = await ctx.lock(phone.lock, async () => {
       const adb = ctx.qaAdb(phone);
       try {
+        ctx.qaTakeUsb?.(phone);
         let id;
         try {
           id = await ctx.qaFindPhone(phone, adb);
@@ -1510,6 +1512,8 @@ export function linuxContext({
   pages,
   adbWaitMs = 20_000,
   lockWaitMs,
+  // The host's process list, for the QA phones' USB handoff and the away hint (a test hands its own: no real /proc is read).
+  inventoryOf = inventory,
 } = {}) {
   // A read of what the bucket policy keeps private (a device APK) is signed with the writer's keys; the pointers are
   // anonymous, so an idle pass never asks DeLoSecrets for them (lib/access.mjs).
@@ -1556,9 +1560,11 @@ export function linuxContext({
     qaPhones: () => dedicatedPhones({ devices, env, home }),
     qaAdb: phone => createAdb({ env: qaAdbEnv(env, phone.port), home }),
     qaFindPhone: (phone, qaAdb) => findPhone(qaAdb, { serial: phone.serial, model: phone.model, waitMs: adbWaitMs, pollMs: Math.min(2_000, adbWaitMs), nudgeEvery: 5, label: 'HUB_QA', log }),
-    qaReap: phone => reapQaServer({ port: phone.port, env, home }),
-    qaReapIfFree: phone => reapIfFree(phone, { env, home }),
-    qaForeignHolders: phone => foreignHolders(phone, { env, home }),
+    // MOBI-53: the pass takes the phone's USB interface from whichever server holds it and gives it back when its hold ends.
+    qaTakeUsb: phone => takeUsb(phone, { env, home, log, inventoryOf }),
+    qaReap: phone => { reapQaServer({ port: phone.port, env, home }); giveUsbBack(phone, { env, home, log, inventoryOf }); },
+    qaReapIfFree: phone => reapIfFree(phone, { env, home, log, inventoryOf }),
+    qaForeignHolders: phone => foreignHolders(phone, { env, home, inventoryOf }),
   };
   // E4.3: the app page and the index, re-rendered by the hub's own publishPages (deliver calls it the same way).
   ctx.pages = pages ?? (async (slug, latest) => {

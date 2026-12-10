@@ -96,3 +96,16 @@ export function inventory({ procRoot = '/proc', lockRoot, hubAdbPort = 5037, onR
   const byPid = (a, b) => a.pid - b.pid;
   return { adb_servers: adbServers.sort(byPid), emulators: [...seen.values()].map(({ qemu, ...emulator }) => emulator).sort(byPid), xvfb: displays.sort(byPid) };
 }
+
+// The serial numbers of the USB devices plugged into this host, read from sysfs (each device directory's `serial`), or null when sysfs
+// cannot be read (a Mac, a container). A USB phone's serial is its adb serial, so a phone in this set is on USB whatever any adb server
+// says (MOBI-53). Read only.
+export function usbSerials({ sysRoot = '/sys/bus/usb/devices' } = {}) {
+  let entries;
+  try { entries = readdirSync(sysRoot); } catch { return null; }
+  const serials = new Set();
+  for (const entry of entries) {
+    try { const serial = readFileSync(join(sysRoot, entry, 'serial'), 'utf8').trim(); if (serial) serials.add(serial); } catch { /* a hub or port with no serial */ }
+  }
+  return serials;
+}
