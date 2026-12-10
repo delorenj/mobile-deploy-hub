@@ -4,6 +4,13 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.81
+
+- Fixed (MOBI-79, the ordering half): two overlapping runs of one app could reach Play out of code order, so the older run's upload met the newer code and failed `HUB_PLAY_CODE_BLOCKED` with its version spent. A real `--play` plan now notes its planned versionCode in the shared lock dir (`play-order-<package>/<run>.json`, `lib/play-order.mjs`), and the Play step waits while another run's lower code of the same package is still noted (`HUB_PLAY_ORDER_WAIT`), then uploads (`HUB_PLAY_ORDER_CLEAR`). The run's note is cleared when its Play step ends, success or failure, and again by announce; a note expires at the 180-minute ceiling. The wait is bounded at 10 minutes (`HUB_PLAY_ORDER_TIMEOUT`, then it uploads and the v1.2.80 code check still decides), holds no lock and no Reservation, and is recorded in the `android-play` receipt as `play.order: {waited_ms, timed_out, ahead}`.
+- Why not Reservations: they are the device queue, their 10-minute grace would pass a slow run anyway, and a Play-order entry in them would change device semantics for every app.
+- Tests: unit (note, wait, timeout, expiry, clear), the play command waiting for a lower code and clearing its note on success and on a blocked upload, and a real `--play` plan noting its code with announce clearing it. The integration tests fail without the wiring.
+- No caller change. Roll back: move `v1` back to v1.2.80.
+
 ## v1.2.80
 
 - Fixed (MOBI-79): when two runs of one app overlapped and the newer code reached Play first, the older run's upload failed with a generic `versionCode N is not above the Console maximum M; bump version/code first`, and completion owed `gh run rerun --failed`, which meets the same maximum forever. The step now fails as a typed `HUB_PLAY_CODE_BLOCKED` (relation `newer` or `equal`, and `same_bundle` when Play already holds this run's exact bytes under its code, whatever the maximum), still before any upload, track write or commit. The `android-play` failure receipt carries `play.state: blocked_by_existing_code`. Completion owes a separate `Play` entry, `mise run deploy --dry-run false --play true` (a new version with Play; ship never uploads to Play), beside any other owed target and even when another failure outranks it; with `same_bundle` it asks for a look at the track in Play Console instead. The run stays red: its code is spent and was not delivered to Play.
