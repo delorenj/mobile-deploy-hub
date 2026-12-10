@@ -12,7 +12,12 @@
 //   WAITING      qualifying commits landed less than quiet_minutes ago
 //   RATE_LIMITED the last real run started less than min_interval_minutes ago
 //   DISPATCH     ship main, bound to the commit that was inspected (a different main is MOVED, never shipped)
-//   UP_TO_DATE   nothing qualifying since the last version tag, and nothing owed that a new build would pay
+//   PENDING      nothing to build, but the last run's verdict is INCOMPLETE: device installs the catch-up still owes
+//   UP_TO_DATE   nothing qualifying since the last version tag, and the last real run is COMPLETE
+//
+// Known residuals: GitHub dispatches a branch, not a commit, so main moving in the seconds between ship's check and its
+// dispatch builds the newer main (ship then reports UNKNOWN, never a false verdict); and a person's `mise run ship` in the
+// same seconds as a pass can race it, since only autoship passes share the lock.
 //
 // Ship does the real work (dispatch, watch, completion verdict, rerun), with no dry preflight: the owner's rule is no
 // dry gating. Device installs still pending are the catch-up's, not a reason to build again.
@@ -65,11 +70,35 @@ export async function reconcile(repo, app, deps) {
     };
     const last = lastRealRun(runs);
     const tooSoon = () => Boolean(last) && (!Number.isFinite(Date.parse(last.createdAt)) || now() - Date.parse(last.createdAt) < cfg.min_interval_minutes * 60_000);
-    const shipNow = async (state, options, detail) => {
+    // `undo` takes back the receipt written before ship when ship dispatched nothing (main moved, a run appeared, the Mac
+    // blocked it, or it threw before any real dispatch), so a receipt only ever stands for a run that may exist.
+    const shipNow = async (state, options, detail, undo = () => {}) => {
       if (plan) return say(state, detail);
       log(`AUTOSHIP_${state} ${repo} ${detail}: shipping`);
-      const result = await shipApp({ repo, ...options });
+      let result;
+      try { result = await shipApp({ repo, ...options }); } catch (error) { undo(); throw error; }
+      if (['MOVED', 'BUSY', 'BLOCKED'].includes(result.verdict)) undo();
       return say(state, `${detail}: ship ${result.verdict}${result.run ? ` (run ${result.run.databaseId})` : ''}`);
+    };
+    const without = (key, field) => () => {
+      const current = receipts.read(app.slug);
+      if (field === undefined) delete current[key]; else if (current[key]) delete current[key][field];
+      receipts.write(app.slug, current);
+    };
+    // A build is owed again: one redelivery (a new patch version), then an alert if that one owes too.
+    const redeliver = async (what, mac = true) => {
+      if (mac) {
+        const state = await macState(repo);
+        if (state.state === 'offline' || state.state === 'unknown') return say('OWED', `${completion.version ?? '?'} owes ${what}; the Mac runner is ${state.state}${state.why ? ` (${state.why})` : ''}, so its redelivery waits for the Mac`);
+      }
+      const prior = book.redelivered;
+      if (prior && last.databaseId !== prior.from && Date.parse(last.createdAt ?? '') >= Date.parse(prior.at) - 60_000) {
+        return fail(`owed-${last.databaseId}`, `redelivery run ${last.databaseId} (${completion.version ?? '?'}) still owes ${what}; look at ${last.url}`);
+      }
+      if (prior?.from === last.databaseId) return fail(`owed-${last.databaseId}`, `a redelivery of run ${last.databaseId} was started at ${prior.at} but no newer real run is visible; look at the Actions tab`);
+      if (tooSoon()) return say('RATE_LIMITED', `redelivery of ${what} waits for the ${cfg.min_interval_minutes}-minute interval`);
+      record({ redelivered: { from: last.databaseId, at: stamp() } });
+      return shipNow('REDELIVER', { expectSha: sha }, `${completion.version ?? '?'} owes ${what}: a new version`, without('redelivered'));
     };
 
     let completion = null;
@@ -81,28 +110,17 @@ export async function reconcile(repo, app, deps) {
         if (completion.bumped) {
           if (book.recovered?.[last.databaseId]) return fail(`red-${last.databaseId}`, `real run ${last.databaseId} (${completion.version ?? '?'}) is still red after its one automatic rerun; finish it with gh run rerun ${last.databaseId} --repo ${repo} --failed, or ship past it with mise run ship --abandon ${last.databaseId}`);
           record({ recovered: { ...(book.recovered ?? {}), [last.databaseId]: stamp() } });
-          return shipNow('RECOVER', { reruns: 1 }, `real run ${last.databaseId} spent ${completion.version ?? 'its version'} and is red: one same-version rerun`);
+          return shipNow('RECOVER', { reruns: 1 }, `real run ${last.databaseId} spent ${completion.version ?? 'its version'} and is red: one same-version rerun`, without('recovered', String(last.databaseId)));
         }
         // Red before its bump: nothing was spent. The same commit would fail the same way, so only a new one ships.
         if (last.headSha === sha) return fail(`red-${last.databaseId}`, `real run ${last.databaseId} on main ${short(sha)} is red before its bump; a new commit on main ships again, or a person does (${last.url})`);
+      } else if (last.conclusion !== 'success' && completion?.bumped) {
+        // Red, spent its version, and past the window of its receipts and staging: no rerun can finish it, a new version can.
+        return redeliver(`a red ${completion.version ?? '?'} past the ${rerunWindowDays}-day rerun window`, false);
       } else if (last.conclusion === 'success') {
         if (!completion) return fail(`unread-${last.databaseId}`, `real run ${last.databaseId} is green but its completion verdict cannot be read (gh run download ${last.databaseId} --repo ${repo} -n completion-out); nothing ships until it can be judged`);
         const owed = owedBuilds(completion);
-        if (owed.length) {
-          const what = owed.map(item => `${item.target} ${item.status}`).join(', ');
-          if (owed.some(item => MAC_TARGETS.has(item.target))) {
-            const mac = await macState(repo);
-            if (mac.state === 'offline' || mac.state === 'unknown') return say('OWED', `${completion.version ?? '?'} owes ${what}; the Mac runner is ${mac.state}${mac.why ? ` (${mac.why})` : ''}, so its redelivery waits for the Mac`);
-          }
-          const prior = book.redelivered;
-          if (prior && last.databaseId !== prior.from && Date.parse(last.createdAt ?? '') >= Date.parse(prior.at) - 60_000) {
-            return fail(`owed-${last.databaseId}`, `redelivery run ${last.databaseId} (${completion.version ?? '?'}) still owes ${what}; look at ${last.url}`);
-          }
-          if (prior?.from === last.databaseId) return fail(`owed-${last.databaseId}`, `a redelivery of run ${last.databaseId} was started at ${prior.at} but no newer real run is visible; look at the Actions tab`);
-          if (tooSoon()) return say('RATE_LIMITED', `redelivery of ${what} waits for the ${cfg.min_interval_minutes}-minute interval`);
-          record({ redelivered: { from: last.databaseId, at: stamp() } });
-          return shipNow('REDELIVER', { expectSha: sha }, `${completion.version ?? '?'} owes ${what}: a new version`);
-        }
+        if (owed.length) return redeliver(owed.map(item => `${item.target} ${item.status}`).join(', '), owed.some(item => MAC_TARGETS.has(item.target)));
         if (completion.verdict === 'RED') return fail(`red-${last.databaseId}`, `real run ${last.databaseId} is green but its verdict is RED (${completion.summary ?? 'no summary'}); a person decides`);
         // Every build the last run owed is paid: an earlier redelivery is settled.
         if (book.redelivered) record({ redelivered: null });
@@ -111,6 +129,8 @@ export async function reconcile(repo, app, deps) {
 
     const commits = await inspect(repo, app, sha);
     const relevant = commits.filter(qualifying);
+    // Nothing to build, but a pending install is not proof of delivery: say so rather than "up to date".
+    if (!relevant.length && completion?.verdict === 'INCOMPLETE') return say('PENDING', `main ${short(sha)}, last real run ${last.databaseId} ${completion.summary ?? completion.version ?? ''}: the catch-up owes the rest`);
     if (!relevant.length) return say('UP_TO_DATE', `main ${short(sha)}${completion ? `, last real run ${last.databaseId} ${completion.verdict} ${completion.version ?? ''}`.trimEnd() : ''}`);
     if (relevant.some(commit => !Number.isFinite(Date.parse(commit.date)))) throw new Error('commit date unavailable');
     const newest = Math.max(...relevant.map(commit => Date.parse(commit.date)));
@@ -120,7 +140,7 @@ export async function reconcile(repo, app, deps) {
       return fail(`dup-${sha}`, `main ${short(sha)} was already dispatched (${book.dispatched?.at ?? 'a green real run'}) yet still shows qualifying commits; look at the Actions tab`);
     }
     record({ dispatched: { sha, at: stamp() } });
-    return shipNow('DISPATCH', { expectSha: sha }, `${relevant.length} qualifying commit(s) on main ${short(sha)}`);
+    return shipNow('DISPATCH', { expectSha: sha }, `${relevant.length} qualifying commit(s) on main ${short(sha)}`, without('dispatched'));
   };
 
   if (plan) return pass();

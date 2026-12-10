@@ -17,7 +17,7 @@ const complete = { verdict: 'COMPLETE', version: '1.0.9', bumped: true, owed: []
 const owesTestflight = { verdict: 'INCOMPLETE', version: '1.0.9', bumped: true, owed: [{ target: 'iPad', status: 'skipped' }, { target: 'TestFlight', status: 'missing' }] };
 
 // A little world: GitHub's runs and verdicts, main, the commits since the tag, the Mac, the receipts, and ship's calls.
-function world({ runs = [], completions = {}, main = S, commits = [], mac = 'online', book = {}, verdict = 'COMPLETE' } = {}) {
+function world({ runs = [], completions = {}, main = S, commits = [], mac = 'online', book = {}, verdict = 'COMPLETE', shipThrows = null } = {}) {
   const state = { shipped: [], alerts: [], logs: [], book: structuredClone(book), mainReads: 0 };
   const deps = {
     listRuns: async () => runs,
@@ -25,7 +25,7 @@ function world({ runs = [], completions = {}, main = S, commits = [], mac = 'onl
     mainSha: async () => { state.mainReads++; return main; },
     inspect: async (_repo, _app, sha) => { assert.equal(sha, main, 'inspection is bound to the main that was read'); return commits; },
     macState: async () => ({ state: mac }),
-    ship: async options => { state.shipped.push(options); return { verdict, run: { databaseId: 99 } }; },
+    ship: async options => { state.shipped.push(options); if (shipThrows) throw shipThrows; return { verdict, run: { databaseId: 99 } }; },
     receipts: { read: () => structuredClone(state.book), write: (_slug, value) => { state.book = structuredClone(value); } },
     alert: message => state.alerts.push(message),
     lock: (_slug, fn) => fn(),
@@ -105,7 +105,7 @@ test('a redelivery waits for the interval; a pending device install is the catch
   const pending = { verdict: 'INCOMPLETE', version: '1.0.9', bumped: true, owed: [{ target: 'iPad', status: 'pending' }] };
   assert.deepEqual(owedBuilds(pending), []);
   const w = world({ runs: [run()], completions: { 4: pending }, book: { redelivered: { from: 3, at: '2026-12-10T08:00:00Z' } } });
-  assert.equal(await w.go(), 'UP_TO_DATE');
+  assert.equal(await w.go(), 'PENDING', 'nothing to build, but not proved delivered either');
   assert.equal(w.state.book.redelivered, null);
 });
 
@@ -172,4 +172,33 @@ test('dispatch polling accepts asynchronous run lists', async () => {
   const started = await dispatchRun({ gh: () => { sent++; }, args: [], listRuns: async () => ++polls === 1 ? [] : [found], after: 4, sha: S, sleep: async () => {}, log: () => {}, pollMs: 1, timeoutMs: 5 });
   assert.deepEqual(started, [found]);
   assert.equal(sent, 1);
+});
+
+test('a receipt stands only for a run that may exist: ship dispatching nothing (moved, busy, blocked, an early throw) takes it back', async () => {
+  for (const verdict of ['MOVED', 'BUSY', 'BLOCKED']) {
+    const w = world({ runs: [run()], completions: { 4: complete }, commits: [commit], verdict });
+    assert.equal(await w.go(), 'DISPATCH');
+    assert.equal(w.state.book.dispatched, undefined, verdict);
+    assert.equal(await w.go(), 'DISPATCH', `${verdict}: the next pass tries again`);
+  }
+  const redeliver = world({ runs: [run()], completions: { 4: owesTestflight }, verdict: 'MOVED' });
+  assert.equal(await redeliver.go(), 'REDELIVER');
+  assert.equal(redeliver.state.book.redelivered, undefined);
+  const red = world({ runs: [run({ conclusion: 'failure', createdAt: '2026-12-10T11:00:00Z' })], completions: { 4: { verdict: 'RED', bumped: true, owed: [] } }, verdict: 'BUSY' });
+  assert.equal(await red.go(), 'RECOVER');
+  assert.deepEqual(red.state.book.recovered, {});
+  const threw = world({ runs: [run()], completions: { 4: complete }, commits: [commit], shipThrows: new Error('gh down') });
+  await assert.rejects(threw.go(), /gh down/);
+  assert.equal(threw.state.book.dispatched, undefined);
+  const kept = world({ runs: [run()], completions: { 4: complete }, commits: [commit], verdict: 'UNKNOWN' });
+  await kept.go();
+  assert.equal(kept.state.book.dispatched.sha, S, 'a run may be in flight: the receipt stays');
+});
+
+test('a red run that spent its version and aged past the rerun window is never up to date: one new version, then an alert', async () => {
+  const aged = run({ conclusion: 'failure', createdAt: '2026-12-01T09:00:00Z' });
+  const w = world({ runs: [aged], completions: { 4: { verdict: 'RED', version: '1.0.8', bumped: true, owed: [] } } });
+  assert.equal(await w.go(), 'REDELIVER');
+  assert.deepEqual(w.state.shipped, [{ repo, expectSha: S }]);
+  assert.equal(w.state.book.redelivered.from, 4);
 });
