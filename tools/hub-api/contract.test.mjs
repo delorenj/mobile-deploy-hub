@@ -726,6 +726,7 @@ test('the document pins the Holocene module and its mirrored routes', () => {
   assert.match(section, /No Hold body carries `host`/);
   assert.match(section, /Reservation cancel names its lock by `name`/);
   assert.match(section, /forwards `why` as given/);
+  assert.ok(section.includes("An edit forwards `name`, `capabilities` and `identity`, so the hub's refusal of an identity edit reaches the page; `id`, `lock`, `kind` and `host` are dropped."));
   assert.match(section, /Hub problems pass through unchanged/);
   assert.match(section, /actor's `holder` is the `X-Forwarded-User` header set by the edge's google-auth, recorded verbatim/, 'identity header and verbatim actor');
   assert.match(section, /write without a usable header is refused 403 `MDH_NO_IDENTITY` and never forwarded; reads stay open/, 'identity refusal and open reads');
