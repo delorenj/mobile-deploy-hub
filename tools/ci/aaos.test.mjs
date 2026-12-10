@@ -111,17 +111,17 @@ writeFileSync(dir+'/app-release.apk',JSON.stringify({package:process.env.FIXTURE
   exe(join(bin, 'bb-emit'), 'process.stdin.resume();');
   exe(join(bin, 'adb'), `import {appendFileSync,readFileSync,existsSync,copyFileSync,rmSync,writeFileSync} from 'node:fs'; import{createHash}from'node:crypto';
 const r=process.env.AAOS_STATE, a=process.argv.slice(2); appendFileSync(r+'/adb.log',JSON.stringify({port:process.env.ANDROID_ADB_SERVER_PORT,args:a})+'\\n');
-if(process.env.ANDROID_ADB_SERVER_PORT!=='5045')throw Error('wrong server');
+if(!process.env.FIXTURE_PHONE&&process.env.ANDROID_ADB_SERVER_PORT!=='5045')throw Error('wrong server');
 if(a[0]==='start-server')process.exit(0);
-if(a[0]==='devices'){console.log('List of devices attached\\nR5GL43A7PCH\\tdevice'+(existsSync(r+'/away')?'':'\\nemulator-5554\\tdevice'));process.exit(0);}
-if(a.shift()!=='-s'||a.shift()!=='emulator-5554')throw Error('wrong device');
-if(a[0]==='emu'){console.log(existsSync(r+'/wrong-avd')?'Other_AVD':'Fixture_API33');process.exit(0);}
+if(a[0]==='devices'){console.log('List of devices attached\\nR5GL43A7PCH\\tdevice'+(existsSync(r+'/away')||process.env.FIXTURE_PHONE?'':'\\nemulator-5554\\tdevice'));process.exit(0);}
+if(a.shift()!=='-s'||a.shift()!==(process.env.FIXTURE_PHONE?'R5GL43A7PCH':'emulator-5554'))throw Error('wrong device');
+if(a[0]==='emu'){if(existsSync(r+'/avd-error'))process.exit(42);console.log(existsSync(r+'/blank-avd')?'':existsSync(r+'/malformed-avd')?'KO: emulator console unavailable':existsSync(r+'/wrong-avd')?'Other_AVD':'Fixture_API33');process.exit(0);}
 if(a[0]==='install'){if(a[1]!=='-r'||a[2]!=='--user'||a[3]!=='10')throw Error('not an in-place user install');copyFileSync(a[4],r+'/installed.apk');rmSync(r+'/missing-user',{force:true});console.log('Success');process.exit(0);}
 if(a[0]==='pull'){copyFileSync(r+'/installed.apk',a[2]);console.log('1 file pulled');process.exit(0);}
 if(a.shift()!=='shell')throw Error('unknown');
 if(a.join(' ')==='pm has-feature android.hardware.type.automotive'){if(existsSync(r+'/hang-feature')){writeFileSync(r+'/adb-child.pid',String(process.pid));await new Promise(done=>setTimeout(done,30000));}console.log(existsSync(r+'/phone')?'false':'true');process.exit(0);}
 if(a.join(' ')==='am get-current-user'){if(existsSync(r+'/user-error'))process.exit(42);console.log(existsSync(r+'/invalid-user')?'unknown':existsSync(r+'/wrong-user')?'0':'10');process.exit(0);}
-if(a[0]==='getprop'){console.log(a[1]==='ro.product.model'?'Fixture AAOS':'emulator-5554');process.exit(0);}
+if(a[0]==='getprop'){if(a[1]==='ro.product.model'&&existsSync(r+'/model-error'))process.exit(42);console.log(a[1]==='ro.product.model'?(existsSync(r+'/blank-model')?'':existsSync(r+'/malformed-model')?'error: device offline':existsSync(r+'/wrong-model')?'Other_Model':process.env.FIXTURE_PHONE?'SM-S948U':'Fixture AAOS'):(process.env.FIXTURE_PHONE?'R5GL43A7PCH':'emulator-5554'));process.exit(0);}
 if(a[0]==='dumpsys'&&a[1]==='package'){if(existsSync(r+'/installed.apk')){const p=JSON.parse(readFileSync(r+'/installed.apk'));console.log(\`Packages:\\n  Package [\${p.package}] (1):\\n    versionCode=\${p.versionCode}\\n    versionName=\${p.versionName}\\n\`);}process.exit(0);}
 if(a[0]==='pm'&&a[1]==='path'){if(a[2]!=='--user'||!['10','0'].includes(a[3])||a[4]!=='${pkg}')throw Error('wrong user/package query');if(a[3]==='10'&&existsSync(r+'/unreadable-user-path'))process.exit(42);if(a[3]==='10'&&(existsSync(r+'/missing-user')||existsSync(r+'/persistent-missing-user')||existsSync(r+'/foreign-global')))process.exit(0);console.log('package:/data/app/fixture/base.apk');process.exit(0);}
 if(a[0]==='sha256sum'){if(!a[1])throw Error('null APK path');console.log(existsSync(r+'/wrong-readback-bytes')?'f'.repeat(64):createHash('sha256').update(readFileSync(r+'/installed.apk')).digest('hex'));process.exit(0);}
@@ -226,12 +226,34 @@ test('MOBI-76 real plan releases a wrong-user reservation and the next run and f
   assert.equal(f.git(f.app, ['tag', '--list']), '');
   assert.equal(json(join(f.out, 'plan/hub-receipt-plan.json')).refused, 'android-target');
   rmSync(join(f.root, 'wrong-user'));
-  // No reservation grace can block this other run; bounded fake time makes a stale place fail quickly.
-  let clock = Date.now();
-  await withLock(resource, () => {}, { env: other, timeoutMs: 20, pollMs: 10, now: () => clock, sleep: async ms => { clock += ms; }, log() {} });
-  releaseReservation(resource, { env: other });
+  // The contender holds its eligible place while the failed run's plan rerun enters as a new FIFO ticket.
+  let entered, releaseHold;
+  const holding = new Promise(resolve => { entered = resolve; });
+  const unblock = new Promise(resolve => { releaseHold = resolve; });
+  const contender = withLock(resource, async () => { entered(); await unblock; }, { env: other, timeoutMs: 5000, pollMs: 10, endsReservation: true, log() {} });
   const rerun = { ...f.env, GITHUB_RUN_ATTEMPT: '2' };
-  const planned = await plan(f.config('plan'), { env: rerun, home: f.root, policyFile: f.policyPath, fetchImpl: noLatest, log() {} });
+  let planned, pending;
+  try {
+    await Promise.race([holding, new Promise((_, reject) => { const timer = setTimeout(() => reject(Error('contender failed to acquire')), 5000); timer.unref(); })]);
+    assert.equal(readOwner(join(f.env.HUB_LOCK_DIR, `${resource}.lock`)).run, other.GITHUB_RUN_ID);
+    pending = plan(f.config('plan'), { env: rerun, home: f.root, policyFile: f.policyPath, fetchImpl: noLatest, log() {} });
+    pending.catch(() => {});
+    let queue = [];
+    for (let i = 0; i < 200; i += 1) {
+      queue = queueView(resource, { env: rerun });
+      if (queue.some(entry => entry.run === rerun.GITHUB_RUN_ID && entry.kind === 'job')) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(listReservations(resource, { env: rerun }).some(r => r.key === runKey(rerun)), false);
+    const own = queue.filter(entry => entry.run === rerun.GITHUB_RUN_ID);
+    assert.equal(own.length, 1, JSON.stringify(queue));
+    assert.equal(own[0].kind, 'job');
+    assert.equal(own[0].place, 1);
+    assert.equal(readOwner(join(f.env.HUB_LOCK_DIR, `${resource}.lock`)).run, other.GITHUB_RUN_ID);
+    releaseHold();
+    await contender;
+    planned = await pending;
+  } finally { releaseHold(); await contender; if (pending) await pending.catch(() => {}); }
   assert.equal(planned.version, '0.2.12');
   assert.equal(listReservations(resource, { env: rerun }).length, 0);
 });
@@ -272,6 +294,34 @@ test('MOBI-76 target refusals are explicit; failed and malformed probes remain t
   await assert.rejects(findAndroid({ ...adb, feature: () => 'unknown' }, devices), e => !e.refused);
   const phone = { startServer() {}, devices: () => [{ id: 'phone', state: 'device' }], prop: (_id, name) => name === 'ro.serialno' ? 'SERIAL' : 'wrong' };
   await assert.rejects(findAndroid(phone, { android: { serial: 'SERIAL', model: 'expected' } }), e => e.refused === 'android-target');
+});
+
+test('MOBI-76 plan retains reservations for inconclusive AVD and model reads on emulator and phone', async t => {
+  for (const kind of ['avd', 'emulator-model', 'phone-model']) {
+    const f = fixture(t);
+    const env = { ...f.env };
+    let lock = resource;
+    if (kind === 'phone-model') {
+      env.FIXTURE_PHONE = '1';
+      const p = policySource(); delete p.apps[repo].android.target; f.put(f.policyPath, p);
+      lock = 'adb';
+    } else if (kind === 'emulator-model') {
+      const devices = deviceSource(); devices.android_targets[resource].model = 'Fixture AAOS'; f.put(env.HUB_DEVICES, devices);
+    }
+    const markers = kind === 'avd' ? ['malformed-avd', 'blank-avd', 'avd-error'] : ['malformed-model', 'blank-model', 'model-error'];
+    for (const marker of markers) {
+      const claim = reserve(lock, { env, log() {} });
+      f.put(join(f.root, marker), '');
+      await assert.rejects(plan(f.config('plan'), { env, home: f.root, policyFile: f.policyPath, fetchImpl: noLatest, log() {} }), e => !e.refused, `${kind}: ${marker}`);
+      assert.equal(listReservations(lock, { env })[0].reserved_at, claim.reservation.reserved_at, `${kind}: ${marker}`);
+      rmSync(join(f.root, marker));
+      releaseReservation(lock, { env });
+    }
+    const mismatch = kind === 'avd' ? 'wrong-avd' : 'wrong-model';
+    reserve(lock, { env, log() {} }); f.put(join(f.root, mismatch), '');
+    await assert.rejects(plan(f.config('plan'), { env, home: f.root, policyFile: f.policyPath, fetchImpl: noLatest, log() {} }), e => e.refused === 'android-target', kind);
+    assert.equal(listReservations(lock, { env }).length, 0, kind);
+  }
 });
 
 test('monorepo plan rehearses only Auto version files; Android dry run targets AAOS and never installs', async t => {

@@ -7,7 +7,7 @@
 // A policy target devices.json does not declare is a refusal (HUB_ANDROID_TARGET_REFUSED), never a fall-back to the
 // S26: the policy said where the app may land, and anywhere else is the wrong device.
 import { createAdb, findPhone } from './adb.mjs';
-import { refuseTarget } from './target-refusal.mjs';
+import { refuseTarget, targetIdentityMismatch } from './target-refusal.mjs';
 import { pause, sleep as realSleep } from './pause.mjs';
 
 export const androidLockOf = app => app?.android?.target ?? 'adb';
@@ -64,17 +64,11 @@ export async function findAndroid(adb, devices, { waitMs = 180_000, pollMs = 300
     }
     if (target.resource) {
       const avd = await adb.avd(id);
-      if (avd !== target.avd) {
-        const message = `HUB_ANDROID_TARGET_REFUSED ${target.resource}: emulator AVD does not match pinned ${target.avd}`;
-        throw avd ? refuseTarget(message) : new Error(message);
-      }
+      targetIdentityMismatch(avd, target.avd, 'avd', `HUB_ANDROID_TARGET_REFUSED ${target.resource}: emulator AVD does not match pinned ${target.avd}`);
     }
     if (target.model) {
       const actual = await adb.prop(id, 'ro.product.model');
-      if (actual !== target.model) {
-        const message = `adb device ${id} is ${target.serial} but model ${actual}, not ${target.model}`;
-        throw actual ? refuseTarget(message) : new Error(message);
-      }
+      targetIdentityMismatch(actual, target.model, 'model', `adb device ${id} is ${target.serial} but model ${actual}, not ${target.model}`);
     }
   } else {
     id = await findPhone(adb, { serial: target.serial, model: target.model, waitMs, pollMs, sleep, now, ...options });
