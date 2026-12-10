@@ -2,7 +2,7 @@
 // Never clear logcat: compare snapshots, and refuse proof if the crash ring rotated beyond the baseline.
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleepDefault } from 'node:timers/promises';
-import { DUMPS } from './adb.mjs';
+import { DUMPS, parseMainPid } from './adb.mjs';
 
 export const observationMs = 8000;
 export const smokeOperationMs = 8000;
@@ -144,9 +144,9 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
       }
       throw fault('launched activity is not the foreground activity');
     }
-    const top = call(DUMPS.top);
-    const escaped = resolved.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const launchedPid = new RegExp(`^\\s*ACTIVITY\\s+${escaped}\\s+.*\\bpid=(\\d+)\\b`, 'm').exec(top)?.[1];
+    // The launched activity is the foreground one (above), and the smoke then watches the package's one process (pidof), so its
+    // identity is the package's main process for this user (MOBI-88: not `dumpsys activity top`, which stalls on any slow app).
+    const launchedPid = parseMainPid(call(DUMPS.processes(pkg)), pkg, selected);
     if (!launchedPid) throw fault('launched activity process identity unavailable');
     if (starts.length === 1 && starts[0] !== launchedPid) throw fault('launched process exited or was replaced');
     const initialCrash = firstCrash(crashLines, pkg, uid, launchedPid);

@@ -6,6 +6,11 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.94
+
+- Fixed (MOBI-88): the Android launch smoke read the launched app's pid from `dumpsys activity top`, which asks every resumed app in every task to dump itself. On the S26 one slow app (Tailscale's activity) made that read take 5 to 10 s, past the smoke's 8 s budget, so Gruvato 0.2.65 failed its launch proof twice (run 48664690903) after it had installed and delivered; and the read's first ACTIVITY line was Tailscale's, not the launched app's. The smoke now reads the package's main process from the activity manager's process table, `dumpsys activity processes <pkg>` filtered on the phone (0.13 s on the same phone, same pid as `pidof`), which is also the process the smoke's observation window already watches. A main process is matched by its exact process name and Android user; `<pkg>:remote`, isolated sandboxes and a second main process give no pid (fails closed).
+- Tests: the fixture and the phone-side filter test read the process table (a 40,000-line real-shaped dump, the sandbox and another app's records beside it, another user, a package-name prefix and two main processes), and no smoke ever reads `dumpsys activity top`.
+
 ## v1.2.93
 
 - Fixed: autoship did nothing under Candybar. Candybar starts it through `~/.local/share/mobile-deploy-hub/current`, a symlink to the release, and node gives a module its resolved path, so autoship's "am I the program" test compared two different spellings of one file and every fire exited 0 in about 50 ms without running. It only ran when started from inside the release directory, which is how `--plan` was checked by hand.

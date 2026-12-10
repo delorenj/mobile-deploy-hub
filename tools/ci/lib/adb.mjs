@@ -48,11 +48,25 @@ export const DUMPS = Object.freeze({
   resumed: filteredDump('activity activities', 'topResumedActivity|mResumedActivity|isSleeping='),
   // the launch smoke's locked test
   keyguard: filteredDump('window', 'isKeyguardShowing|mDreamingLockscreen'),
-  // the launched activity's process (`ACTIVITY <component> <hash> pid=<n>`), without the view hierarchy that follows it
-  top: filteredDump('activity top', '^[[:space:]]*ACTIVITY '),
+  // the launched package's main process (`ProcessRecord{<hash> <pid>:<pkg>/u<user>a<n>}`), parseMainPid. MOBI-88: this replaced
+  // `dumpsys activity top`, which asks every task's resumed app to dump itself and took 5 to 10 s on the S26 whenever one of them was slow
+  // (a wedged VPN app held it), so a good build failed its launch smoke; and its first ACTIVITY line was that app, not the launched one.
+  // The package is checked against the smoke's package pattern before this runs. `dumpsys activity processes <pkg>` reads the activity
+  // manager's own process table and answers in about 0.1 s.
+  processes: pkg => filteredDump(`activity processes ${pkg}`, 'ProcessRecord[{]'),
   // parseAwake
   power: filteredDump('power', 'mWakefulness=|Display Power: state='),
 });
+
+// `dumpsys activity processes <pkg>`: the pid of the package's main process for an Android user (its process name is the package itself,
+// so `<pkg>:remote` and isolated sandboxes are not it), or null when there is none or more than one.
+export function parseMainPid(output, pkg, user) {
+  const escaped = String(pkg).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`ProcessRecord\\{\\S+\\s+(\\d+):${escaped}\\/u(\\d+)a\\d+\\}`, 'g');
+  const pids = new Set();
+  for (const match of String(output ?? '').matchAll(pattern)) if (Number(match[2]) === user) pids.add(match[1]);
+  return pids.size === 1 ? [...pids][0] : null;
+}
 
 // `dumpsys activity activities`: the package of the activity on top (topResumedActivity on Android 10+,
 // mResumedActivity before), or null.

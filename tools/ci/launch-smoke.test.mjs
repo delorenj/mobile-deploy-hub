@@ -5,7 +5,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { launchSmoke, newLogLines, firstCrash, foregroundOf, observationMs } from './lib/launch-smoke.mjs';
-import { DUMPS, parseAwake, parseResumedPackage } from './lib/adb.mjs';
+import { DUMPS, parseAwake, parseMainPid, parseResumedPackage } from './lib/adb.mjs';
 import { hermetic } from './test-fixtures.mjs';
 hermetic();
 
@@ -26,7 +26,7 @@ function fixture(options = {}) {
     const cmd = args.join(' ');
     if (options.fail && cmd.includes(options.fail)) throw new Error('adb unavailable');
     if (cmd === 'shell am get-current-user') return '0\n';
-    if (cmd === DUMPS.top.join(' ')) return options.noTop ? '' : `ACTIVITY ${pkg}/.Main abc pid=${options.topPid ?? '42'}`;
+    if (cmd === DUMPS.processes(pkg).join(' ')) return options.noTop ? '' : `  *APP* UID ${uid} ProcessRecord{abc ${options.topPid ?? '42'}:${pkg}/u0a123}\n  *APP* UID 99001 ProcessRecord{def 77:${pkg}:remote/u0a123}\n`;
     if (cmd === DUMPS.keyguard.join(' ')) return options.locked ? '    isKeyguardShowing=true\n' : '    isKeyguardShowing=false\n';
     if (cmd === DUMPS.resumed.join(' ') && (options.locked || options.asleep || options.noPrior) && fgReads === 0) { fgReads++; return `    mLastPausedActivity: ActivityRecord{abcd u0 io.other/.Screen t1}\n    isSleeping=${options.asleep ? 'true' : 'false'}\n`; }
     if (cmd === DUMPS.resumed.join(' ')) { fgReads++; return foreground(fgReads === 1 ? prior : fgReads === 2 ? (options.noFocus ? prior : `${pkg}/.Main`) : (options.badRestore ? 'io.other/.Screen' : prior)); }
@@ -102,6 +102,7 @@ test('process-start evidence attributes an immediate fatal before any live activ
   const event = '1700000001.000  1000  200  200 I am_proc_start: [0,42,10123,io.example.app,activity,{io.example.app/.Main}]';
   const f = fixture({ eventAfter: event, log: fatal, noFocus: true, noTop: true, noPid: true, start: 'Status: timeout' });
   await assert.rejects(f.run(), error => error.crashed && error.exception === 'java.lang.VerifyError: rejected class');
+  assert.equal(f.calls.some(call => call.args.join(' ').includes('dumpsys activity processes')), false);
   assert.equal(f.calls.some(call => call.args.join(' ').includes('dumpsys activity top')), false);
   assert.equal(f.calls.some(call => call.args.join(' ').includes('pidof')), false);
   assert.ok(f.calls.some(call => call.args.join(' ').includes('-n com.launcher/.Home')));
@@ -167,11 +168,13 @@ test('MOBI-84: every dumpsys the smoke reads is filtered on the phone; no whole 
   const f = fixture();
   assert.equal((await f.run()).status, 'passed');
   const dumps = f.calls.map(call => call.args).filter(args => args.join(' ').includes('dumpsys'));
-  assert.ok(dumps.length >= 4, 'the prior foreground, the launched foreground, the top activity and the restored foreground');
+  assert.ok(dumps.length >= 4, 'the prior foreground, the launched foreground, the launched process and the restored foreground');
   for (const args of dumps) {
     assert.equal(args.length, 2, `one shell word, so the phone's sh runs the pipe: ${args.join(' ')}`);
-    assert.match(args[1], /^dumpsys [a-z ]+ \| grep -E '[^']+' \|\| true$/);
+    assert.match(args[1], /^dumpsys [a-z]+(?: [a-z]+)*(?: [A-Za-z][\w.]*)? \| grep -E '[^']+' \|\| true$/);
   }
+  // MOBI-88: never `dumpsys activity top`, which waits on every resumed app (a wedged one held the S26 for 5 to 10 s).
+  assert.equal(dumps.some(args => args.join(' ').includes('activity top')), false);
   const locked = fixture({ locked: true });
   await assert.rejects(locked.run(), /locked/);
   assert.ok(locked.calls.some(call => call.args.join(' ') === DUMPS.keyguard.join(' ')), 'the keyguard read is filtered too');
@@ -185,11 +188,11 @@ test('MOBI-84: the phone-side filters keep the lines each parser reads, from a l
     const noise = Array.from({ length: 40_000 }, (_, i) => `      LoaderInfo{${i.toString(16)} #0 : HsdpAlias row ${i} isSleepingSoon ACTIVITY-ish mResumed topResumed}`).join('\n');
     const dumps = {
       'activity activities': `ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\n${noise}\n  topResumedActivity=ActivityRecord{1a2b u0 io.example.app/.Main t9}\n    mResumedActivity: ActivityRecord{1a2b u0 io.example.app/.Main t9}\n  isSleeping=false\n${noise}`,
-      'activity top': `TASK 10:io.example.app id=9 userId=0\n  ACTIVITY io.example.app/.Main 8a3b pid=4242\n    View Hierarchy:\n${noise}`,
+      'activity processes io.example.app': `ACTIVITY MANAGER RUNNING PROCESSES (dumpsys activity processes)\n${noise}\n  *APP* UID 10123 ProcessRecord{8a3b 4242:io.example.app/u0a123}\n  *APP* UID 99224 ProcessRecord{9c 4300:com.google.android.webview:sandboxed_process0:x/u0a123i224}\n    PID #4242: ProcessRecord{8a3b 4242:io.example.app/u0a123}\n    mHomeProcess: ProcessRecord{77 800:com.launcher/u0a50}\n${noise}`,
       window: `WINDOW MANAGER POLICY STATE\n${noise}\n    isKeyguardShowing=true\n    mDreamingLockscreen=false\n`,
       power: `POWER MANAGER (dumpsys power)\n${noise}\n  mWakefulness=Awake\n  Display Power: state=ON\n`,
     };
-    for (const [service, text] of Object.entries(dumps)) writeFileSync(join(root, service.replace(' ', '-')), text);
+    for (const [service, text] of Object.entries(dumps)) writeFileSync(join(root, service.replaceAll(' ', '-')), text);
     // the phone's dumpsys, on a PATH the phone's sh searches
     writeFileSync(join(root, 'dumpsys'), `#!/bin/sh\ncat "${root}/$(echo "$*" | tr ' ' '-')"\n`);
     chmodSync(join(root, 'dumpsys'), 0o755);
@@ -203,8 +206,13 @@ test('MOBI-84: the phone-side filters keep the lines each parser reads, from a l
     assert.deepEqual(resumed.out.trimEnd().split('\n'), ['  topResumedActivity=ActivityRecord{1a2b u0 io.example.app/.Main t9}', '    mResumedActivity: ActivityRecord{1a2b u0 io.example.app/.Main t9}', '  isSleeping=false']);
     assert.deepEqual(foregroundOf(resumed.out), { user: 0, component: 'io.example.app/.Main' });
     assert.equal(parseResumedPackage(resumed.out), 'io.example.app');
-    const top = phone(DUMPS.top);
-    assert.deepEqual(top.out.trimEnd().split('\n'), ['  ACTIVITY io.example.app/.Main 8a3b pid=4242'], 'the activity line only, not its view hierarchy');
+    const processes = phone(DUMPS.processes('io.example.app'));
+    assert.equal(processes.status, 0);
+    assert.equal(processes.out.trimEnd().split('\n').length, 4, 'the process lines only');
+    assert.equal(parseMainPid(processes.out, 'io.example.app', 0), '4242', 'the main process, not the sandbox or another app');
+    assert.equal(parseMainPid(processes.out, 'io.example.app', 10), null, 'another Android user has no process here');
+    assert.equal(parseMainPid(processes.out, 'io.example', 0), null, 'a package name is matched whole');
+    assert.equal(parseMainPid(`${processes.out}  *APP* UID 10123 ProcessRecord{ff 5000:io.example.app/u0a123}\n`, 'io.example.app', 0), null, 'two main processes are ambiguous');
     assert.equal(phone(DUMPS.keyguard).out.trim().split('\n').length, 2);
     assert.match(phone(DUMPS.keyguard).out, /isKeyguardShowing=true/);
     assert.equal(parseAwake(phone(DUMPS.power).out), true);
@@ -218,7 +226,10 @@ test('MOBI-84: the phone-side filters keep the lines each parser reads, from a l
     assert.deepEqual(foregroundOf(only('activity-activities', '  topResumedActivity=ActivityRecord{1a2b u10 io.new.app/.Main t9}', DUMPS.resumed)), { user: 10, component: 'io.new.app/.Main' });
     assert.match(only('activity-activities', '  isSleeping=true', DUMPS.resumed), /isSleeping=true/);
     assert.match(only('window', '    mDreamingLockscreen=true', DUMPS.keyguard), /mDreamingLockscreen=true/);
-    for (const args of Object.values(DUMPS)) assert.ok(phone(args).out.length < 400, `${args[1]} crosses the wire as a few lines, not the dump`);
+    for (const dump of Object.values(DUMPS)) {
+      const args = typeof dump === 'function' ? dump('io.example.app') : dump;
+      assert.ok(phone(args).out.length < 400, `${args[1]} crosses the wire as a few lines, not the dump`);
+    }
     writeFileSync(join(root, 'activity-activities'), noise);   // no resumed activity at all: grep matches nothing
     assert.deepEqual(phone(DUMPS.resumed), { status: 0, out: '' }, 'no match is an empty answer, not a failed adb call');
     assert.equal(foregroundOf(''), null);
