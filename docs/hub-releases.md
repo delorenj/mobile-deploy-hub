@@ -4,6 +4,11 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.82
+
+- MOBI-79: Play ordering is best effort, not a guarantee: the bounded wait can expire or an older rerun can re-register after the check. If the package-wide maximum blocks the old code, the hub now reads the requested track and bundle listing inside the same edit. Only a strictly newer bundle on a completed release of that track counts as superseding it; draft, halted, partial rollout, malformed, missing or unreadable evidence keeps the existing typed failure. No old bundle is uploaded or retained on a superseded result. The receipt and completion report its planned and superseding codes, package, track and evidence.
+- No caller change. This section is a candidate for the next hub release, not a release or rollout.
+
 ## v1.2.81
 
 - Fixed (MOBI-79, the ordering half): two overlapping runs of one app could reach Play out of code order, so the older run's upload met the newer code and failed `HUB_PLAY_CODE_BLOCKED` with its version spent. A real `--play` plan now notes its planned versionCode in the shared lock dir (`play-order-<package>/<run>.json`, `lib/play-order.mjs`), and the Play step waits while another run's lower code of the same package is still noted (`HUB_PLAY_ORDER_WAIT`), then uploads (`HUB_PLAY_ORDER_CLEAR`). The run's note is cleared when its Play step ends, success or failure, and again by announce; a note expires at the 180-minute ceiling. The wait is bounded by 25 minutes and by the android job's deadline (`HUB_JOB_TIMEOUT_MINUTES` from the job's start) less a 10-minute reserve for the upload and the steps after it (`HUB_PLAY_ORDER_TIMEOUT`, then it uploads and the v1.2.80 code check still decides), holds no lock and no Reservation, and is recorded in the `android-play` receipt as `play.order: {waited_ms, timed_out, ahead}`.

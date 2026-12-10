@@ -82,7 +82,7 @@ export { MAC_HUB_DEVICE };
 // job, so any rerun reruns it; when that rerun writes no receipt (it failed at checkout, say) the earlier attempt's
 // android-out is still the one announce downloads, and its Play block must not become this attempt's Play debt.
 export function playBlockOf({ receipt, env }) {
-  if (receipt?.play?.state !== 'blocked_by_existing_code') return null;
+  if (!['blocked_by_existing_code', 'superseded'].includes(receipt?.play?.state)) return null;
   const current = String(receipt.run_id ?? '') === String(env?.GITHUB_RUN_ID ?? '') && String(receipt.run_attempt ?? '') === String(env?.GITHUB_RUN_ATTEMPT ?? '');
   return current ? receipt.play : null;
 }

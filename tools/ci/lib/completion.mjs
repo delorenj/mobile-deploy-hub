@@ -165,6 +165,7 @@ export function completionOf({
     required: Object.entries(required).filter(([, owes]) => owes).map(([name]) => ({ android: 'S26', ios: 'iPad', testflight: 'TestFlight' }[name])),
     reruns: policy.completion.reruns,
     targets: clean, owed,
+    ...(play?.state === 'superseded' ? { play: { state: play.state, uploaded: false, package: play.package, track: play.track, planned_code: play.planned_code, superseding_code: play.superseding_code, evidence: play.evidence } } : {}),
   };
   result.summary = completionSummary(result);
   return result;
@@ -174,6 +175,7 @@ export function completionOf({
 export function completionSummary(completion) {
   const label = `${completion.slug ?? completion.repo} ${completion.version ?? '?'}${completion.android_code ? ` (${completion.android_code})` : ''}`;
   const parts = completion.targets.map(target => `${target.target} ${target.status}${target.status === 'pending' ? (target.durable ? ' (durable)' : ' (not durable)') : ''}`);
+  if (completion.play?.state === 'superseded') parts.push(`Play ${completion.play.planned_code} not uploaded (superseded by ${completion.play.superseding_code} on ${completion.play.track})`);
   const owed = completion.owed.map(item => `${item.target}: ${item.command}`);
   return `${label}: ${parts.join(', ') || 'no required targets'}${owed.length > 0 ? `; owed ${owed.join('; ')}` : ''}`;
 }

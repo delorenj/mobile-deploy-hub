@@ -56,15 +56,10 @@ export function digestOf(bytes) {
   return { sha256: createHash('sha256').update(bytes).digest('hex'), sha1: createHash('sha1').update(bytes).digest('hex'), bytes: bytes.length };
 }
 
-// The name the exact AAB is retained under (a GitHub Release asset or a run-artifact file): app slug + semver + code.
-// MOBI-79: Play already holds this run's versionCode or a higher one. Plans of one app are serialized, but their uploads
-// are not ordered by code: run A plans 5, run B plans 6, and B can upload first. The upload is refused before anything is
-// sent (Play would refuse it, and a lower code must never go on a track behind a higher one), and the run stays red: its
-// code is spent. The error says which case it is, because a rerun of this run meets the same maximum and only a new
-// deploy with --play spends a code Play takes (ship never uploads to Play). `relation` is `equal` or `newer`; `same_bundle`
-// is true when Play's bundle under this very code has the bytes this run built (an earlier attempt uploaded it), whatever
-// the maximum; which track releases it is not checked here. The maximum is package-wide (bundles and
-// APKs, every track), so it says nothing about which track holds the higher code or what it contains.
+// MOBI-79: Play already holds this run's versionCode or a higher one. The maximum is package-wide and
+// cannot itself prove a newer release on the requested track. A blocked upload checks that track separately;
+// absent reliable track evidence, this typed refusal and its recovery advice remain in force.
+// `same_bundle` says the exact bytes exist under the planned code, not that the track releases them.
 export const PLAY_REDEPLOY = 'mise run deploy --dry-run false --play true';
 
 export function codeBlocked({ pkg, track, planned, max, bundles = [], digest }) {
@@ -91,8 +86,8 @@ export async function uploadBundle({ pkg, track = 'internal', aab, token, expect
   const defaulted = status === undefined || status === '';
   let released = defaulted ? defaultPlayStatus(track) : status;
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
-  const call = async (method, url, { body, contentType } = {}) => {
-    const response = await fetchImpl(url, { method, headers: contentType ? { ...headers, 'Content-Type': contentType } : headers, body });
+  const call = async (method, url, { body, contentType, signal } = {}) => {
+    const response = await fetchImpl(url, { method, headers: contentType ? { ...headers, 'Content-Type': contentType } : headers, body, signal });
     if (!response.ok) throw new Error(`Play ${method} ${new URL(url).pathname}:${response.status} ${(await response.text()).slice(0, 600)}`);
     return response.status === 204 ? null : response.json();
   };
@@ -104,7 +99,33 @@ export async function uploadBundle({ pkg, track = 'internal', aab, token, expect
   try {
     const bundles = await call('GET', `${api}/${pkg}/edits/${edit}/bundles`);
     const max = highestVersionCode(bundles, await call('GET', `${api}/${pkg}/edits/${edit}/apks`));
-    if (expectedCode !== undefined && expectedCode <= max) throw codeBlocked({ pkg, track, planned: expectedCode, max, bundles: bundles?.bundles ?? [], digest });
+    if (expectedCode !== undefined && expectedCode <= max) {
+      const blocked = codeBlocked({ pkg, track, planned: expectedCode, max, bundles: bundles?.bundles ?? [], digest });
+      // The package-wide maximum is not evidence of this track. Accept only a known active
+      // release whose higher code is also present in the bundle listing; draft, halted and
+      // partial rollouts are not proof of complete delivery. A failed or malformed read preserves the refusal.
+      let evidence = null;
+      try {
+        const observed = await call('GET', `${api}/${pkg}/edits/${edit}/tracks/${encodeURIComponent(track)}`, { signal: AbortSignal.timeout(60_000) });
+        const validCode = value => /^(?:[1-9]\d{0,9})$/.test(String(value)) && Number.isSafeInteger(Number(value));
+        if (observed?.track === track && Array.isArray(observed.releases) && Array.isArray(bundles?.bundles) && observed.releases.every(release => release && ['draft', 'inProgress', 'halted', 'completed'].includes(release.status) && Array.isArray(release.versionCodes) && release.versionCodes.length > 0 && release.versionCodes.every(validCode) && (release.status !== 'inProgress' || (typeof release.userFraction === 'number' && release.userFraction > 0 && release.userFraction < 1)))) {
+          const candidates = [];
+          for (const release of observed.releases) {
+            if (release.status !== 'completed') continue;
+            for (const value of release.versionCodes) {
+              const code = Number(value);
+              if (code > expectedCode && bundles.bundles.some(bundle => validCode(bundle?.versionCode) && Number(bundle.versionCode) === code)) candidates.push({ code, status: release.status });
+            }
+          }
+          candidates.sort((a, b) => b.code - a.code);
+          evidence = candidates[0] ?? null;
+        }
+      } catch { /* A track read is advisory evidence; retain the original typed refusal. */ }
+      if (!evidence) throw blocked;
+      await call('DELETE', `${api}/${pkg}/edits/${edit}`);
+      log(`HUB_PLAY_SUPERSEDED ${pkg} track=${track} planned=${expectedCode} newer=${evidence.code} status=${evidence.status}: nothing uploaded`);
+      return { state: 'superseded', uploaded: false, package: pkg, track, planned_code: expectedCode, superseding_code: evidence.code, evidence: { source: 'play-edit-track-and-bundles', release_status: evidence.status }, edit };
+    }
     const uploaded = await call('POST', `${upload}/${pkg}/edits/${edit}/bundles?uploadType=media`, { body: bytes, contentType: 'application/octet-stream' });
     const code = Number(uploaded.versionCode);
     if (!Number.isSafeInteger(code) || code <= max) throw new Error(`uploaded versionCode ${uploaded.versionCode} is not above the Console maximum ${max}`);

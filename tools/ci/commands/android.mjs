@@ -330,9 +330,19 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
         fetchImpl,
         log,
       }), { env, log });
-      markPlayUploaded({ pkg: target.package, code: uploaded.versionCode, env });
+      if (uploaded.state !== 'superseded') markPlayUploaded({ pkg: target.package, code: uploaded.versionCode, env });
     } finally {
       clearPlayOrder({ pkg: target.package, env, log });
+    }
+    if (uploaded.state === 'superseded') {
+      const result = { ...uploaded, order: { waited_ms: ordered.waited_ms, timed_out: ordered.timed_out, ahead: ordered.ahead.map(note => note.code) } };
+      await setOutputs({ play_bundle: '' }, env);
+      await writeReceipt(join(config.out, 'android'), buildReceipt({
+        lane: 'android-play', config, env, version: config.version, androidCode: config.androidCode,
+        play: result,
+        notes: [`Play ${result.package} ${result.track}: versionCode ${result.planned_code} was not uploaded; active ${result.evidence.release_status} release ${result.superseding_code} supersedes it on this track`],
+      }), env);
+      return result;
     }
     // Retention of the exact uploaded bytes: the AAB is copied out under its release asset name with a sha256sum file
     // beside it; the release lane attaches both to the app's private Release, and the workflow's fallback keeps them as
