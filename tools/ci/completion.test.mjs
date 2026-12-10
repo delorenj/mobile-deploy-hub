@@ -127,9 +127,6 @@ test('a dry run is judged on what it proved: every required lane checked is COMP
   const ok = judge({ dryRun: true, version: '0.3.20', androidCode: '25', deliveries: checked, testflight: { status: 'checked', reason: 'dry run: upload and assign were not called' } });
   assert.equal(ok.verdict, 'COMPLETE');
   assert.deepEqual(ok.targets.map(t => t.status), ['checked', 'checked', 'checked']);
-  const metered = judge({ dryRun: true, version: '0.3.20', androidCode: '25', iosLane: 'skip-metered', deliveries: [checked[0], lane('ios', 'skipped', { version: '0.3.20', build: 25, reason: 'the Mac was on a metered link and the iPad build would have gone over its data budget' })], testflight: testflightOf({ testflight: true, iosLane: 'skip-metered', dryRun: true }) });
-  assert.equal(metered.verdict, 'INCOMPLETE');
-  assert.deepEqual(metered.owed.map(o => [o.target, o.command]), [['iPad', 'mise run ship --metered allow'], ['TestFlight', 'mise run ship --metered allow']]);
   const narrowed = judge({ version: '0.3.20', androidCode: '25', platform: 'android', bumped: true, catchup: { android: 'live' }, latest: latestFor('0.3.20', 25, { android: 'installed' }), deliveries: [lane('android', 'installed', { version: '0.3.20', build: 25 }), lane('ios', 'skipped', { version: '0.3.20', build: 25, reason: '--platform android' })], testflight: null });
   assert.equal(narrowed.verdict, 'INCOMPLETE', 'an explicit --platform narrowing is never shipped');
   assert.match(narrowed.targets[2].why, /--platform android left the iOS lane, and TestFlight with it, out/);

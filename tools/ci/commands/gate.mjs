@@ -194,12 +194,7 @@ export async function gate(config, {
       } else if (link.link === 'metered') {
         const budget = policy.mac.metered_budget_mib * 1024 * 1024;
         const estimate = macEstimate({ latest, budgetMib: policy.mac.metered_budget_mib });
-        if (estimate.bytes > budget && config.metered === 'auto') {
-          iosLane = 'skip-metered';
-          log(`HUB_IOS_DEFERRED estimate ${estimate.bytes} bytes (${estimate.source}) is over the ${policy.mac.metered_budget_mib} MiB budget on a metered link; pass --metered allow to build it anyway`);
-        } else {
-          log(`HUB_MAC_BUDGET estimate ${estimate.bytes} bytes (${estimate.source}) within ${policy.mac.metered_budget_mib} MiB${config.metered === 'allow' ? ' (metered: allow)' : ''}`);
-        }
+        log(`HUB_MAC_BUDGET estimate ${estimate.bytes} bytes (${estimate.source}) vs ${policy.mac.metered_budget_mib} MiB budget on metered link; iPad lane runs regardless`);
       }
     }
 
@@ -233,9 +228,7 @@ export async function gate(config, {
     // The refusal covers only a lane the policy owes: the iPad when devices are required, TestFlight for a store app.
     if (!config.dryRun && scope.ios && iosLane !== 'run' && policy.completion.lane_unavailable === 'refuse' && (required.ios || required.testflight)) {
       const owed = [required.ios && 'the iPad', required.testflight && 'TestFlight'].filter(Boolean).join(' and ');
-      const why = iosLane === 'skip-metered'
-        ? `the Mac is on a metered link and the iPad build would go over its ${policy.mac.metered_budget_mib} MiB budget, so ${owed} would not be delivered; pass --metered allow to build it anyway`
-        : `the Mac is offline (${link.reason}), so ${owed} would not be delivered; bring the Mac back, or narrow with --platform android (the completion verdict is then INCOMPLETE)`;
+      const why = `the Mac is offline (${link.reason}), so ${owed} would not be delivered; bring the Mac back, or narrow with --platform android (the completion verdict is then INCOMPLETE)`;
       throw refusal('lane_unavailable', `${why}. Nothing was spent (policy completion.lane_unavailable: refuse)`);
     }
 

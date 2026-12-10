@@ -156,12 +156,6 @@ test('the Mac unavailable stops ship before a version is spent: GitHub shows it 
   assert.equal((await orgRunner.go()).status, 0, 'no Mac runner listed (an organisation runner) is not proof: the gate decides');
   assert.ok(orgRunner.logs.some(line => /^SHIP_NOTE .*lists no macOS runner of its own; the gate decides/.test(line)));
 
-  const skipped = verdict('INCOMPLETE', { dry_run: true, bumped: false, ios_lane: 'skip-metered', owed: [{ target: 'iPad', status: 'skipped', why: 'the Mac was on a metered link and the iPad build would have gone over its data budget', command: 'mise run ship --metered allow' }, { target: 'TestFlight', status: 'skipped', why: 'the Mac was on a metered link', command: 'mise run ship --metered allow' }] });
-  const metered = world({ outcomes: [{ conclusion: 'success', completion: skipped }] });
-  assert.equal((await metered.go()).status, 5);
-  assert.match(metered.last(), /^SHIP_BLOCKED delorenj\/tower-of-lost-things dry run \d+: a real run would leave required targets owed: iPad skipped: .*\(mise run ship --metered allow\); TestFlight .*No version was spent$/);
-  assert.deepEqual(metered.state.dispatched.map(d => d.kind), ['dry']);
-
   const refused = verdict('RED', { bumped: false, blocked: true, failure: { job: 'gate', stage: 'preflight', reason: 'HUB_GATE_REFUSED lane_unavailable: the Mac is offline (tailscale), so the iPad and TestFlight would not be delivered' } });
   const late = world({ outcomes: [dryOk(), { conclusion: 'failure', completion: refused }] });
   assert.equal((await late.go()).status, 5);

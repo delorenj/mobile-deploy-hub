@@ -72,7 +72,6 @@ function failureOf(job, result, receipt, fallbackStage) {
 
 export const iosSkipReasons = Object.freeze({
   'skip-offline': 'the Mac was offline, so the iPad build was not made',
-  'skip-metered': 'the Mac was on a metered link and the iPad build would have gone over its data budget',
   'skip-lost': 'the Mac went offline after the gate, so the iPad build was not made',
 });
 

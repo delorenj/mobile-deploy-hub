@@ -12,10 +12,9 @@ export const platforms = Object.freeze(['both', 'android', 'ios']);
 export const channels = Object.freeze(['sideload', 'play']);
 export const playStatuses = Object.freeze(['draft', 'completed', 'inProgress', 'halted']);
 export const meteredModes = Object.freeze(['auto', 'allow']);
-// The gate's verdict on the iPad lane: run it, or skip it because the Mac is offline, over its data budget on a
-// metered link, or out of the platform's scope. The plan can still turn run into skip-lost: the Mac went offline
+// The gate's verdict on the iPad lane: run it, or skip it because the Mac is offline, or out of the platform's scope. The plan can still turn run into skip-lost: the Mac went offline
 // after the gate (its own probe right before the iPad lane).
-export const iosLanes = Object.freeze(['run', 'skip-offline', 'skip-metered', 'skip-platform', 'skip-lost']);
+export const iosLanes = Object.freeze(['run', 'skip-offline', 'skip-platform', 'skip-lost']);
 // Which half of the build directory a deliver job publishes: the APK (deliver-android, which never waits for the
 // Mac) or the IPA (deliver-ios). both is for a local run.
 export const deliverScopes = Object.freeze(['both', 'android', 'ios']);

@@ -1,7 +1,6 @@
 // The completion verdict (TOWE-76) judges only targets required by the loaded policy. With the deployed policy's
 // absent `completion` block, no device or TestFlight target is mandatory; the stricter contract below is deferred.
 // An explicit future completion block can require each lane's device and store TestFlight:
-//
 //   - a device lane (S26 for android, iPad for ios) is installed, or pending where pending is durable: latest.json
 //     (read after deliver) names this exact version for that device as pending, and the catch-up on the device's host
 //     is live. Anything else (skipped, a pending nobody will install, failed) is owed;
@@ -23,9 +22,8 @@ export const targetStatuses = Object.freeze(['installed', 'pending', 'assigned',
 
 const iosSkips = Object.freeze({
   'skip-offline': 'the Mac was offline, so the iPad build was not made',
-  'skip-metered': 'the Mac was on a metered link and the iPad build would have gone over its data budget',
   'skip-lost': 'the Mac went offline after the gate, so the iPad build was not made',
-  'skip-platform': 'the run\'s --platform left the iOS lane out',
+  'skip-platform': "the run's --platform left the iOS lane out",
 });
 
 // The catch-up's own commands, as the README gives them (big-chungus for the S26, the Mac for the iPad).
@@ -112,7 +110,7 @@ const satisfied = (target, dryRun) => (dryRun ? target.status === 'checked' : (t
 // The command that pays one owed target.
 function owedCommand(target, { repo, slug, run, runRed, bumped, iosLane, dryRun, latestUrl }) {
   const rerun = run?.id ? `gh run rerun ${run.id} --repo ${repo} --failed` : null;
-  const ship = iosLane === 'skip-metered' && (target.platform === 'ios' || target.platform === 'testflight') ? 'mise run ship --metered allow' : 'mise run ship';
+  const ship = 'mise run ship';
   if (target.catchupFailed) return catchupCommand(target.platform, `retry ${slug} ${target.platform}`);
   if (target.catchupOff) return catchupCommand(target.platform, 'mode live');
   if (target.unread && latestUrl) return `curl -fsS ${latestUrl}`;
@@ -142,7 +140,7 @@ export function completionOf({
   const owed = targets.filter(target => !satisfied(target, dryRun)).map(target => ({ target: target.target, status: target.status, why: target.why, command: owedCommand(target, context) }));
   // A red run that spent its version owes its rerun even when every target is otherwise fine (a deliver step failed).
   if (runRed && bumped && owed.length === 0 && run?.id) owed.push({ target: 'run', status: 'failed', why: `${failure.job} failed at ${failure.stage}: ${failure.reason}`, command: `gh run rerun ${run.id} --repo ${repo} --failed` });
-  if (runRed && !bumped && owed.length === 0) owed.push({ target: 'run', status: 'failed', why: `${failure.job} failed at ${failure.stage} before the bump (nothing was spent): ${failure.reason}`, command: blocked ? (iosLane === 'skip-metered' ? 'mise run ship --metered allow' : 'mise run ship') : 'mise run ship' });
+  if (runRed && !bumped && owed.length === 0) owed.push({ target: 'run', status: 'failed', why: `${failure.job} failed at ${failure.stage} before the bump (nothing was spent): ${failure.reason}`, command: blocked ? 'mise run ship' : 'mise run ship' });
   const clean = targets.map(({ catchupFailed: _a, catchupOff: _b, unpublished: _c, unread: _d, ...rest }) => rest);
   const result = {
     schema: 1, verdict, dry_run: dryRun, repo, slug: context.slug, version, android_code: androidCode === null || androidCode === undefined || androidCode === '' ? null : String(androidCode), ios_build: iosBuild || null,

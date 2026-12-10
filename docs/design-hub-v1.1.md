@@ -213,7 +213,7 @@ One sentence goes everywhere: **"Mobile app versions ship only through mobile-de
 
 | Job | Runner | v1.1 |
 |---|---|---|
-| `gate` (new) | Linux | Runs the A2 checks, then reads the state of things (C1, F1), then a MinIO write probe: put and delete `builds/.probe/<run>`. Logs `HUB_GATE ok policy=<sha8> mac=home\|metered\|offline s26=present\|away s3=ok`. Outputs `ios_lane` (`run`, `skip-offline` or `skip-metered`), `metered`, `bundle` and `slug`. |
+| `gate` (new) | Linux | Runs the A2 checks, then reads the state of things (C1, F1), then a MinIO write probe: put and delete `builds/.probe/<run>`. Logs `HUB_GATE ok policy=<sha8> mac=home\|metered\|offline s26=present\|away s3=ok`. Outputs `ios_lane` (`run`, `skip-offline`), `metered`, `bundle` and `slug`. |
 | `preflight-ios` | Mac | Runs only when `gate.outputs.ios_lane == 'run'`. **No checkout**: the bundle id comes from the gate, so a metered Mac downloads only the hub action. Signing, profile and disk failures still fail it. An unreachable iPad gives `ipad_version=unreachable` and `HUB_IPAD_PENDING`, and the job is still green. |
 | `plan` | Linux | Unchanged, except: an absent S26 waits `android_wait_s`, logs `HUB_S26_PENDING` and the bump goes ahead. The downgrade checks use `latest.json`. The iPad check uses preflight's version. A real run writes `builds/<slug>/inflight.json`. |
 | `android` | Linux | Build and checks as today. Copies the APK into staging (B5, `HUB_STAGED`) and writes Quickdrop (D, `HUB_QUICKDROP`). Then looks for the S26 for 30 s: if found, `install -r` and readback, otherwise `HUB_S26_PENDING`. Publishes the private Release `vX.Y.Z` after the build checks, whether or not the S26 was there. |

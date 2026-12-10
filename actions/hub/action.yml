@@ -49,7 +49,7 @@ inputs:
     description: The Mac runner labels the caller passed, for the gate's policy check
     default: '["self-hosted","macOS"]'
   ios_lane:
-    description: The gate's verdict on the iPad lane (run, skip-offline, skip-metered, skip-platform)
+    description: The gate's verdict on the iPad lane (run, skip-offline, skip-platform)
     default: ''
   mac_link:
     description: The gate's reading of the Mac's link (home, metered, offline)

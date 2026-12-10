@@ -87,8 +87,8 @@ test('strict completion requires TestFlight for store apps even when the caller 
     ['no ios.store', manifest({ store: false }), real, home, null, ['run', 'false', 'false']],
     ['a dry run with --platform android narrows TestFlight out (INCOMPLETE later)', manifest(), ['--platform', 'android'], offline, null, ['skip-platform', 'false', 'false']],
     ['a dry run with the Mac offline still owes TestFlight', manifest(), [], offline, null, ['skip-offline', 'true', 'false']],
-    ['a dry run over the metered budget still owes TestFlight', manifest(), [], metered, heavyLatest, ['skip-metered', 'true', 'false']],
-    ['a real run over budget with --metered allow', manifest(), [...real, '--metered', 'allow'], metered, heavyLatest, ['run', 'true', 'false']],
+    ['a dry run on a metered link runs the iPad lane', manifest(), [], metered, heavyLatest, ['run', 'true', 'false']],
+    ['a real run on a metered link runs the iPad lane', manifest(), [...real, '--metered', 'allow'], metered, heavyLatest, ['run', 'true', 'false']],
   ];
   for (const [name, app, flags, tailscale, latest, expected] of table) {
     const f = await fixture({ app });
@@ -106,7 +106,6 @@ test('strict completion requires TestFlight for store apps even when the caller 
 test('a real run whose required iOS lane would not run is refused at the gate, before plan and before anything is written', async () => {
   const cases = [
     ['Mac offline', manifest(), real, offline, null, /HUB_GATE_REFUSED lane_unavailable: the Mac is offline \(.*\), so the iPad and TestFlight would not be delivered; bring the Mac back, or narrow with --platform android .*Nothing was spent/],
-    ['metered over budget', manifest(), real, metered, heavyLatest, /HUB_GATE_REFUSED lane_unavailable: the Mac is on a metered link .*150 MiB budget, so the iPad and TestFlight would not be delivered; pass --metered allow/],
     ['no store app: the iPad alone', manifest({ store: false }), real, offline, null, /HUB_GATE_REFUSED lane_unavailable: the Mac is offline .*so the iPad would not be delivered/],
     ['--platform ios with the Mac offline', manifest(), [...real, '--platform', 'ios'], offline, null, /HUB_GATE_REFUSED lane_unavailable/],
     ['--platform android on a store app', manifest(), [...real, '--platform', 'android'], home, null, /HUB_GATE_REFUSED testflight: tower-of-lost-things owes TestFlight on every deploy .*--platform android leaves the iOS lane out.*Nothing was spent/],

@@ -579,15 +579,13 @@ test('an away device is pending, not a failure: the event is .completed, verifie
   assert.deepEqual(event.data.links.map(link => link.rel), ['apk', 'ota', 'page', 'run']);
 });
 
-test('a Mac offline or over its budget leaves the iPad skipped, and --platform narrows to skipped too', () => {
-  for (const [iosLane, reason] of [['skip-offline', /offline/], ['skip-metered', /data budget/]]) {
-    const event = deploymentEvent({ project, declared: both, devices, needs: { ...allOk, 'preflight-ios': { result: 'skipped' }, 'ios-export': { result: 'skipped' }, ios: { result: 'skipped' } }, receipts: { android: { delivery: delivery('android') } }, version: '0.2.2', androidCode: '4', commit: 'b'.repeat(40), iosLane, published: { ...published, ota: null }, env: runEnv });
-    assert.equal(event.type, 'bloodbank.project.deployment.completed', iosLane);
+test('a Mac offline leaves the iPad skipped, and --platform narrows to skipped too', () => {
+    const event = deploymentEvent({ project, declared: both, devices, needs: { ...allOk, 'preflight-ios': { result: 'skipped' }, 'ios-export': { result: 'skipped' }, ios: { result: 'skipped' } }, receipts: { android: { delivery: delivery('android') } }, version: '0.2.2', androidCode: '4', commit: 'b'.repeat(40), iosLane: 'skip-offline', published: { ...published, ota: null }, env: runEnv });
+    assert.equal(event.type, 'bloodbank.project.deployment.completed', 'skip-offline');
     const ipad = event.data.deliveries.find(item => item.platform === 'ios');
     assert.equal(ipad.status, 'skipped');
-    assert.match(ipad.reason, reason);
+    assert.match(ipad.reason, /offline/);
     assert.equal(event.data.verified, false, 'an in-scope device that was skipped is not verified');
-  }
   const narrowed = deploymentEvent({ project, declared: both, platform: 'android', devices, needs: { ...allOk, ios: { result: 'skipped' } }, receipts: { android: { delivery: delivery('android') } }, version: '0.2.2', androidCode: '4', commit: 'b'.repeat(40), iosLane: 'skip-platform', env: runEnv });
   assert.deepEqual(narrowed.data.deliveries.map(item => [item.platform, item.status, item.reason ?? null]), [['android', 'installed', null], ['ios', 'skipped', '--platform android']]);
   assert.equal(narrowed.data.verified, true, '--platform takes the iPad out of scope');
@@ -648,7 +646,7 @@ const realBbEmit = bbEmitPath(process.env);
 test('the events the hub sends pass the live Bloodbank contract (bb-emit --check)', { skip: !existsSync(realBbEmit) && 'bb-emit is not installed on this host' }, () => {
   const cases = [
     deploymentEvent({ project, declared: both, devices, needs: allOk, receipts: { android: { delivery: delivery('android', { status: 'pending', verified: false, reason: "not on big-chungus's adb" }) }, ios: { delivery: delivery('ios') } }, version: '0.2.2', androidCode: '4', commit: 'b'.repeat(40), published, env: runEnv }),
-    deploymentEvent({ project, declared: both, devices, needs: { ...allOk, ios: { result: 'skipped' }, 'preflight-ios': { result: 'skipped' } }, receipts: { android: { delivery: delivery('android') } }, version: '0.2.2', androidCode: '4', commit: 'b'.repeat(40), iosLane: 'skip-metered', published, env: runEnv }),
+    deploymentEvent({ project, declared: both, devices, needs: { ...allOk, ios: { result: 'skipped' }, 'preflight-ios': { result: 'skipped' } }, receipts: { android: { delivery: delivery('android') } }, version: '0.2.2', androidCode: '4', commit: 'b'.repeat(40), iosLane: 'skip-offline', published, env: runEnv }),
     deploymentEvent({ project, declared: { android: false, ios: true }, devices, needs: { ...allOk, ios: { result: 'failure' } }, receipts: { ios: { stage: 'install', reason: 'devicectl device install app did not succeed', delivery: delivery('ios', { verified: false }) } }, version: '0.2.2', androidCode: '', commit: 'b'.repeat(40), env: runEnv }),
     deploymentEvent({ project, declared: both, devices, needs: { ...allOk, deliver: { result: 'failure' } }, receipts: { android: { delivery: delivery('android') }, ios: { delivery: delivery('ios') }, deliver: { stage: 'deliver', reason: 'mc cp failed' } }, version: '0.2.2', androidCode: '4', commit: 'b'.repeat(40), published, env: runEnv }),
     deploymentEvent({ project, declared: both, devices, needs: { gate: ok, plan: { result: 'failure' } }, receipts: { plan: { stage: 'version', reason: 'main kept moving' } }, version: '0.2.1', androidCode: '3', commit: 'b'.repeat(40), env: runEnv }),
@@ -997,9 +995,9 @@ test('a plan whose run skips the Android lane releases the run\'s Reservation of
     const asked = [];
     const releaser = (name, options) => { asked.push(name); return releaseReservation(name, options); };
     const logs = [];
-    await quiet(() => plan(host.configure('plan', ['--ios-lane', 'skip-metered']), { env: host.env, home: f.root, fetchImpl: noLatest, releaser, log: line => logs.push(line) }));
+    await quiet(() => plan(host.configure('plan', ['--ios-lane', 'skip-offline']), { env: host.env, home: f.root, fetchImpl: noLatest, releaser, log: line => logs.push(line) }));
     assert.deepEqual([asked, listReservations('adb', { env: host.env }).length], [[], 1], 'the Android lane runs: the Reservation stays for its job');
-    await quiet(() => plan(host.configure('plan', ['--platform', 'ios', '--ios-lane', 'skip-metered']), { env: host.env, home: f.root, fetchImpl: noLatest, releaser, log: line => logs.push(line) }));
+    await quiet(() => plan(host.configure('plan', ['--platform', 'ios', '--ios-lane', 'skip-offline']), { env: host.env, home: f.root, fetchImpl: noLatest, releaser, log: line => logs.push(line) }));
     assert.deepEqual(asked, ['adb']);
     assert.deepEqual(listReservations('adb', { env: host.env }), []);
     assert.ok(logs.includes('HUB_RESERVATION_RELEASED adb delorenj--example-app--777'), logs.join('\n'));
@@ -1264,7 +1262,7 @@ test('the plan refuses an iPad that already runs a newer build, before any bump 
     assert.equal(f.remote(['tag', '--list']), '');
     const planned = await run(['--ipad-version', 'unreachable', '--ipad-build', 'unreachable']);
     assert.equal(planned.version, '0.2.2', 'an unreachable iPad is pending, not a stop');
-    const skipped = await quiet(() => plan(host.configure('plan', ['--ios-lane', 'skip-metered']), { env: host.env, home: f.root, fetchImpl: noLatest }));
+    const skipped = await quiet(() => plan(host.configure('plan', ['--ios-lane', 'skip-offline']), { env: host.env, home: f.root, fetchImpl: noLatest }));
     assert.deepEqual([skipped.run_ios, skipped.run_android], [false, true], 'the gate\'s skip keeps the iPad lane out of the run');
   } finally { await f.cleanup(); }
 });

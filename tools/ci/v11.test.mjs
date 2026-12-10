@@ -280,8 +280,8 @@ test('the gate decides the iPad lane: home runs it, offline skips it, a metered 
     assert.equal((await gate(f.configure(), f.deps({ macProbe: () => null }))).ios_lane, 'skip-offline', 'off the LAN, an ssh with no answer is a Mac that is gone');
     assert.equal((await gate(f.configure(), f.deps({ macProbe: () => null, tailscale: () => peer('192.168.1.23:41641') }))).ios_lane, 'run', 'on the LAN, a failed ssh alone does not skip the iPad');
     const heavy = JSON.stringify(sampleLatest({ mac_bytes: 400 * 1024 * 1024 }));
-    assert.equal((await gate(f.configure(), f.deps({ fetchImpl: serve(heavy) }))).ios_lane, 'skip-metered');
-    assert.ok(f.logs.some(line => /^HUB_IOS_DEFERRED /.test(line)));
+    assert.equal((await gate(f.configure(), f.deps({ fetchImpl: serve(heavy) }))).ios_lane, 'run');
+    assert.ok(f.logs.some(line => /^HUB_MAC_BUDGET .* vs 150 MiB budget on metered link; iPad lane runs regardless/.test(line)));
     assert.equal((await gate(f.configure(['--metered', 'allow']), f.deps({ fetchImpl: serve(heavy) }))).ios_lane, 'run');
     assert.equal((await gate(f.configure(['--platform', 'android']), f.deps())).ios_lane, 'skip-platform');
   } finally { await f.cleanup(); }
