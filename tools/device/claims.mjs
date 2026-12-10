@@ -1642,7 +1642,8 @@ export function forceReleaseReservation(runKey, input, ctx) {
 export function adbStateOf(adb, serial) {
   if (adb.note !== null) return adb.note;
   const { listed, serials } = adb;
-  const entry = listed.find(device => idMatchesSerial(device.id, serial) || (Boolean(serials.get(device.id)) && serials.get(device.id) === serial));
+  const matches = device => idMatchesSerial(device.id, serial) || (Boolean(serials.get(device.id)) && serials.get(device.id) === serial);
+  const entry = listed.find(device => device.state === 'device' && matches(device)) ?? listed.find(matches);
   return entry ? entry.state : null;
 }
 

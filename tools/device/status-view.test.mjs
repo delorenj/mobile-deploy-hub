@@ -215,6 +215,19 @@ test('unauthorized and offline phones keep adb\'s word as presence and as reacha
   } finally { s.cleanup(); }
 });
 
+test('a live matching transport wins over a stale matching transport in either order', async () => {
+  const wireless = { id: '192.168.1.50:41234', state: 'device' };
+  for (const stale of ['offline', 'unauthorized', 'detached']) {
+    for (const listed of [[phone(S26, stale), wireless], [wireless, phone(S26, stale)]]) {
+      const s = side({ wire: fakeWire({ listed, serials: { [wireless.id]: S26 } }) });
+      try {
+        const row = s.rows(await s.view('linux'), 'phones').s26;
+        assert.deepEqual([row.presence, row.reachability.state], ['reachable', 'reachable'], stale);
+      } finally { s.cleanup(); }
+    }
+  }
+});
+
 test('a state adb has that the map does not know (recovery) is unknown, never reachable', async () => {
   const s = side({ wire: fakeWire({ listed: [phone(S24, 'recovery'), phone(S26)] }) });
   try {
