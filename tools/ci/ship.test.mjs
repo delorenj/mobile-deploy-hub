@@ -169,13 +169,22 @@ test('the Mac unavailable stops ship before a version is spent: GitHub shows it 
   assert.deepEqual(late.state.reruns, [], 'a refusal is never rerun');
 });
 
-test('under the released policy (TestFlight owed, devices optional) an offline Mac stops ship early for a store app only', async () => {
+test('under the released policy (lane_unavailable: skip) an offline Mac never stops ship: the gate skips the iOS lane and Android ships', async () => {
   const offline = [{ name: 'carries-macbook-air', status: 'offline', labels: ['self-hosted', 'macOS'] }];
-  const store = world({ policy: policyText, runners: offline, files: { 'tools/ci/mobile-deploy.json': appManifest('node tools/testflight.mjs upload') } });
+  const store = world({ policy: policyText, runners: offline, files: { 'tools/ci/mobile-deploy.json': appManifest('node tools/testflight.mjs upload') }, outcomes: [dryOk(), { conclusion: 'success', completion: verdict('COMPLETE') }] });
+  assert.equal((await store.go()).status, 0);
+  assert.ok(store.state.dispatched.length > 0, 'an away Mac does not hold back the lanes that can ship (owner, 2026-12-10)');
+});
+
+test('with lane_unavailable: refuse (TestFlight owed, devices optional) an offline Mac stops ship early for a store app only', async () => {
+  const offline = [{ name: 'carries-macbook-air', status: 'offline', labels: ['self-hosted', 'macOS'] }];
+  const released = JSON.parse(policyText);
+  const refusePolicy = JSON.stringify({ ...released, completion: { ...released.completion, lane_unavailable: 'refuse' } });
+  const store = world({ policy: refusePolicy, runners: offline, files: { 'tools/ci/mobile-deploy.json': appManifest('node tools/testflight.mjs upload') } });
   assert.equal((await store.go()).status, 5);
   assert.match(store.last(), /^SHIP_BLOCKED .*the Mac runner \(carries-macbook-air\) is offline.*No version was spent$/);
   assert.deepEqual(store.state.dispatched, [], 'a store app owes TestFlight, so no dry run either');
-  const plain = world({ policy: policyText, runners: offline, outcomes: [dryOk(), { conclusion: 'success', completion: verdict('COMPLETE') }] });
+  const plain = world({ policy: refusePolicy, runners: offline, outcomes: [dryOk(), { conclusion: 'success', completion: verdict('COMPLETE') }] });
   assert.equal((await plain.go()).status, 0, 'an app with no ios.store owes nothing on the Mac: the gate decides');
   assert.ok(plain.state.dispatched.length > 0);
 });

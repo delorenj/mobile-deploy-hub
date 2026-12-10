@@ -7,11 +7,11 @@ import { defaultGroups, iosVersionOf, loadPolicy, maxReruns, parsePolicy, policy
 
 const source = readFileSync(policyFile, 'utf8');
 
-test('loadPolicy parses the repo policy: TestFlight owed by every store app, refused before the bump when it cannot be', () => {
+test('loadPolicy parses the repo policy: TestFlight owed by every store app, an offline Mac skips the iOS lane and Android still ships', () => {
   const { policy, sha256, short } = loadPolicy();
   assert.match(sha256, /^[0-9a-f]{64}$/);
   assert.equal(short, sha256.slice(0, 8));
-  assert.deepEqual(policy.completion, { required: { devices: 'never', testflight: 'store' }, lane_unavailable: 'refuse', reruns: 0 });
+  assert.deepEqual(policy.completion, { required: { devices: 'never', testflight: 'store' }, lane_unavailable: 'skip', reruns: 0 });
   // Every app keeps the shape the gate, deliver and the catch-up read: no per-app TestFlight switch anywhere. The optional
   // testflight block (JIMB-466) only says where a store build goes and how its iOS version moves; it has no `enabled`.
   for (const [repo, app] of Object.entries(policy.apps)) {

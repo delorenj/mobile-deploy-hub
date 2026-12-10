@@ -4,6 +4,11 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+
+## v1.2.83
+
+- Changed: `completion.lane_unavailable` is `skip`. An offline or over-budget Mac no longer refuses the whole real deploy: the iOS lane is skipped, Android ships, and TestFlight stays owed until the next real deploy with the Mac home. Reason: Tower went six days without a household build because the Mac was asleep (owner, 2026-12-10). `--platform android` on a store app is still refused.
+
 ## v1.2.82
 
 - MOBI-79: Play ordering is best effort, not a guarantee: the bounded wait can expire or an older rerun can re-register after the check. If the package-wide maximum blocks the old code, the hub now reads the requested track and bundle listing inside the same edit. Only a strictly newer bundle on a completed release of that track counts as superseding it; draft, halted, partial rollout, malformed, missing or unreadable evidence keeps the existing typed failure. No old bundle is uploaded or retained on a superseded result. The receipt and completion report its planned and superseding codes, package, track and evidence.

@@ -153,7 +153,7 @@ test('a policy with no completion block (the v1.2.25 rollback) skips an unavaila
 });
 
 test('the released policy owes TestFlight on every deploy of a store app: no flag or platform choice skips it, and the iPad alone stays optional', async () => {
-  assert.deepEqual(releasedPolicy.completion, { required: { devices: 'never', testflight: 'store' }, lane_unavailable: 'refuse', reruns: 0 });
+  assert.deepEqual(releasedPolicy.completion, { required: { devices: 'never', testflight: 'store' }, lane_unavailable: 'skip', reruns: 0 });
   const released = JSON.stringify(releasedPolicy);
   const owed = { android: false, ios: false, testflight: true };
   // Home, and the caller says no: TestFlight is owed anyway, on a dry run and a real one.
@@ -165,10 +165,17 @@ test('the released policy owes TestFlight on every deploy of a store app: no fla
       assert.deepEqual(f.receipt().gate.completion.required, owed, flags.join(' '));
     } finally { await f.cleanup(); }
   }
-  // A real deploy that could not deliver it is refused before a version is spent.
+  // An away Mac never blocks the lanes that can ship (owner, 2026-12-10): the iOS lane is skipped, Android goes on, and
+  // TestFlight stays owed, so the next real deploy with the Mac home uploads it.
+  for (const [name, tailscale, latest, lane] of [['Mac offline', offline, null, 'skip-offline'], ['metered over budget', metered, heavyLatest, 'skip-metered']]) {
+    const f = await fixture({ policyText: released });
+    try {
+      const result = await f.run(real, { tailscale, latest });
+      assert.deepEqual([result.ios_lane, result.testflight], [lane, true], name);
+    } finally { await f.cleanup(); }
+  }
+  // Leaving the iOS lane out on purpose is still refused before a version is spent.
   const refused = [
-    ['Mac offline', real, offline, null, /HUB_GATE_REFUSED lane_unavailable: the Mac is offline .*so TestFlight would not be delivered.*Nothing was spent/],
-    ['metered over budget', real, metered, heavyLatest, /HUB_GATE_REFUSED lane_unavailable: .*metered link .*so TestFlight would not be delivered; pass --metered allow/],
     ['--platform android', [...real, '--platform', 'android'], home, null, /HUB_GATE_REFUSED testflight: .*owes TestFlight on every deploy/],
   ];
   for (const [name, flags, tailscale, latest, refusal] of refused) {
