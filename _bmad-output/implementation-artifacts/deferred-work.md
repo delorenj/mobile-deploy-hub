@@ -364,3 +364,11 @@ source_spec: `spec-15-1-registermobiledeployhubroutes-serves-the-mirrored-reads.
 severity: low
 reason: sse-relay.ts withPings() calls out.write(frame) on every upstream "data" event and never pauses the source when write() returns false, so the relay drains the hub at full speed while the PassThrough grows. The hub disconnects a client only when more than 8 MiB is buffered on its own socket, which the relay never lets happen. Pre-existing in the relay (Candybar's schedule stream behaves the same since 14.1); Story 15.1 reuses it unchanged as its spec requires. Real exposure is small (one operator viewer, status frames of a few KiB, one frame per change). Fix in sse-relay.ts: pause the source on a false write and resume on "drain", or end the viewer past a byte bound. Reported by the blind and edge-case layers.
 status: open
+
+### DW-36: An emulator take's 900 s write class is bounded by undici's default dispatcher, whose 300 s headersTimeout can cut a boot that answers after five minutes.
+origin: spec-deferred 5493e7ccc9b3
+location: holocene/apps/api/src/mobile-deploy-hub.ts (write POST handler)
+source_spec: `spec-15-3-page-writes-are-an-allowlist-built-server-side.md`
+severity: medium
+reason: holocene apps/api/src/mobile-deploy-hub.ts forwards writes with the global undici fetch and AbortSignal.timeout(900_000) but no dispatcher, so undici's default Agent (headersTimeout 300 s) applies; the hub's emulator bound is the 360 s boot budget plus 30 s. Story 15.5's acceptance criteria own the fix (an undici Agent per call class with headersTimeout and bodyTimeout set, and the silent-upstream loopback test); this story's spec excludes dispatchers by that split.
+status: open
