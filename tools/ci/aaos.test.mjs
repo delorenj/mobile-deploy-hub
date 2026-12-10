@@ -27,6 +27,7 @@ import { seed } from '../registry/seed.mjs';
 import { androidPass, linuxContext, qaPass, settingsFrom, writeMode } from '../catchup/catchup.mjs';
 import { parseConfig } from './lib/config.mjs';
 import { parseAndroidUser } from './lib/adb.mjs';
+import { targetIdentityMismatch } from './lib/target-refusal.mjs';
 import { gate } from './commands/gate.mjs';
 import * as claims from '../device/claims.mjs';
 import { fakeWire } from '../device/wire-fixtures.mjs';
@@ -115,13 +116,13 @@ if(!process.env.FIXTURE_PHONE&&process.env.ANDROID_ADB_SERVER_PORT!=='5045')thro
 if(a[0]==='start-server')process.exit(0);
 if(a[0]==='devices'){console.log('List of devices attached\\nR5GL43A7PCH\\tdevice'+(existsSync(r+'/away')||process.env.FIXTURE_PHONE?'':'\\nemulator-5554\\tdevice'));process.exit(0);}
 if(a.shift()!=='-s'||a.shift()!==(process.env.FIXTURE_PHONE?'R5GL43A7PCH':'emulator-5554'))throw Error('wrong device');
-if(a[0]==='emu'){if(existsSync(r+'/avd-error'))process.exit(42);console.log(existsSync(r+'/blank-avd')?'':existsSync(r+'/malformed-avd')?'KO: emulator console unavailable':existsSync(r+'/wrong-avd')?'Other_AVD':'Fixture_API33');process.exit(0);}
+if(a[0]==='emu'){if(existsSync(r+'/avd-error'))process.exit(42);console.log(existsSync(r+'/identity-output')?readFileSync(r+'/identity-output','utf8'):existsSync(r+'/blank-avd')?'':existsSync(r+'/malformed-avd')?'KO: emulator console unavailable':existsSync(r+'/wrong-avd')?'Other_AVD':'Fixture_API33');process.exit(0);}
 if(a[0]==='install'){if(a[1]!=='-r'||a[2]!=='--user'||a[3]!=='10')throw Error('not an in-place user install');copyFileSync(a[4],r+'/installed.apk');rmSync(r+'/missing-user',{force:true});console.log('Success');process.exit(0);}
 if(a[0]==='pull'){copyFileSync(r+'/installed.apk',a[2]);console.log('1 file pulled');process.exit(0);}
 if(a.shift()!=='shell')throw Error('unknown');
 if(a.join(' ')==='pm has-feature android.hardware.type.automotive'){if(existsSync(r+'/hang-feature')){writeFileSync(r+'/adb-child.pid',String(process.pid));await new Promise(done=>setTimeout(done,30000));}console.log(existsSync(r+'/phone')?'false':'true');process.exit(0);}
 if(a.join(' ')==='am get-current-user'){if(existsSync(r+'/user-error'))process.exit(42);console.log(existsSync(r+'/invalid-user')?'unknown':existsSync(r+'/wrong-user')?'0':'10');process.exit(0);}
-if(a[0]==='getprop'){if(a[1]==='ro.product.model'&&existsSync(r+'/model-error'))process.exit(42);console.log(a[1]==='ro.product.model'?(existsSync(r+'/blank-model')?'':existsSync(r+'/malformed-model')?'error: device offline':existsSync(r+'/wrong-model')?'Other_Model':process.env.FIXTURE_PHONE?'SM-S948U':'Fixture AAOS'):(process.env.FIXTURE_PHONE?'R5GL43A7PCH':'emulator-5554'));process.exit(0);}
+if(a[0]==='getprop'){if(a[1]==='ro.product.model'&&existsSync(r+'/model-error'))process.exit(42);console.log(a[1]==='ro.product.model'?(existsSync(r+'/identity-output')?readFileSync(r+'/identity-output','utf8'):existsSync(r+'/blank-model')?'':existsSync(r+'/malformed-model')?'error: device offline':existsSync(r+'/wrong-model')?'Other_Model':process.env.FIXTURE_PHONE?'SM-S948U':'Fixture AAOS'):(process.env.FIXTURE_PHONE?'R5GL43A7PCH':'emulator-5554'));process.exit(0);}
 if(a[0]==='dumpsys'&&a[1]==='package'){if(existsSync(r+'/installed.apk')){const p=JSON.parse(readFileSync(r+'/installed.apk'));console.log(\`Packages:\\n  Package [\${p.package}] (1):\\n    versionCode=\${p.versionCode}\\n    versionName=\${p.versionName}\\n\`);}process.exit(0);}
 if(a[0]==='pm'&&a[1]==='path'){if(a[2]!=='--user'||!['10','0'].includes(a[3])||a[4]!=='${pkg}')throw Error('wrong user/package query');if(a[3]==='10'&&existsSync(r+'/unreadable-user-path'))process.exit(42);if(a[3]==='10'&&(existsSync(r+'/missing-user')||existsSync(r+'/persistent-missing-user')||existsSync(r+'/foreign-global')))process.exit(0);console.log('package:/data/app/fixture/base.apk');process.exit(0);}
 if(a[0]==='sha256sum'){if(!a[1])throw Error('null APK path');console.log(existsSync(r+'/wrong-readback-bytes')?'f'.repeat(64):createHash('sha256').update(readFileSync(r+'/installed.apk')).digest('hex'));process.exit(0);}
@@ -296,6 +297,18 @@ test('MOBI-76 target refusals are explicit; failed and malformed probes remain t
   await assert.rejects(findAndroid(phone, { android: { serial: 'SERIAL', model: 'expected' } }), e => e.refused === 'android-target');
 });
 
+test('MOBI-76 identity evidence excludes ambiguous statuses without discarding real names', () => {
+  for (const kind of ['avd', 'model']) {
+    for (const status of ['OK', 'ko', 'device offline', 'device unauthorized', 'device not found']) {
+      assert.throws(() => targetIdentityMismatch(status, status, kind, 'identity'), e => !e.refused, `${kind}: ${status}`);
+    }
+    for (const name of ['OK_Pixel', 'Device-Offline-Edition']) {
+      targetIdentityMismatch(name, name, kind, 'identity');
+      assert.throws(() => targetIdentityMismatch(name, 'expected', kind, 'identity'), e => e.refused === 'android-target');
+    }
+  }
+});
+
 test('MOBI-76 plan retains reservations for inconclusive AVD and model reads on emulator and phone', async t => {
   for (const kind of ['avd', 'emulator-model', 'phone-model']) {
     const f = fixture(t);
@@ -315,6 +328,15 @@ test('MOBI-76 plan retains reservations for inconclusive AVD and model reads on 
       await assert.rejects(plan(f.config('plan'), { env, home: f.root, policyFile: f.policyPath, fetchImpl: noLatest, log() {} }), e => !e.refused, `${kind}: ${marker}`);
       assert.equal(listReservations(lock, { env })[0].reserved_at, claim.reservation.reserved_at, `${kind}: ${marker}`);
       rmSync(join(f.root, marker));
+      releaseReservation(lock, { env });
+    }
+    const diagnostics = kind === 'avd' ? ['OK', 'KO'] : ['device offline', 'device unauthorized', 'device not found', 'no devices found', 'offline', 'unauthorized', 'unknown'];
+    for (const output of diagnostics) {
+      const claim = reserve(lock, { env, log() {} });
+      f.put(join(f.root, 'identity-output'), output);
+      await assert.rejects(plan(f.config('plan'), { env, home: f.root, policyFile: f.policyPath, fetchImpl: noLatest, log() {} }), e => !e.refused, `${kind}: ${output}`);
+      assert.equal(listReservations(lock, { env })[0].reserved_at, claim.reservation.reserved_at, `${kind}: ${output}`);
+      rmSync(join(f.root, 'identity-output'));
       releaseReservation(lock, { env });
     }
     const mismatch = kind === 'avd' ? 'wrong-avd' : 'wrong-model';
