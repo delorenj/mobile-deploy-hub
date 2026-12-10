@@ -32,6 +32,13 @@ What it is: one shared deploy pipeline (a reusable GitHub workflow, a composite 
 - **Conformance:** no app may bump, tag, `gh release create`, upload to TestFlight or install a release build outside the hub.
 - **Releases of the hub itself:** `mise run release -- X.Y.Z` tags, moves `v1`, and proves the release with one dry run per app; `v1` moves back on red.
 
+## Hub status and capacity
+
+- **Signals:** the Hub API's `/status` and stream frames carry the hub's `starving`, `pending`, `away` and `retire` judgements. Thresholded entries include absolute times; `hub-device status` displays entries due by its own clock and exposes the served signals in JSON. The hub, not each client, computes the judgement. See [the API contract](hub-api-contract.md).
+- **Capacity estimate:** `GET /capacity` and `hub-device capacity` answer how much waiting one more device could save for a Pool or Resource over a window, using the Event Log. The answer includes measured figures, a replayed range, sample and flags; a modelled point is included only when its assumptions hold. See [the capacity release notes](hub-releases.md#v1265).
+- **Health probe:** a one-shot probe reads the Hub API's `/health` and `/status` and writes bounded Prometheus gauges to a node-exporter textfile. Candybar's `mobile-deploy-hub-health` job schedules the installed probe every two minutes; the manifest creates the job paused, and it must be resumed only after a release containing the probe is installed. An unavailable API produces `up 0`; a failed textfile write fails the probe. See [the job desk](../.candybars/mobile-deploy-hub-health/README.md).
+- **Host smoke:** `mise run hosts:smoke` has default-on signals, capacity and probe phases, individually skippable with `--no-signals`, `--no-capacity` and `--no-probe`. Signals checks both status surfaces on a test phone; capacity compares API and CLI answers; probe checks the existing textfile without running the probe. The capacity and probe phases are read-only. See [the smoke implementation](../tools/hosts/smoke.mjs).
+
 ## The build directory (what https://s3.delo.sh/builds shows)
 
 - Written by the run's `deliver-android` and `deliver-ios` jobs to the MinIO bucket `builds`. Device statuses are later updated by the catch-up jobs.
