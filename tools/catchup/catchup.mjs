@@ -53,6 +53,7 @@ import { createS3, publishPages, writerCredentials } from '../ci/lib/s3.mjs';
 import { presign } from '../ci/lib/sigv4.mjs';
 import { hubOwnedTarget, signerMigrationGuidance } from '../ci/lib/signer-migration.mjs';
 import { catchupEvent, sendCatchupEvent } from './report.mjs';
+import { qaInstallUsers } from './qa-install-generation.mjs';
 import { createStore, downloadVerified } from './store.mjs';
 
 export { platforms };
@@ -794,11 +795,15 @@ async function qaProof(ctx, phone, adb, item, id, message, kind = 'installed') {
   const readGeneration = () => {
     const paths = phone.users.map(user => adb.baseApk(id, item.block.package, user));
     if (paths.some(path => !path)) throw stageError('verify', 'a QA user has no installed APK');
-    return paths.map(path => {
+    const perUser = phone.users.length > 1 ? qaInstallUsers(
+      adb.smokeCall(id, ['shell', 'dumpsys', 'package', '--checkin', item.block.package], 2000),
+      adb.smokeCall(id, ['shell', 'dumpsys', 'package', item.block.package], 2000), item.block.package, phone.users,
+    ) : null;
+    return paths.map((path, index) => {
       if (adb.sha256(id, path) !== item.block.sha256) throw stageError('verify', 'QA installed APK bytes changed during proof');
       const stat = adb.smokeCall(id, ['shell', 'stat', '-c', '%d:%i:%s:%y:%z', path], 2000).trim();
       if (!/^\d+:\d+:\d+:.+:.+$/.test(stat)) throw stageError('verify', 'installed APK generation unavailable');
-      return `${path}:${stat}`;
+      return { path, stat, user: perUser?.[index] ?? null };
     });
   };
   const generation = readGeneration();
@@ -823,6 +828,7 @@ async function qaProof(ctx, phone, adb, item, id, message, kind = 'installed') {
     ctx.qaState.put(phone, item.app.slug, { version: item.block.version, build: String(item.block.code), sha256: item.block.sha256, status: 'pending', failures: same ? prior.failures ?? 0 : 0, since: same ? prior.since : stamp(ctx.now()), by: null, reason: 'waiting for remaining Android users to become foreground', event: null, proved_users: proved, proof_kind: same && prior.proof_kind ? prior.proof_kind : kind, proof_run: String(item.block.run.id), proof_commit: item.block.commit, proof_generation: generation });
     return outcome(item, 'android', 'idle', { message: `launch proof retained for user ${active}; waiting for remaining users` });
   }
+  if (JSON.stringify(readGeneration()) !== JSON.stringify(generation)) throw stageError('verify', 'installed APK generation changed before accumulated completion');
   return outcome(item, 'android', same && prior.proof_kind ? prior.proof_kind : kind, { message });
 }
 

@@ -135,7 +135,7 @@ case "$1" in
     shift; user=""; if [ "$1" = "--user" ]; then user="$2"; shift 2; fi
     apk="$1"
     [ -f "$st/refuse" ] && { echo "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Package signatures do not match]"; exit 1; }
-    set -- $(cat "$apk"); cp "$apk" "$st/apps/$1.apk"; [ -z "$user" ] || touch "$st/user-$user-$1"; echo Success; exit 0 ;;
+    set -- $(cat "$apk"); cp "$apk" "$st/apps/$1.apk"; if [ -n "$user" ]; then [ -f "$st/has-user-$user-$1" ] || touch "$st/user-$user-$1"; fi; echo Success; exit 0 ;;
   uninstall)
     [ -f "$st/refuse-uninstall" ] && { echo "Failure [DELETE_FAILED_INTERNAL_ERROR]"; exit 1; }
     [ -f "$st/keep-on-uninstall" ] || rm -f "$st/apps/$2.apk" "$st"/user-*-"$2" "$st"/has-user-*-"$2"
@@ -147,7 +147,23 @@ case "$1" in
     case "$1 $2" in
       "getprop ro.serialno") echo $ser ;;
       "getprop ro.product.model") echo $model ;;
-      "dumpsys package") f="$st/apps/$3.apk"; [ -f "$f" ] || exit 0; set -- $(cat "$f"); printf 'Packages:\\n  Package [%s] (1):\\n    versionCode=%s minSdk=24\\n    versionName=%s\\n' "$1" "$3" "$2" ;;
+      "dumpsys package")
+        if [ "$3" = "--checkin" ]; then
+          p="$4"; [ -f "$st/apps/$p.apk" ] || exit 0
+          if [ -f "$st/checkin-override" ]; then cat "$st/checkin-override"; exit 0; fi
+          printf 'pkg,%s,10123,4,1700000000000,?,0\\n' "$p"
+          for marker in "$st"/has-user-*-"$p" "$st"/user-*-"$p"; do
+            [ -f "$marker" ] || continue; u=\${marker#*user-}; u=\${u%-"$p"}; stamp="$st/install-time-$u-$p"
+            [ -f "$stamp" ] && time=$(cat "$stamp") || time=1700000000000
+            printf 'pkg-usr,%s,IbsuSliavpiha,0,?,%s,\\n' "$u" "$time"
+          done
+        else
+          f="$st/apps/$3.apk"; [ -f "$f" ] || exit 0; p="$3"; set -- $(cat "$f"); printf 'Packages:\\n  Package [%s] (1):\\n    versionCode=%s minSdk=24\\n    versionName=%s\\n' "$1" "$3" "$2"
+          for marker in "$st"/has-user-*-"$p" "$st"/user-*-"$p"; do
+            [ -f "$marker" ] || continue; u=\${marker#*user-}; u=\${u%-"$p"}
+            printf '    User %s: ceDataInode=12345 installed=true hidden=false\\n' "$u"
+          done
+        fi ;;
       "pm path") user=""; [ "$3" = "--user" ] && user="$4"; for last; do :; done
         if [ -n "$user" ]; then [ -f "$st/user-$user-$last" ] || [ -f "$st/has-user-$user-$last" ] || exit 1; fi
         echo "package:/data/app/$last/base.apk" ;;
@@ -205,6 +221,8 @@ function linuxHost({ mode = 'live', s3 = fakeS3(), emit, writer, pages = async (
     refuse: on => (on ? writeFileSync(join(state, 'qa/refuse'), '') : rmSync(join(state, 'qa/refuse'), { force: true })),
     active: user => writeFileSync(join(state, 'qa/active-user'), String(user)),
     removeUser: user => rmSync(join(state, 'qa', `has-user-${user}-${pkg}`), { force: true }),
+    installTime: (user, time) => writeFileSync(join(state, 'qa', `install-time-${user}-${pkg}`), String(time)),
+    checkin: text => text === null ? rmSync(join(state, 'qa/checkin-override'), { force: true }) : writeFileSync(join(state, 'qa/checkin-override'), text),
     playing: name => (name ? writeFileSync(join(state, 'qa/playing'), name) : rmSync(join(state, 'qa/playing'), { force: true })),
     calls: () => { try { return readFileSync(join(state, 'qa-calls.log'), 'utf8'); } catch { return ''; } },
     clearCalls: () => rmSync(join(state, 'qa-calls.log'), { force: true }),
@@ -2146,6 +2164,53 @@ test('QA proof from earlier bytes cannot satisfy a newer release', async () => {
     host.qa.install(text, { users: [0, 10] }); host.qa.active(10); await qaPass(host.ctx);
     const entry = host.qa.stateFile().deliveries[`s24/${slug}`];
     assert.equal(entry.version, '0.2.3'); assert.deepEqual(entry.proved_users, [10]); assert.equal(entry.status, 'pending');
+  } finally { host.cleanup(); }
+});
+
+test('per-user installation time change invalidates proof with shared APK unchanged', async () => {
+  for (const order of [[0, 10], [10, 0]]) {
+    const host = linuxHost({ qaUsers: [0, 10] });
+    try {
+      publish(host.s3, { latest: latestDoc(), apk: apkText() });
+      host.qa.install(apkText(), { users: [0, 10] });
+      const seen = []; host.ctx.launchSmoke = async ({ user }) => seen.push(user);
+      host.qa.active(order[0]); await qaPass(host.ctx);
+      host.qa.installTime(order[0], '1700000000001');
+      host.ctx.qaState = createQaState({ env: host.env, home: host.root });
+      host.qa.active(order[1]); await qaPass(host.ctx);
+      const entry = host.qa.stateFile().deliveries[`s24/${slug}`];
+      assert.equal(entry.status, 'pending'); assert.deepEqual(entry.proved_users, [order[1]]);
+      assert.deepEqual(seen, order); assert.equal(host.events.length, 0);
+      host.qa.active(order[0]); await qaPass(host.ctx);
+      assert.deepEqual(seen, [...order, order[0]]);
+      assert.equal(host.qa.stateFile().deliveries[`s24/${slug}`].status, 'installed');
+      assert.equal(host.events.length, 1);
+    } finally { host.cleanup(); }
+  }
+});
+
+test('unavailable per-user package generations never complete retained proof', async () => {
+  const rows = `pkg,${pkg},10123,4,1700000000000,?,0\npkg-usr,0,IbsuSliavpiha,0,?,1700000000000,\npkg-usr,10,IbsuSliavpiha,0,?,1700000000000,\n`;
+  for (const bad of ['', rows.replace('1700000000000,\n', '0,\n'), rows.replace('pkg-usr,10,I', 'pkg-usr,10,i'), rows + rows, rows.replace(pkg, 'io.other.app'), rows.replace('pkg-usr,10,', 'pkg-usr,11,')]) {
+    const host = linuxHost({ qaUsers: [0, 10] });
+    try {
+      publish(host.s3, { latest: latestDoc(), apk: apkText() }); host.qa.install(apkText(), { users: [0, 10] });
+      host.qa.active(0); await qaPass(host.ctx); host.qa.checkin(bad); host.qa.active(10); await qaPass(host.ctx);
+      assert.notEqual(host.qa.stateFile().deliveries[`s24/${slug}`].status, 'installed');
+      assert.equal(host.events.length, 0);
+    } finally { host.cleanup(); }
+  }
+});
+
+test('per-user generation changing during smoke cannot complete QA proof', async () => {
+  const host = linuxHost({ qaUsers: [0, 10] });
+  try {
+    publish(host.s3, { latest: latestDoc(), apk: apkText() }); host.qa.install(apkText(), { users: [0, 10] });
+    host.qa.active(0); await qaPass(host.ctx);
+    host.qa.active(10); host.ctx.launchSmoke = async () => host.qa.installTime(0, '1700000000001');
+    await qaPass(host.ctx);
+    assert.notEqual(host.qa.stateFile().deliveries[`s24/${slug}`].status, 'installed');
+    assert.equal(host.events.length, 0);
   } finally { host.cleanup(); }
 });
 
