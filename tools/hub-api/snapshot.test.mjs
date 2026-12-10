@@ -2,6 +2,7 @@
 // readers, and the real worker: `observeOffThread` against a scratch lock dir. No timer, port, adb server or real /proc read but the worker's.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -295,6 +296,35 @@ test('real worker: one that crashes or ends without an answer rejects with HUB_A
     writeFileSync(silent, 'process.exit(3);\n');
     await assert.rejects(observeOffThread({ env: {}, script: crash }), error => error.code === 'HUB_API_OBSERVE_FAILED' && /crashed: the worker fell over/.test(error.message));
     await assert.rejects(observeOffThread({ env: {}, script: silent }), error => error.code === 'HUB_API_OBSERVE_FAILED' && /ended without an answer \(exit 3\)/.test(error.message));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('real worker: one stuck in a system call after its abort blocks new workers until it exits, so a wedged host costs one thread (DW-14)', { skip: process.platform !== 'linux' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-observe-stuck-'));
+  const fifo = join(dir, 'wedge');
+  try {
+    execFileSync('mkfifo', [fifo]);
+    const stuck = join(dir, 'stuck.mjs');
+    // Opening a FIFO with no writer blocks in open(2); Worker.terminate() cannot interrupt it.
+    writeFileSync(stuck, `import { readFileSync } from 'node:fs';\nreadFileSync(${JSON.stringify(fifo)});\n`);
+    const threads = [];
+    const log = line => threads.push(line);
+    const first = new AbortController();
+    const pending = observeOffThread({ env: {}, script: stuck, log, signal: first.signal });
+    await new Promise(done => setTimeout(done, 200));
+    first.abort(new Error('deadline'));
+    await assert.rejects(pending, /deadline/);
+    await assert.rejects(observeOffThread({ env: {}, script: stuck, log, exitGraceMs: 200, signal: AbortSignal.timeout(3000) }), error => error.code === 'HUB_API_OBSERVE_FAILED' && /has not exited since it was aborted/.test(error.message));
+    assert.equal(threads.length, 1, 'no second worker starts while the first is stuck');
+    writeFileSync(fifo, 'go');   // the writer frees the stuck open(2): the terminated worker can now exit
+    for (let i = 0; i < 100; i++) {
+      const silent = join(dir, 'silent.mjs'); writeFileSync(silent, 'process.exit(3);\n');
+      const answer = await observeOffThread({ env: {}, script: silent, log }).catch(error => error);
+      if (!/has not exited/.test(answer.message)) { assert.match(answer.message, /ended without an answer \(exit 3\)/); break; }
+      assert.ok(i < 99, 'the stuck worker never exited after it was freed');
+      await new Promise(done => setTimeout(done, 50));
+    }
+    assert.equal(threads.length, 2, 'a new worker starts once the stuck one has exited');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

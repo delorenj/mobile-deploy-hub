@@ -71,7 +71,24 @@ export async function observeHost({ env = process.env, devices: declared, invent
 // no answer, or the worker's own error) or with `signal.reason` when the signal aborts. `log` gets one line naming the thread
 // (`HUB_API_OBSERVE_THREAD thread=<n>`, n the worker's threadId, 1 or more). `script` is the worker's file (a test seam: a script that
 // crashes or exits without answering proves the failure path); it defaults to this file.
-export function observeOffThread({ env = process.env, devices, log = () => {}, signal, script = fileURLToPath(import.meta.url) } = {}) {
+// Workers given up on by an abort that have not exited yet. terminate() cannot stop a thread blocked in a system call (a wedged
+// /proc read), so while one is still alive no new worker starts: a wedged host costs one stuck thread, never one per read.
+// A worker that is merely slow to exit after terminate() gets EXIT_GRACE_MS before the next gather is refused.
+const abandoned = new Map();   // threadId -> a promise that settles when that worker exits
+const EXIT_GRACE_MS = 1000;
+
+export async function observeOffThread({ env = process.env, devices, log = () => {}, signal, script = fileURLToPath(import.meta.url), exitGraceMs = EXIT_GRACE_MS } = {}) {
+  if (signal?.aborted) throw signal.reason;
+  if (abandoned.size > 0) {
+    let timer;
+    await Promise.race([Promise.all(abandoned.values()), new Promise(done => { timer = setTimeout(done, exitGraceMs); })]);
+    clearTimeout(timer);
+    if (abandoned.size > 0) throw failed(`an earlier observe worker has not exited since it was aborted (thread ${[...abandoned.keys()].join(', ')}); no new worker starts until it does`);
+  }
+  return startWorker({ env, devices, log, signal, script });
+}
+
+function startWorker({ env, devices, log, signal, script }) {
   const say = line => { try { log(line); } catch { /* a broken log seam never changes the outcome */ } };
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(signal.reason); return; }
@@ -79,7 +96,11 @@ export function observeOffThread({ env = process.env, devices, log = () => {}, s
     const worker = new Worker(script, { workerData: { op: OP, env: clean, devices }, env: clean, execArgv: [] });
     say(`HUB_API_OBSERVE_THREAD thread=${worker.threadId}`);
     let settled = false;
-    const onAbort = () => finish(reject, signal.reason);
+    let exited = false;
+    const onAbort = () => {
+      if (!settled && !exited) { const id = worker.threadId; abandoned.set(id, new Promise(done => worker.once('exit', () => { abandoned.delete(id); done(); }))); }
+      finish(reject, signal.reason);
+    };
     const finish = (method, value) => {
       if (settled) return;
       settled = true;
@@ -92,7 +113,7 @@ export function observeOffThread({ env = process.env, devices, log = () => {}, s
       else if (message?.type === 'error') finish(reject, failed(`the host could not be observed: ${message.message}`));
     });
     worker.on('error', error => finish(reject, failed(`the observe worker crashed: ${oneLine(error)}`)));
-    worker.on('exit', code => finish(reject, failed(`the observe worker ended without an answer (exit ${code})`)));
+    worker.on('exit', code => { exited = true; finish(reject, failed(`the observe worker ended without an answer (exit ${code})`)); });
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
