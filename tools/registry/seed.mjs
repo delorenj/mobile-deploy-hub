@@ -5,7 +5,7 @@
 // caller passes (default `loadQaDevices`, the only code in the hub that opens the private QA file).
 //
 // The deploy path never imports this directory (tools/deploy-path.test.mjs).
-import { nameRefusal } from '../ci/lib/lock.mjs';
+import { extraPhoneRefusal, nameRefusal } from '../ci/lib/lock.mjs';
 import { QA_DEVICES_FILE, qaDevicesPath, readQaEntries } from '../ci/lib/qa-devices.mjs';
 
 // The `phone` word's order: the S24 first (the one a lease should take), then the deploy phone.
@@ -34,7 +34,7 @@ export function seed(devices, { qaDevices = loadQaDevices } = {}) {
   for (const entry of devices.android_extra ?? []) {
     const id = entry.name.toLowerCase();
     // The same name rule parseDevices applies (lock.mjs), so a seed built from hand-made devices never carries a reserved word that is not seeded.
-    const refusal = nameRefusal(id);
+    const refusal = extraPhoneRefusal(id);
     if (refusal) throw new Error(`devices.json: android_extra[].name may not be "${id}" (${refusal})`);
     resources.push(record({ id, lock: id, name: id, display_name: entry.name, kind: 'phone', host: 'linux', identity: { serial: entry.serial, model: entry.model } }));
   }

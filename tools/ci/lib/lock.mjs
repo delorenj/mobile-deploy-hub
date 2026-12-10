@@ -77,6 +77,10 @@ export function nameRefusal(name) {
   return null;
 }
 
+export function extraPhoneRefusal(name) {
+  return nameRefusal(name) ?? (Object.hasOwn(SEED_RESOURCES, name) && SEED_RESOURCES[name] === name && isQueued(name) ? null : 'register new phones as Registry Resources');
+}
+
 // The Queued set (AD-4): the device locks whose transitions are history. `emulator` is the pool gate; its slots are
 // `emulator-<n>`; a Registry lock is `res-<slug>` (AD-29). Decided by name alone, never by reading a file. Every other name
 // (s3-*, s3-index, emulator-reaper) writes no events.

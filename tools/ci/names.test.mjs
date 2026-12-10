@@ -10,7 +10,7 @@ import {
   DEPLOY_TARGETS, EMULATOR_POOL, NAME_MAX, QUEUED, RESERVED, SEED_RESOURCES, SLUG, SLUG_MAX, acquireLease, isQueued, isSlug, leaseHoldersSince,
   listLocks, liveLease, nameRefusal, poolRequest, queueView, releaseLease, reservedBy, resourceOf, withLock,
 } from './lib/lock.mjs';
-import { parseDevices } from './lib/devices.mjs';
+import { loadDevices, parseDevices } from './lib/devices.mjs';
 import { readEvents } from './lib/events.mjs';
 import { EMULATOR, PHONE, fleetOf } from '../device/claims.mjs';
 import { hermetic } from './test-fixtures.mjs';
@@ -76,12 +76,21 @@ test('parseDevices refuses an extra phone named after a reserved word, case-inse
   assert.throws(() => parseDevices(extra('phone')), /may not be "phone"/);
   assert.throws(() => parseDevices(extra('Adb')), /may not be "adb"/);
   assert.throws(() => parseDevices(extra('Emulator')), /may not be "emulator"/);
-  assert.doesNotThrow(() => parseDevices(extra('Emulator7')), 'emulator7 is no reserved shape (emulator-<n> has a dash)');
+  assert.throws(() => parseDevices(extra('Emulator7')), /register new phones as Registry Resources/);
   assert.throws(() => parseDevices(extra(g(29, 'p'))), /may not be/, '29 characters is over the 28 limit');
-  assert.doesNotThrow(() => parseDevices(extra(g(28, 'p'))), '28 characters loads');
-  assert.doesNotThrow(() => parseDevices(extra('Pixel')));
+  assert.throws(() => parseDevices(extra(g(28, 'p'))), /register new phones as Registry Resources/);
+  assert.throws(() => parseDevices(extra('Pixel')), /register new phones as Registry Resources/);
   assert.doesNotThrow(() => parseDevices(extra('S24')));
   assert.equal(parseDevices(devicesText).android_extra[0].name, 'S24');
+});
+
+test('HUB_DEVICES rejects an unseeded extra phone before it gets an unqueued lock', () => {
+  const f = fixture();
+  try {
+    const path = join(f.root, 'devices.json');
+    writeFileSync(path, JSON.stringify({ ...devices, android_extra: [{ name: 'Pixel', model: 'Pixel', serial: 'PIXEL1' }] }));
+    assert.throws(() => loadDevices({ HUB_DEVICES: path }), /register new phones as Registry Resources/);
+  } finally { f.cleanup(); }
 });
 
 test('fleetOf refuses a reserved extra phone with a plain Error (no code), and builds the committed fleet', () => {
@@ -91,9 +100,9 @@ test('fleetOf refuses a reserved extra phone with a plain Error (no code), and b
   }
   assert.throws(() => fleetOf(extra('Pixel 7')), error => error.code === undefined && /may not be/.test(error.message), 'not a slug');
   assert.throws(() => fleetOf(extra(g(29, 'p'))), error => error.code === undefined && /may not be/.test(error.message), '29 characters');
-  assert.equal(fleetOf(extra(g(28, 'p')))[0].device, g(28, 'p'), '28 characters loads');
+  assert.throws(() => fleetOf(extra(g(28, 'p'))), /register new phones as Registry Resources/);
   assert.deepEqual(fleetOf(devices).map(phone => [phone.device, phone.lock]), [['s24', 's24'], ['s26', 'adb'], ['holocene-auto', 'res-holocene-auto']]);
-  assert.deepEqual(fleetOf(extra('Pixel')).map(phone => phone.lock), ['pixel', 'adb', 'res-holocene-auto']);
+  assert.throws(() => fleetOf(extra('Pixel')), /register new phones as Registry Resources/);
 });
 
 test('the CLI\'s own device words are reserved', () => {

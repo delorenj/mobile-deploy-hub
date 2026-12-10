@@ -4,7 +4,7 @@
 // outbox) and big-chungus (its ssh alias on the Mac, the staging folder).
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { nameRefusal } from './lock.mjs';
+import { extraPhoneRefusal, nameRefusal } from './lock.mjs';
 
 const defaultFile = fileURLToPath(new URL('../devices.json', import.meta.url));
 const fail = message => { throw new Error(`devices.json: ${message}`); };
@@ -34,7 +34,7 @@ export function parseDevices(source) {
     // One name rule for every Resource word and lock (lock.mjs): a reserved word (a hub-device device word, a deploy lock, an id
     // shape) is refused unless it is the seeded Resource's own. An extra phone named "Adb" would build a second fleet entry on the lock deploys take.
     for (const name of names) {
-      const reason = nameRefusal(name);
+      const reason = extraPhoneRefusal(name);
       if (reason) fail(`android_extra[].name may not be "${name}" (${reason})`);
     }
   }
