@@ -701,6 +701,12 @@ test('the hub never removes an app, clears its data or downgrades it', () => {
       assert.match(text, /export function signerMigrationGuidance\(/);
       assert.doesNotMatch(text, /\b(?:spawn|exec|runBounded|attempt|fetch)\s*\(|\b(?:from|import)\s*['"](?:node:child_process|\.\/exec)/);
       assert.ok(own.every(hit => / uninstall: /.test(hit)), 'operator guidance cannot add another destructive command');
+    } else if (relative(repoRoot, file) === 'tools/ci/lib/adb.mjs' || relative(repoRoot, file) === 'tools/catchup/catchup.mjs') {
+      // MOBI-62 (Jarad, 2026-12-05): catch-up migrates a hub-owned emulator's signer itself. adb.mjs carries the one
+      // uninstall method; catchup.mjs calls it once, gated in tools/catchup/catchup.test.mjs. Nothing else may.
+      assert.ok(own.every(hit => / uninstall: /.test(hit)), `${relative(repoRoot, file)}: only the signer migration may uninstall`);
+      if (file.endsWith('adb.mjs')) assert.deepEqual(own.map(hit => hit.replace(/^\S+ uninstall: /, '')), ["uninstall: (id, pkg) => call(['-s', id, 'uninstall', pkg], 120_000),"].filter(() => own.length > 0));
+      else assert.ok(text.split('\n').filter(line => /\buninstall\b/i.test(line)).every(line => /signer migration: /.test(line)), 'catch-up names uninstall only on the migration\'s lines');
     } else if (relative(repoRoot, file) === 'tools/ci/signer-migration-guard.mjs') {
       assert.ok(own.every(hit => / uninstall: /.test(hit)), 'only the guarded operator command may uninstall');
       assert.match(text, /lease\(lock, \{ env, now \}\)/);

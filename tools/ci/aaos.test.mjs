@@ -117,6 +117,7 @@ if(a[0]==='start-server')process.exit(0);
 if(a[0]==='devices'){console.log('List of devices attached\\nR5GL43A7PCH\\tdevice'+(existsSync(r+'/away')||process.env.FIXTURE_PHONE?'':'\\nemulator-5554\\tdevice'));process.exit(0);}
 if(a.shift()!=='-s'||a.shift()!==(process.env.FIXTURE_PHONE?'R5GL43A7PCH':'emulator-5554'))throw Error('wrong device');
 if(a[0]==='emu'){if(existsSync(r+'/avd-error'))process.exit(42);console.log(existsSync(r+'/identity-output')?readFileSync(r+'/identity-output','utf8'):existsSync(r+'/blank-avd')?'':existsSync(r+'/malformed-avd')?'KO: emulator console unavailable':existsSync(r+'/wrong-avd')?'Other_AVD':'Fixture_API33');process.exit(0);}
+if(a[0]==='uninstall'){if(a[1]!=='${pkg}'||a.length!==2)throw Error('wrong uninstall');rmSync(r+'/installed.apk',{force:true});rmSync(r+'/foreign-global',{force:true});console.log('Success');process.exit(0);}
 if(a[0]==='install'){if(a[1]!=='-r'||a[2]!=='--user'||a[3]!=='10')throw Error('not an in-place user install');copyFileSync(a[4],r+'/installed.apk');rmSync(r+'/missing-user',{force:true});console.log('Success');process.exit(0);}
 if(a[0]==='pull'){copyFileSync(r+'/installed.apk',a[2]);console.log('1 file pulled');process.exit(0);}
 if(a.shift()!=='shell')throw Error('unknown');
@@ -660,7 +661,7 @@ test('MOBI-62: real ADB adapter treats an unreadable selected-user path as unkno
   assert.equal(f.calls().filter(call => call.args.includes('path')).length, 1);
 });
 
-test('MOBI-62: foreign global package on user 0 blocks installing for absent target user 10', async t => {
+test('MOBI-62: a foreign global package on user 0 of the hub-owned AAOS emulator is migrated through the real adapter: re-identify, uninstall, then the user-10 install', async t => {
   const { f, ctx, latest, block } = catchupFixture(t);
   f.install(12, '0.2.10');
   f.put(join(f.root, 'foreign-global'), '');
@@ -669,12 +670,15 @@ test('MOBI-62: foreign global package on user 0 blocks installing for absent tar
   ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
   ctx.store = { latest: async () => latest, inflight: async () => null, url: () => block.url };
   const done = await androidPass(ctx);
-  assert.deepEqual([done.errors, done.results[0].kind, latest.android.device.failures], [1, 'signer-mismatch', 2]);
-  assert.equal(done.results[0].signer_mismatch.installed_sha256, f.env.FIXTURE_SIGNER);
-  const paths = f.calls().filter(call => call.args.includes('path')).map(call => call.args);
-  assert.deepEqual(paths.map(call => call.slice(4, 7)), [['path', '--user', '10'], ['path', '--user', '0']]);
+  assert.deepEqual([done.errors, done.results[0].kind], [0, 'installed'], JSON.stringify(done.results[0]));
+  assert.match(done.results[0].message, /signer migration on a hub-owned emulator/);
+  const calls = f.calls().map(call => call.args.join(' '));
+  const uninstalls = calls.filter(call => /\buninstall\b/.test(call));
+  assert.deepEqual(uninstalls, [`-s emulator-5554 uninstall ${pkg}`]);
+  const at = calls.indexOf(uninstalls[0]);
+  assert.ok(calls.slice(0, at).filter(call => call === '-s emulator-5554 emu avd name').length >= 2, 'the AVD is proven when the batch opens and again just before the removal');
+  assert.match(calls.slice(at + 1).join('\n'), /-s emulator-5554 install -r --user 10 /);
   assert.ok(f.calls().every(call => call.port === '5045'));
-  assert.equal(f.calls().filter(call => call.args.includes('install')).length, 0);
 });
 
 const newDeploy = () => ({ version: '0.2.12', run: 'new-deploy', started_at: new Date().toISOString(), platforms: ['android'] });

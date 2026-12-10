@@ -2,6 +2,13 @@
 export const migrationWarning = 'Uninstall deletes app data for ALL Android users. Explicit operator authorization is required; the hub never runs this sequence.';
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
+// MOBI-62 (Jarad, 2026-12-05): a hub-owned emulator holds no one's real data, so catch-up migrates its signer itself (uninstall,
+// install, read back, record what it did). A phone, the S26 or a QA phone, keeps the operator-only path below. Hub-owned means a
+// devices.json android_targets entry that names its AVD and whose serial is an emulator's; anything else is a phone.
+export function hubOwnedTarget(target) {
+  return typeof target?.avd === 'string' && target.avd.trim() !== '' && /^emulator-\d+$/.test(String(target.serial ?? ''));
+}
+
 export function signerMigrationGuidance(slug, mismatch) {
   const { target, package: pkg } = mismatch;
   const { lock, adb_id: id, adb_host: host, adb_port: port, android_user: user } = target;

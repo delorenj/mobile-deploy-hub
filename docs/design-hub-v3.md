@@ -31,7 +31,7 @@ In the hub, because an Actions-tab dispatch must bump too. A `GITHUB_TOKEN` push
 
 The `android` job runs as delorenj, using `~/Android/Sdk/platform-tools/adb` and the adb server that holds the wireless pairing. It picks the device whose `ro.serialno` is `R5GL43A7PCH` (the mDNS suffix changes), checks the APK signer against the app's pin (the key on the phone), and refuses a versionCode at or below the installed one. Then `adb -s <serial> install -r` and readback: `dumpsys package` shows the planned versionName and versionCode, and the on-device `sha256sum` of `base.apk` equals the built APK (Gruvato's proven check). Only then does it publish the private Release `vX.Y.Z` (the record, and the file for family phones).
 
-The hub never runs `uninstall`, `pm clear` or `install -d` (a test greps for them). A signer mismatch makes Android refuse the update with data intact.
+The hub never runs `uninstall`, `pm clear` or `install -d` on a phone (a test greps for them); the one uninstall is catch-up's signer migration on a hub-owned emulator (MOBI-62). A signer mismatch makes Android refuse the update with data intact.
 
 ### iPad: development build, devicectl from the Mac
 

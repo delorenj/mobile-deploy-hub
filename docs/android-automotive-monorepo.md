@@ -125,8 +125,10 @@ introduced.
 - Android installation uses `adb install -r --user <pinned-user>` with APK
   package/version/signer verification before installation, then version and
   user-scoped base.apk SHA-256 readback. Newer installed codes refuse; an equal
-  code with a conflicting versionName refuses. No uninstall, data clear or
-  downgrade flag is used. Absent/busy targets remain pending on their own lock.
+  code with a conflicting versionName refuses. No data clear or downgrade flag
+  is used; the only uninstall is catch-up's signer migration on a hub-owned
+  emulator (MOBI-62: an `avd` and an `emulator-N` serial), read back before the
+  install. Absent/busy targets remain pending on their own lock.
 - Delayed catch-up groups builds by policy target and repeats target identity and
   user checks. A missing declaration leaves them pending with an error, never on
   S26. Dedicated-phone QA and phone Quickdrop exclude target apps. Attribution,
