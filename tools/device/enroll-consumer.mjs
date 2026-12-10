@@ -3,19 +3,15 @@
 // handler as `hub-device enroll` (tools/device/enroll.mjs: adb readback first, then the Registry's one writer, the Hub API), and answers on
 // `bloodbank.rpy.project.device.enroll`. Contract: bloodbank schemas/bloodbank/project/device.enroll.json and docs/event-naming.md.
 //
-// Scope is authorized-only: the phone must already be authorized for adb on this host. No pairing code or secret ever arrives (the payload
-// is closed, and a field outside it is answered invalid_request without being written anywhere); the pairing journey is MOBI-82. iOS is
+// Scope is authorized-only: the phone must already be authorized for adb on this host. Pairing fields and secret references as separate
+// fields are refused; permitted string values cannot be generically classified for secrets. Pairing is MOBI-82. iOS is
 // answered unavailable before any adb call or Registry read.
 //
-// Delivery: one command at a time. The journal (enroll-journal.mjs) records each command before the consumer acts and its outcome before
-// anything is published; a redelivered command is answered from it, and a fact or reply that did not reach the bus is published again.
-// Every publication waits for JetStream's PubAck (bb-emit --ack) and carries an id fixed before it is sent (a reply's per command and
-// state, a fact's per command and type), so one published twice across a crash is deduplicated by JetStream (Nats-Msg-Id) or by its
-// reader. The Registry add carries the command_id as its request_id: a crash after the add is found again by that id, before any adb
-// call, and asking the add again answers the same record. The message is acked only after its terminal reply is acknowledged; a bus
-// failure naks it for a later retry, with no delivery limit (a reply is owed however long the bus is down). A command older than
-// COMMAND_MAX_AGE_MS is answered failed/expired and not run (docs/command-staleness.md in bloodbank). A command reusing a known
-// command_id with other content changes nothing: the first one's answer stands, and the reuse is logged and acked.
+// Delivery is serial. The journal keys logical operations by correlation and retains command-specific replies; the first command id is the
+// Registry request id and fact causation. A verified-write marker is durable before POST. An ambiguous send stays unresolved and is
+// reconciled or retried with that exact request id and body, without re-verifying a phone that may have left. Publications use bb-emit
+// --ack; a nak retries while the command remains in the seven-day stream. Conflicting correlation content receives invalid_request.
+// A command older than COMMAND_MAX_AGE_MS cannot start. Legacy in-flight writes without a verification marker stay unresolved unless found.
 //
 // Run as the event-driven user service mobile-deploy-hub-enroll.service (tools/hosts/units), which `mise run hosts:install` enables on
 // big-chungus. No timer: it is a consumer, not a schedule. A lost bus connection exits; systemd restarts it.
@@ -25,13 +21,14 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { bbEmit, emittedIds } from '../ci/lib/announce.mjs';
 import * as claims from './claims.mjs';
-import { enrollDevice, findRequested } from './enroll.mjs';
-import { createEnrollmentEvent } from './enroll-events.mjs';
+import { enrollDevice, enrollmentBody, findRequested } from './enroll.mjs';
+import { createEnrollmentEvent, createVerificationEvent } from './enroll-events.mjs';
 import { Journal, stateDir } from './enroll-journal.mjs';
 import { Nats } from './lib/nats.mjs';
 
 export const TYPE = 'bloodbank.project.device.enroll';
 export const ENROLLED = 'bloodbank.project.device.enrolled';
+export const VERIFIED = 'bloodbank.project.device.verified';
 export const COLLISION = 'bloodbank.project.device.collision';
 export const STREAM = 'BLOODBANK_COMMANDS';
 export const DURABLE = 'mobile-deploy-hub-enroll';
@@ -73,7 +70,7 @@ export function fingerprint(envelope) {
 // another type) is poison: terminated and logged, since a reply could not be built for it.
 export function poisonOf(envelope) {
   if (envelope === null || typeof envelope !== 'object' || Array.isArray(envelope)) return 'the message is not a JSON object';
-  if (envelope.type !== TYPE || envelope.kind !== 'command') return `type ${oneLine(envelope.type)} kind ${oneLine(envelope.kind)} is not a ${TYPE} command`;
+  if (envelope.type !== TYPE || envelope.kind !== 'command') return `message is not a ${TYPE} command`;
   if (typeof envelope.command_id !== 'string' || !UUID.test(envelope.command_id)) return 'command_id is not a uuid';
   if (typeof envelope.idempotency_key !== 'string' || !UUID.test(envelope.idempotency_key)) return 'idempotency_key is not a uuid';
   if (typeof envelope.correlationid !== 'string' || !UUID.test(envelope.correlationid)) return 'correlationid is not a uuid';
@@ -88,6 +85,14 @@ const unavailable = (code, message) => ({ state: 'unavailable', error: { code, m
 // The answer a command gets before anything is read or written, or null when it is to be run.
 // `started` is true once a delivery got past this check and said pending: the age rule is for starting, so a command redelivered after
 // a crash mid-enrollment is finished, never answered expired.
+function envelopeError(envelope) {
+  const { data } = envelope;
+  if (envelope.id !== envelope.command_id || envelope.subject !== SUBJECT || envelope.delivery !== 'single_consumer' || envelope.specversion !== '1.0' || envelope.domain !== 'project' || envelope.datacontenttype !== 'application/json' || envelope.ordering_key !== `device:${data.device_name}`) return 'invalid command envelope';
+  if (envelope.dataschema !== `apicurio://holyfields/${TYPE}/versions/1` || envelope.schemaref !== `${TYPE}.v1`) return 'invalid command schema reference';
+  if (typeof envelope.source !== 'string' || !envelope.source || typeof envelope.producer !== 'string' || !envelope.producer || typeof envelope.service !== 'string' || !envelope.service || !envelope.actor || typeof envelope.actor !== 'object' || Array.isArray(envelope.actor) || typeof envelope.actor.type !== 'string' || !envelope.actor.type || typeof envelope.actor.agent_id !== 'string' || !envelope.actor.agent_id || !(envelope.causationid === null || (typeof envelope.causationid === 'string' && UUID.test(envelope.causationid)))) return 'invalid command envelope';
+  return null;
+}
+
 function refusal(envelope, { now, hostKey }, started) {
   const { data } = envelope;
   const extra = Object.keys(data).filter(key => !COMMAND_KEYS.includes(key));
@@ -95,9 +100,26 @@ function refusal(envelope, { now, hostKey }, started) {
   const sent = typeof envelope.time === 'string' && RFC3339.test(envelope.time) ? Date.parse(envelope.time) : NaN;
   if (!Number.isFinite(sent)) return failed('invalid_request', 'the command time is missing or not an RFC 3339 date-time', false);
   if (!started && now() - sent > COMMAND_MAX_AGE_MS) return failed('expired', `the command is ${Math.round((now() - sent) / 1000)} s old; this hub acts on one at most ${COMMAND_MAX_AGE_MS / 1000} s old, so send it again`, true);
+  const fields = {
+    model: [128, /^[A-Za-z0-9\s_-]+$/], serial: [128, /^[A-Za-z0-9]+$/], udid: [128, /^[A-Za-z0-9-]+$/],
+    host: [120, /^[A-Za-z0-9_.-]+$/], requested_by: [120, /^[A-Za-z0-9_.@:-]+$/],
+    display_name: [80, /^[^\u0000-\u001f\u007f]+$/], why: [200, /^[^\u0000-\u001f\u007f]+$/],
+  };
+  for (const [key, [max, pattern]] of Object.entries(fields)) {
+    const value = data[key];
+    if ((key === 'requested_by' && value === undefined) || (value !== undefined && (typeof value !== 'string' || value.length > max || !pattern.test(value)))) {
+      return failed('invalid_request', `invalid data.${key}`, false);
+    }
+  }
+  if (data.platform === 'android' && data.udid !== undefined) return failed('invalid_request', 'android cannot include udid', false);
+  if (data.platform === 'ios' && data.serial !== undefined) return failed('invalid_request', 'ios cannot include serial', false);
+  if (typeof data.platform === 'string' && ['serial', 'udid'].every(key => data[key] === undefined || typeof data[key] === 'string')) {
+    const expected = uuid5(`${TYPE}|${data.platform}|${data.device_name}|${data.serial ?? ''}|${data.udid ?? ''}`);
+    if (envelope.idempotency_key !== expected) return failed('invalid_request', 'idempotency key does not match the device identity', false);
+  }
   if (data.platform === 'ios') return unavailable('platform_unavailable', 'iOS enrollment is not available on this hub');
   if (data.platform !== 'android') return failed('invalid_request', 'platform must be android or ios', false);
-  if (data.host !== undefined && data.host !== hostKey) return unavailable('host_unavailable', `this consumer enrolls devices on ${hostKey}, not ${oneLine(data.host)}`);
+  if (data.host !== undefined && data.host !== hostKey) return unavailable('host_unavailable', 'this consumer cannot enroll devices on the requested host');
   for (const key of ['serial', 'model', 'requested_by']) {
     if (typeof data[key] !== 'string' || data[key] === '') return failed('invalid_request', `an android enrollment needs data.${key}`, false);
   }
@@ -113,21 +135,21 @@ function registryOutcome(error, envelope, { registryList, now }) {
   if (error?.code === 'HUB_REGISTRY_DUPLICATE') {
     const value = data[error.reason];
     const holder = (() => { try { return registryList().find(record => record.id === error.holder); } catch { return undefined; } })();
-    const facts = typeof value === 'string' && typeof error.holder === 'string' ? [{
+    const facts = ['serial', 'udid'].includes(error.reason) && typeof value === 'string' && holder && holder.id === error.holder ? [{
       type: COLLISION,
       data: {
         device_name: data.device_name, timestamp: new Date(now()).toISOString(),
         collisions: [{ type: error.reason, value, existing_device_id: error.holder, ...(holder?.name ? { existing_device_name: holder.name } : {}), severity: 'conflict' }],
       },
     }] : [];
-    return { outcome: failed('registry_collision', error.message, false), facts };
+    return { outcome: failed('registry_collision', 'the Registry reports an identity collision', false), facts };
   }
-  if (error?.code === 'HUB_REGISTRY_NAME') return { outcome: failed('registry_refused', error.message, false), facts: [] };
-  if (error?.code === 'HUB_USAGE') return { outcome: failed('invalid_request', error.message, false), facts: [] };
+  if (error?.code === 'HUB_REGISTRY_NAME') return { outcome: failed('registry_refused', 'the Registry refused the device name', false), facts: [] };
+  if (error?.code === 'HUB_USAGE') return { outcome: failed('invalid_request', 'the Registry refused the request', false), facts: [] };
   if (error?.code === 'HUB_API_DOWN' || error?.code === 'HUB_API_UNKNOWN' || error?.code === 'HUB_API_RESTARTING') {
     return { outcome: failed('registry_unavailable', `the Registry did not answer (${error.code})`, true), facts: [] };
   }
-  return { outcome: failed('internal', `the hub failed: ${error?.message ?? error}`, true), facts: [] };
+  return { outcome: failed('internal', 'the hub could not complete enrollment', true), facts: [] };
 }
 
 const enrolledFact = (resource, now) => {
@@ -139,41 +161,79 @@ const enrolledFact = (resource, now) => {
 // the enrollment that follows meets the same Registry and answers for it).
 const requested = (requestId, deps) => { try { return findRequested(requestId, deps.registryList()); } catch { return undefined; } };
 
-// Runs one command: `{outcome, facts}`. A record whose request id is this command's was this command's add (an earlier delivery made it
-// and stopped before recording that): it is answered as enrolled, with its fact, before any adb call, since the phone may be gone by now.
-async function run(envelope, deps) {
+const verifiedFact = (resource, verified, now) => {
+  const result = { verified, details: {}, errors: verified ? [] : ['device identity verification failed'] };
+  const { published } = createVerificationEvent(resource, result);
+  return { type: VERIFIED, data: { ...published, timestamp: new Date(now()).toISOString() } };
+};
+
+// The marker is committed before the POST, not after a timeout: a crash while sending is ambiguous too.
+// The exact write body is reconstructed from redelivery after fingerprint verification, never journaled.
+async function run(envelope, deps, entry, save) {
   const { data } = envelope;
   const { now, hostKey } = deps;
-  const requestId = envelope.command_id.toLowerCase();
-  const mine = requested(requestId, deps);
-  if (mine) return { outcome: { state: 'confirmed', device_id: mine.id, already_enrolled: false }, facts: [enrolledFact(mine, now)] };
+  const requestId = entry.command_id.toLowerCase();
   const request = {
     name: data.device_name, identity: { model: data.model, serial: data.serial }, host: hostKey, holder: data.requested_by,
     why: data.why ?? `enrolled over Bloodbank for ${data.requested_by}`, via: 'control-surface', verify: true, request_id: requestId,
     ...(data.display_name !== undefined ? { display_name: data.display_name } : {}),
   };
+  const complete = (resource, already, verified) => {
+    const sameIdentity = resource.name === request.name && resource.host === request.host
+      && resource.identity?.serial === request.identity.serial && resource.identity?.model === request.identity.model;
+    if (verified && !sameIdentity) {
+      // A prior write may still have landed: do not report a contradictory failure for it.
+      if (!already) return null;
+      const local = resource.host === request.host && resource.identity?.serial === request.identity.serial;
+      return { outcome: failed('identity_mismatch', 'the verified device differs from the Registry identity or host', false), facts: local ? [verifiedFact(resource, false, now)] : [] };
+    }
+    return {
+      outcome: { state: 'confirmed', device_id: resource.id, already_enrolled: already },
+      facts: [...(already ? [] : [enrolledFact(resource, now)]), ...(verified ? [verifiedFact(resource, true, now)] : [])],
+    };
+  };
+  const mine = requested(requestId, deps);
+  if (mine) return complete(mine, false, entry.verified_before_write === true);
+  if (entry.legacy_uncertain) return null;
+  if (entry.awaiting_registry) {
+    try {
+      const answer = await deps.registryWrite(enrollmentBody(request));
+      if (answer.body.resource?.request_id !== requestId) return null;
+      return complete(answer.body.resource, false, entry.verified_before_write === true);
+    } catch {
+      // Even a later refusal or down response cannot fence the original in-flight request.
+      return null;
+    }
+  }
   let result;
   try {
-    result = await deps.enroll(request);
+    result = await deps.enroll(request, { beforeWrite: (_body, verification) => {
+      entry.protocol = 2;
+      entry.awaiting_registry = true;
+      entry.verified_before_write = verification?.verified === true;
+      save(entry);
+    } });
   } catch (error) {
+    if (entry.awaiting_registry && error?.api !== true && error?.code !== 'HUB_API_DOWN') return null;
     if (error?.code === 'HUB_API_UNKNOWN') {
-      // The add may have applied: the Registry, read again by request id, says whether it did.
-      const landed = requested(requestId, deps);
-      if (landed) return { outcome: { state: 'confirmed', device_id: landed.id, already_enrolled: false }, facts: [enrolledFact(landed, now)] };
+      entry.legacy_uncertain = true;
+      save(entry);
+      return null;
     }
     return registryOutcome(error, envelope, deps);
   }
-  if (result.outcome === 'invalid') return { outcome: failed('invalid_request', result.problems.join('; '), false), facts: [] };
+  if (result.outcome === 'invalid') return { outcome: failed('invalid_request', 'the enrollment request is invalid', false), facts: [] };
   if (result.outcome === 'unverified') {
     const errors = result.verification.errors ?? [];
     const mismatch = errors.some(error => /mismatch/.test(error));
-    return { outcome: failed(mismatch ? 'identity_mismatch' : 'device_unreachable', errors.join('; ') || 'the phone did not read back', !mismatch), facts: [] };
+    // device.verified describes an existing Registry resource, not a speculative pre-enrollment identity.
+    let resources;
+    try { resources = deps.registryList(); } catch { resources = []; }
+    const existing = resources.find(record => record.name === data.device_name && record.identity?.serial === data.serial && !record.retired_at && !record.seed_missing);
+    return { outcome: failed(mismatch ? 'identity_mismatch' : 'device_unreachable', mismatch ? 'device identity did not match' : 'device identity could not be read', !mismatch), facts: existing ? [verifiedFact(existing, false, now)] : [] };
   }
-  if (result.outcome === 'already') {
-    const ours = result.resource.request_id === requestId;
-    return { outcome: { state: 'confirmed', device_id: result.resource.id, already_enrolled: !ours }, facts: ours ? [enrolledFact(result.resource, now)] : [] };
-  }
-  return { outcome: { state: 'confirmed', device_id: result.resource.id, already_enrolled: false }, facts: [enrolledFact(result.resource, now)] };
+  const ours = result.resource.request_id === requestId;
+  return complete(result.resource, result.outcome === 'already' && !ours, result.verification?.verified === true || entry.verified_before_write === true);
 }
 
 const replyBase = (envelope, hostKey) => ({
@@ -194,71 +254,130 @@ function publisher(env) {
 // registryList(), publish({type, kind, id?, data, correlation, causation}) -> {id}, log}.
 export async function handle(envelope, deps) {
   const { journal, now, log = () => {} } = deps;
-  const poison = poisonOf(envelope);
+  const poison = poisonOf(envelope) ?? (envelope && typeof envelope === 'object' && envelope.data && typeof envelope.data === 'object' ? envelopeError(envelope) : null);
   if (poison) {
     log(`HUB_ENROLL_POISON ${poison}`);
     return { verdict: 'term', why: poison };
   }
   const id = envelope.command_id;
   const print = fingerprint(envelope);
-  let entry = journal.get(id);
-  if (entry && entry.fingerprint !== print) {
-    log(`HUB_ENROLL_CONFLICT ${id}: this command_id was answered for other content; the first answer stands`);
-    return { verdict: 'ack', why: 'command_id reused with other content' };
+  const invalidTime = typeof envelope.time !== 'string' || !RFC3339.test(envelope.time) || !Number.isFinite(Date.parse(envelope.time));
+  const correlationKey = invalidTime ? `invalid:${id.toLowerCase()}` : `correlation:${envelope.correlationid.toLowerCase()}`;
+  // Preserve previously installed command-keyed journal outcomes during migration.
+  const entries = journal.entries();
+  const prior = Object.values(entries).find(stored => stored.command_id?.toLowerCase() === id.toLowerCase() || Object.hasOwn(stored.replies ?? {}, id) || Object.hasOwn(stored.pending_replies ?? {}, id));
+  if (prior && prior.correlation?.toLowerCase() !== envelope.correlationid.toLowerCase()) {
+    log(`HUB_ENROLL_CONFLICT ${id}: command_id reused across correlations`);
+    return { verdict: 'ack', why: 'command_id reused with another correlation' };
   }
-  if (!entry) {
-    entry = {
-      command_id: id, fingerprint: print, device_name: envelope.data.device_name, correlation: envelope.correlationid,
-      received_at: new Date(now()).toISOString(), state: 'received', pending: false, facts: [], reply: null,
-    };
-    journal.put(id, entry);
-  }
-  const publish = deps.publish;
-  const reply = data => publish({ type: TYPE, kind: 'reply', data, correlation: envelope.correlationid, causation: id });
+  const legacy = Object.entries(entries).find(([storedKey, stored]) => !storedKey.startsWith('correlation:') && !storedKey.startsWith('invalid:') && stored.correlation?.toLowerCase() === envelope.correlationid.toLowerCase());
+  const key = journal.get(correlationKey) ? correlationKey : (invalidTime ? correlationKey : (legacy?.[0] ?? correlationKey));
+  let entry = journal.get(key);
+  const existed = entry !== null;
+  const reply = data => deps.publish({ type: TYPE, kind: 'reply', data, correlation: envelope.correlationid, causation: id });
   try {
+    if (!entry) {
+      entry = {
+        command_id: id, fingerprint: print, device_name: envelope.data.device_name, correlation: envelope.correlationid,
+        received_at: new Date(now()).toISOString(), state: 'received', pending: false, facts: [], reply: null, replies: {},
+      };
+      journal.put(key, entry);
+    }
+    entry.replies ??= {};
+    if (legacy && !entry.protocol && entry.state === 'working') {
+      entry.legacy_uncertain = true;
+      journal.put(key, entry);
+    }
+    const previousCommand = entry.replies[id];
+    const malformed = refusal(envelope, deps, true);
+    if (previousCommand) {
+      const conflict = previousCommand.fingerprint !== print || (malformed?.error?.code === 'invalid_request' && previousCommand.data?.error?.code !== 'invalid_request');
+      const previousWasConflict = previousCommand.data?.error?.message === 'correlation already belongs to another request';
+      if (conflict || previousWasConflict) {
+        if (conflict) log(`HUB_ENROLL_CONFLICT ${id}: command_id reused`);
+        if (!previousCommand.published) { reply(previousCommand.data); previousCommand.published = true; journal.put(key, entry); }
+        return { verdict: 'ack', why: conflict ? 'command_id reused with other content' : 'invalid_request' };
+      }
+    }
+    if (existed && malformed?.state === 'failed' && malformed.error.code === 'invalid_request' && entry.fingerprint === print && entry.outcome?.error?.code !== 'invalid_request') {
+      if (id === entry.command_id) { log(`HUB_ENROLL_CONFLICT ${id}: invalid replay`); return { verdict: 'ack', why: 'command_id reused with other content' }; }
+      if (!entry.replies[id]) {
+        entry.replies[id] = { fingerprint: print, data: { ...replyBase(envelope, deps.hostKey), ...malformed, timestamp: new Date(now()).toISOString() }, published: false };
+        journal.put(key, entry);
+      }
+      if (!entry.replies[id].published) { reply(entry.replies[id].data); entry.replies[id].published = true; journal.put(key, entry); }
+      return { verdict: 'ack', why: 'invalid_request' };
+    }
+    if (entry.fingerprint !== print) {
+      if (id === entry.command_id) {
+        log(`HUB_ENROLL_CONFLICT ${id}: command_id reused`);
+        return { verdict: 'ack', why: 'command_id reused with other content' };
+      }
+      const previous = entry.replies[id];
+      if (previous && previous.fingerprint !== print) return { verdict: 'ack', why: 'command_id reused with other content' };
+      if (!previous) {
+        entry.replies[id] = { fingerprint: print, data: { ...replyBase(envelope, deps.hostKey), ...failed('invalid_request', 'correlation already belongs to another request', false), timestamp: new Date(now()).toISOString() }, published: false };
+        journal.put(key, entry);
+      }
+      if (!entry.replies[id].published) {
+        reply(entry.replies[id].data);
+        entry.replies[id].published = true;
+        journal.put(key, entry);
+      }
+      return { verdict: 'ack', why: 'invalid_request' };
+    }
     if (entry.state !== 'done') {
       let decided = null;
       const refused = refusal(envelope, deps, entry.pending === true);
       if (refused) decided = { outcome: refused, facts: [] };
       else {
-        if (!entry.pending) {
-          reply({ ...replyBase(envelope, deps.hostKey), state: 'pending', timestamp: new Date(now()).toISOString() });
-          entry = { ...entry, pending: true };
-          journal.put(id, entry);
+        entry.pending_replies ??= {};
+        if (!entry.pending_replies[id]) {
+          entry.pending_replies[id] = { data: { ...replyBase(envelope, deps.hostKey), state: 'pending', timestamp: new Date(now()).toISOString() }, published: Boolean(legacy && entry.pending && id === entry.command_id) };
+          journal.put(key, entry);
         }
-        entry = { ...entry, state: 'working' };
-        journal.put(id, entry);
-        decided = await run(envelope, deps);
+        if (!entry.pending_replies[id].published) {
+          reply(entry.pending_replies[id].data);
+          entry.pending_replies[id].published = true;
+          journal.put(key, entry);
+        }
+        entry.pending = true;
+        entry.state = 'working';
+        journal.put(key, entry);
+        decided = await run(envelope, deps, entry, saved => journal.put(key, saved));
+        if (!decided) return { verdict: 'nak', delayMs: RETRY_MS, why: 'registry outcome unresolved' };
       }
       entry = {
         ...entry, state: 'done', outcome: { ...decided.outcome, timestamp: new Date(now()).toISOString() },
-        facts: decided.facts.map(fact => ({ ...fact, id: factId(id, fact.type), published: false })),
+        facts: decided.facts.map(fact => ({ ...fact, id: factId(entry.command_id, fact.type), published: false })),
       };
-      journal.put(id, entry);
-      log(`HUB_ENROLL_DONE ${id} ${entry.device_name} ${entry.outcome.state}${entry.outcome.error ? ` ${entry.outcome.error.code}` : ''}`);
+      journal.put(key, entry);
+      log(`HUB_ENROLL_DONE ${entry.command_id} ${entry.device_name} ${entry.outcome.state}${entry.outcome.error ? ` ${entry.outcome.error.code}` : ''}`);
     }
     for (let index = 0; index < entry.facts.length; index += 1) {
       const fact = entry.facts[index];
       if (fact.published === true || (fact.published === undefined && fact.id !== null)) continue;
-      publish({ type: fact.type, id: fact.id, data: fact.data, correlation: envelope.correlationid, causation: id });
+      deps.publish({ type: fact.type, id: fact.id, data: fact.data, correlation: entry.correlation, causation: entry.command_id });
       entry.facts[index] = { ...fact, published: true };
-      journal.put(id, entry);
+      journal.put(key, entry);
     }
-    if (!entry.reply) {
+    if (id === entry.command_id && entry.reply && !entry.replies[id]) entry.replies[id] = { ...entry.reply, fingerprint: print };
+    if (!entry.replies[id]) {
       const eventIds = entry.facts.map(fact => fact.id);
-      const terminal = entry.outcome.state !== 'pending' && eventIds.length > 0 ? { event_ids: eventIds } : {};
-      entry = { ...entry, reply: { data: { ...replyBase(envelope, deps.hostKey), ...entry.outcome, ...terminal }, published: false } };
-      journal.put(id, entry);
+      const terminal = eventIds.length > 0 ? { event_ids: eventIds } : {};
+      entry.replies[id] = { fingerprint: print, data: { ...replyBase(envelope, deps.hostKey), ...entry.outcome, ...terminal }, published: false };
+      journal.put(key, entry);
     }
-    if (!entry.reply.published) {
-      reply(entry.reply.data);
-      entry = { ...entry, reply: { ...entry.reply, published: true } };
-      journal.put(id, entry);
+    if (!entry.replies[id].published) {
+      reply(entry.replies[id].data);
+      entry.replies[id].published = true;
+      if (id === entry.command_id) entry.reply = entry.replies[id];
+      journal.put(key, entry);
     }
-    return { verdict: 'ack', why: entry.reply.data.state };
-  } catch (error) {
-    log(`HUB_ENROLL_RETRY ${id}: ${oneLine(error?.message ?? error)}`);
-    return { verdict: 'nak', delayMs: RETRY_MS, why: oneLine(error?.message ?? error) };
+    return { verdict: 'ack', why: entry.replies[id].data.state };
+  } catch {
+    log(`HUB_ENROLL_RETRY ${id}: processing or publication failed`);
+    return { verdict: 'nak', delayMs: RETRY_MS, why: 'processing or publication failed' };
   }
 }
 
@@ -282,7 +401,8 @@ export async function serve({ env = process.env, log = line => process.stdout.wr
   const journal = new Journal({ file: join(dir, 'journal.json'), now, log });
   const deps = {
     journal, hostKey, now, log, publish: publisher(env),
-    enroll: request => enrollDevice(request, context),
+    enroll: (request, seams) => enrollDevice(request, context, seams),
+    registryWrite: body => claims.registryWrite('add', { body }, context),
     registryList: () => claims.registryList({ audience: 'local' }, context).resources,
   };
   const nc = await connect(env.BLOODBANK_NATS_URL ?? env.NATS_URL ?? 'nats://127.0.0.1:4222', { name: DURABLE });

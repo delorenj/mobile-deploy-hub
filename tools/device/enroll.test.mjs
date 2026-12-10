@@ -65,6 +65,9 @@ test('MOBI-8: enroll refuses a missing name, a missing identity, an unsafe name 
       assert.match(answer.err.join('\n'), pattern, argv.join(' '));
     }
     assert.equal((await s.run(['enroll', '--name', 'pixel-lab', '--model', 'SM-X', '--udid', 'U-1', '--verify'])).code, 2, '--verify reads a phone by its serial');
+    const ios = await s.run(['enroll', '--name', 'ipad-lab', '--model', 'iPad', '--udid', 'U-1', '--holder', 'tester']);
+    assert.equal(ios.code, 2, 'iOS is not registered with Android capabilities');
+    assert.match(ios.err.join('\n'), /iOS enrollment is unavailable/);
     assert.deepEqual([s.emitted.length, s.verified.length], [0, 0]);
     assert.throws(() => s.file(), /ENOENT/, 'no registry file was written');
   } finally { s.cleanup(); }
@@ -88,7 +91,7 @@ test('MOBI-8: enroll adds a test-target phone through the Registry writer, repor
     assert.equal(s.emitted.length, 1);
     assert.deepEqual([s.emitted[0].type, s.emitted[0].data.device_name, s.emitted[0].data.serial, s.emitted[0].data.device_id], ['bloodbank.project.device.enrolled', 'pixel-lab', 'QAENROLL001', 'res-pixel-lab']);
     assert.match(s.emitted[0].correlation, /^[0-9a-f-]{36}$/);
-    const json = await s.run(['enroll', '--name', 'pixel-b', '--model', 'Pixel 8', '--udid', 'UDID-123', '--json', '--holder', 'tester']);
+    const json = await s.run(['enroll', '--name', 'pixel-b', '--model', 'Pixel 8', '--serial', 'ABC123', '--json', '--holder', 'tester']);
     const body = JSON.parse(json.out[0]);
     assert.deepEqual([body.enrolled, body.already_enrolled, body.event, body.resource.id], [true, false, true, 'res-pixel-b']);
   } finally { s.cleanup(); }
@@ -138,7 +141,7 @@ test('MOBI-8: a dead Bloodbank never undoes an enrollment: it is written, the fa
     assert.equal(answer.code, 0, answer.err.join('\n'));
     assert.deepEqual(answer.err, ['HUB_DEVICE_ENROLL_EVENT_FAILED res-pixel-lab: bb-emit --strict refused the event:']);
     assert.ok(s.file().resources.some(entry => entry.id === 'res-pixel-lab'));
-    const json = await s.run(['enroll', '--name', 'pixel-b', '--model', 'Pixel 8', '--udid', 'U-1', '--json', '--holder', 'tester'], { enroll: { ...s.seams, emit: () => { throw new Error('down'); } } });
+    const json = await s.run(['enroll', '--name', 'pixel-b', '--model', 'Pixel 8', '--serial', 'ABC123', '--json', '--holder', 'tester'], { enroll: { ...s.seams, emit: () => { throw new Error('down'); } } });
     assert.equal(JSON.parse(json.out[0]).event, false);
   } finally { s.cleanup(); }
 });

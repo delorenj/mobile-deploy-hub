@@ -18,27 +18,36 @@ import * as claims from './claims.mjs';
 import { generateCapabilities, validateEnrollmentInput, verifyDeviceIdentity } from './enroll-validation.mjs';
 
 export async function enrollDevice(request, context, seams = {}) {
-  const { name, identity, host, holder, why, via, display_name: displayName, request_id: requestId, verify = false } = request;
+  const { name, identity, holder, why, verify = false } = request;
   const problems = validateEnrollmentInput({ name, identity, holder, why });
   if (identity?.model === undefined) problems.push('a model is required (the Registry names a phone by its model)');
+  if (identity?.udid !== undefined) problems.push('iOS enrollment is unavailable; UDID cannot be enrolled as Android');
   if (verify && identity?.serial === undefined) problems.push('verification needs a serial: the phone is read by its adb serial');
   if (problems.length > 0) return { outcome: 'invalid', problems };
 
+  let verification;
   if (verify) {
-    const verification = await (seams.verify ?? verifyDeviceIdentity)(identity, { env: context.env });
+    verification = await (seams.verify ?? verifyDeviceIdentity)(identity, { env: context.env });
     if (!verification.verified) return { outcome: 'unverified', verification };
   }
 
   const existing = findEnrolled({ name, identity }, (seams.registryList ?? (() => claims.registryList({ audience: 'local' }, context).resources))());
-  if (existing) return { outcome: 'already', resource: existing };
+  if (existing) return { outcome: 'already', resource: existing, verification };
 
-  const body = {
+  const body = enrollmentBody(request);
+  if (seams.beforeWrite) await seams.beforeWrite(body, verification);
+  const answer = await (seams.registryWrite ?? (written => claims.registryWrite('add', { body: written }, context)))(body);
+  return { outcome: 'enrolled', resource: answer.body.resource, rev: answer.body.rev, verification };
+}
+
+// Reconstruct the identical idempotent add after an ambiguous send without persisting free-text input.
+export function enrollmentBody(request) {
+  const { name, identity, host, holder, why, via, display_name: displayName, request_id: requestId } = request;
+  return {
     actor: { holder, via }, kind: 'phone', name, host, identity, capabilities: generateCapabilities(identity), why,
     ...(displayName !== undefined ? { display_name: displayName } : {}),
     ...(requestId !== undefined ? { request_id: requestId } : {}),
   };
-  const answer = await (seams.registryWrite ?? (written => claims.registryWrite('add', { body: written }, context)))(body);
-  return { outcome: 'enrolled', resource: answer.body.resource, rev: answer.body.rev };
 }
 
 // The live record that already enrolls this name with this serial or UDID, or undefined. The same name with another identity is not it:
