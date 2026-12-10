@@ -13,6 +13,11 @@
 // --ack; a nak retries while the command remains in the seven-day stream. Conflicting correlation content receives invalid_request.
 // A command older than COMMAND_MAX_AGE_MS cannot start. Legacy in-flight writes without a verification marker stay unresolved unless found.
 //
+// Before anything is recorded each command is held to Bloodbank's whole check (`bb verify-envelope --schema`: the naming contract plus the
+// type's JSON Schema) and to this consumer's own rules. A command that fails either, or arrives expired, never claims its correlation: it
+// is answered under its own command id, so a corrected command under the same correlation is acted on. An identity mismatch emits
+// bloodbank.project.device.mismatch, caused by the command and sharing its correlation.
+//
 // Run as the event-driven user service mobile-deploy-hub-enroll.service (tools/hosts/units), which `mise run hosts:install` enables on
 // big-chungus. No timer: it is a consumer, not a schedule. A lost bus connection exits; systemd restarts it.
 import { spawnSync } from 'node:child_process';
@@ -33,6 +38,7 @@ export const TYPE = 'bloodbank.project.device.enroll';
 export const ENROLLED = 'bloodbank.project.device.enrolled';
 export const VERIFIED = 'bloodbank.project.device.verified';
 export const COLLISION = 'bloodbank.project.device.collision';
+export const MISMATCH = 'bloodbank.project.device.mismatch';
 export const STREAM = 'BLOODBANK_COMMANDS';
 export const DURABLE = 'mobile-deploy-hub-enroll';
 export const SUBJECT = 'bloodbank.cmd.project.device.enroll';
@@ -59,10 +65,13 @@ export const replyId = (commandId, state) => uuid5(`${TYPE}|reply|${commandId}|$
 // The id of the fact of `type` a command caused: one per (command, type), fixed before it is first published.
 export const factId = (commandId, type) => uuid5(`${type}|fact|${commandId}`);
 
+// Bloodbank's project rules (validate.py _PROJECT_ABS_PATH, _PROJECT_HOME_PATH) refuse these anywhere in a value, after '[' or a quote too.
+const PROJECT_PATHS = /(?<![\w.])\/(?:home|Users|root|tmp|var|etc|opt|srv|mnt)\/[^\s\])'"]*|(?<![\w./])~\/(?=[^\s/])[^\s\])'"]*/g;
+
 // One line for the bus: the first line, no absolute path, at most 300 characters. Never a stderr dump.
 export function oneLine(text) {
   const line = String(text ?? '').split('\n').map(part => part.trim()).find(Boolean) ?? 'no detail';
-  return line.replace(/(^|[\s(=:])\/[^\s):]+(?::\d+(?::\d+)?)?/g, '$1<path>').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 300);
+  return line.replace(/(^|[\s(=:])\/[^\s):]+(?::\d+(?::\d+)?)?/g, '$1<path>').replace(PROJECT_PATHS, '<path>').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 300);
 }
 
 // What identifies a command's content: sha256 over its type, idempotency key and data, keys sorted. The envelope time is left out, so a
@@ -87,6 +96,51 @@ export function poisonOf(envelope) {
 }
 
 const failed = (code, message, retryable) => ({ state: 'failed', error: { code, message: oneLine(message), retryable } });
+
+// The names a refusal may point at: the command's own envelope and data fields. Anything else in a refusal (an unknown key, a value) came
+// from the command, and a pairing code can hide in a key as well as a value.
+const KNOWN_FIELDS = new Set([
+  'specversion', 'id', 'type', 'kind', 'source', 'subject', 'time', 'datacontenttype', 'dataschema', 'schemaref', 'domain', 'producer', 'service',
+  'actor', 'agent_id', 'correlationid', 'causationid', 'command_id', 'idempotency_key', 'delivery', 'ordering_key', 'traceparent', 'tracestate',
+  'data', 'platform', 'device_name', 'model', 'serial', 'udid', 'display_name', 'host', 'why', 'requested_by',
+]);
+
+// Where Bloodbank's refusal points, in fixed words: a JSON Schema refusal names its location only while every step is a known field name,
+// and a contract refusal is reduced to its category. No text from the command reaches a reply, the journal or a log.
+export function refusalReason(reason) {
+  const text = String(reason ?? '');
+  const at = text.match(/JSON Schema validation against \S+ at (\S+?):/);
+  if (at) {
+    const steps = [];
+    for (const step of at[1].split('/')) { if (!KNOWN_FIELDS.has(step)) { steps.push('…'); break; } steps.push(step); }
+    return `the JSON Schema refused ${steps.join('/')}`;
+  }
+  if (/unknown field|outside the contract|payload is closed|additional properties/i.test(text)) return 'data carries field(s) outside the contract';
+  if (/absolute filesystem path/i.test(text)) return 'a value carries an absolute filesystem path';
+  if (/home-relative/i.test(text)) return 'a value carries a home-relative path';
+  if (/secret|credential|pairing/i.test(text)) return 'the command carries pairing or secret material';
+  const field = [...text.matchAll(/\bdata\.([a-z_]+)\b/g)].map(match => match[1]).find(name => KNOWN_FIELDS.has(name));
+  return `the command breaks the Bloodbank project contract${field ? ` at data.${field}` : ''}`;
+}
+
+export const bbPath = (env = process.env, home = homedir()) => env.HUB_BB || join(home, '.local/bin/bb');
+const CREDENTIAL = /(TOKEN|SECRET|PASSWORD|PASS|KEY|CREDENTIAL)/i;
+
+// Bloodbank's own verdict on an inbound envelope: `bb verify-envelope --schema` (core.validate.validate_envelope). Resolves {ok: true} or
+// {ok: false, reason}; throws when it cannot say (bb missing, timed out, or answering neither PASS nor FAIL), and the command then waits.
+export function bloodbankVerifier({ env = process.env, home = homedir(), run = spawnSync } = {}) {
+  return envelope => {
+    const bin = bbPath(env, home);
+    if (!existsSync(bin)) throw new Error(`bb is not installed at ${bin}`);
+    const clean = Object.fromEntries(Object.entries(env).filter(([name]) => !CREDENTIAL.test(name)));
+    const python = existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3';
+    const result = run(python, [bin, 'verify-envelope', '--schema'], { input: JSON.stringify(envelope), encoding: 'utf8', timeout: 30_000, env: clean });
+    const out = String(result.stdout ?? '');
+    if (result.status === 0 && out.startsWith('PASS')) return { ok: true };
+    if (result.status === 1 && out.startsWith('FAIL')) return { ok: false, reason: out.replace(/^FAIL [^:]*: /, '') };
+    throw new Error(`bb verify-envelope could not check the command (exit ${result.status ?? result.signal ?? result.error?.code})`);
+  };
+}
 const unavailable = (code, message) => ({ state: 'unavailable', error: { code, message: oneLine(message), retryable: false } });
 
 // The answer a command gets before anything is read or written, or null when it is to be run.
@@ -174,6 +228,35 @@ const verifiedFact = (resource, verified, now) => {
   return { type: VERIFIED, data: { ...published, timestamp: new Date(now()).toISOString() } };
 };
 
+// One value for a mismatch entry: a short single line, at most 128 characters, never a path; null stays null.
+const shown = value => (value === null || value === undefined ? null : oneLine(String(value)).slice(0, 128));
+
+// bloodbank.project.device.mismatch: what disagreed, against the phone (adb readback) or the Registry. Built only with at least one entry.
+const mismatchFact = (commandId, against, mismatches, { deviceId, host, deviceName, now }) => (mismatches.length === 0 ? [] : [{
+  type: MISMATCH,
+  data: {
+    device_name: deviceName, timestamp: new Date(now()).toISOString(), command_id: commandId, against,
+    mismatches: mismatches.slice(0, 8).map(({ field, expected, observed }) => ({ field, expected: shown(expected), observed: shown(observed) })),
+    ...(deviceId ? { device_id: deviceId } : {}), ...(host ? { host } : {}),
+  },
+}]);
+
+// What the phone reported against what the command named: the readback details first, else the verifier's own "<field> mismatch" lines.
+function deviceMismatches(data, verification) {
+  const details = verification?.details ?? {};
+  const out = [];
+  for (const field of ['serial', 'model']) {
+    if (data[field] === undefined) continue;
+    const line = (verification?.errors ?? []).find(error => new RegExp(`^${field} mismatch`).test(error));
+    const reported = Object.hasOwn(details, field) && details[field] !== undefined ? details[field] : undefined;
+    if (reported !== undefined ? reported !== data[field] : line !== undefined) {
+      const detected = line?.match(/detected (.*)$/)?.[1];
+      out.push({ field, expected: data[field] ?? null, observed: reported !== undefined ? reported : (detected && detected !== 'none' ? detected : null) });
+    }
+  }
+  return out;
+}
+
 const retiredOutcome = () => ({ outcome: failed('registry_refused', 'the device this command enrolled has since been retired in the Registry', false), facts: [] });
 
 // The marker is committed before the POST, not after a timeout: a crash while sending is ambiguous too.
@@ -196,7 +279,12 @@ async function run(envelope, deps, entry, save) {
       // A prior write may still have landed: do not report a contradictory failure for it.
       if (!already) return null;
       const local = resource.host === request.host && resource.identity?.serial === request.identity.serial;
-      return { outcome: failed('identity_mismatch', 'the verified device differs from the Registry identity or host', false), facts: local ? [verifiedFact(resource, false, now)] : [] };
+      const differs = [
+        ['name', request.name, resource.name], ['host', request.host, resource.host],
+        ['serial', request.identity.serial, resource.identity?.serial], ['model', request.identity.model, resource.identity?.model],
+      ].filter(([, expected, observed]) => expected !== observed).map(([field, expected, observed]) => ({ field, expected, observed: observed ?? null }));
+      const mismatch = mismatchFact(entry.command_id, 'registry', differs, { deviceId: resource.id, host: hostKey, deviceName: data.device_name, now });
+      return { outcome: failed('identity_mismatch', 'the verified device differs from the Registry identity or host', false), facts: [...mismatch, ...(local ? [verifiedFact(resource, false, now)] : [])] };
     }
     return {
       outcome: { state: 'confirmed', device_id: resource.id, already_enrolled: already },
@@ -239,12 +327,18 @@ async function run(envelope, deps, entry, save) {
   if (result.outcome === 'invalid') return { outcome: failed('invalid_request', 'the enrollment request is invalid', false), facts: [] };
   if (result.outcome === 'unverified') {
     const errors = result.verification.errors ?? [];
-    const mismatch = errors.some(error => /mismatch/.test(error));
+    // A field the phone read back differently (or not at all) is a mismatch; an adb failure is unreachable, whatever its words say.
+    const differences = deviceMismatches(data, result.verification);
+    const mismatch = differences.length > 0;
     // device.verified describes an existing Registry resource, not a speculative pre-enrollment identity.
     let resources;
     try { resources = deps.registryList(); } catch { resources = []; }
     const existing = resources.find(record => record.name === data.device_name && record.identity?.serial === data.serial && !record.retired_at && !record.seed_missing);
-    return { outcome: failed(mismatch ? 'identity_mismatch' : 'device_unreachable', mismatch ? 'device identity did not match' : 'device identity could not be read', !mismatch), facts: existing ? [verifiedFact(existing, false, now)] : [] };
+    const facts = [
+      ...(mismatch ? mismatchFact(entry.command_id, 'device', differences, { deviceId: existing?.id, host: hostKey, deviceName: data.device_name, now }) : []),
+      ...(existing ? [verifiedFact(existing, false, now)] : []),
+    ];
+    return { outcome: failed(mismatch ? 'identity_mismatch' : 'device_unreachable', mismatch ? 'device identity did not match' : 'device identity could not be read', !mismatch), facts };
   }
   const ours = result.resource.request_id === requestId;
   return complete(result.resource, result.outcome === 'already' && !ours, result.verification?.verified === true || entry.verified_before_write === true);
@@ -274,6 +368,16 @@ export async function handle(envelope, deps) {
     log(`HUB_ENROLL_POISON ${poison}`);
     return { verdict: 'term', why: poison };
   }
+  // Bloodbank's own check comes before anything is recorded; one that cannot answer leaves the command in the stream to try again.
+  let contractRefusal = null;
+  try {
+    if (typeof deps.verifyEnvelope !== 'function') throw new Error('no Bloodbank verifier is wired');
+    const checked = await deps.verifyEnvelope(envelope);
+    if (!checked?.ok) contractRefusal = failed('invalid_request', `Bloodbank refused the command: ${refusalReason(checked?.reason)}`, false);
+  } catch (error) {
+    log(`HUB_ENROLL_VALIDATOR ${envelope.command_id}: ${oneLine(error?.message ?? error)}`);
+    return { verdict: 'nak', delayMs: RETRY_MS, why: 'Bloodbank could not check the command' };
+  }
   // A uuid is case-insensitive: every lookup of this command (its record, its replies, the first command id) ignores case, and the
   // command keeps the spelling it was first stored under, so an upper-cased resend is the same command, never a second one.
   const lid = envelope.command_id.toLowerCase();
@@ -292,8 +396,39 @@ export async function handle(envelope, deps) {
     log(`HUB_ENROLL_CONFLICT ${id}: command_id reused across correlations`);
     return { verdict: 'ack', why: 'command_id reused with another correlation' };
   }
-  const legacy = Object.entries(entries).find(([storedKey, stored]) => !storedKey.startsWith('correlation:') && !storedKey.startsWith('invalid:') && stored.correlation?.toLowerCase() === envelope.correlationid.toLowerCase());
-  const key = priorKey ?? (journal.get(correlationKey) ? correlationKey : (invalidTime ? correlationKey : (legacy?.[0] ?? correlationKey)));
+  // A command this journal already accepted (started, or answered) keeps that judgement: a stricter check that arrived since cannot strand
+  // its in-flight Registry write or turn its recorded answer into a conflict.
+  const acceptedPrint = prior && (same(prior.command_id)
+    ? ((prior.pending === true || prior.state !== 'received' || Object.keys(prior.pending_replies ?? {}).length > 0) ? prior.fingerprint : undefined)
+    // A retry that joined the operation (its pending reply is recorded) shares the operation's content, so its fingerprint.
+    : (prior.replies?.[stored(prior.replies)]?.fingerprint ?? (stored(prior.pending_replies) ? prior.fingerprint : undefined)));
+  if (contractRefusal && acceptedPrint === print) {
+    log(`HUB_ENROLL_ACCEPTED_EARLIER ${id}: answered from its record, not refused again`);
+    contractRefusal = null;
+  }
+  const legacies = Object.entries(entries).filter(([storedKey, stored]) => !storedKey.startsWith('correlation:') && !storedKey.startsWith('invalid:') && stored.correlation?.toLowerCase() === envelope.correlationid.toLowerCase());
+  let legacy = legacies[0];
+  // A command refused before it could start (Bloodbank-invalid, outside this consumer's rules, or expired with nothing started under its
+  // correlation) is answered under its own command id and never claims the correlation.
+  const unstarted = contractRefusal ?? refusal(envelope, deps, false);
+  const correlationRecord = journal.get(`correlation:${envelope.correlationid.toLowerCase()}`);
+  const occupant = correlationRecord ?? (legacy ? legacy[1] : null);
+  const occupants = [...(correlationRecord ? [[`correlation:${envelope.correlationid.toLowerCase()}`, correlationRecord]] : []), ...legacies];
+  const releasable = record => record.state === 'done' && record.pending !== true && Object.keys(record.pending_replies ?? {}).length === 0
+    && !record.awaiting_registry && !record.legacy_uncertain && ['invalid_request', 'expired'].includes(record.outcome?.error?.code);
+  const isolated = !priorKey && (invalidTime || unstarted?.error?.code === 'invalid_request' || (unstarted?.error?.code === 'expired' && !occupant));
+  // A correlation an earlier command holds only with a refusal it got before starting (invalid or expired, never pending) is released to a
+  // new valid command: that record moves under its own command id, where its command ids still find it.
+  // Every record under the correlation must be such a refusal: one started operation (a legacy record among several, say) keeps it.
+  if (!priorKey && !isolated && occupants.length > 0 && occupants.every(([, record]) => releasable(record))) {
+    for (const [fromKey, record] of occupants) {
+      journal.move(fromKey, `invalid:${String(record.command_id).toLowerCase()}`);
+      log(`HUB_ENROLL_RELEASED ${record.command_id}: its ${record.outcome.error.code} answer no longer holds correlation ${envelope.correlationid}`);
+    }
+    legacy = undefined;
+  }
+  const isolatedKey = `invalid:${lid}`;
+  const key = priorKey ?? (isolated ? isolatedKey : (journal.get(correlationKey) ? correlationKey : (legacy?.[0] ?? correlationKey)));
   let entry = journal.get(key);
   const existed = entry !== null;
   // bb-emit derives a reply's id from (data.command_id, data.state) (replyId): a reply retried after a lost PubAck is the same message.
@@ -312,7 +447,7 @@ export async function handle(envelope, deps) {
       journal.put(key, entry);
     }
     const previousCommand = entry.replies[id];
-    const malformed = refusal(envelope, deps, true);
+    const malformed = contractRefusal ?? refusal(envelope, deps, true);
     if (previousCommand) {
       const conflict = previousCommand.fingerprint !== print || (malformed?.error?.code === 'invalid_request' && previousCommand.data?.error?.code !== 'invalid_request');
       const previousWasConflict = previousCommand.data?.error?.message === 'correlation already belongs to another request';
@@ -361,7 +496,7 @@ export async function handle(envelope, deps) {
     if (entry.state !== 'done') {
       let decided = null;
       const started = entry.pending === true || Object.keys(entry.pending_replies ?? {}).length > 0;
-      const refused = refusal(envelope, deps, started);
+      const refused = contractRefusal ?? refusal(envelope, deps, started);
       if (refused) decided = { outcome: refused, facts: [] };
       else {
         entry.pending_replies ??= {};
@@ -452,7 +587,7 @@ export async function serve({ env = process.env, log = line => process.stdout.wr
     throw error;
   }
   const deps = {
-    journal, hostKey, now, log, publish: publisher(env),
+    journal, hostKey, now, log, publish: publisher(env), verifyEnvelope: bloodbankVerifier({ env }),
     enroll: (request, seams) => enrollDevice(request, context, seams),
     registryWrite: body => claims.registryWrite('add', { body }, context),
     registryList: () => claims.registryList({ audience: 'local' }, context).resources,

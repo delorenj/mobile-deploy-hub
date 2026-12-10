@@ -64,15 +64,25 @@ The consumer is `tools/device/enroll-consumer.mjs`, run on big-chungus by the us
 installed release (`hosts:install` renders, restarts and reads it back). It pulls the durable `mobile-deploy-hub-enroll` on
 `BLOODBANK_COMMANDS`, one message at a time with explicit acks, and per command:
 
+0. **Holds the command to Bloodbank's own contract first.** `bb verify-envelope --schema` (the installed `~/.local/bin/bb`, or
+   `HUB_BB`) runs the full envelope JSON Schema and contract checks. A refusal is answered `failed invalid_request` ("Bloodbank refused
+   the command: …", in fixed words: a known field name at most, never a key or value the command carried) before anything is read
+   from a phone or written to the Registry. A command this journal already accepted (started, or answered) keeps that judgement
+   (`HUB_ENROLL_ACCEPTED_EARLIER`), so a stricter check never strands an in-flight Registry write. A check that cannot run (no `bb`,
+   a missing or unreadable registered schema, a crash, a timeout: `bb verify-envelope` exit 2 or anything but PASS/FAIL) logs `HUB_ENROLL_VALIDATOR <command_id>: <why>`, records nothing and naks,
+   so the command waits in the stream; a missing verifier is never a pass.
 1. **Refuses at once**, with no `pending`, what it cannot run: unknown keys or a bad request (`invalid_request`), a command older than
    900 s (`failed expired`, retryable; the bound Bloodbank's `streams.json` declares), iOS (`unavailable platform_unavailable`; MOBI-82
    owns the pairing journey) and another host (`unavailable host_unavailable`).
 2. Publishes **`pending`**, then runs `enrollDevice` with `verify` (the read-only adb identity check) and `via: control-surface`.
 3. Answers **`confirmed`** with `device_id`, `already_enrolled` and produced fact IDs, or **`failed`** with a typed error.
    A successful verification of an enrolled resource produces `device.verified`, and a new record also produces `device.enrolled`.
-   A failed verification emits `device.verified` only if the requested name and serial already identify a live Registry resource;
-   pre-enrollment mismatch has no registered device fact. A Registry identity clash emits `device.collision`.
-   The requested standalone mismatch fact remains an acceptance/contract discrepancy: no such type is registered; collision means a Registry clash.
+   Every mismatch emits **`device.mismatch`** (registered in Bloodbank since `399877b`), correlated to the command and caused by it
+   (`data.command_id` = `causationid`): `against: device` when the phone reports another model or serial than the command, `against:
+   registry` when the enrolled record disagrees with the command; `mismatches` lists each field with its expected and observed value
+   (null when the phone did not report it), never the adb diagnostics text or a filesystem path. It is decided from the readback
+   itself: an adb failure (whatever its words) is `device_unreachable`, retryable, with no mismatch fact. A failed verification also emits `device.verified` when the
+   requested name and serial already identify a live Registry resource. A Registry identity clash emits `device.collision`.
 
 Delivery is at least once. The private journal (0600, atomic, fail-closed on corruption) keys a logical operation by correlation, fingerprints
 its idempotency key and full command data, and records command-specific replies. A new command with the same correlation and same payload
@@ -86,6 +96,13 @@ in-flight entries without the verified-write marker also remain unresolved unles
 store the command payload; reconstructing a retry requires a matching redelivery. Retry has no delivery-count limit, but the command stream
 expires after seven days and there is no independent startup replay. A message that cannot be answered is terminated. The consumer writes
 `status.json` (ref, pid, subscription time) beside the journal once its durable exists; `hosts:install` reads it back.
+
+A command refused before it could start (Bloodbank-invalid, outside this consumer's rules, or expired while nothing is started under its
+correlation) is recorded under its own command id (`invalid:<command_id>`) and never claims the correlation, so a corrected command under
+the same correlation is acted on. A correlation an earlier release recorded with such a refusal is released the same way when a new valid
+command arrives, but only when every record under that correlation (legacy command-keyed ones included) is such a refusal: each
+moves under `invalid:<its command_id>` (`HUB_ENROLL_RELEASED <command_id>: ...`), where a resend of that
+command is still answered from it. A correlation with a started operation is never released.
 
 A command id is matched against every journal record before its time chooses a key, so a resend of one command with a corrected or broken
 time (or an upper-cased uuid) is answered from the record it already has: one command id gets one terminal outcome, and never runs twice. The started state

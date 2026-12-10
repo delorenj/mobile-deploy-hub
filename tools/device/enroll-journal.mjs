@@ -56,6 +56,16 @@ export class Journal {
     this.#write();
   }
 
+  // Re-keys a record in one write: there is never a file with both keys or neither.
+  move(from, to) {
+    const entry = this.#entries[from];
+    if (!entry) return;
+    delete this.#entries[from];
+    this.#entries[to] = { ...entry, updated_at: new Date(this.#now()).toISOString() };
+    this.#prune();
+    this.#write();
+  }
+
   entries() { return structuredClone(this.#entries); }
 
   // Retain every finished record through the stream retention window; never cap by count.

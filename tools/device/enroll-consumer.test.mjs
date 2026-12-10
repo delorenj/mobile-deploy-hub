@@ -14,7 +14,7 @@ import { ROUTES, handle as api } from '../hub-api/routes.mjs';
 import * as claims from './claims.mjs';
 import { enrollDevice } from './enroll.mjs';
 import { replyId } from './enroll-consumer.mjs';
-import { COMMAND_MAX_AGE_MS, CONSUMER_CONFIG, DURABLE, ENROLLED, EXIT_JOURNAL_CORRUPT, JOURNAL_CORRUPT, SUBJECT, TYPE, factId, fingerprint, handle, oneLine, poisonOf, serve, uuid5 } from './enroll-consumer.mjs';
+import { COMMAND_MAX_AGE_MS, CONSUMER_CONFIG, DURABLE, ENROLLED, MISMATCH, bloodbankVerifier, EXIT_JOURNAL_CORRUPT, JOURNAL_CORRUPT, SUBJECT, TYPE, factId, fingerprint, handle, oneLine, poisonOf, refusalReason, serve, uuid5 } from './enroll-consumer.mjs';
 import { findEnrolled } from './enroll.mjs';
 import { verifyDeviceIdentity } from './enroll-validation.mjs';
 import { Journal, KEEP_MS } from './enroll-journal.mjs';
@@ -72,7 +72,7 @@ function scratch({ verify, publishFails = () => false, enrollThrows = null } = {
   const logs = [];
   const journal = new Journal({ file: join(root, 'state/journal.json'), now, log: line => logs.push(line) });
   const deps = {
-    journal, hostKey: 'linux', now, log: line => logs.push(line), publish,
+    journal, hostKey: 'linux', now, log: line => logs.push(line), publish, verifyEnvelope: () => ({ ok: true }),
     enroll: (request, seams = {}) => { if (enrollThrows) throw enrollThrows(); return enrollDevice(request, context, { ...seams, verify: verifySeam }); },
     registryWrite: body => claims.registryWrite('add', { body }, context),
     registryList: () => claims.registryList({ audience: 'local' }, context).resources,
@@ -344,11 +344,17 @@ test('MOBI-60: failure verifying an existing resource emits a correlated verifie
   try {
     await enrollDevice({ name: 'pixel-lab', identity: { model: 'SM-S948U', serial: SERIAL }, host: 'linux', holder: 'tester', why: 'x', via: 'cli' }, s.context);
     assert.equal((await handle(command(), s.deps)).why, 'failed');
-    const [fact] = s.facts();
+    const [mismatch, fact] = s.facts();
+    assert.equal(mismatch.type, MISMATCH);
+    assert.deepEqual(mismatch.data.mismatches, [{ field: 'model', expected: 'SM-S948U', observed: null }], 'nothing reported is null, never the diagnostics');
+    assert.equal(mismatch.data.device_id, fact.data.device_id, 'the Registry record involved');
     assert.equal(fact.type, 'bloodbank.project.device.verified');
     assert.equal(fact.data.result, 'failure');
-    assert.equal(fact.correlation, CORR);
-    assert.equal(fact.causation, CID);
+    for (const each of [mismatch, fact]) {
+      assert.equal(each.correlation, CORR);
+      assert.equal(each.causation, CID);
+    }
+    assert.deepEqual(s.replies().at(-1).data.event_ids, [mismatch.id, fact.id]);
     assert.doesNotMatch(JSON.stringify(s.published), /private diagnostics/);
   } finally { s.cleanup(); }
 });
@@ -570,9 +576,16 @@ test('MOBI-60 review: an existing stale model does not earn a success fact or a 
     assert.equal(s.replies().at(-1).data.error.code, 'identity_mismatch');
     assert.deepEqual(s.deps.registryList().find(r => r.name === 'pixel-lab'), before);
     assert.equal(s.writes.length, count);
-    assert.deepEqual(s.facts().map(f => [f.type, f.data.result]), [['bloodbank.project.device.verified', 'failure']]);
-    assert.equal(s.facts()[0].correlation, CORR);
-    assert.equal(s.facts()[0].causation, CID);
+    assert.deepEqual(s.facts().map(f => [f.type, f.data.result]), [[MISMATCH, undefined], ['bloodbank.project.device.verified', 'failure']]);
+    const [mismatch] = s.facts();
+    assert.deepEqual({ ...mismatch.data, timestamp: 'x' }, {
+      device_name: 'pixel-lab', timestamp: 'x', command_id: CID, against: 'registry', device_id: before.id, host: 'linux',
+      mismatches: [{ field: 'model', expected: 'NewModel', observed: 'OldModel' }],
+    });
+    for (const fact of s.facts()) {
+      assert.equal(fact.correlation, CORR);
+      assert.equal(fact.causation, CID);
+    }
   } finally { s.cleanup(); }
 });
 
@@ -600,7 +613,7 @@ test('MOBI-60: the same name and identity already enrolled is confirmed with alr
   } finally { s.cleanup(); }
 });
 
-test('MOBI-60: a phone that reads back as another is failed identity_mismatch before anything is written, with no fact', async () => {
+test('MOBI-60: a phone that reads back as another is failed identity_mismatch before anything is written, with a correlated mismatch fact', async () => {
   const s = scratch();
   try {
     await handle(command({ serial: 'OTHER999' }), s.deps);
@@ -608,7 +621,17 @@ test('MOBI-60: a phone that reads back as another is failed identity_mismatch be
     assert.equal(failed.state, 'failed');
     assert.deepEqual(failed.error, { code: 'identity_mismatch', message: 'device identity did not match', retryable: false });
     assert.equal(s.writes.length, 0);
-    assert.equal(s.facts().length, 0);
+    const [mismatch, ...rest] = s.facts();
+    assert.deepEqual(rest, []);
+    assert.equal(mismatch.type, MISMATCH);
+    assert.equal(mismatch.id, factId(CID, MISMATCH));
+    assert.equal(mismatch.correlation, CORR, 'the command correlation');
+    assert.equal(mismatch.causation, CID, 'caused by the command');
+    assert.deepEqual({ ...mismatch.data, timestamp: 'x' }, {
+      device_name: 'pixel-lab', timestamp: 'x', command_id: CID, against: 'device', host: 'linux',
+      mismatches: [{ field: 'serial', expected: 'OTHER999', observed: SERIAL }],
+    });
+    assert.deepEqual(failed.event_ids, [mismatch.id]);
   } finally { s.cleanup(); }
 });
 
@@ -757,6 +780,213 @@ test('MOBI-60 journal: a corrupt journal fails closed; finished records age out'
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+// MOBI-60 return (2026-12-10 15:48): Bloodbank-invalid commands are rejected before anything is recorded, an invalid first command never
+// holds its correlation, and a corrected command under that correlation is acted on.
+const OTHER = 'b8f1f7d1-2244-4d22-8a01-112233445566';
+const corrected = (data = {}) => command(data, { id: OTHER, command_id: OTHER });
+
+test('MOBI-60 return: a Bloodbank-invalid command is refused before registration and a corrected one under its correlation enrolls', async () => {
+  const s = scratch();
+  try {
+    const checked = [];
+    s.deps.verifyEnvelope = envelope => { checked.push(envelope.command_id); return envelope.command_id === CID ? { ok: false, reason: "envelope failed JSON Schema validation against device.enroll.json at traceparent: 'bad' does not match" } : { ok: true }; };
+    assert.deepEqual(await handle(command(), s.deps), { verdict: 'ack', why: 'failed' });
+    const refused = s.replies().at(-1).data;
+    assert.deepEqual(refused.error, { code: 'invalid_request', message: 'Bloodbank refused the command: the JSON Schema refused traceparent', retryable: false });
+    assert.equal(s.replies().length, 1, 'no pending: nothing started');
+    assert.equal(s.verified.length, 0, 'no adb read');
+    assert.equal(s.writes.length, 0, 'no Registry write');
+    assert.equal(s.journal.get(`correlation:${CORR}`), null, 'the invalid command never claims its correlation');
+    assert.equal(s.journal.get(`invalid:${CID}`).outcome.error.code, 'invalid_request');
+    assert.doesNotMatch(JSON.stringify(s.published), /'bad'/, 'no command value is echoed');
+
+    assert.deepEqual(await handle(corrected(), s.deps), { verdict: 'ack', why: 'confirmed' });
+    assert.equal(s.writes.length, 1);
+    const confirmed = s.replies().at(-1).data;
+    assert.equal(confirmed.command_id, OTHER);
+    assert.equal(s.journal.get(`correlation:${CORR}`).command_id, OTHER);
+
+    const before = s.published.length;
+    assert.deepEqual(await handle(command(), s.deps), { verdict: 'ack', why: 'failed' }, 'the invalid command keeps its one answer');
+    assert.equal(s.published.length, before);
+    assert.equal(s.writes.length, 1);
+    assert.deepEqual(checked, [CID, OTHER, CID]);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 return: a command outside this consumer\'s rules no longer blocks the corrected command under its correlation', async () => {
+  const s = scratch();
+  try {
+    await handle(command({ pairing_code: '482915' }), s.deps);
+    assert.equal(s.replies().at(-1).data.error.code, 'invalid_request');
+    assert.equal(s.journal.get(`correlation:${CORR}`), null);
+    assert.deepEqual(await handle(corrected(), s.deps), { verdict: 'ack', why: 'confirmed' });
+    assert.equal(s.facts().filter(fact => fact.type === ENROLLED).length, 1);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 return: an expired first command never started, so a fresh resend under its correlation enrolls', async () => {
+  const s = scratch();
+  try {
+    s.tick(COMMAND_MAX_AGE_MS + 1000);
+    await handle(command(), s.deps);
+    assert.equal(s.replies().at(-1).data.error.code, 'expired');
+    const fresh = command({}, { id: OTHER, command_id: OTHER, time: new Date(T0 + COMMAND_MAX_AGE_MS + 2000).toISOString() });
+    assert.deepEqual(await handle(fresh, s.deps), { verdict: 'ack', why: 'confirmed' }, 'retryable: true means a resend can act');
+    assert.equal(s.writes.length, 1);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 return: a correlation an earlier release recorded with a refusal is released to a corrected command', async () => {
+  const s = scratch();
+  try {
+    // What v1.2.87 wrote for an invalid first command: the refusal under the correlation itself.
+    s.journal.put(`correlation:${CORR}`, {
+      command_id: CID, fingerprint: fingerprint(command({ pairing_code: '1' })), device_name: 'pixel-lab', correlation: CORR, received_at: new Date(T0).toISOString(),
+      state: 'done', pending: false, facts: [], reply: null,
+      outcome: { state: 'failed', error: { code: 'invalid_request', message: 'data carries field(s) outside the contract (1); the payload is closed', retryable: false }, timestamp: new Date(T0).toISOString() },
+      replies: { [CID]: { fingerprint: fingerprint(command({ pairing_code: '1' })), data: { command_id: CID, state: 'failed', error: { code: 'invalid_request', message: 'data carries field(s) outside the contract (1); the payload is closed', retryable: false } }, published: true } },
+    });
+    assert.deepEqual(await handle(corrected(), s.deps), { verdict: 'ack', why: 'confirmed' });
+    assert.ok(s.logs.some(line => line.startsWith(`HUB_ENROLL_RELEASED ${CID}`)));
+    assert.equal(s.journal.get(`invalid:${CID}`).outcome.error.code, 'invalid_request', 'the old answer is kept under its own command id');
+    const before = s.published.length;
+    assert.deepEqual(await handle(command({ pairing_code: '1' }), s.deps), { verdict: 'ack', why: 'failed' });
+    assert.equal(s.published.length, before, 'its command is still answered from its record, never run');
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 return: a command Bloodbank cannot check waits in the stream and nothing is recorded', async () => {
+  const s = scratch();
+  try {
+    s.deps.verifyEnvelope = () => { throw new Error('bb is not installed at /home/x/.local/bin/bb'); };
+    assert.deepEqual(await handle(command(), s.deps), { verdict: 'nak', delayMs: 30_000, why: 'Bloodbank could not check the command' });
+    assert.deepEqual(s.published, []);
+    assert.deepEqual(s.journal.entries(), {});
+    assert.ok(s.logs.some(line => line === `HUB_ENROLL_VALIDATOR ${CID}: bb is not installed at <path>`));
+    delete s.deps.verifyEnvelope;
+    assert.equal((await handle(command(), s.deps)).verdict, 'nak', 'no verifier wired is no check, never a pass');
+  } finally { s.cleanup(); }
+});
+
+const BB = process.env.HUB_TEST_BB ?? join(process.env.HOME ?? '', 'code/33GOD/bloodbank/bin/bb');
+test('MOBI-60 return: the real Bloodbank check refuses what the consumer\'s own rules miss, end to end', { skip: !existsSync(BB) && 'no bloodbank checkout' }, async () => {
+  const verify = bloodbankVerifier({ env: { PATH: process.env.PATH, HUB_BB: BB } });
+  assert.deepEqual(verify(command()), { ok: true });
+  const badTrace = verify(command({}, { traceparent: 'bad' }));
+  assert.equal(badTrace.ok, false);
+  assert.match(badTrace.reason, /traceparent/);
+  assert.equal(verify(command({ pairing_code: '1' })).ok, false);
+  assert.throws(() => bloodbankVerifier({ env: { HUB_BB: '/nonexistent/bb' } })(command()), /bb is not installed/);
+  const s = scratch();
+  try {
+    s.deps.verifyEnvelope = verify;
+    assert.deepEqual(await handle(command({}, { traceparent: 'bad' }), s.deps), { verdict: 'ack', why: 'failed' });
+    assert.equal(s.replies().at(-1).data.error.message, 'Bloodbank refused the command: the JSON Schema refused traceparent');
+    assert.equal(s.writes.length + s.verified.length, 0);
+    assert.deepEqual(await handle(corrected(), s.deps), { verdict: 'ack', why: 'confirmed' });
+  } finally { s.cleanup(); }
+});
+
+// MOBI-60 return review (2026-12-10): seven confirmed findings, one regression each.
+test('MOBI-60 return review: an in-flight command a stricter check now refuses still finishes its Registry write', async () => {
+  const s = scratch({ verify: async () => assert.fail('no adb read: the write was already verified') });
+  try {
+    s.journal.put(`correlation:${CORR}`, { protocol: 2, command_id: CID, fingerprint: fingerprint(command()), device_name: 'pixel-lab', correlation: CORR, received_at: new Date(T0 + 1000).toISOString(), state: 'working', pending: true, awaiting_registry: true, verified_before_write: true, facts: [], reply: null, replies: {}, pending_replies: { [CID]: { data: {}, published: true } } });
+    s.deps.verifyEnvelope = () => ({ ok: false, reason: "envelope failed JSON Schema validation against device.enroll.json at traceparent: 'bad' does not match" });
+    assert.deepEqual(await handle(command(), s.deps), { verdict: 'ack', why: 'confirmed' });
+    assert.equal(s.writes.length, 1, 'the journaled add is repeated once, never stranded');
+    assert.ok(s.logs.some(line => line.startsWith(`HUB_ENROLL_ACCEPTED_EARLIER ${CID}`)));
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 return review: a retry that joined an unresolved operation is never refused by a stricter check', async () => {
+  const s = scratch();
+  try {
+    s.journal.put(`correlation:${CORR}`, { protocol: 2, command_id: CID, fingerprint: fingerprint(command()), device_name: 'pixel-lab', correlation: CORR, received_at: new Date(T0 + 1000).toISOString(), state: 'working', pending: true, awaiting_registry: true, verified_before_write: true, facts: [], reply: null, replies: {},
+      pending_replies: { [CID]: { data: {}, published: true }, [OTHER]: { data: { command_id: OTHER, state: 'pending' }, published: true } } });
+    s.deps.registryWrite = async () => { throw Object.assign(new Error('down'), { code: 'HUB_API_DOWN' }); };
+    s.deps.verifyEnvelope = envelope => (envelope.command_id === OTHER ? { ok: false, reason: "envelope failed JSON Schema validation against device.enroll.json at traceparent: 'bad'" } : { ok: true });
+    assert.equal((await handle(corrected(), s.deps)).verdict, 'nak', 'it waits with its operation');
+    assert.deepEqual(s.replies(), [], 'no terminal refusal beside an unresolved write');
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 return review: a correlation is released only when every record under it is a refusal', async () => {
+  const THIRD = 'b8f1f7d1-2244-4d22-8a01-112233445577';
+  const s = scratch();
+  try {
+    const at = new Date(T0).toISOString();
+    s.journal.put(CID, { command_id: CID, fingerprint: fingerprint(command()), device_name: 'pixel-lab', correlation: CORR, received_at: at, state: 'done', pending: false, facts: [], reply: null, replies: {},
+      outcome: { state: 'failed', error: { code: 'expired', message: 'x', retryable: true }, timestamp: at } });
+    s.journal.put(THIRD, { command_id: THIRD, fingerprint: fingerprint(command({ model: 'Other' })), device_name: 'pixel-lab', correlation: CORR, received_at: at, state: 'working', pending: true, awaiting_registry: true, facts: [], reply: null, replies: {} });
+    await handle(corrected(), s.deps);
+    assert.ok(!s.logs.some(line => line.startsWith('HUB_ENROLL_RELEASED')), 'a started legacy operation keeps the correlation');
+    assert.equal(s.writes.length + s.verified.length, 0, 'no second operation starts beside it');
+    assert.notEqual(s.journal.get(CID), null);
+  } finally { s.cleanup(); }
+});
+
+const BB_HERE = process.env.HUB_TEST_BB ?? join(process.env.HOME ?? '', 'code/33GOD/bloodbank/bin/bb');
+test('MOBI-60 return review: a missing registered schema is "cannot check", so the command waits', { skip: !existsSync(BB_HERE) && 'no bloodbank checkout' }, async () => {
+  const verify = bloodbankVerifier({ env: { PATH: process.env.PATH, HUB_BB: BB_HERE, BLOODBANK_SCHEMAS_DIR: '/nonexistent-bloodbank-schemas' } });
+  assert.throws(() => verify(command()), /could not check/);
+  const s = scratch();
+  try {
+    s.deps.verifyEnvelope = verify;
+    assert.equal((await handle(command(), s.deps)).verdict, 'nak');
+    assert.deepEqual(s.published, []);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 return review: a refusal never carries the command\'s keys or values', { skip: !existsSync(BB_HERE) && 'no bloodbank checkout' }, async () => {
+  assert.equal(refusalReason('envelope failed JSON Schema validation against device.enroll.json at data/482915: Additional properties'), 'the JSON Schema refused data/…');
+  assert.equal(refusalReason("project data.482915 contains an absolute filesystem path ('/tmp/')"), 'a value carries an absolute filesystem path');
+  const verify = bloodbankVerifier({ env: { PATH: process.env.PATH, HUB_BB: BB_HERE } });
+  const s = scratch();
+  try {
+    s.deps.verifyEnvelope = verify;
+    await handle(command({ 482915: '/tmp/x' }), s.deps);
+    const text = JSON.stringify([s.published, s.journal.entries(), s.logs]);
+    assert.doesNotMatch(text, /482915|\/tmp\/x/);
+    assert.equal(s.replies().at(-1).data.error.code, 'invalid_request');
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 return review: a phone that reports no model is a mismatch with a correlated fact (observed null)', async () => {
+  const s = scratch({ verify: async () => ({ verified: false, details: { serial: SERIAL, model: null }, errors: ['model readback missing'] }) });
+  try {
+    await handle(command(), s.deps);
+    const reply = s.replies().at(-1).data;
+    assert.equal(reply.error.code, 'identity_mismatch');
+    const [fact] = s.facts();
+    assert.equal(fact.type, MISMATCH);
+    assert.deepEqual(fact.data.mismatches, [{ field: 'model', expected: 'SM-S948U', observed: null }]);
+    assert.deepEqual(reply.event_ids, [fact.id]);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 return review: an adb failure that says "mismatch" is unreachable, not an identity mismatch', async () => {
+  const s = scratch({ verify: async () => ({ verified: false, details: {}, errors: ['device verification failed: adb server version mismatch'] }) });
+  try {
+    await handle(command(), s.deps);
+    const { error } = s.replies().at(-1).data;
+    assert.equal(error.code, 'device_unreachable');
+    assert.equal(error.retryable, true);
+    assert.deepEqual(s.facts(), []);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 return review: a readback carrying a path is published without it', async () => {
+  const s = scratch({ verify: async () => ({ verified: false, details: { serial: SERIAL, model: '[/home/example] ~/x' }, errors: ['model mismatch: expected SM-S948U, detected [/home/example] ~/x'] }) });
+  try {
+    await handle(command(), s.deps);
+    const [fact] = s.facts();
+    assert.equal(fact.data.mismatches[0].observed, '[<path>] <path>');
+    assert.doesNotMatch(JSON.stringify(s.published), /\/home\/|~\//);
+  } finally { s.cleanup(); }
+});
+
 // The contract itself: what the consumer publishes must pass Bloodbank's bb-emit --check (schema + stdlib contract). Skipped where no
 // bloodbank checkout is present (a CI runner without one).
 const BB_EMIT = process.env.HUB_TEST_BB_EMIT ?? join(process.env.HOME ?? '', 'code/33GOD/bloodbank/bin/bb-emit');
@@ -771,6 +1001,10 @@ test('MOBI-60 contract: every reply and fact the consumer builds passes bb-emit 
     ['ios', s => handle(command({ platform: 'ios', serial: undefined }), s.deps)],
     ['expired', s => { s.tick(COMMAND_MAX_AGE_MS + 1000); return handle(command(), s.deps); }],
     ['pairing code', s => handle(command({ pairing_code: '1' }), s.deps)],
+    ['missing model readback', async s => { s.deps.enroll = (r, seams) => enrollDevice(r, s.context, { ...seams, verify: async () => ({ verified: false, details: { serial: SERIAL, model: null }, errors: ['model readback missing'] }) }); await handle(command(), s.deps); }],
+    ['path in readback', async s => { s.deps.enroll = (r, seams) => enrollDevice(r, s.context, { ...seams, verify: async () => ({ verified: false, details: { serial: SERIAL, model: '[/home/example]' }, errors: ['model mismatch'] }) }); await handle(command(), s.deps); }],
+    ['bloodbank-invalid then corrected', async s => { s.deps.verifyEnvelope = e => (e.command_id === CID ? { ok: false, reason: 'x' } : { ok: true }); await handle(command(), s.deps); await handle(corrected(), s.deps); }],
+    ['registry mismatch', async s => { await enrollDevice({ name: 'pixel-lab', identity: { model: 'OldModel', serial: SERIAL }, host: 'linux', holder: 'tester', why: 'x', via: 'cli' }, s.context); s.deps.enroll = (r, seams) => enrollDevice(r, s.context, { ...seams, verify: async identity => ({ verified: true, details: { model: identity.model, serial: identity.serial }, errors: [] }) }); await handle(command({ model: 'NewModel' }), s.deps); }],
     ['upper-cased resend of an unfinished command', async s => {
       const publish = s.deps.publish;
       let down = true;
