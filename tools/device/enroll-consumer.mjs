@@ -15,11 +15,14 @@
 //
 // Run as the event-driven user service mobile-deploy-hub-enroll.service (tools/hosts/units), which `mise run hosts:install` enables on
 // big-chungus. No timer: it is a consumer, not a schedule. A lost bus connection exits; systemd restarts it.
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { bbEmit, emittedIds } from '../ci/lib/announce.mjs';
+import { retirement } from '../registry/match.mjs';
 import * as claims from './claims.mjs';
 import { enrollDevice, enrollmentBody, findRequested } from './enroll.mjs';
 import { createEnrollmentEvent, createVerificationEvent } from './enroll-events.mjs';
@@ -167,6 +170,8 @@ const verifiedFact = (resource, verified, now) => {
   return { type: VERIFIED, data: { ...published, timestamp: new Date(now()).toISOString() } };
 };
 
+const retiredOutcome = () => ({ outcome: failed('registry_refused', 'the device this command enrolled has since been retired in the Registry', false), facts: [] });
+
 // The marker is committed before the POST, not after a timeout: a crash while sending is ambiguous too.
 // The exact write body is reconstructed from redelivery after fingerprint verification, never journaled.
 async function run(envelope, deps, entry, save) {
@@ -193,12 +198,15 @@ async function run(envelope, deps, entry, save) {
     };
   };
   const mine = requested(requestId, deps);
+  // The record this command's own add made, since retired or seed-missing, is no enrollment: answer that, never confirmed.
+  if (mine && retirement(mine) !== null) return retiredOutcome();
   if (mine) return complete(mine, false, entry.verified_before_write === true);
   if (entry.legacy_uncertain) return null;
   if (entry.awaiting_registry) {
     try {
       const answer = await deps.registryWrite(enrollmentBody(request));
       if (answer.body.resource?.request_id !== requestId) return null;
+      if (retirement(answer.body.resource) !== null) return retiredOutcome();
       return complete(answer.body.resource, false, entry.verified_before_write === true);
     } catch {
       // Even a later refusal or down response cannot fence the original in-flight request.
@@ -265,13 +273,15 @@ export async function handle(envelope, deps) {
   const correlationKey = invalidTime ? `invalid:${id.toLowerCase()}` : `correlation:${envelope.correlationid.toLowerCase()}`;
   // Preserve previously installed command-keyed journal outcomes during migration.
   const entries = journal.entries();
-  const prior = Object.values(entries).find(stored => stored.command_id?.toLowerCase() === id.toLowerCase() || Object.hasOwn(stored.replies ?? {}, id) || Object.hasOwn(stored.pending_replies ?? {}, id));
+  // A command id is resolved against every record before the time picks a key: a resend with a corrected (or broken) time is the same
+  // command, answered from the record it already has, never run a second time or given a second terminal outcome.
+  const [priorKey, prior] = Object.entries(entries).find(([, stored]) => stored.command_id?.toLowerCase() === id.toLowerCase() || Object.hasOwn(stored.replies ?? {}, id) || Object.hasOwn(stored.pending_replies ?? {}, id)) ?? [];
   if (prior && prior.correlation?.toLowerCase() !== envelope.correlationid.toLowerCase()) {
     log(`HUB_ENROLL_CONFLICT ${id}: command_id reused across correlations`);
     return { verdict: 'ack', why: 'command_id reused with another correlation' };
   }
   const legacy = Object.entries(entries).find(([storedKey, stored]) => !storedKey.startsWith('correlation:') && !storedKey.startsWith('invalid:') && stored.correlation?.toLowerCase() === envelope.correlationid.toLowerCase());
-  const key = journal.get(correlationKey) ? correlationKey : (invalidTime ? correlationKey : (legacy?.[0] ?? correlationKey));
+  const key = priorKey ?? (journal.get(correlationKey) ? correlationKey : (invalidTime ? correlationKey : (legacy?.[0] ?? correlationKey)));
   let entry = journal.get(key);
   const existed = entry !== null;
   const reply = data => deps.publish({ type: TYPE, kind: 'reply', data, correlation: envelope.correlationid, causation: id });
@@ -328,12 +338,16 @@ export async function handle(envelope, deps) {
     }
     if (entry.state !== 'done') {
       let decided = null;
-      const refused = refusal(envelope, deps, entry.pending === true);
+      const started = entry.pending === true || Object.keys(entry.pending_replies ?? {}).length > 0;
+      const refused = refusal(envelope, deps, started);
       if (refused) decided = { outcome: refused, facts: [] };
       else {
         entry.pending_replies ??= {};
         if (!entry.pending_replies[id]) {
           entry.pending_replies[id] = { data: { ...replyBase(envelope, deps.hostKey), state: 'pending', timestamp: new Date(now()).toISOString() }, published: Boolean(legacy && entry.pending && id === entry.command_id) };
+          // Started is durable before pending can reach the bus: a crash after saying pending never turns into expired.
+          entry.pending = true;
+          entry.state = 'working';
           journal.put(key, entry);
         }
         if (!entry.pending_replies[id].published) {
@@ -389,16 +403,32 @@ export function writeStatus(dir, status) {
   renameSync(`${file}.part`, file);
 }
 
+// systemd's RestartPreventExitStatus: a corrupt journal stops the unit instead of restarting it every RestartSec (and alerting each time).
+export const JOURNAL_CORRUPT = 'HUB_ENROLL_JOURNAL_CORRUPT';
+export const EXIT_JOURNAL_CORRUPT = 78;
+
+function ntfyAlert(message) {
+  const bin = join(homedir(), '.local', 'bin', 'ntfy-alert');
+  if (existsSync(bin)) spawnSync(bin, ['--title', 'mobile-deploy-hub enroll consumer', message], { timeout: 30_000 });
+}
+
 export const CONSUMER_CONFIG = Object.freeze({
   filter_subject: SUBJECT, deliver_policy: 'all', ack_wait: 120e9, max_deliver: -1, max_ack_pending: 1,
 });
 
 // The service: connect, make sure the durable exists, say so, then pull one command at a time until the connection drops.
-export async function serve({ env = process.env, log = line => process.stdout.write(`${line}\n`), connect = Nats.connect, now = Date.now } = {}) {
+export async function serve({ env = process.env, log = line => process.stdout.write(`${line}\n`), connect = Nats.connect, now = Date.now, alert = ntfyAlert } = {}) {
   const dir = stateDir(env);
   const hostKey = claims.hostKey({ env });
   const context = { env };
-  const journal = new Journal({ file: join(dir, 'journal.json'), now, log });
+  let journal;
+  try { journal = new Journal({ file: join(dir, 'journal.json'), now, log }); } catch (error) {
+    if (error?.code !== JOURNAL_CORRUPT) throw error;
+    const line = `${JOURNAL_CORRUPT} ${join(dir, 'journal.json')} cannot be read; the consumer stays stopped (commands wait in ${STREAM}). Restore it: docs/mobi8-device-enrollment.md "A corrupt journal"`;
+    log(line);
+    alert(line);
+    throw error;
+  }
   const deps = {
     journal, hostKey, now, log, publish: publisher(env),
     enroll: (request, seams) => enrollDevice(request, context, seams),
@@ -430,6 +460,6 @@ export async function serve({ env = process.env, log = line => process.stdout.wr
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   serve().catch(error => {
     process.stderr.write(`HUB_ENROLL_STOPPED ${oneLine(error?.message ?? error)}\n`);
-    process.exit(1);
+    process.exit(error?.code === JOURNAL_CORRUPT ? EXIT_JOURNAL_CORRUPT : 1);
   });
 }

@@ -87,9 +87,29 @@ store the command payload; reconstructing a retry requires a matching redelivery
 expires after seven days and there is no independent startup replay. A message that cannot be answered is terminated. The consumer writes
 `status.json` (ref, pid, subscription time) beside the journal once its durable exists; `hosts:install` reads it back.
 
+A command id is matched against every journal record before its time chooses a key, so a resend of one command with a corrected or broken
+time is answered from the record it already has: one command id gets one terminal outcome, and never runs twice. The started state
+(`pending`) is saved before the `pending` reply is published, so a crash right after saying `pending` finishes the command on redelivery
+instead of answering it `expired`. A record this command's own add made but that has since been retired (or gone seed-missing) is answered
+`failed registry_refused`, never confirmed.
+
+### A corrupt journal
+
+The consumer refuses to start without its prior outcomes. It logs `HUB_ENROLL_JOURNAL_CORRUPT <path> ...`, sends one `ntfy-alert`, and
+exits 78; the unit's `RestartPreventExitStatus=78` keeps it stopped instead of restarting it every 5 s. Commands wait in
+`BLOODBANK_COMMANDS` (seven days) on the durable. To restore:
+
+1. Keep the evidence: `cp ~/.local/state/mobile-deploy-hub/enroll/journal.json{,.corrupt-$(date +%s)}` (outside any repo).
+2. Repair it if the damage is a torn tail (it is one `{"version":1,"entries":{...}}` object), or move it aside to start empty. An empty
+   journal is safe for commands whose Registry add has not happened; for one that was in flight, the request id (the first command id)
+   still finds its Registry record, so the add is not repeated, but its earlier replies may be published again.
+3. `systemctl --user restart mobile-deploy-hub-enroll.service` and check `journalctl --user -u mobile-deploy-hub-enroll -n 20` for
+   `HUB_ENROLL_READY`.
+
 ## Files
 
-- `tools/device/hub-device.mjs`: the `enroll` verb (`enrollCommand`) and its flags.
+- `tools/device/hub-device.mjs`: the `enroll` verb (`enrollCommand`) and its flags. `enroll` takes an Android phone by `--serial`;
+  `--udid` is refused (it would register an iOS device with Android capabilities): add an iOS device with `hub-device registry add --udid`.
 - `tools/device/enroll.mjs`: `enrollDevice`, the one enrollment path both front doors call.
 - `tools/device/enroll-consumer.mjs`, `enroll-journal.mjs`, `lib/nats.mjs`: the Bloodbank command consumer (MOBI-60), its journal and
   the JetStream client (vendored from pilot).

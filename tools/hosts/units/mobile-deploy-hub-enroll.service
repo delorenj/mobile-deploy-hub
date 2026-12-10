@@ -17,6 +17,8 @@ Environment=PATH=%h/.local/bin:@NODE@/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=@NODE@/bin/node %h/.local/share/mobile-deploy-hub/releases/@REF@/tools/device/enroll-consumer.mjs
 Restart=always
 RestartSec=5
+# 78: a corrupt journal (HUB_ENROLL_JOURNAL_CORRUPT). Stay stopped and alert once; restore per docs/mobi8-device-enrollment.md.
+RestartPreventExitStatus=78
 KillMode=mixed
 TimeoutStopSec=30
 

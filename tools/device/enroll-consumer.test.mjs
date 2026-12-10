@@ -13,7 +13,7 @@ import { hermetic } from '../ci/test-fixtures.mjs';
 import { ROUTES, handle as api } from '../hub-api/routes.mjs';
 import * as claims from './claims.mjs';
 import { enrollDevice } from './enroll.mjs';
-import { COMMAND_MAX_AGE_MS, CONSUMER_CONFIG, DURABLE, ENROLLED, SUBJECT, TYPE, factId, fingerprint, handle, oneLine, poisonOf, uuid5 } from './enroll-consumer.mjs';
+import { COMMAND_MAX_AGE_MS, CONSUMER_CONFIG, DURABLE, ENROLLED, EXIT_JOURNAL_CORRUPT, JOURNAL_CORRUPT, SUBJECT, TYPE, factId, fingerprint, handle, oneLine, poisonOf, serve, uuid5 } from './enroll-consumer.mjs';
 import { findEnrolled } from './enroll.mjs';
 import { verifyDeviceIdentity } from './enroll-validation.mjs';
 import { Journal, KEEP_MS } from './enroll-journal.mjs';
@@ -366,6 +366,93 @@ test('MOBI-60 review: invalid first time is isolated across journal restart and 
     assert.deepEqual(s.replies().filter(m => m.data.state !== 'pending').map(m => m.data.state), ['failed', 'confirmed']);
     assert.equal(s.writes.length, 1);
   } finally { s.cleanup(); }
+});
+
+test('MOBI-60 re-review: one command id gets one terminal outcome whichever of its resends carries a broken or corrected time', async () => {
+  const s = scratch();
+  try {
+    // Broken time first: failed invalid_request. The same command resent with a valid time is answered from that record, never run.
+    assert.equal((await handle(command({}, { time: 'bad' }), s.deps)).why, 'failed');
+    const count = s.replies().length;
+    s.deps.journal = new Journal({ file: join(s.root, 'state/journal.json'), now: s.deps.now });
+    assert.equal((await handle(command(), s.deps)).verdict, 'ack');
+    assert.equal(s.replies().length, count, 'no pending and no second terminal reply');
+    assert.deepEqual([s.writes.length, s.verified.length], [0, 0], 'the corrected resend never ran');
+  } finally { s.cleanup(); }
+  let reads = 0;
+  const t = scratch({ verify: async () => { reads += 1; return { verified: false, details: {}, errors: ['device not found'] }; } });
+  try {
+    // Valid time first: failed device_unreachable. A resend with a broken time is not a second (invalid_request) outcome.
+    assert.equal((await handle(command(), t.deps)).why, 'failed');
+    const terminal = t.replies().filter(m => m.data.state !== 'pending');
+    assert.equal(terminal.length, 1);
+    assert.equal((await handle(command({}, { time: 'bad' }), t.deps)).verdict, 'ack');
+    assert.deepEqual(t.replies().filter(m => m.data.state !== 'pending').map(m => m.data.error.code), ['device_unreachable']);
+    assert.equal(reads, 1, 'the phone was read once');
+  } finally { t.cleanup(); }
+});
+
+test('MOBI-60 re-review: request-id recovery of a record since retired is not confirmed', async () => {
+  const s = scratch({ verify: async () => assert.fail('no adb call once the add is found') });
+  try {
+    s.journal.put(`correlation:${CORR}`, { protocol: 2, command_id: CID, fingerprint: fingerprint(command()), device_name: 'pixel-lab', correlation: CORR, received_at: new Date(T0 + 1000).toISOString(), state: 'working', pending: true, awaiting_registry: true, verified_before_write: true, facts: [], reply: null, replies: {}, pending_replies: { [CID]: { data: {}, published: true } } });
+    await enrollDevice({ name: 'pixel-lab', identity: { model: 'SM-S948U', serial: SERIAL }, host: 'linux', holder: 'holocene', why: 'x', via: 'control-surface', request_id: CID }, s.context);
+    const list = s.deps.registryList;
+    s.deps.registryList = () => list().map(record => (record.request_id === CID ? { ...record, retired_at: '2026-12-10T12:01:00Z' } : record));
+    assert.equal((await handle(command(), s.deps)).why, 'failed');
+    const { state, error } = s.replies().at(-1).data;
+    assert.equal(state, 'failed');
+    assert.equal(error.code, 'registry_refused');
+    assert.equal(error.retryable, false);
+    assert.deepEqual(s.facts(), [], 'no enrolled or verified fact for a retired device');
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 re-review: started is durable before pending reaches the bus, so a crash after pending never expires', async () => {
+  let crash = true;
+  const s = scratch({ publishFails: message => crash && message.data.state === 'pending' });
+  try {
+    // The pending publication fails as a crash would leave it: the journal already says started.
+    assert.equal((await handle(command(), s.deps)).verdict, 'nak');
+    const entry = s.journal.get(`correlation:${CORR}`);
+    assert.equal(entry.pending, true);
+    assert.equal(entry.state, 'working');
+    crash = false;
+    s.tick(COMMAND_MAX_AGE_MS * 2);
+    s.deps.journal = new Journal({ file: join(s.root, 'state/journal.json'), now: s.deps.now });
+    assert.equal((await handle(command(), s.deps)).why, 'confirmed', 'a started command finishes, never expired');
+    // A journal from before this fix: pending said (pending_replies) but entry.pending never saved.
+    const legacy = s.deps.journal.get(`correlation:${CORR}`);
+    assert.equal(legacy.state, 'done');
+  } finally { s.cleanup(); }
+  const t = scratch();
+  try {
+    t.journal.put(`correlation:${CORR}`, { command_id: CID, fingerprint: fingerprint(command()), device_name: 'pixel-lab', correlation: CORR, received_at: new Date(T0 + 1000).toISOString(), state: 'received', pending: false, facts: [], reply: null, replies: {}, pending_replies: { [CID]: { data: { state: 'pending' }, published: true } } });
+    t.tick(COMMAND_MAX_AGE_MS * 2);
+    assert.equal((await handle(command(), t.deps)).why, 'confirmed', 'pending already said counts as started');
+  } finally { t.cleanup(); }
+});
+
+test('MOBI-60 re-review: a corrupt journal alerts once, stays fail-closed and exits for RestartPreventExitStatus', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hub-enroll-corrupt-'));
+  try {
+    const env = { HOME: root, HUB_ENROLL_STATE_DIR: join(root, 'state'), PATH: process.env.PATH };
+    rmSync(env.HUB_ENROLL_STATE_DIR, { recursive: true, force: true });
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(env.HUB_ENROLL_STATE_DIR, { recursive: true });
+    writeFileSync(join(env.HUB_ENROLL_STATE_DIR, 'journal.json'), '{torn');
+    mkdirSync(join(root, '.config/mobile-deploy-hub'), { recursive: true });
+    writeFileSync(join(root, '.config/mobile-deploy-hub/host-key'), 'linux\n');
+    const alerts = [];
+    const logs = [];
+    await assert.rejects(serve({ env, log: line => logs.push(line), alert: line => alerts.push(line), connect: () => assert.fail('never connects without its journal') }), error => error.code === JOURNAL_CORRUPT);
+    assert.equal(alerts.length, 1);
+    assert.match(alerts[0], /HUB_ENROLL_JOURNAL_CORRUPT .*journal\.json.*A corrupt journal/);
+    assert.deepEqual(logs, alerts);
+    assert.equal(readFileSync(join(env.HUB_ENROLL_STATE_DIR, 'journal.json'), 'utf8'), '{torn', 'the evidence is left in place');
+    const unit = readFileSync(new URL('../hosts/units/mobile-deploy-hub-enroll.service', import.meta.url), 'utf8');
+    assert.match(unit, new RegExp(`^RestartPreventExitStatus=${EXIT_JOURNAL_CORRUPT}$`, 'm'));
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('MOBI-60 review: an existing stale model does not earn a success fact or a Registry mutation', async () => {

@@ -37,7 +37,7 @@ export class Journal {
       if (parsed?.version !== 1 || parsed.entries === null || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) throw new Error('not a version 1 journal');
       this.#entries = parsed.entries;
     } catch {
-      throw new Error('HUB_ENROLL_JOURNAL_CORRUPT: refusing to start without the prior outcomes');
+      throw Object.assign(new Error('HUB_ENROLL_JOURNAL_CORRUPT: refusing to start without the prior outcomes'), { code: 'HUB_ENROLL_JOURNAL_CORRUPT' });
     }
   }
 
