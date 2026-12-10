@@ -8,7 +8,8 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 - Fixed (MOBI-70(b) re-review of v1.2.78): a 401/403/404 whose body stalled past the probe deadline was still marked a refusal, so plan and announce gave up the run's places on a timeout. A body read the deadline aborts is now a timeout (a failure that keeps the place).
 - Fixed: announce counted a plan refusal from any downloaded plan receipt. A rerun whose plan failed before writing a receipt could find the earlier attempt's refusal and release a place the rerun still needed. `refusedPlan` (`commands/announce.mjs`) now requires the receipt's `run_id` and `run_attempt` to be this job's.
-- Tests: the probe deadline is now proven for a stalled error body and a stalled DELETE after a read, and `refusedPlan` for a stale attempt.
+- Fixed (third review): the Mac's `mac-ios` place of a refused run depended on the plan receipt reaching announce in the same attempt, so a failed artifact upload, or a rerun of only announce, left it held. Plan now releases `mac-ios` itself over `ssh hub-mac` (the same `releaseMacIos` announce uses, now in `commands/common.mjs`) when the gate ran the iPad lane; announce's attempt-matched `refusedPlan` stays as the backstop.
+- Tests: the probe deadline is now proven for a stalled error body and a stalled DELETE after a read, `refusedPlan` for a stale attempt, and plan's own mac-ios release for a refused run with and without an iPad lane.
 - Docs: the dry-run sentence says what a dry run never does instead of listing every write.
 - No caller change. Roll back: move `v1` back to v1.2.78.
 

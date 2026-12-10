@@ -1337,6 +1337,28 @@ test('a plan refused before the bump gives up the run\'s Reservation; a Play fai
   } finally { await f.cleanup(); }
 });
 
+test('a refused plan whose run reserved the Mac releases mac-ios itself over ssh; a run without an iPad lane never asks the Mac (MOBI-70(b) re-review)', async () => {
+  const base = v3Manifest({ ios: { bundle: 'io.example.app', device: 'true', device_artifact: 'App.xcarchive' } });
+  const f = await gitFixture({ manifest: { ...base, android: { ...base.android, bundle: 'true', bundle_artifact: 'artifacts/App.aab' } } });
+  try {
+    const host = await laneHost(f);
+    await host.installApk('io.example.app 0.2.1 4');
+    const env = { ...host.env, HUB_WIF_PROVIDER: 'projects/1/locations/global/workloadIdentityPools/github/providers/example-app', HUB_PLAY_SA: 'publish@example.iam.gserviceaccount.com', PLAY_TOKEN: 'tok' };
+    const denied = async () => ({ ok: false, status: 403, text: async () => 'denied' });
+    const ssh = [];
+    const macRunner = (command, args) => { ssh.push([command, args.at(-2), args.at(-1)]); return 'HUB_DEVICE_RESERVATION_RELEASED mac-ios delorenj--example-app--777\n'; };
+    const logs = [];
+    await assert.rejects(quiet(() => plan(host.configure('plan', ['--play', 'true', '--ios-lane', 'run']), { env, home: f.root, fetchImpl: noLatest, playFetch: denied, macRunner, log: line => logs.push(line) })), /HUB_PLAY_ACCESS_REFUSED io\.example\.app 403/);
+    assert.equal(ssh.length, 1, logs.join('\n'));
+    assert.equal(ssh[0][0], 'ssh');
+    assert.match(ssh[0][2], /reservation release --run delorenj--example-app--777 --name mac-ios$/);
+    assert.ok(logs.includes('HUB_RESERVATION_RELEASED mac-ios delorenj--example-app--777 (on the Mac)'), logs.join('\n'));
+    // The gate skipped the iPad lane (no preflight-ios, nothing reserved on the Mac): no ssh.
+    const never = () => assert.fail('no ssh without an iPad lane');
+    await assert.rejects(quiet(() => plan(host.configure('plan', ['--play', 'true', '--ios-lane', 'skip-metered']), { env, home: f.root, fetchImpl: noLatest, playFetch: denied, macRunner: never })), /HUB_PLAY_ACCESS_REFUSED/);
+  } finally { await f.cleanup(); }
+});
+
 test('a local real --play plan without PLAY_TOKEN refuses before anything is spent; a local dry one skips the probe (MOBI-70(b) review)', async () => {
   const base = v3Manifest();
   const f = await gitFixture({ manifest: { ...base, android: { ...base.android, bundle: 'true', bundle_artifact: 'artifacts/App.aab' } } });

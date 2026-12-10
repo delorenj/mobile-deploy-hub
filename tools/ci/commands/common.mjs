@@ -79,6 +79,30 @@ export function releaseFor(name, { releaser = releaseReservation, env = process.
 // a lock wait that timed out) keeps the place, so `gh run rerun --failed` is still served there.
 export const refuse = (what, message) => Object.assign(new Error(message), { refused: what });
 
+// The Mac's installed hub-device wrapper (tools/catchup/units/install.sh writes it with an absolute node and release path, so
+// the ssh session's bare PATH does not matter); `~` is the Mac user's home, expanded by the remote shell.
+export const MAC_HUB_DEVICE = '~/.local/bin/hub-device';
+
+// Releases run `key`'s Reservation of `mac-ios` on the Mac's own disk over `ssh <host>`, never `rm`: announce for an iOS lane that
+// ended well, and plan itself for a run it refused before spending (MOBI-70(b) re-review), so the release never depends on a
+// receipt artifact or on which job a rerun repeats. Returns 'released' | 'none' | 'skipped' | 'failed'; never throws.
+export function releaseMacIos({ host, key, env = process.env, runner, log = console.log }) {
+  try {
+    const out = runner('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', host, `${MAC_HUB_DEVICE} reservation release --run ${key} --name mac-ios`], { env, timeout: 40_000, label: `ssh ${host}` });
+    const status = /HUB_DEVICE_RESERVATION_RELEASED/.test(out) ? 'released' : 'none';
+    if (status === 'released') log(`HUB_RESERVATION_RELEASED mac-ios ${key} (on the Mac)`);
+    return status;
+  } catch (error) {
+    const text = String(error?.message ?? error);
+    // An older hub-device on the Mac answers a verb it does not know with its usage (exit 2), a missing wrapper with 127.
+    const verbMissing = /usage:|exit 2\b|exit 127\b|not found/i.test(text);
+    log(verbMissing
+      ? `HUB_RESERVATION_RELEASE_SKIPPED mac-ios ${key}: the Mac's hub-device has no reservation release verb yet; the Reservation's ceiling ends it`
+      : `HUB_RESERVATION_RELEASE_FAILED mac-ios ${key}: ${firstLine(text)}; the Reservation's ceiling ends it`);
+    return verbMissing ? 'skipped' : 'failed';
+  }
+}
+
 // A lane writes its receipt on failure too: the stage it reached and a one-line reason, for announce.
 export async function guarded(lane, dir, config, env, fn) {
   const track = { stage: 'preflight', receipt: {} };
