@@ -127,6 +127,29 @@ function world({ stream = false } = {}) {
 }
 const shape = event => ({ host: event.host, from: event.from, to: event.to, reason: event.reason });
 
+for (const route of ['/history', '/utilisation', '/capacity']) {
+  test(`${route} marks a failed peer and clears the mark on later contact`, async () => {
+    const w = world();
+    try {
+      const url = `${route}?from=${iso(T0 - 24 * 60 * MIN)}&to=${iso(T0 - MIN)}`;
+      w.ssh.mode = REFUSED;
+      const first = await handle({ method: 'GET', url }, w.linux);
+      assert.equal(first.status, 200);
+      assert.deepEqual(w.events().map(shape), [{ host: 'mac', from: null, to: 'unreachable', reason: 'refused' }]);
+      assert.ok(w.peers.mark('mac'));
+      w.clock.t += WINDOW;
+      w.ssh.mode = 'up';
+      const second = await handle({ method: 'GET', url }, w.linux);
+      assert.equal(second.status, 200);
+      assert.equal(w.peers.mark('mac'), null);
+      assert.deepEqual(w.events().map(shape), [
+        { host: 'mac', from: null, to: 'unreachable', reason: 'refused' },
+        { host: 'mac', from: 'unreachable', to: 'reachable', reason: 'call' },
+      ]);
+    } finally { w.cleanup(); }
+  });
+}
+
 test('first failure: 503 HUB_DEVICE_AWAY exit 75 host-unreachable, one host-reachability event, and ios-lane reads offline from the host', async () => {
   const w = world();
   try {
