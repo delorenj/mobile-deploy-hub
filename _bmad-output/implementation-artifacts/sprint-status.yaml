@@ -166,28 +166,28 @@ development_status:
   13-3-ship-the-probe-release: done
   epic-13-retrospective: optional
 
-  epic-14: backlog
+  epic-14: done
   14-1-the-relay-is-extracted-and-candybar-is-unchanged: done
   14-2-the-shared-client-stream-moves-to-app-hub: done
   14-3-push-the-relay: done
   epic-14-retrospective: optional
 
-  epic-15: backlog
+  epic-15: done
   15-1-registermobiledeployhubroutes-serves-the-mirrored-reads: done
   15-2-the-module-reads-the-contract-defensively-and-degrades-per-s: done
   15-3-page-writes-are-an-allowlist-built-server-side: done
   15-4-the-actor-is-the-authenticated-person-recorded-as-given: done
   15-5-a-page-write-s-upstream-leg-is-bound-by-the-hub-not-the-brow: done
-  15-6-push-the-module: backlog
+  15-6-push-the-module: done
   epic-15-retrospective: optional
 
-  epic-16: backlog
+  epic-16: done
   16-1-the-page-and-the-live-board: done
-  16-2-the-signals-strip: backlog
+  16-2-the-signals-strip: done
   16-3-register-edit-and-retire-from-the-page: done
   16-4-act-on-holds: done
   16-5-the-history-and-capacity-panel: done
-  16-6-push-the-page-and-prove-the-public-path: backlog
+  16-6-push-the-page-and-prove-the-public-path: done
   epic-16-retrospective: optional
 
   epic-17: backlog
