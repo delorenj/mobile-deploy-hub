@@ -145,6 +145,13 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
         track.stage = 'verify';
         try { await smoke({ adb, id, pkg: spec.package, user }); }
         catch (error) {
+          // A locked or sleeping phone (or another Android user in front) defers only the launch proof; the readback and
+          // base.apk sha256 already proved the install, so the lane stays green and the catch-up owns the rest.
+          if (error?.deferred) {
+            notes.push(`${label}: ${String(error.message).replace(/^launch smoke: /, '')}`);
+            log(`${marker}_LAUNCH_DEFERRED ${error.message}`);
+            return;
+          }
           Object.assign(delivery, { verified: false, status: error.crashed ? 'crashed' : 'failed', reason: error.crashed ? error.exception : error.message });
           throw error;
         }

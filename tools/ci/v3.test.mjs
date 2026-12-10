@@ -905,6 +905,23 @@ test('the plan names the iOS marketing version and the beta groups: the deploy\'
   } finally { await f.cleanup(); }
 });
 
+test('a locked or sleeping S26 defers only the launch proof: the install is read back and the lane stays green', async () => {
+  const f = await gitFixture();
+  try {
+    const host = await laneHost(f);
+    await host.installApk('io.example.app 0.2.1 4');
+    const planned = await quiet(() => plan(host.configure('plan', ['--dry-run', 'false']), { env: host.env, home: f.root, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
+    git(f.app, ['checkout', '-q', planned.build_sha], f.env);
+    const lines = [];
+    const smoke = async () => { throw Object.assign(new Error('launch smoke: device is locked; launch proof deferred'), { stage: 'verify', deferred: true }); };
+    const lane = await android(host.configure('android', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: host.env, home: f.root, smoke, log: line => lines.push(line), quickdropLink: async () => ({ onLan: false, reason: 'test' }) });
+    assert.equal(lane.delivery.verified, true);
+    assert.equal(lane.delivery.status, 'installed');
+    assert.equal(readFileSync(join(host.state, 'installed.apk'), 'utf8'), 'io.example.app 0.2.2 5 ');
+    assert.ok(lines.some(line => /_LAUNCH_DEFERRED launch smoke: device is locked/.test(line)), lines.join('\n'));
+  } finally { await f.cleanup(); }
+});
+
 test('a real run end to end: bump pushed, APK installed in place and read back, event sent', async () => {
   const f = await gitFixture();
   try {

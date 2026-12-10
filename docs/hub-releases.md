@@ -9,6 +9,7 @@ A section is plain text read in a terminal: everything after its heading up to t
 ## v1.2.84
 
 - Fixed: the Android launch smoke and the catch-up gave each adb call 2 s, and `dumpsys` over wireless adb on the S26 took longer, which failed Tower's first real deploy on v1.2.83 after the build itself had passed. Each call now gets 8 s, with an overall cap of 60 s.
+- Fixed: a locked or sleeping phone failed the Android lane after a good install ("prior foreground unavailable"; Tower 1.0.8 was installed and read back, then the run went red). The smoke now defers the launch proof when the phone is locked or asleep (`<TARGET>_LAUNCH_DEFERRED`), nothing launches behind the keyguard, and the lane stays green on the readback and base.apk sha256. An awake, unlocked phone with an unreadable foreground still refuses.
 
 ## v1.2.83
 

@@ -22,6 +22,8 @@ function fixture(options = {}) {
     if (options.fail && cmd.includes(options.fail)) throw new Error('adb unavailable');
     if (cmd === 'shell am get-current-user') return '0\n';
     if (cmd === 'shell dumpsys activity top') return options.noTop ? '' : `ACTIVITY ${pkg}/.Main abc pid=${options.topPid ?? '42'}`;
+    if (cmd === 'shell dumpsys window') return options.locked ? '    isKeyguardShowing=true\n' : '    isKeyguardShowing=false\n';
+    if (cmd === 'shell dumpsys activity activities' && (options.locked || options.asleep || options.noPrior) && fgReads === 0) { fgReads++; return `    mLastPausedActivity: ActivityRecord{abcd u0 io.other/.Screen t1}\n    isSleeping=${options.asleep ? 'true' : 'false'}\n`; }
     if (cmd === 'shell dumpsys activity activities') { fgReads++; return foreground(fgReads === 1 ? prior : fgReads === 2 ? (options.noFocus ? prior : `${pkg}/.Main`) : (options.badRestore ? 'io.other/.Screen' : prior)); }
     if (cmd.includes('resolve-activity')) return options.noLauncher ? 'No activity found' : `${pkg}/.Main\n`;
     if (cmd.includes('list packages -U')) return `package:${pkg} uid:${uid}\n`;
@@ -143,4 +145,13 @@ test('stale, unrelated package and unrelated user fatal lines never fail a healt
   for (const options of [{ stale: fatal, log: fatal }, { log: fatal.replaceAll('10123', '10124') }, { log: fatal.replace('Process: io.example.app,', 'Process: io.other.app,') }]) {
     assert.equal((await fixture(options).run()).status, 'passed');
   }
+});
+
+test('a locked or sleeping phone defers the launch proof instead of failing; an unreadable awake foreground still refuses', async () => {
+  for (const [options, pattern] of [[{ locked: true }, /locked; launch proof deferred/], [{ asleep: true }, /asleep; launch proof deferred/]]) {
+    const f = fixture(options);
+    await assert.rejects(f.run(), error => error.deferred === true && !error.crashed && pattern.test(error.message));
+    assert.ok(!f.calls.some(c => c.args.join(' ').includes('am start')), 'nothing is launched behind the keyguard');
+  }
+  await assert.rejects(fixture({ noPrior: true }).run(), error => !error.deferred && /prior foreground unavailable/.test(error.message));
 });

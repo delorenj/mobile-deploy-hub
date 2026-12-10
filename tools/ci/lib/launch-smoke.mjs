@@ -101,7 +101,15 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
     if (!Number.isSafeInteger(selected) || selected < 0) throw fault('Android user unavailable');
     const active = readUser();
     if (selected !== active) throw Object.assign(fault(`Android user ${selected} is not foreground; will not switch user`), { deferred: true });
-    foreground = foregroundOf(call(['shell', 'dumpsys', 'activity', 'activities']));
+    const activities = call(['shell', 'dumpsys', 'activity', 'activities']);
+    foreground = foregroundOf(activities);
+    if (!foreground) {
+      // A locked or sleeping phone has no resumed activity, and a launch would land behind the keyguard. That is the
+      // phone's normal state, not a bad build: the install is already proven by readback, so the launch proof waits.
+      const asleep = /\bisSleeping=true\b/.test(activities);
+      const locked = /\b(?:isKeyguardShowing|mDreamingLockscreen)=true\b/.test(call(['shell', 'dumpsys', 'window']));
+      if (asleep || locked) throw Object.assign(fault(`device is ${locked ? 'locked' : 'asleep'}; launch proof deferred`), { deferred: true });
+    }
     if (!foreground || foreground.user !== selected || !componentPattern.test(foreground.component)) throw fault('prior foreground unavailable for selected user');
     const resolved = call(['shell', 'cmd', 'package', 'resolve-activity', '--brief', '--user', String(selected), '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', pkg]).trim().split(/\r?\n/).pop();
     if (!componentPattern.test(resolved ?? '') || !resolved.startsWith(`${pkg}/`)) throw fault('package has no resolvable launcher');
