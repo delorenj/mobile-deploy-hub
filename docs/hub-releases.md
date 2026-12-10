@@ -6,9 +6,13 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
-## v1.2.85
+## v1.2.86
 
-- Added: opt-in autoship reconciles qualifying landed changes after a quiet window and dispatches a real deploy without a dry preflight. Tower opts in first; the Candybar stays disabled until this release is installed. Failed and ambiguous deploys require recovery; dispatch is not a delivery verdict.
+- Added (TOLT-371): `mise run autoship` keeps opted-in apps delivered without anyone typing `mise run ship`. Each pass judges the last real run by its completion verdict, never by a tag: a red run that spent its version gets one same-version rerun, then an alert; a green run that skipped the iPad and TestFlight waits while the Mac is offline and ships a new patch version once it is back (one redelivery, then an alert); landed code changes ship after a quiet window and a minimum interval. It ships through `ship`, so the watch, the verdict and the rerun are ship's. Every pass holds a per-app lock; a receipt per app stops the same commit from being dispatched twice. Tower opts in first (`apps.<repo>.auto_ship`); the Candybar `mobile-deploy-hub-autoship` stays paused until this release is installed.
+- Added: `ship --preflight false` skips the dry run (the owner's rule: no dry gating). `ship` exits 6 (`SHIP_MOVED`) when a caller names the commit it inspected and main has moved, before anything is dispatched.
+- Remaining race: a person's `mise run ship` started in the same seconds as an autoship pass can both dispatch. Each sees the other's run once GitHub lists it (`SHIP_BUSY`), so the window is the few seconds before the run appears.
+
+## v1.2.85
 
 - Added (MOBI-60): Holocene can enroll an Android phone over Bloodbank. The hub consumes the command `bloodbank.project.device.enroll` (durable `mobile-deploy-hub-enroll` on `BLOODBANK_COMMANDS`, unit `mobile-deploy-hub-enroll.service` on big-chungus) and answers `pending`, then `confirmed` or `failed`, on `bloodbank.rpy.project.device.enroll`; iOS and another host are answered `unavailable`, a command older than 900 s `expired`. It shares `enrollDevice` with `hub-device enroll` (verify, then the Registry route, then the `enrolled` or `collision` fact). A journal makes redelivery safe. Pairing codes are not part of the contract (MOBI-82). See docs/mobi8-device-enrollment.md.
 - Added: a Registry register takes an optional `display_name` (at most 80 characters) and `request_id` (a uuid). A register whose `request_id` a record already carries answers that record and writes nothing, so a writer that lost the answer can ask again (docs/hub-api-contract.md).

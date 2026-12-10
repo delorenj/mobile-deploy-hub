@@ -87,7 +87,7 @@ function world({ main = A, runs = [], outcomes = [], runners = [{ name: 'carries
   const git = args => { if (args[0] === 'pull') state.pulls += 1; return args[0] === 'rev-parse' ? 'main\n' : ''; };
   const logs = [];
   const deps = { gh, git, log: line => logs.push(line), sleep: async ms => { clock += ms; }, now: () => clock, timeoutMs: 30_000, pollMs: 1000, watch: { capMs: 3_600_000 } };
-  const go = (flags = []) => ship(parseArguments(['ship', '--repo', repo, ...flags]), deps);
+  const go = (flags = [], extra = {}) => ship({ ...parseArguments(['ship', '--repo', repo, ...flags]), ...extra }, deps);
   const last = () => logs.at(-1);
   return { state, logs, go, last, clock: () => clock };
 }
@@ -108,7 +108,10 @@ test('ship takes no narrowing: --platform, --testflight, --dry-run, --play and -
   assert.deepEqual(parseArguments(['ship', '--bump', '', '--metered', 'auto', '--abandon', '', '--hub-ref', 'v1']).mode, 'ship');
   assert.throws(() => parseArguments(['--abandon', '12']), /--abandon is a ship option/);
   assert.throws(() => parseArguments(['ship', '--abandon', 'last']), /--abandon takes the red real run's id/);
-  assert.deepEqual(shipExit, { COMPLETE: 0, RED: 1, UNKNOWN: 3, INCOMPLETE: 4, RECOVERY_BLOCKED: 4, BUSY: 5, BLOCKED: 5 });
+  assert.deepEqual(shipExit, { COMPLETE: 0, RED: 1, UNKNOWN: 3, INCOMPLETE: 4, RECOVERY_BLOCKED: 4, BUSY: 5, BLOCKED: 5, MOVED: 6 });
+  assert.equal(parseArguments(['ship']).preflight, true);
+  assert.equal(parseArguments(['ship', '--preflight', 'false']).preflight, false);
+  assert.throws(() => parseArguments(['--preflight', 'false']), /--preflight is a ship option/);
 });
 
 test('a real run already queued or in progress: SHIP_BUSY (5), nothing dispatched', async () => {
@@ -356,4 +359,34 @@ test('conformance accepts the template ship task and does not yet require it; a 
   const edited = shipTemplate.replace('--metered "$usage_metered" ', '');
   assert.deepEqual(checkShipTask(repo, edited), [`${repo} mise task ship: not the hub's ship task (templates/mise-ship.toml); copy it verbatim, only comments may differ`]);
   assert.ok(checkApp({ repo, app, policy, ...open(`${deployTask}${edited}`) }).some(problem => /mise task ship: not the hub's ship task/.test(problem)));
+});
+
+test('--preflight false (the owner\'s no-dry-gating rule): one real run on main, no dry run first', async () => {
+  const w = world({ outcomes: [{ conclusion: 'success', completion: verdict('COMPLETE') }] });
+  const result = await w.go(['--preflight', 'false']);
+  assert.equal(result.status, 0);
+  assert.deepEqual(w.state.dispatched.map(d => [d.kind, d.sha]), [['real', A]]);
+  assert.ok(w.logs.some(line => /^SHIP_NOTE delorenj\/tower-of-lost-things no dry preflight/.test(line)));
+});
+
+test('an inspected commit is the only one shipped: a different main is SHIP_MOVED (6) before any dispatch, and after a dry run', async () => {
+  const before = world();
+  const early = await before.go(['--preflight', 'false'], { expectSha: B });
+  assert.equal(early.status, 6);
+  assert.match(before.last(), /^SHIP_MOVED delorenj\/tower-of-lost-things: main is aaaaaaaa, not the inspected bbbbbbbb/);
+  assert.deepEqual(before.state.dispatched, []);
+  const during = world({ outcomes: [{ ...dryOk(), onDispatch: state => { state.main = B; } }] });
+  assert.equal((await during.go([], { expectSha: A })).status, 6);
+  assert.deepEqual(during.state.dispatched.map(d => d.kind), ['dry'], 'no real run on an uninspected commit');
+});
+
+test('a caller\'s rerun budget overrides the policy\'s: the released policy allows none, autoship asks for one', async () => {
+  const red = () => redOldRun({ ios: { lane: 'ios', outcome: 'failure', stage: 'build', reason: 'the Mac stayed unreachable during the Xcode handoff' }, reruns: [{ conclusion: 'success', completion: verdict('COMPLETE', { version: '0.3.19', commit: C }) }] });
+  const none = world({ runs: [red()], policy: policyText });
+  assert.equal((await none.go(['--preflight', 'false'])).status, 1);
+  assert.deepEqual(none.state.reruns, []);
+  const one = world({ runs: [red()], policy: policyText });
+  assert.equal((await one.go(['--preflight', 'false'], { reruns: 1 })).status, 0);
+  assert.deepEqual(one.state.reruns, [41_445_863_722]);
+  assert.deepEqual(one.state.dispatched, []);
 });

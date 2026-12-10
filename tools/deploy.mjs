@@ -37,7 +37,7 @@ export const levels = Object.freeze(['patch', 'minor', 'major']);
 export const meteredModes = Object.freeze(['auto', 'allow']);
 // Existing six-app order, with Holocene appended; a hub test keeps this equal to the policy.
 export const train = Object.freeze(['delorenj/tower-of-lost-things', 'delorenj/green-in-between', 'delorenj/gruvato', 'AutomaticAI-io/navi', 'delorenj/earshot', 'delorenj/shortwave', 'delorenj/holocene']);
-const usage = 'Usage: deploy.mjs [train] [--dry-run true|false] [--bump patch|minor|major] [--platform both|android|ios] [--testflight true|false] [--play true|false] [--dry-handoff true|false] [--metered auto|allow] [--workflow deploy.yml] [--hub-ref REF] [--repo owner/repo] [--print]\n       deploy.mjs ship [--bump patch|minor|major] [--metered auto|allow] [--abandon RUN_ID] [--workflow deploy.yml] [--hub-ref REF] [--repo owner/repo]';
+const usage = 'Usage: deploy.mjs [train] [--dry-run true|false] [--bump patch|minor|major] [--platform both|android|ios] [--testflight true|false] [--play true|false] [--dry-handoff true|false] [--metered auto|allow] [--workflow deploy.yml] [--hub-ref REF] [--repo owner/repo] [--print]\n       deploy.mjs ship [--bump patch|minor|major] [--metered auto|allow] [--abandon RUN_ID] [--preflight true|false] [--workflow deploy.yml] [--hub-ref REF] [--repo owner/repo]';
 // What ship never takes: it never narrows a run or skips its dry run. TestFlight is opt-in via deploy on the
 // deployed policy; a future explicit completion block may require it for store apps.
 const notForShip = Object.freeze(['--dry-run', '--platform', '--testflight', '--play', '--dry-handoff', '--print']);
@@ -51,7 +51,7 @@ function flag(name, value, fallback) {
 
 // mise passes every flag, with "" for the ones left unset, so blank means the default.
 export function parseArguments(argv) {
-  const known = ['--dry-run', '--bump', '--platform', '--testflight', '--play', '--dry-handoff', '--metered', '--workflow', '--hub-ref', '--repo', '--abandon'];
+  const known = ['--dry-run', '--bump', '--platform', '--testflight', '--play', '--dry-handoff', '--metered', '--workflow', '--hub-ref', '--repo', '--abandon', '--preflight'];
   const values = {};
   let print = false;
   let mode = 'deploy';
@@ -62,7 +62,7 @@ export function parseArguments(argv) {
     if (mode === 'ship' && notForShip.includes(name) && (name === '--print' || (args[index + 1] ?? '') !== '')) throw new Error(`ship takes no ${name}: it never narrows, never skips its dry run and never turns TestFlight off; use \`deploy\` for that`);
     if (name === '--print') { print = true; continue; }
     if (!known.includes(name)) throw new Error(`Unknown option ${name}. ${usage}`);
-    if (name === '--abandon' && mode !== 'ship') throw new Error('--abandon is a ship option');
+    if ((name === '--abandon' || name === '--preflight') && mode !== 'ship') throw new Error(`${name} is a ship option`);
     if (args[index + 1] === undefined) throw new Error(`${name} needs a value`);
     values[name] = args[index + 1];
     index += 1;
@@ -97,6 +97,7 @@ export function parseArguments(argv) {
     repo,
     print,
     abandon,
+    preflight: flag('preflight', values['--preflight'], true),
   };
 }
 
@@ -422,7 +423,7 @@ export async function deployTrain(options, deps, { apps = train, log = deps.log 
 
 // ship's one-line verdicts and their exit statuses. 4 and 5 are neither green nor red: something is owed (4), or ship
 // would not start because something has to happen first (5: a real run in flight, or a required lane that cannot run).
-export const shipExit = Object.freeze({ COMPLETE: 0, RED: 1, UNKNOWN: 3, INCOMPLETE: 4, RECOVERY_BLOCKED: 4, BUSY: 5, BLOCKED: 5 });
+export const shipExit = Object.freeze({ COMPLETE: 0, RED: 1, UNKNOWN: 3, INCOMPLETE: 4, RECOVERY_BLOCKED: 4, BUSY: 5, BLOCKED: 5, MOVED: 6 });
 export const hubRepo = 'delorenj/mobile-deploy-hub';
 const short = sha => String(sha ?? '').slice(0, 8);
 
@@ -472,6 +473,32 @@ function findFile(dir, name) {
   return null;
 }
 
+// A run's completion verdict (its completion-out artifact, hub v1.3), or null when it cannot be read. ship and autoship
+// both judge a run by this one read.
+export function readCompletion(gh, repo, id, scratch = () => mkdtempSync(join(tmpdir(), 'hub-ship-'))) {
+  const dir = scratch();
+  try {
+    gh(['run', 'download', String(id), '--repo', repo, '-n', 'completion-out', '-D', dir]);
+    const file = findFile(dir, 'completion.json');
+    return file ? JSON.parse(readFileSync(file, 'utf8')) : null;
+  } catch { return null; } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+// The Mac runners GitHub lists for this repository: 'online' when one is, 'offline' when every listed one is (proof the
+// iPad lane would be skipped), 'none' when none is listed (an organisation's runner this call cannot see may exist, so
+// the gate decides), 'unknown' when the list cannot be read.
+export function macRunnerState(gh, repo) {
+  try {
+    const runners = JSON.parse(gh(['api', `repos/${repo}/actions/runners`, '--jq', '[.runners[] | {name, status, labels: [.labels[].name]}]']) || '[]');
+    const macs = runners.filter(runner => runner.labels.some(label => label.toLowerCase() === 'macos'));
+    const names = macs.map(runner => runner.name);
+    if (macs.length === 0) return { state: 'none', names };
+    return { state: macs.some(runner => runner.status === 'online') ? 'online' : 'offline', names };
+  } catch (error) {
+    return { state: 'unknown', names: [], why: error.message.split('\n')[0] };
+  }
+}
+
 function receiptsIn(dir, found = {}) {
   let entries = [];
   try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return found; }
@@ -506,7 +533,7 @@ export async function ship(options, {
       return consume(dir);
     } catch { return null; } finally { rmSync(dir, { recursive: true, force: true }); }
   };
-  const completionOf = id => download(id, 'completion-out', dir => { const file = findFile(dir, 'completion.json'); return file ? JSON.parse(readFileSync(file, 'utf8')) : null; });
+  const completionOf = id => readCompletion(gh, repo, id, scratch);
   const state = { realDispatched: false };
 
   let workflowText = '';
@@ -514,6 +541,8 @@ export async function ship(options, {
   const hubRef = options.hubRef || hubRefFrom(workflowText) || 'v1';
   const manifestPath = /^\s+manifest:\s*(\S+)\s*$/m.exec(workflowText)?.[1] ?? 'tools/ci/mobile-deploy.json';
   const policy = readShipPolicy(gh, hubRef);
+  // A caller that owns its own retry budget (autoship: one same-version rerun per red run) overrides the policy's count.
+  if (Number.isSafeInteger(options.reruns) && options.reruns >= 0) policy.reruns = options.reruns;
   if (!policy.read) log(`SHIP_NOTE could not read the completion policy at ${hubRepo}@${hubRef}${policy.why ? ` (${policy.why})` : ''}: no automatic reruns this time`);
 
   // What a run left behind: from its completion-out (hub v1.3), else from its plan, lane and deliver receipts and the
@@ -624,18 +653,14 @@ export async function ship(options, {
   try { storeApp = Boolean(JSON.parse(readRemote(lanes.manifest ?? manifestPath)).ios?.store); } catch { /* assume a store app */ }
   const iosOwed = policy.devices || (policy.testflight && storeApp);
   if (lanes.ios && policy.laneUnavailable === 'refuse' && iosOwed) {
-    try {
-      const runners = JSON.parse(gh(['api', `repos/${repo}/actions/runners`, '--jq', '[.runners[] | {name, status, labels: [.labels[].name]}]']) || '[]');
-      const macs = runners.filter(runner => runner.labels.some(label => label.toLowerCase() === 'macos'));
-      // Only a Mac runner GitHub lists for this repository and shows offline is proof; none listed may be an
-      // organisation's runner this call cannot see, so the gate decides.
-      if (macs.length > 0 && !macs.some(runner => runner.status === 'online')) {
-        return finish('BLOCKED', `SHIP_BLOCKED ${repo}: the Mac runner (${macs.map(runner => runner.name).join(', ')}) is offline, so the iPad lane would not run and the iPad (and TestFlight, for a store app) would be owed; bring the Mac online and ship again. No version was spent`);
-      }
-      if (macs.length === 0) log(`SHIP_NOTE ${repo} lists no macOS runner of its own; the gate decides the iPad lane`);
-    } catch (error) {
-      log(`SHIP_NOTE could not read the runners of ${repo} (${error.message.split('\n')[0]}); the gate decides the iPad lane`);
+    // Only a Mac runner GitHub lists for this repository and shows offline is proof; none listed may be an
+    // organisation's runner this call cannot see, so the gate decides.
+    const mac = macRunnerState(gh, repo);
+    if (mac.state === 'offline') {
+      return finish('BLOCKED', `SHIP_BLOCKED ${repo}: the Mac runner (${mac.names.join(', ')}) is offline, so the iPad lane would not run and the iPad (and TestFlight, for a store app) would be owed; bring the Mac online and ship again. No version was spent`);
     }
+    if (mac.state === 'none') log(`SHIP_NOTE ${repo} lists no macOS runner of its own; the gate decides the iPad lane`);
+    if (mac.state === 'unknown') log(`SHIP_NOTE could not read the runners of ${repo} (${mac.why}); the gate decides the iPad lane`);
   }
 
   // One dispatch on main, the run it started, and its verdict.
@@ -657,9 +682,14 @@ export async function ship(options, {
   };
 
   try {
-    // ---- 1. dry: the whole run on main's tip with the Mac handoff, nothing spent; again if main moves before the real run
+    // ---- 1. dry: the whole run on main's tip with the Mac handoff, nothing spent; again if main moves before the real run.
+    // A caller that inspected a commit (autoship's quiet window and changed files) names it: a different main is MOVED,
+    // never shipped uninspected. `--preflight false` (the owner's rule: no dry gating) goes straight to the real run.
     let sha = mainSha();
-    for (let round = 1; ; round += 1) {
+    const moved = tip => finish('MOVED', `SHIP_MOVED ${repo}: main is ${short(tip)}, not the inspected ${short(options.expectSha)}; nothing more was dispatched`);
+    if (options.expectSha && sha !== options.expectSha) return moved(sha);
+    if (options.preflight === false) log(`SHIP_NOTE ${repo} no dry preflight (--preflight false): the real run builds main ${short(sha)} directly`);
+    for (let round = 1; options.preflight !== false; round += 1) {
       const dry = await dispatchAndWatch({ dryRun: true, sha });
       const id = dry.run.databaseId;
       if (dry.status === unknownStatus) return finish('UNKNOWN', `SHIP_UNKNOWN ${repo} dry run ${id} ${dry.run.url}: no verdict from GitHub; no version was spent. Finish by hand: ${finishByHand(id, R)}`);
@@ -672,6 +702,7 @@ export async function ship(options, {
       }
       const tip = mainSha();
       if (tip === sha) break;
+      if (options.expectSha) return moved(tip);
       if (round >= 3) return finish('BLOCKED', `SHIP_BLOCKED ${repo}: main moved during each of ${round} dry runs (now ${short(tip)}); ship again when it settles. No version was spent`);
       log(`SHIP_REDRY main moved from ${short(sha)} to ${short(tip)} after dry run ${id}; the real run builds only a proven commit, so it is proved again`);
       sha = tip;

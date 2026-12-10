@@ -10,4 +10,4 @@ enabled = false
 kind = "exec"
 argv = ["/home/delorenj/.local/share/mise/installs/node/24/bin/node", "/home/delorenj/.local/share/mobile-deploy-hub/current/tools/autoship.mjs"]
 workdir = "/home/delorenj/.local/share/mobile-deploy-hub/current"
-timeout_s = 600
+timeout_s = 10800
