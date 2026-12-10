@@ -147,6 +147,11 @@ test('an error raised inside a hold is not contention, and a lane that recorded 
   const other = { lane: 'ios', reason: 'readback: the iPad reports no app', contention: { lock: 'mac-ios', reason: 'ios-lane-contention', blocked_by: [] } };
   assert.equal(publicReason(other), 'readback: the iPad reports no app');
   assert.equal(publicReason({ lane: 'android', reason: 'x' }), 'x');
+  for (const lane of ['plan', 'gate', 'preflight-ios']) {
+    assert.equal(publicReason({ lane, reason: 'host lock adb is held by lease private-holder; gave up after 2 min' }), 'adb busy: the wait for it ran out (HUB_LOCK_TIMEOUT); the run summary names who held it');
+  }
+  assert.equal(publicReason({ reason: 'host lock mac-ios is held by private-holder', contention: { lock: 'adb' } }), 'mac-ios busy: the wait for it ran out (HUB_LOCK_TIMEOUT); the run summary names who held it');
+  assert.equal(publicReason({ reason: 'unrelated host lock adb is held by someone' }), 'unrelated host lock adb is held by someone');
   assert.equal(publicReason(undefined), undefined);
 });
 
