@@ -1028,6 +1028,10 @@ Base URL: `http://127.0.0.1:8795`, loopback only, no path prefix. The port is `a
 - `synced` `true` when the drain left every source month replicated (its complete-line end equals its acknowledged size); `false` when the push failed, the Hub API answered no valid replica sizes, or a month was skipped (a bad size in the body is the 400, never a 200)
 - `replica.*` the replica sizes the agent holds after the push, keyed by month; `{}` when it holds none
 
-## For the v1c module (non-binding)
+## The Holocene module
 
-A Holocene module for this service would use module id `mobile-deploy-hub` and read its base URL from `MOBILE_DEPLOY_HUB_API_URL`, defaulting to `http://127.0.0.1:8794`. This is a proposal, not part of the contract (open question Q3).
+The Holocene module `mobile-deploy-hub` reads `MOBILE_DEPLOY_HUB_API_URL`, defaulting to `http://127.0.0.1:8794`. It mirrors `GET /health`, `GET /status`, `GET /stream`, `GET /discovery`, `GET /resources`, `GET /pools`, `GET /capacity`, `GET /utilisation`, `GET /history` and `GET /leases/{id}`.
+
+The module requires numeric `contract` 1 on both `/health` and `/status`; either read at another contract answers 502 `MDH_CONTRACT` for that read, and every write is refused. A 404 `HUB_NO_ROUTE` with reason `no-route` means the hub predates that route, while a 405 with reason `method` does not. In resource reachability, an absent `since` means the hub predates the field; a present `since: null` is a known field with no time.
+
+The contract is additive only: the module's allowlist projections ignore fields they do not know. `Status` and `StreamFrame` pass verbatim so the page can parse snapshots and stream frames alike. An old or unreachable `stale.mac` describes the Mac's view, never a down hub.
