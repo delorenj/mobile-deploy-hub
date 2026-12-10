@@ -24,6 +24,7 @@ import { deliver } from './commands/deliver.mjs';
 import { android, plan, release } from './hub.mjs';
 import { latestProblems, settingsFrom } from '../catchup/catchup.mjs';
 import { hermetic, sampleLatest } from './test-fixtures.mjs';
+import { immediateFatalSmoke } from './launch-smoke-fixture.mjs';
 
 hermetic(); // offline and outside any workflow job, on every host (test-fixtures.mjs)
 
@@ -302,11 +303,11 @@ test('a phone deploy crash after readback yields failed receipt and no verified 
     const planned = await quiet(() => plan(h.configure('plan', ['--dry-run', 'false']), { env: h.env, home: h.root, fetchImpl: notFound, s3Factory: async () => h.s3 }));
     git(h.app, ['checkout', '-q', planned.build_sha], h.env);
     const config = h.configure('android', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]);
-    const smoke = async ({ id, pkg, user }) => {
-      assert.equal(id, 'adb-R5GL43A7PCH-zz._adb-tls-connect._tcp');
-      assert.equal(pkg, 'io.example.app'); assert.equal(user, null);
+    const smoke = async args => {
+      assert.equal(args.id, 'adb-R5GL43A7PCH-zz._adb-tls-connect._tcp');
+      assert.equal(args.pkg, 'io.example.app'); assert.equal(args.user, null);
       assert.match(h.adbCalls(), /sha256sum/);
-      throw Object.assign(new Error('java.lang.VerifyError: rejected class'), { crashed: true, exception: 'java.lang.VerifyError: rejected class', stage: 'verify' });
+      return immediateFatalSmoke()(args);
     };
     await assert.rejects(quiet(() => android(config, { env: h.env, home: h.root, smoke })), /VerifyError/);
     const receipt = JSON.parse(readFileSync(join(h.out, 'android', 'hub-receipt-android.json'), 'utf8'));

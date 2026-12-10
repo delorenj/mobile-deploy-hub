@@ -7,6 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hermetic, sampleLatest } from './test-fixtures.mjs';
+import { immediateFatalSmoke } from './launch-smoke-fixture.mjs';
 import { androidLockOf, devicesForApp, findAndroid, targetEnv } from './lib/android-target.mjs';
 import { parseDevices } from './lib/devices.mjs';
 import { loadPolicy, parsePolicy, policyFile } from './lib/policy.mjs';
@@ -513,12 +514,12 @@ const laneConfig = f => f.config('android', ['--dry-run', 'false', '--version', 
 
 test('MOBI-63 target crash after byte readback fails the lane and its receipt', async t => {
   const f = fixture(t); f.install();
-  const smoke = async ({ adb, id, pkg: selected, user }) => {
-    assert.equal(id, target.serial); assert.equal(selected, pkg); assert.equal(user, 10);
-    assert.equal(typeof adb.smokeCall, 'function');
+  const smoke = async args => {
+    assert.equal(args.id, target.serial); assert.equal(args.pkg, pkg); assert.equal(args.user, 10);
+    assert.equal(typeof args.adb.smokeCall, 'function');
     assert.ok(f.calls().some(call => call.args.includes('sha256sum')));
     assert.ok(readOwner(join(f.env.HUB_LOCK_DIR, `${resource}.lock`)));
-    throw Object.assign(new Error('launch smoke: java.lang.VerifyError: fixture'), { stage: 'verify', crashed: true, exception: 'java.lang.VerifyError: fixture' });
+    return immediateFatalSmoke()(args);
   };
   await assert.rejects(android(laneConfig(f), { env: f.env, home: f.root, policyFile: f.policyPath, smoke, log() {} }), /VerifyError/);
   const receipt = json(join(f.out, 'android', 'hub-receipt-android.json'));

@@ -37,14 +37,31 @@ export function firstCrash(lines, pkg, uid, expectedPid = null) {
     const userId = /^u(\d+)_a(\d+)$/.exec(owner);
     const parsedUid = /^\d+$/.test(owner) ? Number(owner) : userId ? Number(userId[1]) * 100000 + 10000 + Number(userId[2]) : NaN;
     if (parsedUid !== uid || (expectedPid !== null && String(expectedPid) !== pid)) continue;
-    if (/^FATAL EXCEPTION:/.test(message)) { current = { pid, process: false }; continue; }
+    if (/^FATAL EXCEPTION:/.test(message)) {
+      if (current?.process) return { pid: Number(current.pid), unreadable: true };
+      current = { pid, process: false }; continue;
+    }
     if (!current || current.pid !== pid) continue;
     const process = /^Process:\s*([^,]+),\s*PID:\s*(\d+)/.exec(message);
     if (process) { current.process = process[1] === pkg && process[2] === pid; continue; }
-    if (current.process && /^(?:[\w.$]+(?:Exception|Error)|java\.lang\.Throwable)(?::|$)/.test(message.trim())) return { pid: Number(pid), exception: oneLine(message) };
+    if (current.process) {
+      const text = message.trim();
+      if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*(?::.*)?$/.test(text) && !/^(?:at |Caused by:|Suppressed:)/.test(text)) return { pid: Number(pid), exception: oneLine(text) };
+      if (text) return { pid: Number(pid), unreadable: true };
+    }
   }
-  return null;
+  return current?.process ? { pid: Number(current.pid), unreadable: true } : null;
 }
+
+const fatalFault = crash => crash.unreadable ? fault('attributable fatal exception has no readable throwable header') : Object.assign(fault(crash.exception), { crashed: true, exception: crash.exception });
+const componentOf = value => {
+  const text = value.trim();
+  if (text.startsWith('{') || text.endsWith('}')) {
+    if (!/^\{[^{}]+\}$/.test(text)) return null;
+    return text.slice(1, -1);
+  }
+  return text;
+};
 
 // AOSP EventLogTags 30014: user, pid, uid, process, hosting type, component.
 // https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/core/java/com/android/server/am/EventLogTags.logtags
@@ -56,7 +73,8 @@ export function activityStarts(lines, { user, uid, pkg, component }) {
     const match = /\bam_proc_start\s*:\s*\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([^,\]]+)\s*,\s*([^,\]]+)\s*,\s*([^,\]]+)\s*\]/.exec(line);
     if (!match) continue;
     const [, eventUser, pid, eventUid, process, type, name] = match;
-    if (Number(eventUser) === user && Number(eventUid) === uid && process.trim() === pkg && type.trim() === 'activity' && full(name.trim()) === full(component) && Number(pid) > 0) found.push(pid);
+    const candidate = componentOf(name);
+    if (candidate && componentPattern.test(candidate) && Number(eventUser) === user && Number(eventUid) === uid && process.trim() === pkg && type.trim() === 'activity' && full(candidate) === full(component) && Number(pid) > 0) found.push(pid);
   }
   return [...new Set(found)];
 }
@@ -103,7 +121,7 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
     if (starts.length > 1) throw fault('multiple launched process starts are ambiguous');
     if (starts.length === 1) {
       const crash = firstCrash(crashLines, pkg, uid, starts[0]);
-      if (crash) throw Object.assign(fault(crash.exception), { crashed: true, exception: crash.exception });
+      if (crash) throw fatalFault(crash);
     }
     if (startError) throw startError;
     if (!/^Status:\s*ok\s*$/mi.test(startResult) || /\b(?:Error|Exception|Permission Denial|SecurityException)\b/i.test(startResult)) throw fault(`launcher refused or did not report success: ${oneLine(startResult) || 'empty output'}`);
@@ -113,7 +131,7 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
       const lateLines = newLogLines(baseline, snapshot());
       if (lateStarts.length === 1) {
         const crash = firstCrash(lateLines, pkg, uid, lateStarts[0]);
-        if (crash) throw Object.assign(fault(crash.exception), { crashed: true, exception: crash.exception });
+        if (crash) throw fatalFault(crash);
       }
       throw fault('launched activity is not the foreground activity');
     }
@@ -123,20 +141,20 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
     if (!launchedPid) throw fault('launched activity process identity unavailable');
     if (starts.length === 1 && starts[0] !== launchedPid) throw fault('launched process exited or was replaced');
     const initialCrash = firstCrash(crashLines, pkg, uid, launchedPid);
-    if (initialCrash) throw Object.assign(fault(initialCrash.exception), { crashed: true, exception: initialCrash.exception });
+    if (initialCrash) throw fatalFault(initialCrash);
     const end = now() + observationMs;
     let identity = null;
     do {
       const next = snapshot();
       const crash = firstCrash(newLogLines(baseline, next), pkg, uid, launchedPid);
-      if (crash) throw Object.assign(fault(crash.exception), { crashed: true, exception: crash.exception });
+      if (crash) throw fatalFault(crash);
       let pids;
       try { pids = call(['shell', 'pidof', pkg]).trim().split(/\s+/).filter(Boolean); }
       catch { pids = []; }
       if (pids.length !== 1 || !/^\d+$/.test(pids[0])) {
         await sleep(500);
         const late = firstCrash(newLogLines(baseline, snapshot()), pkg, uid, launchedPid);
-        if (late) throw Object.assign(fault(late.exception), { crashed: true, exception: late.exception });
+        if (late) throw fatalFault(late);
         throw fault('launch process missing or ambiguous');
       }
       const pid = pids[0];
@@ -152,7 +170,7 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
       const left = end - now();
       if (left <= 0) {
         const finalCrash = firstCrash(newLogLines(baseline, snapshot()), pkg, uid, launchedPid);
-        if (finalCrash) throw Object.assign(fault(finalCrash.exception), { crashed: true, exception: finalCrash.exception });
+        if (finalCrash) throw fatalFault(finalCrash);
         break;
       }
       await sleep(Math.min(500, left));

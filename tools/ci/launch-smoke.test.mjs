@@ -92,7 +92,7 @@ test('launch status and causal activity PID are required; final boundary crash i
 });
 
 test('process-start evidence attributes an immediate fatal before any live activity or PID snapshot', async () => {
-  const event = '1700000001.000  1000  200  200 I am_proc_start: [0,42,10123,io.example.app,activity,io.example.app/.Main]';
+  const event = '1700000001.000  1000  200  200 I am_proc_start: [0,42,10123,io.example.app,activity,{io.example.app/.Main}]';
   const f = fixture({ eventAfter: event, log: fatal, noFocus: true, noTop: true, noPid: true, start: 'Status: timeout' });
   await assert.rejects(f.run(), error => error.crashed && error.exception === 'java.lang.VerifyError: rejected class');
   assert.equal(f.calls.some(call => call.args.join(' ').includes('dumpsys activity top')), false);
@@ -112,6 +112,20 @@ test('stale or unrelated process-start evidence cannot attribute a same-package 
   for (const entry of variants) {
     await assert.rejects(fixture({ ...entry, log: fatal, noFocus: true }).run(), error => !error.crashed && /foreground/.test(error.message));
   }
+});
+
+test('malformed braced and different hosting components are not joined', async () => {
+  const event = '1700000001.000 1000 200 200 I am_proc_start: [0,42,10123,io.example.app,activity,{io.example.app/.Main}]';
+  for (const bad of [event.replace('{io.', '{{io.'), event.replace('Main}', 'Main}}'), event.replace('activity,', 'service,'), event.replace('/.Main}', '/.Other}')]) {
+    await assert.rejects(fixture({ eventAfter: bad, log: fatal, noFocus: true, start: 'Status: timeout' }).run(), error => !error.crashed);
+  }
+});
+
+test('custom Throwable and unreadable attributable fatal cannot pass', async () => {
+  const custom = fatal.replace('java.lang.VerifyError: rejected class', 'io.example.app.FatalProblem: failed');
+  for (const afterLogs of [undefined, 5]) await assert.rejects(fixture({ log: custom, afterLogs }).run(), error => error.crashed && error.exception === 'io.example.app.FatalProblem: failed');
+  const incomplete = fatal.split('\n').slice(0, 2).join('\n');
+  for (const log of [incomplete, `${incomplete}\n${fatal.replaceAll('42', '43')}`]) await assert.rejects(fixture({ log }).run(), error => !error.crashed && /no readable throwable/.test(error.message));
 });
 
 test('stale, unrelated package and unrelated user fatal lines never fail a healthy launch', async () => {

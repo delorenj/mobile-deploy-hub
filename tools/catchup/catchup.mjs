@@ -791,8 +791,19 @@ const qaSkip = (ctx, phone) => (app, block) => {
 const qaKnown = phone => ({ name: phone.name, model: phone.model, serial: phone.serial });
 
 async function qaProof(ctx, phone, adb, item, id, message, kind = 'installed') {
+  const readGeneration = () => {
+    const paths = phone.users.map(user => adb.baseApk(id, item.block.package, user));
+    if (paths.some(path => !path)) throw stageError('verify', 'a QA user has no installed APK');
+    return paths.map(path => {
+      if (adb.sha256(id, path) !== item.block.sha256) throw stageError('verify', 'QA installed APK bytes changed during proof');
+      const stat = adb.smokeCall(id, ['shell', 'stat', '-c', '%d:%i:%s:%y:%z', path], 2000).trim();
+      if (!/^\d+:\d+:\d+:.+:.+$/.test(stat)) throw stageError('verify', 'installed APK generation unavailable');
+      return `${path}:${stat}`;
+    });
+  };
+  const generation = readGeneration();
   const prior = ctx.qaState.get(phone, item.app.slug);
-  const same = qaSame(prior, item.block) && prior?.proof_run === String(item.block.run.id) && prior?.proof_commit === item.block.commit;
+  const same = qaSame(prior, item.block) && prior?.proof_run === String(item.block.run.id) && prior?.proof_commit === item.block.commit && JSON.stringify(prior?.proof_generation) === JSON.stringify(generation);
   let proved = same && Array.isArray(prior.proved_users) ? prior.proved_users.filter(user => phone.users.includes(user)) : [];
   let active = phone.users[0];
   if (phone.users.length > 1) {
@@ -806,9 +817,10 @@ async function qaProof(ctx, phone, adb, item, id, message, kind = 'installed') {
     if (error?.deferred) return outcome(item, 'android', 'idle', { message: error.message });
     throw error;
   }
+  if (JSON.stringify(readGeneration()) !== JSON.stringify(generation)) throw stageError('verify', 'installed APK generation changed during launch proof');
   proved = [...new Set([...proved, active])];
   if (phone.users.some(user => !proved.includes(user))) {
-    ctx.qaState.put(phone, item.app.slug, { version: item.block.version, build: String(item.block.code), sha256: item.block.sha256, status: 'pending', failures: same ? prior.failures ?? 0 : 0, since: same ? prior.since : stamp(ctx.now()), by: null, reason: 'waiting for remaining Android users to become foreground', event: null, proved_users: proved, proof_kind: same && prior.proof_kind ? prior.proof_kind : kind, proof_run: String(item.block.run.id), proof_commit: item.block.commit });
+    ctx.qaState.put(phone, item.app.slug, { version: item.block.version, build: String(item.block.code), sha256: item.block.sha256, status: 'pending', failures: same ? prior.failures ?? 0 : 0, since: same ? prior.since : stamp(ctx.now()), by: null, reason: 'waiting for remaining Android users to become foreground', event: null, proved_users: proved, proof_kind: same && prior.proof_kind ? prior.proof_kind : kind, proof_run: String(item.block.run.id), proof_commit: item.block.commit, proof_generation: generation });
     return outcome(item, 'android', 'idle', { message: `launch proof retained for user ${active}; waiting for remaining users` });
   }
   return outcome(item, 'android', same && prior.proof_kind ? prior.proof_kind : kind, { message });
@@ -823,7 +835,8 @@ async function qaApp(ctx, phone, adb, item, id) {
   let missing;
   try {
     installed = adb.installed(id, pkg);
-    missing = phone.users.filter(user => !adb.baseApk(id, pkg, user));
+    const paths = phone.users.map(user => adb.baseApk(id, pkg, user));
+    missing = phone.users.filter((user, index) => !paths[index]);
   } catch (error) {
     return outcome(item, 'android', 'idle', { message: `the ${name} did not answer (${oneLine(error)})` });
   }
@@ -848,6 +861,8 @@ async function qaApp(ctx, phone, adb, item, id) {
     if (ctx.mode !== 'live') return outcome(item, 'android', 'would-install', { message: `${describe(block.version, block.code)} over ${over} on ${asked} from ${ctx.store.url(block.key)} (${block.bytes} bytes), after sha256 and signer checks` });
     const apk = await ctx.fetchApk(item.app.slug, block);
     ctx.checkApk(apk, block, item.app);
+    const previous = ctx.qaState.get(phone, item.app.slug);
+    if (previous?.proved_users) ctx.qaState.put(phone, item.app.slug, { ...previous, proved_users: [], proof_generation: null });
     for (const user of phone.users) {
       try { adb.install(id, apk, user); } catch (error) { throw stageError('install', error.message); }
     }

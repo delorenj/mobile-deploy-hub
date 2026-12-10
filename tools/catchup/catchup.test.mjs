@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAdb } from '../ci/lib/adb.mjs';
+import { immediateFatalSmoke } from '../ci/launch-smoke-fixture.mjs';
 import { hubOwnedTarget, signerMigrationGuidance } from '../ci/lib/signer-migration.mjs';
 import { appPage, deviceLine } from '../ci/lib/pages.mjs';
 import { isAnonymous } from '../ci/lib/access.mjs';
@@ -151,6 +152,7 @@ case "$1" in
         if [ -n "$user" ]; then [ -f "$st/user-$user-$last" ] || [ -f "$st/has-user-$user-$last" ] || exit 1; fi
         echo "package:/data/app/$last/base.apk" ;;
       "dumpsys activity") if [ -f "$st/playing" ]; then echo "  topResumedActivity=ActivityRecord{1a2b u0 $(cat "$st/playing")/com.godot.game.GodotApp t9}"; else echo "  topResumedActivity=ActivityRecord{1a2b u0 com.android.launcher3/.Launcher t1}"; fi ;;
+      "stat -c") p=\${4#/data/app/}; p=\${p%/base.apk}; stat -c '%d:%i:%s:%y:%z' "$st/apps/$p.apk" ;;
       "am get-current-user") if [ -f "$st/active-user" ]; then cat "$st/active-user"; else echo 0; fi ;;
       "dumpsys power") if [ -f "$st/asleep" ]; then echo "  mWakefulness=Asleep"; else echo "  mWakefulness=Awake"; fi ;;
       "sha256sum /data/app/"*) p=\${2#/data/app/}; p=\${p%/base.apk}; sha256sum "$st/apps/$p.apk" | cut -d' ' -f1 | sed "s#\\$#  $2#" ;;
@@ -202,6 +204,7 @@ function linuxHost({ mode = 'live', s3 = fakeS3(), emit, writer, pages = async (
     back: () => rmSync(join(state, 'qa/away'), { force: true }),
     refuse: on => (on ? writeFileSync(join(state, 'qa/refuse'), '') : rmSync(join(state, 'qa/refuse'), { force: true })),
     active: user => writeFileSync(join(state, 'qa/active-user'), String(user)),
+    removeUser: user => rmSync(join(state, 'qa', `has-user-${user}-${pkg}`), { force: true }),
     playing: name => (name ? writeFileSync(join(state, 'qa/playing'), name) : rmSync(join(state, 'qa/playing'), { force: true })),
     calls: () => { try { return readFileSync(join(state, 'qa-calls.log'), 'utf8'); } catch { return ''; } },
     clearCalls: () => rmSync(join(state, 'qa-calls.log'), { force: true }),
@@ -706,17 +709,17 @@ test('launch smoke crash records one failed event, preserves release identity an
     const published = latestDoc();
     publish(host.s3, { latest: published, apk: apkText() });
     host.phone.install(apkText({ version: '0.2.1', code: 3 }));
-    host.ctx.launchSmoke = async ({ id, pkg: selected, user }) => {
-      assert.equal(id, 'adb-R5GL43A7PCH-zz._adb-tls-connect._tcp');
-      assert.equal(selected, pkg); assert.equal(user, null);
+    host.ctx.launchSmoke = async args => {
+      assert.equal(args.id, 'adb-R5GL43A7PCH-zz._adb-tls-connect._tcp');
+      assert.equal(args.pkg, pkg); assert.equal(args.user, null);
       assert.match(host.phone.calls(), /install -r /);
-      throw Object.assign(new Error('launch smoke: java.lang.VerifyError: broken'), { crashed: true, exception: 'java.lang.VerifyError: broken', stage: 'verify' });
+      return immediateFatalSmoke('io.example.app.FatalProblem: failed')(args);
     };
     host.bus.down = true;
     assert.equal((await androidPass(host.ctx)).errors, 1);
     let latest = latestOf(host.s3);
     assert.equal(latest.android.device.status, 'crashed');
-    assert.match(latest.android.device.reason, /VerifyError/);
+    assert.match(latest.android.device.reason, /FatalProblem: failed/);
     assert.equal(latest.android.device.event_pending, true);
     assert.deepEqual([latest.android.sha256, latest.android.run, latest.android.correlation], [published.android.sha256, published.android.run, published.android.correlation]);
     await assert.rejects(retry(host.ctx, slug, 'android'), /still unsent/);
@@ -2143,6 +2146,59 @@ test('QA proof from earlier bytes cannot satisfy a newer release', async () => {
     host.qa.install(text, { users: [0, 10] }); host.qa.active(10); await qaPass(host.ctx);
     const entry = host.qa.stateFile().deliveries[`s24/${slug}`];
     assert.equal(entry.version, '0.2.3'); assert.deepEqual(entry.proved_users, [10]); assert.equal(entry.status, 'pending');
+  } finally { host.cleanup(); }
+});
+
+test('QA replacement and reinstall invalidates partial proof even for the same release', async () => {
+  for (const replacement of ['older', 'other-bytes', 'same-bytes', 'missing-user']) {
+    const host = linuxHost({ qaUsers: [0, 10] });
+    try {
+      publish(host.s3, { latest: latestDoc(), apk: apkText() });
+      host.qa.install(apkText(), { users: [0, 10] });
+      const seen = []; host.ctx.launchSmoke = async ({ user }) => { seen.push(user); };
+      host.qa.active(0); await qaPass(host.ctx);
+      const replacementText = replacement === 'older' ? apkText({ version: '0.2.1', code: 3 }) : replacement === 'other-bytes' ? apkText({ salt: 'changed' }) : apkText();
+      if (replacement === 'missing-user') host.qa.removeUser(0);
+      else host.qa.install(replacementText, { users: [0, 10] });
+      host.qa.active(10); await qaPass(host.ctx);
+      const entry = host.qa.stateFile().deliveries[`s24/${slug}`];
+      assert.equal(entry.status, 'pending', replacement); assert.deepEqual(entry.proved_users, [10], replacement);
+      assert.deepEqual(seen, [0, 10]); assert.equal(host.events.length, 0);
+      host.qa.active(0); await qaPass(host.ctx);
+      assert.equal(host.qa.stateFile().deliveries[`s24/${slug}`].status, 'installed');
+      assert.deepEqual(seen, [0, 10, 0]);
+    } finally { host.cleanup(); }
+  }
+});
+
+test('QA refuses proof when APK generation changes during the smoke', async () => {
+  const host = linuxHost({ qaUsers: [0, 10] });
+  try {
+    publish(host.s3, { latest: latestDoc(), apk: apkText() });
+    host.qa.install(apkText(), { users: [0, 10] });
+    host.qa.active(0);
+    host.ctx.launchSmoke = async () => host.qa.install(apkText(), { users: [0, 10] });
+    await qaPass(host.ctx);
+    const entry = host.qa.stateFile().deliveries[`s24/${slug}`];
+    assert.notEqual(entry.status, 'installed');
+    assert.ok(!entry.proved_users?.length);
+    assert.equal(host.events.length, 0);
+  } finally { host.cleanup(); }
+});
+
+test('QA reinstall followed by crash never emits installed', async () => {
+  const host = linuxHost({ qaUsers: [0, 10] });
+  try {
+    publish(host.s3, { latest: latestDoc(), apk: apkText() });
+    host.qa.install(apkText(), { users: [0, 10] });
+    host.qa.active(0); await qaPass(host.ctx);
+    host.qa.install(apkText({ version: '0.2.1', code: 3 }), { users: [0, 10] });
+    host.qa.active(10);
+    host.ctx.launchSmoke = async () => { throw Object.assign(new Error('VerifyError'), { crashed: true, exception: 'java.lang.VerifyError: after reinstall', stage: 'verify' }); };
+    await qaPass(host.ctx);
+    const entry = host.qa.stateFile().deliveries[`s24/${slug}`];
+    assert.equal(entry.status, 'crashed'); assert.equal(host.events.length, 1);
+    assert.equal(host.events[0].type, 'bloodbank.project.deployment.failed');
   } finally { host.cleanup(); }
 });
 
