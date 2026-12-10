@@ -47,9 +47,9 @@ test('0.3.14 (40764238070): the Mac offline, iPad skipped, no TestFlight is INCO
     testflight: null, latest: latestFor('0.3.14', 19, { iosVersion: '0.3.13', iosBuild: 18, ios: 'installed' }),
   });
   assert.equal(c.verdict, 'INCOMPLETE');
-  assert.deepEqual(c.targets.map(t => [t.target, t.status, t.durable]), [['S26', 'pending', true], ['iPad', 'skipped', false], ['TestFlight', 'missing', false]]);
+  assert.deepEqual(c.targets.map(t => [t.target, t.status, t.durable]), [['S26', 'pending', true], ['iPad', 'skipped', false], ['TestFlight', 'skipped', false]]);
   assert.deepEqual(c.owed.map(o => [o.target, o.command]), [['iPad', 'mise run ship'], ['TestFlight', 'mise run ship']]);
-  assert.match(c.summary, /^tower-of-lost-things 0\.3\.14 \(19\): S26 pending \(durable\), iPad skipped, TestFlight missing; owed iPad: mise run ship; TestFlight: mise run ship$/);
+  assert.match(c.summary, /^tower-of-lost-things 0\.3\.14 \(19\): S26 pending \(durable\), iPad skipped, TestFlight skipped; owed iPad: mise run ship; TestFlight: mise run ship$/);
 });
 
 test('0.3.14 under the v1.3 gate: the refusal is RED and blocked, nothing spent, and owes a ship once the Mac is back', () => {
@@ -164,6 +164,21 @@ test('a dry run is judged on what it proved: every required lane checked is COMP
   assert.match(narrowed.targets[2].why, /--platform android left the iOS lane, and TestFlight with it, out/);
 });
 
+test('strict requirements cannot be erased by an empty or false gate set or satisfied by excluded deliveries', () => {
+  for (const required of [[], {}, { android: false, ios: false, testflight: false }]) {
+    const c = judge({ required, iosLane: 'skip-offline' });
+    assert.equal(c.verdict, 'INCOMPLETE');
+    assert.deepEqual(c.required, ['S26', 'iPad', 'TestFlight']);
+  }
+  const excluded = judge({ platform: 'android', iosLane: 'skip-offline', required: [], deliveries: [lane('android', 'installed'), lane('ios', 'installed')], testflight: { status: 'assigned' } });
+  assert.equal(excluded.verdict, 'INCOMPLETE');
+  assert.deepEqual(excluded.targets.map(t => t.status), ['installed', 'skipped', 'skipped']);
+  const empty = completionOf({ policy, repo: 'unknown/app', required: [] });
+  assert.equal(empty.verdict, 'INCOMPLETE');
+  assert.deepEqual(empty.owed.map(t => t.target), ['policy']);
+  assert.equal(completionOf({ policy: releasedPolicy, repo, required: [] }).verdict, 'COMPLETE', 'optional compatibility is unchanged');
+});
+
 test('testflightOf reads the v1.3 store record, the older note, and a lane that never got there', () => {
   const of = (receipts, more = {}) => testflightOf({ testflight: true, receipts, needs: { ios: { result: 'success' } }, ...more });
   assert.equal(of({}, { testflight: false }), null, 'not owed by this run');
@@ -206,7 +221,7 @@ test('the wording reads the policy\'s beta groups, not the literal Owner Testing
 
 // ---------------------------------------------------------------------------------------------------- announce writes it
 
-async function announceFixture({ receipts, needs, latest, dryRun = false, testflight = true }) {
+async function announceFixture({ receipts, needs, latest, dryRun = false, testflight = true, strict = false }) {
   const root = await mkdtemp(join(tmpdir(), 'hub-completion-'));
   const app = join(root, 'app');
   const out = join(root, 'out');
@@ -226,7 +241,9 @@ async function announceFixture({ receipts, needs, latest, dryRun = false, testfl
   const env = { PATH: process.env.PATH, GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: '41500000000', GITHUB_RUN_ATTEMPT: '1', GITHUB_SHA: 'c'.repeat(40), HUB_BB_EMIT: join(bin, 'bb-emit'), HUB_NEEDS: JSON.stringify(needs), HUB_RECEIPTS: join(out, 'receipts') };
   const config = { ...parseConfig(['announce', '--manifest', 'tools/ci/mobile-deploy.json', '--out', out, '--dry-run', String(dryRun), '--testflight', String(testflight)], env), cwd: app };
   const fetchImpl = async () => (latest ? { status: 200, ok: true, text: async () => JSON.stringify(latest) } : { status: 404, ok: false, text: async () => '' });
-  const run = async (more = {}, deps = {}) => announce(config, { env: { ...env, ...more }, home: root, fetchImpl, log: () => {}, lostMac: null, releaser: () => ({ status: 'none' }), runner: () => '', ...deps });
+  const policyFile = join(root, 'policy.json');
+  if (strict) await writeFile(policyFile, JSON.stringify(policy));
+  const run = async (more = {}, deps = {}) => announce(config, { env: { ...env, ...more }, home: root, fetchImpl, log: () => {}, lostMac: null, releaser: () => ({ status: 'none' }), runner: () => '', ...(strict ? { policyFile } : {}), ...deps });
   const completion = async () => JSON.parse(await readFile(join(out, 'completion/completion.json'), 'utf8'));
   return { run, completion, cleanup: () => rm(root, { recursive: true, force: true }) };
 }
@@ -248,6 +265,28 @@ test('announce writes completion-out: a real store run with TestFlight assigned 
     assert.deepEqual([c.verdict, c.version, c.bumped, c.commit, c.run.id], ['COMPLETE', '0.3.20', true, 'b'.repeat(40), '41500000000']);
     assert.deepEqual(c.targets.map(t => [t.target, t.status]), [['S26', 'installed'], ['iPad', 'pending'], ['TestFlight', 'assigned']]);
   } finally { await f.cleanup(); }
+});
+
+test('announce derives strict targets even when the gate selected none or the lane was skipped', async () => {
+  for (const iosLane of ['run', 'skip-offline']) {
+    const f = await announceFixture({
+      strict: true, dryRun: true, testflight: iosLane === 'run', needs: allGreen, latest: null,
+      receipts: [
+        { ...gateReceipt, gate: { ...gateReceipt.gate, ios_lane: iosLane, completion: { required: [], testflight: false } } },
+        planReceipt('0.3.30', 35),
+        { lane: 'android', outcome: 'success', delivery: { status: 'pending', build: '35' } },
+        ...(iosLane === 'run' ? [{ lane: 'ios', outcome: 'success', delivery: { status: 'pending', build: '35' }, store: { status: 'checked', build: '35' } }] : []),
+      ],
+    });
+    try {
+      await f.run();
+      const c = await f.completion();
+      assert.deepEqual(c.required, ['S26', 'iPad', 'TestFlight']);
+      assert.equal(c.verdict, iosLane === 'run' ? 'COMPLETE' : 'INCOMPLETE');
+      assert.equal(c.targets.length, 3);
+      assert.equal(c.bumped, false);
+    } finally { await f.cleanup(); }
+  }
 });
 
 test('announce writes completion-out red for 0.3.19\'s shape, and rewrites it red when the bus is dead', async () => {

@@ -174,6 +174,10 @@ export async function gate(config, {
     // A lane the policy does not give the app is never in scope: an Android-only app must not queue a job on
     // the Mac, whose runner is not registered to its repository and would hold the run for 24 hours.
     const scope = { android: config.platform !== 'ios' && app.lanes.includes('android'), ios: config.platform !== 'android' && app.lanes.includes('ios') };
+    const required = requiredTargets(policy, app, { store: Boolean(manifest.ios?.store) });
+    if (!config.dryRun && policy.completion.required.devices === 'lanes' && ((required.android && !scope.android) || ((required.ios || required.testflight) && !scope.ios))) {
+      throw refusal('platform', `--platform ${config.platform} excludes a policy-required target; use --platform both. Nothing was spent`);
+    }
 
     // The newest published state, for the metered estimate (and, in plan, the downgrade check).
     let latest = null;
@@ -216,7 +220,6 @@ export async function gate(config, {
 
     // An explicit strict completion block can require store TestFlight; otherwise the caller opts in as in v1.2.25.
     // Downstream jobs always read this gate output, not the original input.
-    const required = requiredTargets(policy, app, { store: Boolean(manifest.ios?.store) });
     if (config.testflight && !manifest.ios?.store && policy.completion.required.testflight === 'never') throw refusal('testflight', `--testflight is for an app with ios.store; ${app.slug} has no App Store Connect app in its manifest`);
     if (policy.completion.required.testflight === 'never' && config.testflight && !scope.ios) throw refusal('testflight', `--testflight needs the iOS lane (platform both or ios)`);
     const testflight = scope.ios && (policy.completion.required.testflight === 'store' ? required.testflight : iosLane === 'run' && Boolean(config.testflight));
@@ -238,7 +241,7 @@ export async function gate(config, {
       const owed = [required.ios && 'the iPad', required.testflight && 'TestFlight'].filter(Boolean).join(' and ');
       const why = iosLane === 'skip-metered'
         ? `the Mac is on a metered link and the iPad build would go over its ${policy.mac.metered_budget_mib} MiB budget, so ${owed} would not be delivered; pass --metered allow to build it anyway`
-        : `the Mac is offline (${link.reason}), so ${owed} would not be delivered; bring the Mac back, or narrow with --platform android (the completion verdict is then INCOMPLETE)`;
+        : `the Mac is offline (${link.reason}), so ${owed} would not be delivered; bring the Mac back before deploying`;
       throw refusal('lane_unavailable', `${why}. Nothing was spent (policy completion.lane_unavailable: refuse)`);
     }
 

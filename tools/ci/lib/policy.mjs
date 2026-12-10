@@ -372,6 +372,9 @@ export const completionTestflight = Object.freeze(['store', 'never']);
 export const laneUnavailable = Object.freeze(['refuse', 'skip']);
 export const maxReruns = 3;
 
+// Extra strict release proof applies only to device-lane enforcement; the released store-only policy keeps its release path.
+export const strictCompletion = policy => policy.completion.required.devices === 'lanes';
+
 // The targets an app owes under an explicitly configured completion policy. Absent completion requires none;
 // caller-requested TestFlight is added to the gate's per-run required set when selected.
 export function requiredTargets(policy, app, { store = false } = {}) {

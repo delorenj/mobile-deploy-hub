@@ -15,7 +15,7 @@
 // A dry run is judged the same way on what it proved: a required target whose lane built and checked is `checked`, one
 // whose lane would not run is `skipped` (INCOMPLETE: a real run would leave it owed, so `ship` stops before spending a
 // version). The announce job writes the verdict as the completion-out artifact; `deploy.mjs ship` reads it.
-import { defaultGroups, groupsLabel, requiredTargets } from './policy.mjs';
+import { defaultGroups, groupsLabel, requiredTargets, strictCompletion } from './policy.mjs';
 import { PLAY_REDEPLOY } from './play.mjs';
 import { publicReason } from './receipt.mjs';
 
@@ -128,20 +128,36 @@ export function completionOf({
   play = null,
 }) {
   const app = policy.apps[repo] ?? null;
-  const required = givenRequired ?? requiredTargets(policy, app ?? { lanes: [] }, { store });
+  const baseline = requiredTargets(policy, app ?? { lanes: [] }, { store });
+  // Gate receipts can add a caller's optional TestFlight target, never erase policy requirements.
+  const required = Object.fromEntries(Object.entries(baseline).map(([name, owes]) => [name, owes || givenRequired?.[name] === true]));
   const runRed = Boolean(failure);
-  const device = platformName => deliveries.find(item => item.platform === platformName && item.device !== 'TestFlight') ?? null;
+  const device = platformName => {
+    const excluded = platform !== 'both' && platform !== platformName;
+    if (excluded || (platformName === 'ios' && iosLane !== 'run')) {
+      const reason = excluded ? `--platform ${platform} left the ${platformName} lane out` : iosSkips[iosLane] ?? `the iOS lane did not run (${iosLane})`;
+      return { status: 'skipped', reason };
+    }
+    return deliveries.find(item => item.platform === platformName && item.device !== 'TestFlight') ?? null;
+  };
   const targets = [];
   if (required.android) targets.push(deviceTarget({ platform: 'android', delivery: device('android'), dryRun, latest, latestUnread, version, androidCode, iosBuild, catchup, runRed }));
   if (required.ios) targets.push(deviceTarget({ platform: 'ios', delivery: device('ios'), dryRun, latest, latestUnread, version, androidCode, iosBuild, catchup, runRed }));
-  if (required.testflight) targets.push(testflightTarget({ tf: testflight, dryRun, platform }));
+  if (required.testflight) {
+    const excluded = platform !== 'both' && platform !== 'ios';
+    const reason = excluded ? `--platform ${platform} left the iOS lane, and TestFlight with it, out` : iosSkips[iosLane] ?? `the iOS lane did not run (${iosLane})`;
+    const tf = excluded || iosLane !== 'run' ? { status: 'skipped', reason } : testflight;
+    targets.push(testflightTarget({ tf, dryRun, platform }));
+  }
 
+  const emptyStrict = strictCompletion(policy) && targets.length === 0;
   const blocked = runRed && failure.job === 'gate' && /HUB_GATE_REFUSED lane_unavailable/.test(failure.reason ?? '');
   const red = runRed || targets.some(target => target.status === 'failed');
-  const verdict = red ? 'RED' : targets.every(target => satisfied(target, dryRun)) ? 'COMPLETE' : 'INCOMPLETE';
+  const verdict = red ? 'RED' : !emptyStrict && targets.every(target => satisfied(target, dryRun)) ? 'COMPLETE' : 'INCOMPLETE';
   const context = { repo, slug: slug ?? app?.slug ?? null, run, runRed, bumped, iosLane, dryRun };
   context.latestUrl = context.slug ? `${policy.delivery.s3.public}/${context.slug}/latest.json` : null;
   const owed = targets.filter(target => !satisfied(target, dryRun)).map(target => ({ target: target.target, status: target.status, why: target.why, command: owedCommand(target, context) }));
+  if (emptyStrict) owed.push({ target: 'policy', status: 'missing', why: 'strict completion selected no targets for this app; check the policy and store manifest', command: 'mise run conformance' });
   // A red run that spent its version owes its rerun even when every target is otherwise fine (a deliver step failed).
   // MOBI-79: Play already holds this code or a higher one. A rerun of this run meets the same maximum, so the Play debt is
   // its own entry, owed alongside any other target and whichever failure the run reports first (an ios-export failure
