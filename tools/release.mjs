@@ -317,6 +317,11 @@ export function validateReleaseCompletion(proof, { policy, repo, manifest, run }
     const targets = proof.targets.filter(target => target?.target === name);
     const platform = { S26: 'android', iPad: 'ios', TestFlight: 'testflight' }[name];
     if (proof.required.filter(target => target === name).length !== 1 || targets.length !== 1 || targets[0].platform !== platform || targets[0].status !== 'checked') fail(`${name} was not required and checked exactly once`);
+    if (policy.completion.required.devices === 'lanes') {
+      const evidence = targets[0].proof;
+      if (!evidence || !/^[0-9a-f]{64}$/.test(evidence.sha256 ?? '') || !/^[1-9]\d*$/.test(String(evidence.build ?? '')) || typeof evidence.signer !== 'string' || !evidence.signer || (name !== 'S26' && !evidence.profile)) fail(`${name} has no checked artifact proof`);
+      if (name === 'TestFlight' && (targets[0].build !== evidence.build || !/^\d+\.\d+\.\d+$/.test(evidence.version ?? ''))) fail('TestFlight has no signed exact-build Store proof');
+    }
   }
   return proof;
 }

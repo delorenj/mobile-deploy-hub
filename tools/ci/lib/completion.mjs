@@ -38,7 +38,7 @@ const hostOf = platform => (platform === 'android' ? 'big-chungus' : 'the Mac');
 
 // TestFlight as this run did it, from the ios receipt: null when the run did not owe it (the gate did not derive it).
 // `store` is the v1.3 receipt's own record; older receipts only had a note, or a failure at stage deliver.
-export function testflightOf({ testflight, iosLane = 'run', needs = {}, receipts = {}, dryRun = false }) {
+export function testflightOf({ testflight, iosLane = 'run', needs = {}, receipts = {}, dryRun = false, policy = null }) {
   if (!testflight) return null;
   if (iosLane && iosLane !== 'run') return { status: 'skipped', reason: iosSkips[iosLane] ?? `the iOS lane did not run (${iosLane})` };
   const ios = receipts.ios;
@@ -55,11 +55,17 @@ export function testflightOf({ testflight, iosLane = 'run', needs = {}, receipts
       return { status: 'assigned', reason: `${store.uploaded === 'earlier' ? 'already in App Store Connect; assigned to' : 'uploaded and assigned to'} ${to}${review}`, build: store.build ?? null };
     }
     if (store.status === 'failed') return { status: 'failed', reason: store.reason ?? publicReason(ios) ?? 'the TestFlight step failed', build: store.build ?? null };
-    if (store.status === 'checked' && dryRun) return { status: 'checked', reason: ios.testflight ?? 'dry run: upload and assign were not called', build: store.build ?? null };
+    if (store.status === 'checked' && dryRun) {
+      const ipa = ios.store_ipa;
+      const strict = policy?.completion?.required?.devices === 'lanes';
+      const proof = ipa && /^[0-9a-f]{64}$/.test(ipa.sha256 ?? '') && /^[1-9]\d*$/.test(String(store.build ?? '')) && String(ipa.build) === String(store.build) && typeof store.version === 'string' && store.version.length > 0 && ipa.version === store.version && typeof ipa.signer === 'string' && ipa.signer.length > 0 && Boolean(ipa.profile);
+      if (strict && !proof) return { status: 'skipped', reason: 'dry run did not prove a signed exact-build Store IPA' };
+      return { status: 'checked', reason: ios.testflight ?? 'dry run: upload and assign were not called', build: store.build ?? null, ...(strict ? { proof: { sha256: ipa.sha256, build: String(ipa.build), version: ipa.version, signer: ipa.signer, profile: ipa.profile } } : {}) };
+    }
   }
   if (typeof ios.testflight === 'string') {
     if (/uploaded and assigned|; assigned to /.test(ios.testflight)) return { status: 'assigned', reason: ios.testflight };
-    if (/^dry run/.test(ios.testflight) && dryRun) return { status: 'checked', reason: ios.testflight };
+    if (/^dry run/.test(ios.testflight) && dryRun && policy?.completion?.required?.devices !== 'lanes') return { status: 'checked', reason: ios.testflight };
   }
   if (ios.outcome === 'failure') return { status: 'failed', reason: ios.stage === 'deliver' ? (publicReason(ios) ?? 'the TestFlight step failed') : `the ios lane stopped at ${ios.stage ?? 'an unknown stage'} before TestFlight (${publicReason(ios) ?? 'no reason'})` };
   return { status: 'missing', reason: 'the ios lane did not record TestFlight' };
@@ -76,13 +82,14 @@ export function testflightDelivery(tf, { version, build, groups = defaultGroups 
   return delivery;
 }
 
-function deviceTarget({ platform, delivery, dryRun, latest, latestUnread = false, version, androidCode, iosBuild, catchup, runRed }) {
+function deviceTarget({ platform, delivery, dryRun, latest, latestUnread = false, version, androidCode, iosBuild, catchup, runRed, strictDevices }) {
   const target = platform === 'android' ? 'S26' : 'iPad';
   if (!delivery) return { target, platform, status: 'missing', durable: false, why: `this run has no ${target} delivery` };
   const reason = delivery.reason ?? null;
   if (['failed', 'crashed'].includes(delivery.status)) return { target, platform, status: 'failed', durable: false, why: reason ?? `the ${target} refused the build` };
   if (delivery.status === 'skipped') return { target, platform, status: 'skipped', durable: false, why: reason ?? `the ${target} lane did not run` };
-  if (dryRun) return { target, platform, status: 'checked', durable: null, why: reason ?? 'built and checked (dry run)' };
+  if (dryRun && strictDevices && !(delivery.verified === true && /^[0-9a-f]{64}$/.test(delivery.sha256 ?? '') && delivery.build != null && String(delivery.build).trim() !== '' && delivery.proof?.sha256 === delivery.sha256 && delivery.proof?.build === String(delivery.build) && typeof delivery.proof?.signer === 'string' && delivery.proof.signer.length > 0 && (platform !== 'ios' || Boolean(delivery.proof.profile)))) return { target, platform, status: 'skipped', durable: false, why: `dry run did not prove a checked ${target} artifact and build` };
+  if (dryRun) return { target, platform, status: 'checked', durable: null, why: reason ?? 'built and checked (dry run)', ...(strictDevices ? { proof: delivery.proof } : {}) };
   if (delivery.status === 'installed') return { target, platform, status: 'installed', durable: true, why: 'installed and read back in the run' };
   // pending: durable only when latest.json names this version for this device and the catch-up there is live.
   const block = latest?.[platform] ?? null;
@@ -105,7 +112,7 @@ function testflightTarget({ tf, dryRun, platform }) {
   if (!tf) return { target, platform: 'testflight', status: 'missing', durable: false, why: platform !== 'both' && platform !== 'ios' ? `--platform ${platform} left the iOS lane, and TestFlight with it, out` : 'this run did not do TestFlight (a hub before v1.3, or the caller narrowed it)' };
   if (tf.status === 'checked' && !dryRun) return { target, platform: 'testflight', status: 'missing', durable: false, why: tf.reason };
   const durable = tf.status === 'assigned' ? true : (dryRun && tf.status === 'checked' ? null : false);
-  return { target, platform: 'testflight', status: tf.status, durable, why: tf.reason ?? null };
+  return { target, platform: 'testflight', status: tf.status, durable, why: tf.reason ?? null, ...(tf.build != null ? { build: String(tf.build) } : {}), ...(tf.proof ? { proof: tf.proof } : {}) };
 }
 
 const satisfied = (target, dryRun) => (dryRun ? target.status === 'checked' : (target.status === 'installed' || target.status === 'assigned' || (target.status === 'pending' && target.durable === true)));
@@ -141,12 +148,13 @@ export function completionOf({
     return deliveries.find(item => item.platform === platformName && item.device !== 'TestFlight') ?? null;
   };
   const targets = [];
-  if (required.android) targets.push(deviceTarget({ platform: 'android', delivery: device('android'), dryRun, latest, latestUnread, version, androidCode, iosBuild, catchup, runRed }));
-  if (required.ios) targets.push(deviceTarget({ platform: 'ios', delivery: device('ios'), dryRun, latest, latestUnread, version, androidCode, iosBuild, catchup, runRed }));
+  const strictDevices = policy.completion.required.devices === 'lanes';
+  if (required.android) targets.push(deviceTarget({ platform: 'android', delivery: device('android'), dryRun, latest, latestUnread, version, androidCode, iosBuild, catchup, runRed, strictDevices }));
+  if (required.ios) targets.push(deviceTarget({ platform: 'ios', delivery: device('ios'), dryRun, latest, latestUnread, version, androidCode, iosBuild, catchup, runRed, strictDevices }));
   if (required.testflight) {
     const excluded = platform !== 'both' && platform !== 'ios';
     const reason = excluded ? `--platform ${platform} left the iOS lane, and TestFlight with it, out` : iosSkips[iosLane] ?? `the iOS lane did not run (${iosLane})`;
-    const tf = excluded || iosLane !== 'run' ? { status: 'skipped', reason } : testflight;
+    const tf = excluded || iosLane !== 'run' ? { status: 'skipped', reason } : (dryRun && strictDevices && testflight?.status === 'checked' && !(testflight.proof && /^[0-9a-f]{64}$/.test(testflight.proof.sha256 ?? '') && /^[1-9]\d*$/.test(String(testflight.proof.build ?? '')) && testflight.proof.build === String(testflight.build) && typeof testflight.proof.signer === 'string' && testflight.proof.signer.length > 0 && Boolean(testflight.proof.profile)) ? { status: 'skipped', reason: 'dry run did not prove a signed exact-build Store IPA' } : testflight);
     targets.push(testflightTarget({ tf, dryRun, platform }));
   }
 

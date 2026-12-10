@@ -179,7 +179,7 @@ export async function announce(config, { env = process.env, home = homedir(), fe
   const iosLane = planOutputs.ios_lane || needs.gate?.outputs?.ios_lane || gateFacts.ios_lane || config.iosLane || 'run';
   // TestFlight is the gate's derived decision (config.testflight is its output), a delivery of its own in the event.
   const iosBuild = receipts.plan?.build || planOutputs.ios_build || '';
-  const tf = testflightOf({ testflight: config.testflight, iosLane, needs, receipts, dryRun: config.dryRun });
+  const tf = testflightOf({ testflight: config.testflight, iosLane, needs, receipts, dryRun: config.dryRun, policy });
   const extraDeliveries = tf ? [testflightDelivery(tf, { version: receipts.ios?.store?.version ?? version, build: receipts.ios?.store?.build ?? receipts.ios?.delivery?.build ?? iosBuild, ...(Array.isArray(receipts.ios?.store?.groups) && receipts.ios.store.groups.length > 0 ? { groups: receipts.ios.store.groups } : {}) })] : [];
   // What the deliver jobs published: the APK half (deliver-android), the IPA half (deliver-ios), or one deliver (v1.1).
   const published = { apk: null, apk_bytes: null, ota: null, ipa_bytes: null, page: null, manifest: null, any: false };
@@ -219,9 +219,17 @@ export async function announce(config, { env = process.env, home = homedir(), fe
   const retainedReceipts = preserveCrashForAnnouncement({ latest, version, androidCode, receipts, env });
   if (retainedReceipts !== receipts) event = deploymentEvent({ project, declared, platform: config.platform, devices, needs, receipts: retainedReceipts, version, androidCode: androidCode ? String(androidCode) : '', commit, iosLane, published: linked.published, env, lostMac: lost, extraDeliveries, extras: withheld });
   const run = runOf(env);
+  // Event verification means installed; strict dry-run proof instead comes from the checked build receipts.
+  const completionDeliveries = event.data.deliveries.map(delivery => {
+    if (!config.dryRun || !['android', 'ios'].includes(delivery.platform) || delivery.device === 'TestFlight') return delivery;
+    const receipt = receipts[delivery.platform];
+    const artifact = delivery.platform === 'ios' ? receipt?.ipa : receipt?.artifacts?.find(item => item.sha256 === delivery.sha256);
+    const verified = receipt?.outcome === 'success' && (delivery.platform === 'ios' ? artifact?.verified === true && String(artifact.build) === String(delivery.build) : Boolean(receipt?.signer)) && artifact?.sha256 === delivery.sha256;
+    return { ...delivery, verified: Boolean(verified), ...(verified ? { proof: { sha256: artifact.sha256, build: String(delivery.build), ...(delivery.platform === 'ios' ? { signer: artifact.signer, profile: artifact.profile } : { signer: receipt.signer }) } } : {}) };
+  });
   const judge = failure => completionOf({
     policy, repo: env.GITHUB_REPOSITORY ?? '', slug: project.slug, store: Boolean(manifest?.ios?.store), required: gateFacts.completion?.required ?? null,
-    dryRun: config.dryRun, platform: config.platform, iosLane, catchup: gateFacts.catchup ?? {}, deliveries: event.data.deliveries, testflight: tf, latest, latestUnread,
+    dryRun: config.dryRun, platform: config.platform, iosLane, catchup: gateFacts.catchup ?? {}, deliveries: completionDeliveries, testflight: tf, latest, latestUnread,
     version, androidCode: androidCode ? String(androidCode) : null, iosBuild, failure, bumped: !config.dryRun && receipts.plan?.bump?.committed === true,
     run: { id: run.id, attempt: run.attempt, url: run.url }, commit, play: playBlockOf({ receipt: receipts['android-play'], androidReceipt: receipts.android, needs, env }),
   });

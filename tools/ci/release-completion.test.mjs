@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { releaseDryRun } from '../release.mjs';
-import { completionOf } from './lib/completion.mjs';
+import { completionOf, testflightOf } from './lib/completion.mjs';
 import { loadPolicy } from './lib/policy.mjs';
 import { hermetic } from './test-fixtures.mjs';
 
@@ -27,7 +27,7 @@ function proofFor(store = true) {
   return completionOf({
     policy, repo, slug: pin.slug, store, dryRun: true, bumped: false, version: '0.3.30', androidCode: '35', iosBuild: '35', commit: run.headSha,
     run: { id: String(run.databaseId), attempt: 1, url: run.url },
-    deliveries: [{ platform: 'android', status: 'pending' }, { platform: 'ios', status: 'pending' }], testflight: store ? { status: 'checked' } : null,
+    deliveries: [{ platform: 'android', status: 'pending', verified: true, sha256: 'a'.repeat(64), build: '35', proof: { sha256: 'a'.repeat(64), build: '35', signer: 'A'.repeat(64) } }, { platform: 'ios', status: 'pending', verified: true, sha256: 'b'.repeat(64), build: '35', proof: { sha256: 'b'.repeat(64), build: '35', signer: 'B'.repeat(40), profile: { name: 'Development' } } }], testflight: store ? { status: 'checked', build: '35', proof: { sha256: 'c'.repeat(64), build: '35', version: '0.3.30', signer: 'C'.repeat(40), profile: { name: 'App Store' } } } : null,
   });
 }
 
@@ -106,6 +106,9 @@ test('strict release fails closed on missing, malformed, vacuous, wrong-identity
     assignedNotChecked: p => ({ ...p, targets: p.targets.map(t => t.target === 'TestFlight' ? { ...t, status: 'assigned' } : t) }),
     duplicate: p => ({ ...p, targets: [...p.targets, p.targets[2]] }),
     wrongPlatform: p => ({ ...p, targets: p.targets.map(t => t.target === 'TestFlight' ? { ...t, platform: 'ios' } : t) }),
+    noDeviceProof: p => ({ ...p, targets: p.targets.map(t => t.target === 'S26' ? { ...t, proof: null } : t) }),
+    noStoreProof: p => ({ ...p, targets: p.targets.map(t => t.target === 'TestFlight' ? { ...t, proof: null } : t) }),
+    borrowedStoreBuild: p => ({ ...p, targets: p.targets.map(t => t.target === 'TestFlight' ? { ...t, proof: { ...t.proof, build: '36' } } : t) }),
   };
   for (const [name, mutate] of Object.entries(mutations)) {
     const { result } = await exercise({ proof: mutate(proofFor()) });
@@ -113,6 +116,29 @@ test('strict release fails closed on missing, malformed, vacuous, wrong-identity
     assert.ok(result.error, name);
   }
   assert.equal((await exercise({ resultRun: null })).result.status, 1);
+});
+
+test('strict device dry-run proof requires verified artifact, sha256 and build for each lane', () => {
+  const good = { status: 'pending', verified: true, sha256: 'a'.repeat(64), build: '35', proof: { sha256: 'a'.repeat(64), build: '35', signer: 'A'.repeat(40), profile: { name: 'Development' } } };
+  for (const platform of ['android', 'ios']) {
+    const judge = delivery => completionOf({ policy, repo, store: false, dryRun: true, deliveries: ['android', 'ios'].map(p => ({ platform: p, ...good, ...(p === platform ? delivery : {}) })) });
+    assert.equal(judge({}).verdict, 'COMPLETE');
+    for (const bad of [{ verified: false }, { sha256: null }, { sha256: 'bogus' }, { build: null }, { build: '' }, { proof: null }, { proof: { ...good.proof, sha256: 'b'.repeat(64) } }]) assert.equal(judge(bad).verdict, 'INCOMPLETE');
+  }
+});
+
+test('strict TestFlight dry-run requires a signed Store IPA for the exact build, not a checked note', () => {
+  const store = { status: 'checked', version: '1.2.3', build: '35' };
+  const ipa = { sha256: 'a'.repeat(64), build: '35', version: '1.2.3', signer: 'A'.repeat(40), profile: { name: 'App Store' } };
+  const judge = ios => testflightOf({ testflight: true, dryRun: true, policy, receipts: { ios } });
+  assert.equal(judge({ store, store_ipa: ipa }).status, 'checked');
+  for (const ios of [{ store }, { store: { ...store, build: null }, store_ipa: ipa }, { store, store_ipa: { ...ipa, build: '36' } }, { store, store_ipa: { ...ipa, sha256: null } }, { testflight: 'dry run: upload skipped' }]) assert.notEqual(judge(ios).status, 'checked');
+  const proof = proofFor();
+  const tf = judge({ store });
+  const incomplete = completionOf({ policy, repo, store: true, dryRun: true, deliveries: [{ platform: 'android', status: 'pending', verified: true, sha256: 'a'.repeat(64), build: '35' }, { platform: 'ios', status: 'pending', verified: true, sha256: 'b'.repeat(64), build: '35' }], testflight: tf });
+  assert.equal(incomplete.verdict, 'INCOMPLETE');
+  assert.equal(proof.verdict, 'COMPLETE');
+  assert.equal(testflightOf({ testflight: true, dryRun: true, policy: compatible, receipts: { ios: { store } } }).status, 'checked');
 });
 
 test('optional v1 compatibility does not download or require completion artifacts; non-green verdicts stay unchanged', async () => {

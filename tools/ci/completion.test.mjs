@@ -152,8 +152,8 @@ test('pending counts only when latest.json names this version for the device and
 });
 
 test('a dry run is judged on what it proved: every required lane checked is COMPLETE; a lane that would not run is owed', () => {
-  const checked = [lane('android', 'pending', { version: '0.3.20', build: 25, reason: 'dry run: would install' }), lane('ios', 'pending', { version: '0.3.20', build: 25, reason: 'dry run: would install' })];
-  const ok = judge({ dryRun: true, version: '0.3.20', androidCode: '25', deliveries: checked, testflight: { status: 'checked', reason: 'dry run: upload and assign were not called' } });
+  const checked = [lane('android', 'pending', { version: '0.3.20', build: 25, reason: 'dry run: would install' }), lane('ios', 'pending', { version: '0.3.20', build: 25, reason: 'dry run: would install' })].map(delivery => ({ ...delivery, verified: true, sha256: 'a'.repeat(64), proof: { sha256: 'a'.repeat(64), build: '25', signer: 'A'.repeat(40), profile: { name: 'Development' } } }));
+  const ok = judge({ dryRun: true, version: '0.3.20', androidCode: '25', deliveries: checked, testflight: { status: 'checked', build: '25', proof: { sha256: 'b'.repeat(64), build: '25', version: '0.3.20', signer: 'B'.repeat(40), profile: { name: 'App Store' } }, reason: 'dry run: upload and assign were not called' } });
   assert.equal(ok.verdict, 'COMPLETE');
   assert.deepEqual(ok.targets.map(t => t.status), ['checked', 'checked', 'checked']);
   const metered = judge({ dryRun: true, version: '0.3.20', androidCode: '25', iosLane: 'skip-metered', deliveries: [checked[0], lane('ios', 'skipped', { version: '0.3.20', build: 25, reason: 'the Mac was on a metered link and the iPad build would have gone over its data budget' })], testflight: testflightOf({ testflight: true, iosLane: 'skip-metered', dryRun: true }) });
@@ -274,8 +274,8 @@ test('announce derives strict targets even when the gate selected none or the la
       receipts: [
         { ...gateReceipt, gate: { ...gateReceipt.gate, ios_lane: iosLane, completion: { required: [], testflight: false } } },
         planReceipt('0.3.30', 35),
-        { lane: 'android', outcome: 'success', delivery: { status: 'pending', build: '35' } },
-        ...(iosLane === 'run' ? [{ lane: 'ios', outcome: 'success', delivery: { status: 'pending', build: '35' }, store: { status: 'checked', build: '35' } }] : []),
+        { lane: 'android', outcome: 'success', signer: 'A'.repeat(64), artifacts: [{ sha256: 'a'.repeat(64) }], delivery: { status: 'pending', build: '35', sha256: 'a'.repeat(64) } },
+        ...(iosLane === 'run' ? [{ lane: 'ios', outcome: 'success', delivery: { status: 'pending', build: '35', sha256: 'b'.repeat(64) }, ipa: { verified: true, sha256: 'b'.repeat(64), build: '35', signer: 'B'.repeat(40), profile: { name: 'Development' } }, store: { status: 'checked', version: '0.3.30', build: '35' }, store_ipa: { version: '0.3.30', build: '35', sha256: 'c'.repeat(64), signer: 'A'.repeat(40), profile: { name: 'App Store' } } }] : []),
       ],
     });
     try {
