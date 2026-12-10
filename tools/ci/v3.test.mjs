@@ -20,7 +20,8 @@ import { bbEmitPath, correlationFor, deploymentEvent, emitArgs, sanitizeReason, 
 import { loadDevices, parseDevices } from './lib/devices.mjs';
 import { parseManifest } from './lib/manifest.mjs';
 import { android, announce, plan, play, preflightIos, release } from './hub.mjs';
-import { acquireLease, listReservations, releaseLease, releaseReservation, reserve, updateLease } from './lib/lock.mjs';
+import { acquireLease, listReservations, releaseLease, releaseReservation, reserve, runKey, updateLease } from './lib/lock.mjs';
+import { playOrderNotes } from './lib/play-order.mjs';
 import { reserveFor } from './commands/common.mjs';
 import { readEvents } from './lib/events.mjs';
 import { checkPhone, lanesFrom, parseArguments, phone } from '../deploy.mjs';
@@ -1278,6 +1279,34 @@ test('a --play plan probes Play before the bump: a 403 or a Play code at or abov
     assert.ok(fine.calls.includes('DELETE /androidpublisher/v3/applications/io.example.app/edits/E1') && !fine.calls.some(call => call.includes(':commit')), fine.calls.join('\n'));
     const receipt = JSON.parse(readFileSync(join(host.out ?? f.out, 'plan/hub-receipt-plan.json'), 'utf8'));
     assert.deepEqual(receipt.play_access, { package: 'io.example.app', console_max_version_code: 4, edit_deleted: true });
+  } finally { await f.cleanup(); }
+});
+
+test('a real --play plan notes its planned code for the app\'s later uploads; a dry or Play-less plan notes nothing; announce clears the note (MOBI-79)', async () => {
+  const base = v3Manifest();
+  const f = await gitFixture({ manifest: { ...base, android: { ...base.android, bundle: 'true', bundle_artifact: 'artifacts/App.aab' } } });
+  try {
+    const host = await laneHost(f);
+    await host.installApk('io.example.app 0.2.1 4');
+    const env = { ...host.env, HUB_LOCK_DIR: join(f.root, 'play-locks'), HUB_WIF_PROVIDER: 'projects/1/locations/global/workloadIdentityPools/github/providers/example-app', HUB_PLAY_SA: 'publish@example.iam.gserviceaccount.com', PLAY_TOKEN: 'tok' };
+    const playFetch = async (url, init) => {
+      const reply = value => ({ ok: true, status: 200, json: async () => value });
+      if (init.method === 'POST') return reply({ id: 'E1' });
+      if (url.endsWith('/bundles')) return reply({ bundles: [{ versionCode: 4 }] });
+      return reply({});
+    };
+    const notes = () => playOrderNotes({ pkg: 'io.example.app', env });
+    await quiet(() => plan(host.configure('plan', ['--play', 'true']), { env, home: f.root, fetchImpl: noLatest, playFetch }));
+    assert.deepEqual(notes(), [], 'a dry run spends nothing and notes nothing');
+    const planned = await quiet(() => plan(host.configure('plan', ['--play', 'true', '--dry-run', 'false']), { env, home: f.root, fetchImpl: noLatest, playFetch, s3Factory: async () => host.s3 }));
+    assert.equal(planned.bumped, true);
+    assert.deepEqual(notes().map(note => [note.code, note.run_key]), [[5, runKey(env)]]);
+    const out = host.outputs();
+    const needs = JSON.stringify({ gate: { result: 'success' }, plan: { result: 'success', outputs: out }, android: { result: 'failure' } });
+    const logs = [];
+    await quiet(() => announce(host.configure('announce', ['--dry-run', 'false']), { env: { ...env, HUB_RECEIPTS: f.out, HUB_NEEDS: needs }, home: f.root, fetchImpl: noLatest, log: line => logs.push(line) }));
+    assert.deepEqual(notes(), [], 'the run is over: no later upload waits for its code');
+    assert.ok(logs.some(line => /^HUB_PLAY_ORDER_CLEARED io-example-app run=delorenj--example-app--\d+$/.test(line)), logs.join('\n'));
   } finally { await f.cleanup(); }
 });
 

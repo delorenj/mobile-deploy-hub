@@ -12,6 +12,7 @@ import { loadPolicy } from './lib/policy.mjs';
 import { testflightHookEnv } from './commands/common.mjs';
 import { findApksigner, parseSigners, signerEnvironment, verifySigner } from './lib/android.mjs';
 import { highestVersionCode, uploadBundle } from './lib/play.mjs';
+import { clearPlayOrder, notePlayOrder, playOrderNotes } from './lib/play-order.mjs';
 import { buildReceipt, hubRef, setOutputs, summaryMarkdown, writeReceipt } from './lib/receipt.mjs';
 import { exportGodot, scriptErrors } from './lib/godot.mjs';
 import { play } from './hub.mjs';
@@ -471,6 +472,46 @@ test('the play command writes a blocked code into its failure receipt, typed, fo
     assert.match(receipt.reason, /^HUB_PLAY_CODE_BLOCKED /);
     assert.deepEqual(receipt.play, { state: 'blocked_by_existing_code', package: 'io.example.app', track: 'internal', planned_code: 4, console_max: 5, relation: 'newer', same_bundle: false, uploaded: false });
     assert.equal(receipt.refused, undefined);
+  } finally { await f.cleanup(); }
+});
+
+test('the play command uploads after another run\'s lower code of the app, records the wait, and clears its own note however the upload ends (MOBI-79)', async () => {
+  const manifest = JSON.parse(manifestText());
+  manifest.android.bundle = 'true';
+  manifest.android.bundle_artifact = 'artifacts/App.aab';
+  const f = await fixture(JSON.stringify(manifest));
+  try {
+    await mkdir(join(f.out, 'android'), { recursive: true });
+    const aab = makeBundle({ package: 'io.example.app', versionCode: 4 });
+    await writeFile(join(f.out, 'android/App.aab'), aab);
+    const stagedSha = createHash('sha256').update(aab).digest('hex');
+    await writeFile(join(f.out, 'android/hub-receipt-android.json'), JSON.stringify({ lane: 'android', play: { package: 'io.example.app', versionCode: 4, upload_sha256: null, sha256: stagedSha, bytes: aab.length } }));
+    const env = { ...f.env, HUB_LOCK_DIR: join(f.root, 'locks'), GITHUB_RUN_ATTEMPT: '1', PLAY_TOKEN: 'tok' };
+    const earlier = { ...env, GITHUB_REPOSITORY: 'owner/app', GITHUB_RUN_ID: '41' };
+    const real = f.configure('play', ['--dry-run', 'false', '--play', 'true', '--android-code', '4']);
+    // Run 41 planned code 3 first; this run (42) planned 4 and noted it too.
+    notePlayOrder({ pkg: 'io.example.app', code: 3, env: earlier, log() {} });
+    notePlayOrder({ pkg: 'io.example.app', code: 4, env, log() {} });
+    let at = 0;
+    let polls = 0;
+    const api = playApi({ uploadedCode: 4 });
+    const fetchImpl = (url, init) => {
+      assert.equal(playOrderNotes({ pkg: 'io.example.app', env, now: () => at }).some(note => note.code === 3), false, 'Play is contacted only after the lower code went');
+      return api.fetchImpl(url, init);
+    };
+    const order = { now: () => at, sleep: ms => { at += ms; polls += 1; if (polls === 3) clearPlayOrder({ pkg: 'io.example.app', env: earlier, log() {} }); return Promise.resolve(); } };
+    const logs = [];
+    const result = await play(real, { env, fetchImpl, order, log: line => logs.push(line) });
+    assert.equal(result.versionCode, 4);
+    assert.ok(logs.some(line => /^HUB_PLAY_ORDER_WAIT io\.example\.app versionCode=4: lower codes of this app are still to upload: 3 \(owner--app--41\)/.test(line)), logs.join('\n'));
+    const receipt = JSON.parse(await readFile(join(f.out, 'android/hub-receipt-android-play.json'), 'utf8'));
+    assert.deepEqual(receipt.play.order, { waited_ms: 45_000, timed_out: false, ahead: [] });
+    assert.deepEqual(playOrderNotes({ pkg: 'io.example.app', env, now: () => at }), [], 'this run\'s note is gone once it uploaded');
+    // A refused upload clears its note too, so no later run waits for a code that will never reach Play.
+    notePlayOrder({ pkg: 'io.example.app', code: 4, env, log() {} });
+    const blocked = playApi({ bundles: [{ versionCode: 5 }] });
+    await assert.rejects(play(real, { env, fetchImpl: blocked.fetchImpl, order, log() {} }), /HUB_PLAY_CODE_BLOCKED/);
+    assert.deepEqual(playOrderNotes({ pkg: 'io.example.app', env, now: () => at }), []);
   } finally { await f.cleanup(); }
 });
 
