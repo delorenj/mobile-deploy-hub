@@ -9,10 +9,12 @@ const commit = { message: 'feat: build', date: '2026-12-10T10:00:00Z', files: ['
 const real = { databaseId: 4, status: 'completed', conclusion: 'success', displayTitle: 'REAL', createdAt: '2026-12-10T11:50:00Z' };
 test('classifies landed changes and run state', () => {
   assert.equal(decide([], [], cfg, now), 'UP_TO_DATE');
+  assert.equal(decide([], [{ ...real, status: 'queued' }], cfg, now), 'BUSY');
+  assert.equal(decide([], [{ ...real, conclusion: 'failure' }], cfg, now), 'RECOVERY_REQUIRED');
   assert.equal(decide([{ ...commit, files: ['docs/a.png', 'x.md'] }], [], cfg, now), 'UP_TO_DATE');
   assert.equal(decide([{ ...commit, message: 'chore(release): v1.2.3' }], [], cfg, now), 'UP_TO_DATE');
   assert.equal(decide([{ ...commit, date: '2026-12-10T11:50:00Z' }], [], cfg, now), 'WAITING');
-  assert.equal(decide([commit], [{ status: 'queued' }], cfg, now), 'BUSY');
+  assert.equal(decide([commit], [{ ...real, status: 'queued' }], cfg, now), 'BUSY');
   assert.equal(decide([commit], [real], cfg, now), 'RATE_LIMITED');
   assert.equal(decide([commit], [], cfg, now), 'DISPATCH');
   assert.equal(decide([commit], [{ ...real, conclusion: 'failure', createdAt: '2026-12-10T09:00:00Z' }], cfg, now), 'RECOVERY_REQUIRED');
@@ -24,7 +26,7 @@ test('skipped apps are never inspected, and plan never dispatches', async () => 
 });
 test('serialized checks prevent concurrent dispatch', async () => {
   let queue = Promise.resolve(), runs = [], sent = 0;
-  const deps = { inspect: async () => [commit], listRuns: async () => runs, dispatch: async () => { sent++; runs = [{ status: 'queued' }]; }, lock: (_name, fn) => { const next = queue.then(fn); queue = next; return next; }, now: () => now, log: () => {} };
+  const deps = { inspect: async () => [commit], listRuns: async () => runs, dispatch: async () => { sent++; runs = [{ ...real, status: 'queued' }]; }, lock: (_name, fn) => { const next = queue.then(fn); queue = next; return next; }, now: () => now, log: () => {} };
   assert.deepEqual(await Promise.all([reconcile('a/b', { slug: 'x', auto_ship: cfg }, deps), reconcile('a/b', { slug: 'x', auto_ship: cfg }, deps)]), ['DISPATCH', 'BUSY']);
   assert.equal(sent, 1);
 });

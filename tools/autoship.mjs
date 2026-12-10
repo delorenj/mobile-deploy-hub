@@ -14,21 +14,21 @@ export function qualifying(commit) {
   return !/^chore\(release\):\s+v\d+\.\d+\.\d+\s*$/.test(commit.message.split('\n')[0]) && !docsOnly(commit.files);
 }
 export function decide(commits, runs, cfg, now = Date.now()) {
+  const real = lastRealRun(runs);
+  if (real && real.status !== 'completed') return 'BUSY';
+  // A red real run needs attention even if main has no new commits.
+  if (real && real.conclusion !== 'success') return 'RECOVERY_REQUIRED';
   const relevant = commits.filter(qualifying);
   if (!relevant.length) return 'UP_TO_DATE';
   if (relevant.some(c => !Number.isFinite(Date.parse(c.date)))) throw new Error('commit date unavailable');
   if (now - Math.max(...relevant.map(c => Date.parse(c.date))) < cfg.quiet_minutes * 60000) return 'WAITING';
-  if (runs.some(r => r.status !== 'completed')) return 'BUSY';
-  const real = lastRealRun(runs);
   if (real && (!Number.isFinite(Date.parse(real.createdAt)) || now - Date.parse(real.createdAt) < cfg.min_interval_minutes * 60000)) return 'RATE_LIMITED';
-  // A spent or unresolved version must be recovered rather than bumped again.
-  if (real && real.conclusion !== 'success') return 'RECOVERY_REQUIRED';
   return 'DISPATCH';
 }
 export async function reconcile(repo, app, { inspect, listRuns, dispatch, lock, plan = false, now = Date.now, log = console.log }) {
   if (!app.auto_ship?.enabled) { log(`AUTOSHIP_SKIPPED ${repo} not opted in`); return 'SKIPPED'; }
-  const commits = await inspect(repo, app);
   const run = async () => {
+    const commits = await inspect(repo, app);
     const runs = await listRuns(repo);
     const state = decide(commits, runs, app.auto_ship, now());
     if (state === 'DISPATCH' && !plan) await dispatch(repo, app, runs);
