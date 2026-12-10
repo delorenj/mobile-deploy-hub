@@ -347,7 +347,7 @@ location: holocene apps/web/app/hub/live-sync.ts (createLiveSync, event(), the b
 source_spec: `spec-14-2-the-shared-client-stream-moves-to-app-hub.md`
 severity: low
 reason: live-sync.ts event(): with no caller onReset, a buffered reset clears the buffer and is itself dropped, on the reasoning that the read in flight is the refetch. But that read may have been answered before the upstream lost the cursor; changes between the snapshot's generation and the new connection's opening reset frame are then in neither. Candybar's moved sync did exactly this (schedule-sync.ts at holocene 4d64396, `if (name === "reset") pending.length = 0`) and its unchanged test "a reset buffered during a read clears the buffer" pins it, so the move carried it over. Rare (needs a cursor loss during a snapshot read) and self-heals on the next absolute row event; fix is to queue one more read (`again = true`) on a buffered reset without onReset. Reported by the edge-case layer.
-status: done 2026-12-10 (holocene 09c137e: one more read on a buffered reset without onReset; failed reads keep their backoff; runs seen starting carry over every refetch)
+status: done 2026-12-10
 
 ### DW-34: The dialect guard does not follow the /hq action proxy into hermes-fleet, so fleet.ts's legacy { ok, error|status } control body reaches the Holocene Mini /hq surface unguarded.
 origin: spec-deferred eabc63ccd44d
