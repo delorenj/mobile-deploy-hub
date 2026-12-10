@@ -331,7 +331,7 @@ location: holocene apps/api/src/sse-relay.ts (createSseRelay, the !upstream.ok b
 source_spec: `spec-14-1-the-relay-is-extracted-and-candybar-is-unchanged.md`
 severity: medium
 reason: sse-relay.ts clears the 10 s connect timer once fetch resolves, then awaits upstream.text() on a non-2xx before rendering the error. The old inline Candybar relay at 45a5709 did the same (clearTimeout in finally, then upstream.text()), so the extraction carried it over rather than causing it. With the global fetch only undici's 300 s default bodyTimeout ends it. Fix: race the read against a deadline (abort the controller on expiry) and read a bounded prefix near the 120 characters kept. Reported by the blind and edge-case layers.
-status: open
+status: done 2026-12-10
 
 ### DW-32: Holocene's CI on main is red from a check unrelated to this story, and Story 14.3 needs that CI green.
 origin: spec-deferred 38f28e0f7cd8
@@ -363,7 +363,7 @@ location: holocene apps/api/src/sse-relay.ts withPings() (source "data" handler)
 source_spec: `spec-15-1-registermobiledeployhubroutes-serves-the-mirrored-reads.md`
 severity: low
 reason: sse-relay.ts withPings() calls out.write(frame) on every upstream "data" event and never pauses the source when write() returns false, so the relay drains the hub at full speed while the PassThrough grows. The hub disconnects a client only when more than 8 MiB is buffered on its own socket, which the relay never lets happen. Pre-existing in the relay (Candybar's schedule stream behaves the same since 14.1); Story 15.1 reuses it unchanged as its spec requires. Real exposure is small (one operator viewer, status frames of a few KiB, one frame per change). Fix in sse-relay.ts: pause the source on a false write and resume on "drain", or end the viewer past a byte bound. Reported by the blind and edge-case layers.
-status: open
+status: done 2026-12-10
 
 ### DW-36: An emulator take's 900 s write class is bounded by undici's default dispatcher, whose 300 s headersTimeout can cut a boot that answers after five minutes.
 origin: spec-deferred 5493e7ccc9b3
