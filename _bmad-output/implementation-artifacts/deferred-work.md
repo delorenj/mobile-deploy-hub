@@ -107,7 +107,7 @@ location: tools/device/claims.mjs reapBeforeAcquire
 source_spec: `spec-5-1-one-claims-library-under-an-unchanged-cli.md`
 severity: low
 reason: claims.reapBeforeAcquire calls ctx.warn?.(...); main supplies warn => stderr('hub-device: warning: ' + message). No test in tools/ has the reaper fail (grep "reaper failed" hits only claims.mjs). The gap predates the move (the old stderr call was untested too), and the path is warning-only.
-status: open
+status: done 2026-12-10
 
 ### DW-4: An android_extra phone other than s24 (for example "Pixel") passes the name rule but sits on a bare, non-Queued lock whose events are dropped and whose resource is null.
 origin: spec-deferred 953763633f12
@@ -147,7 +147,7 @@ location: tools/release.mjs:153-154
 source_spec: `spec-6-12-ship-the-registry-and-the-hub-api.md`
 severity: medium
 reason: release() has no seams (git, gh, mise run for real), as recorded at Story 5.10; unitsIn, stopUnitsOf and rollbackLine are tested directly, and the wiring at tools/release.mjs:153-154 was read at review. Dropping stopUnits from that call would pass the suite. Settled live by the operator action that reads `git show v1.2.53` for the systemctl stop, or by extracting a rollbackFor(major, previous, run) helper with a fake run.
-status: open
+status: done 2026-12-10
 
 ### DW-9: An emulator release through the API drops the request's actor: neither the slot `release` nor the gate `cancel` records who released it.
 origin: spec-deferred cf4ccce223c1
@@ -155,7 +155,7 @@ location: tools/device/claims.mjs serviceRelease; tools/device/emulator.mjs rele
 source_spec: `spec-7-4-lease-an-emulator-through-the-api.md`
 severity: low
 reason: serviceRelease passes only {id, graceMs} to the worker, and releaseEmulator takes no actor. This matches the CLI, whose emulator release records no actor either (the 7.3 README already says "an emulator release records no actor yet"), so it is parity with pre-existing behaviour, not a regression. The fix threads `actor` through releaseEmulator to both releaseLease calls, for the CLI and the API at once.
-status: open
+status: done 2026-12-10
 
 ### DW-10: An emulator take with wait_ms > 0 through the service's wait registry (open waits, supersede, a stop ending a queued emulator request) has no test.
 origin: spec-deferred a715d94dfb05
@@ -195,7 +195,7 @@ location: tools/hub-api/snapshot.mjs:45-70
 source_spec: `spec-8-2-reads-and-waits-never-block-the-event-loop.md`
 severity: medium
 reason: `createSnapshot.gather()` calls `observe({ env })` with no signal or deadline. `ready()` awaits `refresh()` while `current === null`, and single flight keeps `inflight` set. After one success, a hang only freezes the snapshot: reads still answer from it and the fallback readers. Before this story the same `inventory()` scan ran on the main thread, so a hang stalled every request. The change narrows the hang's reach rather than adding it, which makes it pre-existing. A fix needs a gather deadline, and that is a timer, which this spec's Never forbids. That needs a decision: an AbortSignal deadline on `observeOffThread`, or an exemption in tools/clock.test.mjs.
-status: open
+status: done 2026-12-10
 
 ### DW-15: A Hold handler on the agent still reads retirement and the Resource record from the host's own lock-dir Registry file, not from what the agent knows.
 origin: spec-deferred 9111ab281b0a

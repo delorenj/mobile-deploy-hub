@@ -53,6 +53,24 @@ async function startWaiter(s, id, lock = 's24') {
 // An adb with no phone on it: every phone is away.
 const emptyAdb = () => ({ startServer: async () => {}, devices: async () => [], prop: async () => '' });
 
+test('a reaper failure warns through the library and CLI, while the library default is silent', async () => {
+  const s = side();
+  try {
+    const dir = join(s.root, 'locks/emulators');
+    mkdirSync(dir, { recursive: true });
+    // A malformed pid makes the real reaper throw before it can touch any processes.
+    writeFileSync(join(dir, 'broken.json'), JSON.stringify({ lease_id: 'broken', host: localHost().host, slot: 'emulator-1', pids: [null] }));
+    const warnings = [];
+    await claims.reapBeforeAcquire({ ...s.ctx, warn: message => warnings.push(message) });
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0], "the emulator reaper failed: Cannot read properties of null (reading 'pid')");
+    await assert.doesNotReject(claims.reapBeforeAcquire(claims.createContext({ env: s.env })));
+    await assert.doesNotReject(claims.reapBeforeAcquire({ ...s.ctx, warn: undefined }));
+    const result = await s.cli(['lease', 'emulator', '--for', '1m', '--why', 'x', '--wait', '0']);
+    assert.ok(result.err.includes(`hub-device: warning: ${warnings[0]}`), result.err.join('\n'));
+  } finally { s.cleanup(); }
+});
+
 test('the library exports the whole action surface and the exit table as frozen data', () => {
   for (const name of ['resolve', 'take', 'release', 'extend', 'newLeaseId', 'checkBounds', 'checkLeaseId', 'usableFleet', 'emulatorBounds', 'emulatorPool', 'serviceLease', 'statusView', 'leaseExports', 'jobTicket', 'releaseEmulatorNow', 'releaseReservations', 'extendHeld', 'serviceExtend', 'cancel', 'checkCancelBody', 'requestLocks', 'forceReleaseLease', 'forceReleaseEmulator', 'serviceForceRelease', 'checkForceReleaseBody', 'forceReleaseReservation', 'checkReservationForceReleaseBody', 'serviceRelease', 'checkExtendBody', 'checkReleaseBody', 'exitCodeOf', 'fleetOf', 'loadFleet', 'matchTarget', 'hostKey', 'isLocal', 'hostKeyPath']) {
     assert.equal(typeof claims[name], 'function', name);
