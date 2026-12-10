@@ -224,9 +224,11 @@ function command(bin) {
 
 // `kind` (reply), `causation` and `printIds` are the MOBI-60 enroll consumer's: a reply names the command that caused it, and --print-ids
 // prints the published envelope's ids as one JSON line (`emittedIds` reads it back). Absent, the argv is exactly the deploy's.
-export function emitArgs({ type, correlation, check, producer = 'mobile-deploy-hub', kind, causation, printIds = false }) {
+// `id` fixes an event's envelope id (bb-emit --id) and `ack` publishes through JetStream and waits for its PubAck (bb-emit --ack, with the id
+// as Nats-Msg-Id); both are MOBI-60's, and absent they leave the argv as it was.
+export function emitArgs({ type, correlation, check, producer = 'mobile-deploy-hub', kind, causation, printIds = false, id, ack = false }) {
   return ['--type', type, ...(kind ? ['--kind', kind] : []), '--source', 'urn:33god:service:mobile-deploy-hub', '--producer', producer, '--service', 'mobile-deploy-hub', '--correlation', correlation,
-    ...(causation ? ['--causation', causation] : []), ...(printIds ? ['--print-ids'] : []), check ? '--check' : '--strict'];
+    ...(causation ? ['--causation', causation] : []), ...(id ? ['--id', id] : []), ...(printIds ? ['--print-ids'] : []), ...(ack && !check ? ['--ack'] : []), check ? '--check' : '--strict'];
 }
 
 // The ids line bb-emit --print-ids printed ({id, type, subject, correlationid, ...}), or null when there is none.
@@ -240,13 +242,13 @@ export function emittedIds(detail) {
 
 // --check holds the envelope to its JSON Schema and publishes nothing; --strict publishes and fails on a dead bus.
 // producer: mobile-deploy-hub for a deploy, mobile-deploy-hub-catchup for a catch-up install (G3).
-export function bbEmit({ type, data, correlation, check, env = process.env, home = homedir(), runner = attempt, producer, kind, causation, printIds }) {
+export function bbEmit({ type, data, correlation, check, env = process.env, home = homedir(), runner = attempt, producer, kind, causation, printIds, id, ack }) {
   const bin = bbEmitPath(env, home);
   if (!existsSync(bin)) throw new Error(`bb-emit is not installed at ${bin}`);
   const [program, prefix] = command(bin);
   const clean = {};
   for (const [name, value] of Object.entries(env)) if (!isCredentialVariable(name)) clean[name] = value;
-  const result = runner(program, [...prefix, ...emitArgs({ type, correlation, check, producer, kind, causation, printIds })], { env: clean, input: JSON.stringify(data), timeout: 30_000 });
+  const result = runner(program, [...prefix, ...emitArgs({ type, correlation, check, producer, kind, causation, printIds, id, ack })], { env: clean, input: JSON.stringify(data), timeout: 30_000 });
   const detail = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim();
   if (result.timedOut) throw new Error(`bb-emit ${check ? '--check' : '--strict'} timed out`);
   if (!result.ok) throw new Error(`bb-emit ${check ? '--check' : '--strict'} refused the ${type} event:\n${detail.split('\n').slice(-6).join('\n')}`);

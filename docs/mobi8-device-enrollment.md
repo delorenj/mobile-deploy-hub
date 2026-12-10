@@ -51,7 +51,7 @@ schema `schemas/bloodbank/project/device.enroll.json` in Bloodbank since `1e2f35
 `bloodbank.rpy.project.device.enroll`, correlated to the command (`correlationid`) and caused by it (`causationid = command_id`).
 
 ```
-bb-emit bloodbank.project.device.enroll --kind command --strict \
+bb-emit --type bloodbank.project.device.enroll --kind command --strict \
   --data '{"platform":"android","device_name":"pixel-lab","model":"SM-S948U","serial":"QAENROLL001","requested_by":"holocene"}'
 ```
 
@@ -74,11 +74,15 @@ installed release (`hosts:install` renders, restarts and reads it back). It pull
 
 Delivery is at least once, so the consumer keeps a journal (`~/.local/state/mobile-deploy-hub/enroll/journal.json`, written
 atomically, 0600; no command data in it) keyed by `command_id`. A redelivered command is answered from it without running again; a
-reply or fact the bus refused is retried on the next delivery (nak after 30 s) without republishing what already went out; a delivery
-that stopped mid-enrollment re-reads the Registry and claims a record created since it started. A reused `command_id` with other
-content is logged `HUB_ENROLL_CONFLICT` and acked with no answer; a message that cannot be answered at all (no uuid `command_id`,
-wrong type) is terminated. Reply ids are deterministic per (command, state), so a reader dedupes a repeat by id. The consumer writes
-`status.json` beside the journal once its durable exists; that file, not a running process, is what `hosts:install` reads back.
+reply or fact the bus refused is retried on the next delivery (nak after 30 s, no delivery limit: a reply is owed however long the bus
+is down) without republishing what already went out. Every publication is `bb-emit --ack` (JetStream PubAck, `Nats-Msg-Id` = the
+envelope id) with an id fixed before it is sent: a reply's per (command, state), a fact's `uuid5("<type>|fact|<command_id>")`. A
+publication repeated across a crash carries the same id, so JetStream drops it inside its duplicate window and a reader dedupes it
+after. The Registry add carries the `command_id` as its `request_id` (docs/hub-api-contract.md): a delivery that stopped after the add
+finds its record by that id before any adb call (the phone may be gone by then), and asking the add again answers the same record.
+A reused `command_id` with other content is logged `HUB_ENROLL_CONFLICT` and acked with no answer; a message that cannot be answered
+at all (no uuid `command_id`, wrong type) is terminated. The consumer writes `status.json` (ref, pid, subscription time) beside the
+journal once its durable exists; `hosts:install` reads it back and checks its pid is the unit's MainPID.
 
 ## Files
 

@@ -211,8 +211,9 @@ function fakeHosts({ macOs = 'Darwin' } = {}) {
     if (command === 'systemctl' && args[1] === 'restart' && args[2] === ENROLL_UNIT) {
       const dir = join(linux.home, '.local/state/mobile-deploy-hub/enroll');
       mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, 'status.json'), JSON.stringify({ ref: 'main-ok', durable: 'mobile-deploy-hub-enroll', stream: 'BLOODBANK_COMMANDS', subject: 'bloodbank.cmd.project.device.enroll', subscribed_at: new Date().toISOString() }));
+      writeFileSync(join(dir, 'status.json'), JSON.stringify({ ref: 'main-ok', durable: 'mobile-deploy-hub-enroll', stream: 'BLOODBANK_COMMANDS', subject: 'bloodbank.cmd.project.device.enroll', pid: 4242, subscribed_at: new Date().toISOString() }));
     }
+    if (command === 'systemctl' && args[1] === 'show' && args.at(-1) === ENROLL_UNIT) return { ok: true, out: '4242' };
     // MOBI-59: `tailscale serve status` lists the install origin as the step requires.
     if (command === 'tailscale' && args[1] === 'status') { const { policy } = loadPolicy(); return { ok: true, out: `${policy.delivery.install_base} (tailnet only)\n|-- /install  proxy http://127.0.0.1:${policy.api.hub_api_port}/install` }; }
     return { ok: true, out: 'ok' };

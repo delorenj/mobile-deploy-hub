@@ -476,8 +476,9 @@ function hostsRun({ release = false, healthRef = 'v1.2.3', macRelease = false, m
       // The enroll consumer's own proof of a subscription (MOBI-60), as the real one writes it once its durable exists.
       const dir = join(home, '.local/state/mobile-deploy-hub/enroll');
       mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, 'status.json'), JSON.stringify({ ref: 'v1.2.3', durable: 'mobile-deploy-hub-enroll', stream: 'BLOODBANK_COMMANDS', subject: 'bloodbank.cmd.project.device.enroll', subscribed_at: new Date(c.now()).toISOString() }));
+      writeFileSync(join(dir, 'status.json'), JSON.stringify({ ref: 'v1.2.3', durable: 'mobile-deploy-hub-enroll', stream: 'BLOODBANK_COMMANDS', subject: 'bloodbank.cmd.project.device.enroll', pid: 4242, subscribed_at: new Date(c.now()).toISOString() }));
     }
+    if (command === 'systemctl' && args[1] === 'show' && args.at(-1) === ENROLL_UNIT) return { ok: true, out: '4242\n' };
     if (command === 'tailscale' && args[1] === 'status') return { ok: true, out: serveStatus() };
     if (command === 'ssh' && /hosts\/units\/install\.sh/.test(args.at(-1))) return { ok: true, out: 'hosts agent: sh.delo.mobile-deploy-hub.host-agent bootstrapped into gui/501' };
     return { ok: true, out: 'ok' };
@@ -546,6 +547,7 @@ test('hostsInstall: the catch-up installer, then the units installer, then enabl
       ['systemctl', '--user', 'restart', HUB_API_UNIT],
       ['systemctl', '--user', 'enable', ENROLL_UNIT],
       ['systemctl', '--user', 'restart', ENROLL_UNIT],
+      ['systemctl', '--user', 'show', '-p', 'MainPID', '--value', ENROLL_UNIT],
     ]);
     assert.ok(h.log.some(line => /^HOSTS hub api on big-chungus: v1\.2\.3 serves 127\.0\.0\.1:8794/.test(line)), h.log.join('\n'));
     assert.ok(h.log.some(line => /^HOSTS enroll consumer on big-chungus: v1\.2\.3 pulls bloodbank\.cmd\.project\.device\.enroll on BLOODBANK_COMMANDS\/mobile-deploy-hub-enroll/.test(line)), h.log.join('\n'));
@@ -553,7 +555,7 @@ test('hostsInstall: the catch-up installer, then the units installer, then enabl
     const catchUpAt = h.log.findIndex(line => line.startsWith('HOSTS catch-up on big-chungus'));
     assert.ok(catchUpAt >= 0 && h.log.findIndex(line => line.startsWith('HOSTS hub api on big-chungus')) > catchUpAt, 'the Hub API step comes after the catch-up step');
     assert.equal(h.calls.some(call => call.some(part => /mobile-deploy-hub-api|systemctl/.test(part)) && (call[0] === 'ssh' || call[0] === 'rsync')), false, 'nothing of the systemd unit goes to the Mac');
-    assert.equal(h.calls.filter(call => call[0] === 'systemctl').length, 4, 'systemctl runs only here');
+    assert.equal(h.calls.filter(call => call[0] === 'systemctl').length, 5, 'systemctl runs only here');
   } finally { h.cleanup(); }
 });
 
@@ -793,7 +795,8 @@ test('installEnrollConsumer (MOBI-60): enable, restart, then the status file mus
       null,
       { ref: 'v0.9.9', subject: 's', stream: 'S', durable: 'd', subscribed_at: new Date(c.now() + 1000).toISOString() },
       { ref: 't1', subject: 'bloodbank.cmd.project.device.enroll', stream: 'BLOODBANK_COMMANDS', durable: 'mobile-deploy-hub-enroll', subscribed_at: new Date(c.now() - 60_000).toISOString() },
-      { ref: 't1', subject: 'bloodbank.cmd.project.device.enroll', stream: 'BLOODBANK_COMMANDS', durable: 'mobile-deploy-hub-enroll', subscribed_at: new Date(c.now() + 2000).toISOString() },
+      { ref: 't1', subject: 'bloodbank.cmd.project.device.enroll', stream: 'BLOODBANK_COMMANDS', durable: 'mobile-deploy-hub-enroll', pid: 111, subscribed_at: new Date(c.now() + 2000).toISOString() },
+      { ref: 't1', subject: 'bloodbank.cmd.project.device.enroll', stream: 'BLOODBANK_COMMANDS', durable: 'mobile-deploy-hub-enroll', pid: 4242, subscribed_at: new Date(c.now() + 3000).toISOString() },
     ];
     const readFile = path => {
       assert.equal(path, file);
@@ -802,11 +805,14 @@ test('installEnrollConsumer (MOBI-60): enable, restart, then the status file mus
       return JSON.stringify(next);
     };
     const logs = [];
-    const summary = await installEnrollConsumer({ ref: 't1', run: (command, args) => { calls.push([command, ...args]); return { ok: true, out: '' }; }, sleep: c.sleep, now: c.now, home, readFile, log: line => logs.push(line) });
-    assert.deepEqual(calls, [['systemctl', '--user', 'enable', ENROLL_UNIT], ['systemctl', '--user', 'restart', ENROLL_UNIT]]);
-    assert.equal(statuses.length, 0, 'a stale ref and a subscription from before the restart are not proof');
-    assert.match(summary, /^t1 pulls bloodbank\.cmd\.project\.device\.enroll on BLOODBANK_COMMANDS\/mobile-deploy-hub-enroll/);
-    assert.equal(logs.length, 3);
+    const run = (command, args) => { calls.push([command, ...args]); return { ok: true, out: args[1] === 'show' ? '4242\n' : '' }; };
+    const summary = await installEnrollConsumer({ ref: 't1', run, sleep: c.sleep, now: c.now, home, readFile, log: line => logs.push(line) });
+    assert.deepEqual(calls.slice(0, 2), [['systemctl', '--user', 'enable', ENROLL_UNIT], ['systemctl', '--user', 'restart', ENROLL_UNIT]]);
+    assert.deepEqual(calls.slice(2).map(call => call.slice(0, 3)), [['systemctl', '--user', 'show'], ['systemctl', '--user', 'show']]);
+    assert.equal(statuses.length, 0, 'a stale ref, a subscription from before the restart and a status from a process the unit no longer runs are not proof');
+    assert.match(summary, /^t1 pulls bloodbank\.cmd\.project\.device\.enroll on BLOODBANK_COMMANDS\/mobile-deploy-hub-enroll \(pid 4242/);
+    assert.equal(logs.length, 4);
+    assert.match(logs[3], /status names pid 111, but the unit's MainPID is 4242/);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 

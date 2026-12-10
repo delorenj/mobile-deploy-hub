@@ -13,7 +13,8 @@ import { hermetic } from '../ci/test-fixtures.mjs';
 import { ROUTES, handle as api } from '../hub-api/routes.mjs';
 import * as claims from './claims.mjs';
 import { enrollDevice } from './enroll.mjs';
-import { COMMAND_MAX_AGE_MS, CONSUMER_CONFIG, DURABLE, SUBJECT, TYPE, fingerprint, handle, oneLine, poisonOf } from './enroll-consumer.mjs';
+import { COMMAND_MAX_AGE_MS, CONSUMER_CONFIG, DURABLE, ENROLLED, SUBJECT, TYPE, factId, fingerprint, handle, oneLine, poisonOf, uuid5 } from './enroll-consumer.mjs';
+import { findEnrolled } from './enroll.mjs';
 import { Journal, KEEP_MS } from './enroll-journal.mjs';
 
 hermetic();
@@ -60,7 +61,7 @@ function scratch({ verify, publishFails = () => false, enrollThrows = null } = {
   const publish = message => {
     if (publishFails(message)) throw new Error('bb-emit --strict refused: NATS connection refused at /home/x/.local/bin/bb-emit');
     n += 1;
-    const id = `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+    const id = message.id ?? `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
     published.push({ ...structuredClone(message), id });
     return { id };
   };
@@ -144,20 +145,67 @@ test('MOBI-60: a reply the bus refused is naked and published on the next delive
   } finally { s.cleanup(); }
 });
 
-test('MOBI-60: a delivery that stopped mid-enrollment is reconciled: the device the Registry gained since is ours, with its fact', async () => {
-  const s = scratch();
+test('MOBI-60: a delivery that stopped after its Registry add is answered from the record its request id names, with no adb call', async () => {
+  let phoneHere = true;
+  const s = scratch({ verify: async () => (phoneHere ? { verified: true, details: {}, errors: [] } : assert.fail('no adb call once the add is found')) });
   try {
-    // The first delivery got as far as the Registry write, then the process died before its outcome was recorded.
+    // The first delivery got as far as the Registry add (request_id = command_id), then the process died before its outcome was recorded,
+    // and the phone left before the redelivery.
     s.journal.put(CID, { command_id: CID, fingerprint: fingerprint(command()), device_name: 'pixel-lab', correlation: CORR, received_at: new Date(T0 + 1000).toISOString(), state: 'working', pending: true, facts: [], reply: null });
-    await enrollDevice({ name: 'pixel-lab', identity: { model: 'SM-S948U', serial: SERIAL }, host: 'linux', holder: 'holocene', why: 'x', via: 'control-surface' }, s.context);
+    await enrollDevice({ name: 'pixel-lab', identity: { model: 'SM-S948U', serial: SERIAL }, host: 'linux', holder: 'holocene', why: 'x', via: 'control-surface', request_id: CID }, s.context);
+    phoneHere = false;
     s.tick(COMMAND_MAX_AGE_MS * 2);
     assert.equal((await handle(command(), s.deps)).verdict, 'ack', 'a started command is finished, never answered expired');
     const confirmed = s.replies().at(-1).data;
     assert.equal(confirmed.state, 'confirmed');
     assert.equal(confirmed.already_enrolled, false);
-    assert.equal(s.facts().length, 1);
+    assert.deepEqual(s.facts().map(fact => fact.id), [factId(CID, ENROLLED)]);
     assert.equal(s.replies().filter(reply => reply.data.state === 'pending').length, 0, 'pending was already said');
   } finally { s.cleanup(); }
+});
+
+test('MOBI-60: another writer enrolling the same phone meanwhile is already_enrolled, never claimed as this command\'s add', async () => {
+  const s = scratch();
+  try {
+    s.journal.put(CID, { command_id: CID, fingerprint: fingerprint(command()), device_name: 'pixel-lab', correlation: CORR, received_at: new Date(T0 + 1000).toISOString(), state: 'working', pending: true, facts: [], reply: null });
+    s.tick(60_000);
+    await enrollDevice({ name: 'pixel-lab', identity: { model: 'SM-S948U', serial: SERIAL }, host: 'linux', holder: 'tester', why: 'x', via: 'cli' }, s.context);
+    await handle(command(), s.deps);
+    assert.equal(s.replies().at(-1).data.already_enrolled, true);
+    assert.equal(s.facts().length, 0);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60: a fact that reached the bus before a crash is sent again with the same id; the add asked again makes no second record', async () => {
+  let refuse = true;
+  const s = scratch({ publishFails: message => refuse && message.type === TYPE && message.data.state === 'confirmed' });
+  try {
+    await handle(command(), s.deps);
+    const [first] = s.facts();
+    // The crash: the journal never heard that the fact went out.
+    const entry = s.journal.get(CID);
+    s.journal.put(CID, { ...entry, facts: entry.facts.map(fact => ({ ...fact, published: false })) });
+    refuse = false;
+    await handle(command(), s.deps);
+    assert.deepEqual(s.facts().map(fact => fact.id), [first.id, first.id], 'the same id both times: JetStream or the reader drops the second');
+    assert.equal(first.id, factId(CID, ENROLLED));
+    assert.deepEqual(s.replies().at(-1).data.event_ids, [first.id]);
+    const again = await enrollDevice({ name: 'pixel-lab', identity: { model: 'SM-S948U', serial: SERIAL }, host: 'linux', holder: 'holocene', why: 'x', via: 'control-surface', request_id: CID }, s.context, { verify: async () => ({ verified: true, details: {}, errors: [] }), registryList: () => [] });
+    assert.equal(again.resource.id, 'res-pixel-lab', 'the Registry answers the record the request id made');
+    assert.equal(s.deps.registryList().filter(record => record.name.startsWith('pixel-lab')).length, 1);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60: uuid5 matches Python\'s uuid5 over the URL namespace', () => {
+  // python3 -c 'import uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, "bloodbank.project.device.enroll|reply|x|pending"))'
+  assert.equal(uuid5('bloodbank.project.device.enroll|reply|x|pending'), '7275af40-d8c7-55ea-9545-7d2c745119bd');
+});
+
+test('MOBI-60: a retired record is not an enrollment', () => {
+  const live = { id: 'res-a', name: 'a', identity: { serial: 'S1' } };
+  assert.equal(findEnrolled({ name: 'a', identity: { serial: 'S1' } }, [live]), live);
+  assert.equal(findEnrolled({ name: 'a', identity: { serial: 'S1' } }, [{ ...live, retired_at: '2026-12-01T00:00:00Z' }]), undefined);
+  assert.equal(findEnrolled({ name: 'a', identity: { serial: 'S1' } }, [{ ...live, seed_missing: true }]), undefined);
 });
 
 test('MOBI-60: the same name and identity already enrolled is confirmed with already_enrolled and no fact', async () => {
@@ -298,6 +346,7 @@ test('MOBI-60: the durable pulls only the enroll subject, one at a time, with ex
   assert.equal(DURABLE, 'mobile-deploy-hub-enroll');
   assert.equal(CONSUMER_CONFIG.filter_subject, 'bloodbank.cmd.project.device.enroll');
   assert.equal(CONSUMER_CONFIG.max_ack_pending, 1);
+  assert.equal(CONSUMER_CONFIG.max_deliver, -1, 'a reply is owed however long the bus is down');
 });
 
 test('MOBI-60 journal: an unreadable file is moved aside and the journal starts empty; finished records age out', () => {
@@ -343,7 +392,7 @@ test('MOBI-60 contract: every reply and fact the consumer builds passes bb-emit 
     try {
       await act(s);
       for (const message of s.published) {
-        const detail = bbEmit({ type: message.type, kind: message.kind, data: message.data, correlation: message.correlation, causation: message.causation, printIds: true, check: true, env });
+        const detail = bbEmit({ type: message.type, kind: message.kind, id: message.kind ? undefined : message.id, data: message.data, correlation: message.correlation, causation: message.causation, printIds: true, check: true, env });
         const ids = emittedIds(detail);
         assert.ok(ids, `${name}: ${message.type} printed ids`);
         assert.match(detail, /schema {6}yes/, `${name}: ${message.type} ${message.data.state ?? ''} was held to its JSON Schema`);

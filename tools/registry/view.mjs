@@ -49,6 +49,8 @@ export function viewRecord(record, { audience = 'local', held = false, queued = 
     created_at: text(record.created_at),
     retired_at: text(record.retired_at),
     visibility: shown,
+    // MOBI-60: the request id of the add that made it, only when it has one (older records and seeds have none).
+    ...(typeof record.request_id === 'string' ? { request_id: record.request_id } : {}),
   };
 }
 

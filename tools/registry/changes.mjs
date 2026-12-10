@@ -14,9 +14,13 @@ export const REGISTER_KINDS = Object.freeze(['phone', 'ios-lane']);
 export const IDENTITY_KEYS = Object.freeze(['serial', 'model', 'udid', 'profile']);
 // What a capability key may never be: QA's user list, and the facets the matcher reads off the record itself.
 export const FORBIDDEN_CAPABILITIES = Object.freeze(['allowed_users', 'id', 'name', 'kind', 'host', 'model', 'deploy_target']);
-const BODY_KEYS = Object.freeze(['kind', 'name', 'display_name', 'host', 'identity', 'capabilities', 'if_rev', 'actor', 'holder', 'why']);
+const BODY_KEYS = Object.freeze(['kind', 'name', 'display_name', 'request_id', 'host', 'identity', 'capabilities', 'if_rev', 'actor', 'holder', 'why']);
 // A register's optional human label (MOBI-60): 1 to 80 characters, no control character. Absent, the label is the name.
 export const DISPLAY_NAME_MAX = 80;
+// A register's optional request id (MOBI-60): a lowercase uuid the writer chose before asking. A register whose request id a record already
+// carries is that same add asked again: it answers that record and writes nothing, so a writer that lost the answer (a crash, a timeout)
+// can ask again without a second record or a refusal. The Bloodbank enroll consumer uses the command_id.
+const REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // What an edit may carry. The immutable keys pass the body check and are always refused by the plan (AD-28): by presence, never by value.
 export const IMMUTABLE_KEYS = Object.freeze(['id', 'lock', 'kind', 'host', 'identity']);
 export const EDIT_KEYS = Object.freeze(['name', 'capabilities', 'if_rev', 'actor', 'holder', 'why', ...IMMUTABLE_KEYS]);
@@ -77,7 +81,7 @@ export function checkWho(body) {
 
 // Checks a register body into the normalised input `{kind, name, display_name, host, identity, capabilities, if_rev, actor, why}` (`display_name`,
 // `if_rev` and `why` undefined when absent; `identity` null for an `ios-lane` with none), or throws a coded error: HUB_USAGE 400 with the reason
-// (bad-body, bad-kind, bad-host, bad-identity, no-model, bad-capabilities, bad-if-rev, bad-why, bad-display-name, bad-actor, no-holder; all checked
+// (bad-body, bad-kind, bad-host, bad-identity, no-model, bad-capabilities, bad-if-rev, bad-why, bad-display-name, bad-request-id, bad-actor, no-holder; all checked
 // before the name), or HUB_REGISTRY_NAME 400 (`not-slug`, `too-long`). `hosts` is claims.mjs's HOST_PLATFORMS (host key to platform): an `ios-lane`
 // must be on a `darwin` one. Stateless: the checks that need the Registry are `planRegister`'s.
 export function checkRegisterBody(body, { hosts } = {}) {
@@ -91,10 +95,11 @@ export function checkRegisterBody(body, { hosts } = {}) {
   if (body.if_rev !== undefined && !(Number.isSafeInteger(body.if_rev) && body.if_rev >= 0)) throw usage('bad-if-rev', 'if_rev must be a whole number');
   if (body.why !== undefined && typeof body.why !== 'string') throw usage('bad-why', 'why must be a string');
   if (body.display_name !== undefined && !(typeof body.display_name === 'string' && body.display_name.length >= 1 && body.display_name.length <= DISPLAY_NAME_MAX && !/[\u0000-\u001f\u007f]/.test(body.display_name))) throw usage('bad-display-name', `display_name must be 1 to ${DISPLAY_NAME_MAX} characters with no control character`);
+  if (body.request_id !== undefined && !(typeof body.request_id === 'string' && REQUEST_ID.test(body.request_id))) throw usage('bad-request-id', 'request_id must be a lowercase uuid');
   const actor = checkWho(body);
   if (!isSlug(body.name)) throw nameError(400, 'not-slug', 'name must be a slug: lowercase letters and digits, single dashes between');
   if (body.name.length > NAME_MAX) throw nameError(400, 'too-long', `name is longer than ${NAME_MAX} characters`);
-  return { kind: body.kind, name: body.name, ...(body.display_name !== undefined ? { display_name: body.display_name } : {}), host: body.host, identity, capabilities, if_rev: body.if_rev, actor, why: body.why };
+  return { kind: body.kind, name: body.name, ...(body.display_name !== undefined ? { display_name: body.display_name } : {}), ...(body.request_id !== undefined ? { request_id: body.request_id } : {}), host: body.host, identity, capabilities, if_rev: body.if_rev, actor, why: body.why };
 }
 
 // Whether any record (retired and seed-missing included) other than `exceptId` has `name` as a name, id, lock or word.
@@ -130,6 +135,10 @@ function identityHolder(identity, resources) {
 export function planRegister(current, input, { now = Date.now } = {}) {
   const resources = Array.isArray(current?.resources) ? current.resources : [];
   const { name } = input;
+  if (input.request_id !== undefined) {
+    const asked = resources.find(record => record.request_id === input.request_id);
+    if (asked) return { record: asked, resources: [...resources], replay: true };
+  }
   const reserved = reservedBy(name);
   if (reserved !== null) throw nameError(409, 'reserved', `"${name}" is a reserved word (${reserved})`);
   if (nameTaken(name, resources)) throw nameError(409, 'taken', `"${name}" already names a Resource`);
@@ -139,6 +148,7 @@ export function planRegister(current, input, { now = Date.now } = {}) {
   const record = {
     id, lock: id, name, words: [], display_name: input.display_name ?? name, kind: input.kind, host: input.host, identity: input.identity ?? null,
     capabilities: { ...input.capabilities }, deploy_target: false, seeded: false, created_at: new Date(now()).toISOString(),
+    ...(input.request_id !== undefined ? { request_id: input.request_id } : {}),
   };
   return { record, resources: [...resources, record] };
 }

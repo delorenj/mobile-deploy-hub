@@ -171,7 +171,8 @@ export const ENROLL_READBACK_MS = 30_000;
 
 // The enroll consumer on this host (MOBI-60, tools/device/enroll-consumer.mjs): the units installer already rendered its unit with the Hub
 // API's, so this enables and restarts it, then reads the status file the consumer writes once its durable exists, until it names this
-// release and a start after the restart. A running process alone proves nothing about a subscription. Returns a one-line summary or throws.
+// release and a start after the restart, written by the process the unit is running now (its MainPID). A running process alone proves
+// nothing about a subscription, and a status file alone outlives its process. Returns a one-line summary or throws.
 export async function installEnrollConsumer({ ref, run = sh, sleep = realSleep, now = Date.now, home = homedir(), readFile = readFileSync, log = () => {} } = {}) {
   const restartedAt = now();
   for (const verb of ['enable', 'restart']) {
@@ -184,8 +185,15 @@ export async function installEnrollConsumer({ ref, run = sh, sleep = realSleep, 
   for (;;) {
     try {
       const status = JSON.parse(String(readFile(file, 'utf8')));
-      if (status?.ref === ref && Date.parse(status.subscribed_at) >= restartedAt - 1000) return `${ref} pulls ${status.subject} on ${status.stream}/${status.durable} (since ${status.subscribed_at})`;
-      last = `status names ${status?.ref ?? 'no ref'}, subscribed ${status?.subscribed_at ?? 'never'}`;
+      if (status?.ref === ref && Date.parse(status.subscribed_at) >= restartedAt - 1000) {
+        // The file is written once; the unit's running process must still be the one that wrote it.
+        const main = run('systemctl', ['--user', 'show', '-p', 'MainPID', '--value', ENROLL_UNIT], { timeout: 30_000 });
+        const pid = Number(String(main.out ?? '').trim());
+        if (main.ok && Number.isSafeInteger(pid) && pid > 0 && pid === status.pid) return `${ref} pulls ${status.subject} on ${status.stream}/${status.durable} (pid ${pid}, since ${status.subscribed_at})`;
+        last = `status names pid ${status.pid}, but the unit's MainPID is ${main.ok ? (String(main.out ?? '').trim() || 'none') : 'unreadable'}`;
+      } else {
+        last = `status names ${status?.ref ?? 'no ref'}, subscribed ${status?.subscribed_at ?? 'never'}`;
+      }
     } catch (error) {
       last = whyOf(error);
     }

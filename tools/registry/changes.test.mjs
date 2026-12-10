@@ -251,3 +251,16 @@ test('MOBI-60: a register may carry a human label; absent, the label is the name
   assert.equal(record.display_name, 'Pixel lab bench');
   assert.equal(record.name, 'pixel');
 });
+
+test('MOBI-60: a register with a request id keeps it, and the same request id asked again answers that record and writes nothing', () => {
+  const RID = '4f6d8e2a-1b3c-4d5e-8f70-a1b2c3d4e5f6';
+  const first = plan([], { request_id: RID });
+  assert.equal(first.record.request_id, RID);
+  assert.equal(Object.hasOwn(plan([]).record, 'request_id'), false);
+  const again = plan(first.resources, { request_id: RID, name: 'other', identity: { serial: 'OTHER', model: 'Pixel 9' } });
+  assert.equal(again.replay, true);
+  assert.equal(again.record, first.record);
+  assert.deepEqual(again.resources, first.resources);
+  failsWith(() => plan(first.resources), { code: 'HUB_REGISTRY_NAME', reason: 'taken' });
+  for (const bad of ['nope', RID.toUpperCase(), 7]) usageOf(() => check({ ...BODY, request_id: bad }), 'bad-request-id');
+});

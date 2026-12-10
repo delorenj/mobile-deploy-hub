@@ -9,7 +9,11 @@
 //
 // Delivery: one command at a time. The journal (enroll-journal.mjs) records each command before the consumer acts and its outcome before
 // anything is published; a redelivered command is answered from it, and a fact or reply that did not reach the bus is published again.
-// The message is acked only after its terminal reply is published; a bus failure naks it for a later retry. A command older than
+// Every publication waits for JetStream's PubAck (bb-emit --ack) and carries an id fixed before it is sent (a reply's per command and
+// state, a fact's per command and type), so one published twice across a crash is deduplicated by JetStream (Nats-Msg-Id) or by its
+// reader. The Registry add carries the command_id as its request_id: a crash after the add is found again by that id, before any adb
+// call, and asking the add again answers the same record. The message is acked only after its terminal reply is acknowledged; a bus
+// failure naks it for a later retry, with no delivery limit (a reply is owed however long the bus is down). A command older than
 // COMMAND_MAX_AGE_MS is answered failed/expired and not run (docs/command-staleness.md in bloodbank). A command reusing a known
 // command_id with other content changes nothing: the first one's answer stands, and the reuse is logged and acked.
 //
@@ -21,7 +25,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { bbEmit, emittedIds } from '../ci/lib/announce.mjs';
 import * as claims from './claims.mjs';
-import { enrollDevice, findEnrolled } from './enroll.mjs';
+import { enrollDevice, findRequested } from './enroll.mjs';
 import { createEnrollmentEvent } from './enroll-events.mjs';
 import { Journal, stateDir } from './enroll-journal.mjs';
 import { Nats } from './lib/nats.mjs';
@@ -38,6 +42,18 @@ export const COMMAND_KEYS = Object.freeze(['platform', 'device_name', 'display_n
 const NAME = /^[A-Za-z0-9_-]{1,64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+// A name-based (v5, RFC 4122 URL namespace) uuid: the same name gives the same id, in Python's uuid5 as here.
+export function uuid5(name) {
+  const hash = createHash('sha1').update(Buffer.from('6ba7b8119dad11d180b400c04fd430c8', 'hex')).update(name).digest();
+  hash[6] = (hash[6] & 0x0f) | 0x50;
+  hash[8] = (hash[8] & 0x3f) | 0x80;
+  const hex = hash.subarray(0, 16).toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// The id of the fact of `type` a command caused: one per (command, type), fixed before it is first published.
+export const factId = (commandId, type) => uuid5(`${type}|fact|${commandId}`);
 
 // One line for the bus: the first line, no absolute path, at most 300 characters. Never a stderr dump.
 export function oneLine(text) {
@@ -119,14 +135,21 @@ const enrolledFact = (resource, now) => {
   return { type: ENROLLED, data: JSON.parse(JSON.stringify({ ...published, timestamp: new Date(now()).toISOString() })) };
 };
 
-// Runs one command: `{outcome, facts}`. `reconcile` is true when a record says an earlier delivery was mid-enrollment when it stopped: a
-// device the Registry gained since that delivery arrived was that delivery's write, so it is answered as enrolled, with its fact.
-async function run(envelope, entry, deps) {
+// The record this command's own add made, read from the Registry by request id, or undefined (also when the Registry cannot be read:
+// the enrollment that follows meets the same Registry and answers for it).
+const requested = (requestId, deps) => { try { return findRequested(requestId, deps.registryList()); } catch { return undefined; } };
+
+// Runs one command: `{outcome, facts}`. A record whose request id is this command's was this command's add (an earlier delivery made it
+// and stopped before recording that): it is answered as enrolled, with its fact, before any adb call, since the phone may be gone by now.
+async function run(envelope, deps) {
   const { data } = envelope;
   const { now, hostKey } = deps;
+  const requestId = envelope.command_id.toLowerCase();
+  const mine = requested(requestId, deps);
+  if (mine) return { outcome: { state: 'confirmed', device_id: mine.id, already_enrolled: false }, facts: [enrolledFact(mine, now)] };
   const request = {
     name: data.device_name, identity: { model: data.model, serial: data.serial }, host: hostKey, holder: data.requested_by,
-    why: data.why ?? `enrolled over Bloodbank for ${data.requested_by}`, via: 'control-surface', verify: true,
+    why: data.why ?? `enrolled over Bloodbank for ${data.requested_by}`, via: 'control-surface', verify: true, request_id: requestId,
     ...(data.display_name !== undefined ? { display_name: data.display_name } : {}),
   };
   let result;
@@ -134,8 +157,8 @@ async function run(envelope, entry, deps) {
     result = await deps.enroll(request);
   } catch (error) {
     if (error?.code === 'HUB_API_UNKNOWN') {
-      // The add may have applied: the Registry, read again, says whether it did.
-      const landed = (() => { try { return findEnrolled({ name: request.name, identity: request.identity }, deps.registryList()); } catch { return undefined; } })();
+      // The add may have applied: the Registry, read again by request id, says whether it did.
+      const landed = requested(requestId, deps);
       if (landed) return { outcome: { state: 'confirmed', device_id: landed.id, already_enrolled: false }, facts: [enrolledFact(landed, now)] };
     }
     return registryOutcome(error, envelope, deps);
@@ -147,7 +170,7 @@ async function run(envelope, entry, deps) {
     return { outcome: failed(mismatch ? 'identity_mismatch' : 'device_unreachable', errors.join('; ') || 'the phone did not read back', !mismatch), facts: [] };
   }
   if (result.outcome === 'already') {
-    const ours = entry.reconcile === true && Date.parse(result.resource.created_at ?? '') >= Date.parse(entry.received_at);
+    const ours = result.resource.request_id === requestId;
     return { outcome: { state: 'confirmed', device_id: result.resource.id, already_enrolled: !ours }, facts: ours ? [enrolledFact(result.resource, now)] : [] };
   }
   return { outcome: { state: 'confirmed', device_id: result.resource.id, already_enrolled: false }, facts: [enrolledFact(result.resource, now)] };
@@ -159,8 +182,8 @@ const replyBase = (envelope, hostKey) => ({
 
 // Publishes through bb-emit, which holds the envelope to the contract; a refusal or a dead bus throws (the message is then naked).
 function publisher(env) {
-  return ({ type, kind, data, correlation, causation }) => {
-    const detail = bbEmit({ type, kind, data, correlation, causation, printIds: true, env });
+  return ({ type, kind, id, data, correlation, causation }) => {
+    const detail = bbEmit({ type, kind, id, data, correlation, causation, printIds: true, ack: true, env });
     const ids = emittedIds(detail);
     if (!ids) throw new Error(`bb-emit printed no ids for ${type}`);
     return ids;
@@ -168,7 +191,7 @@ function publisher(env) {
 }
 
 // Handles one delivered command. Resolves {verdict: 'ack' | 'term' | 'nak', delayMs?, why}. `deps`: {journal, hostKey, now, enroll(request),
-// registryList(), publish({type, kind, data, correlation, causation}) -> {id}, log}.
+// registryList(), publish({type, kind, id?, data, correlation, causation}) -> {id}, log}.
 export async function handle(envelope, deps) {
   const { journal, now, log = () => {} } = deps;
   const poison = poisonOf(envelope);
@@ -203,23 +226,22 @@ export async function handle(envelope, deps) {
           entry = { ...entry, pending: true };
           journal.put(id, entry);
         }
-        const reconcile = entry.state === 'working';
         entry = { ...entry, state: 'working' };
         journal.put(id, entry);
-        decided = await run(envelope, { ...entry, reconcile }, deps);
+        decided = await run(envelope, deps);
       }
       entry = {
         ...entry, state: 'done', outcome: { ...decided.outcome, timestamp: new Date(now()).toISOString() },
-        facts: decided.facts.map(fact => ({ ...fact, id: null })),
+        facts: decided.facts.map(fact => ({ ...fact, id: factId(id, fact.type), published: false })),
       };
       journal.put(id, entry);
       log(`HUB_ENROLL_DONE ${id} ${entry.device_name} ${entry.outcome.state}${entry.outcome.error ? ` ${entry.outcome.error.code}` : ''}`);
     }
     for (let index = 0; index < entry.facts.length; index += 1) {
-      if (entry.facts[index].id !== null) continue;
       const fact = entry.facts[index];
-      const ids = publish({ type: fact.type, data: fact.data, correlation: envelope.correlationid, causation: id });
-      entry.facts[index] = { ...fact, id: ids.id };
+      if (fact.published === true || (fact.published === undefined && fact.id !== null)) continue;
+      publish({ type: fact.type, id: fact.id, data: fact.data, correlation: envelope.correlationid, causation: id });
+      entry.facts[index] = { ...fact, published: true };
       journal.put(id, entry);
     }
     if (!entry.reply) {
@@ -249,7 +271,7 @@ export function writeStatus(dir, status) {
 }
 
 export const CONSUMER_CONFIG = Object.freeze({
-  filter_subject: SUBJECT, deliver_policy: 'all', ack_wait: 120e9, max_deliver: 100, max_ack_pending: 1,
+  filter_subject: SUBJECT, deliver_policy: 'all', ack_wait: 120e9, max_deliver: -1, max_ack_pending: 1,
 });
 
 // The service: connect, make sure the durable exists, say so, then pull one command at a time until the connection drops.

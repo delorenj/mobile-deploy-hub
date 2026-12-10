@@ -3,7 +3,8 @@
 // identity already in the Registry as a no-op, else add it through the Registry's one writer (the Hub API's `POST /registry/resources`,
 // AD-27). The caller owns its words: the CLI prints and exits, the consumer replies on the bus. Nothing here prints, emits or retries.
 //
-// `request`: {name, identity: {model, serial?, udid?}, host, holder, why, via ('cli' | 'bloodbank'), display_name?, verify}.
+// `request`: {name, identity: {model, serial?, udid?}, host, holder, why, via ('cli' | 'control-surface'), display_name?, request_id?, verify}.
+// `request_id` makes the Registry add idempotent (changes.mjs): asked again, the add answers the record it made.
 // `seams`: {verify(identity, {env}), registryList(), registryWrite(body)}; the defaults are the real ones over `context`.
 // Resolves one of:
 //   {outcome: 'invalid', problems: [..]}                      the input breaks a rule; nothing was read or written
@@ -12,11 +13,12 @@
 //   {outcome: 'enrolled', resource, rev}                      the Registry accepted the add
 // A Registry refusal (HUB_REGISTRY_NAME, HUB_REGISTRY_DUPLICATE, HUB_USAGE) or a Hub API that did not answer (HUB_API_DOWN,
 // HUB_API_UNKNOWN) is thrown as the client threw it.
+import { retirement } from '../registry/match.mjs';
 import * as claims from './claims.mjs';
 import { generateCapabilities, validateEnrollmentInput, verifyDeviceIdentity } from './enroll-validation.mjs';
 
 export async function enrollDevice(request, context, seams = {}) {
-  const { name, identity, host, holder, why, via, display_name: displayName, verify = false } = request;
+  const { name, identity, host, holder, why, via, display_name: displayName, request_id: requestId, verify = false } = request;
   const problems = validateEnrollmentInput({ name, identity, holder, why });
   if (identity?.model === undefined) problems.push('a model is required (the Registry names a phone by its model)');
   if (verify && identity?.serial === undefined) problems.push('verification needs a serial: the phone is read by its adb serial');
@@ -33,13 +35,21 @@ export async function enrollDevice(request, context, seams = {}) {
   const body = {
     actor: { holder, via }, kind: 'phone', name, host, identity, capabilities: generateCapabilities(identity), why,
     ...(displayName !== undefined ? { display_name: displayName } : {}),
+    ...(requestId !== undefined ? { request_id: requestId } : {}),
   };
   const answer = await (seams.registryWrite ?? (written => claims.registryWrite('add', { body: written }, context)))(body);
   return { outcome: 'enrolled', resource: answer.body.resource, rev: answer.body.rev };
 }
 
-// The record that already enrolls this name with this serial or UDID, or undefined. The same name with another identity is not it:
-// the Registry's own add refuses that (HUB_REGISTRY_NAME).
+// The live record that already enrolls this name with this serial or UDID, or undefined. The same name with another identity is not it:
+// the Registry's own add refuses that (HUB_REGISTRY_NAME). A retired (or seed-missing) record is not an enrollment: it takes no lease,
+// so answering "already enrolled" would hand back a phone nobody can use; the add then meets the Registry's own name rule.
 export function findEnrolled({ name, identity }, resources) {
-  return resources.find(record => record.name === name && ['serial', 'udid'].some(key => identity?.[key] !== undefined && record.identity?.[key] === identity[key]));
+  return resources.find(record => record && retirement(record) === null && record.name === name
+    && ['serial', 'udid'].some(key => identity?.[key] !== undefined && record.identity?.[key] === identity[key]));
+}
+
+// The record the add with this request id made, or undefined (retired or not: it is still that add's answer).
+export function findRequested(requestId, resources) {
+  return typeof requestId === 'string' ? resources.find(record => record?.request_id === requestId) : undefined;
 }
