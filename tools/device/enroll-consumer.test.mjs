@@ -416,7 +416,7 @@ test('MOBI-60 re-review: started is durable before pending reaches the bus, so a
     assert.equal((await handle(command(), s.deps)).verdict, 'nak');
     const entry = s.journal.get(`correlation:${CORR}`);
     assert.equal(entry.pending, true);
-    assert.equal(entry.state, 'working');
+    assert.equal(entry.state, 'received', 'no Registry write is in flight yet');
     crash = false;
     s.tick(COMMAND_MAX_AGE_MS * 2);
     s.deps.journal = new Journal({ file: join(s.root, 'state/journal.json'), now: s.deps.now });
@@ -431,6 +431,37 @@ test('MOBI-60 re-review: started is durable before pending reaches the bus, so a
     t.tick(COMMAND_MAX_AGE_MS * 2);
     assert.equal((await handle(command(), t.deps)).why, 'confirmed', 'pending already said counts as started');
   } finally { t.cleanup(); }
+});
+
+test('MOBI-60 re-review: an upper-cased resend of a command id is the same command: no second outcome, no second run', async () => {
+  let reads = 0;
+  const s = scratch({ verify: async () => { reads += 1; return { verified: false, details: {}, errors: ['device not found'] }; } });
+  const B = 'b8f1f7d1-2244-4d22-8a01-1122334455aa';
+  try {
+    assert.equal((await handle(command(), s.deps)).why, 'failed');
+    const upper = CID.toUpperCase();
+    assert.equal((await handle(command({}, { id: upper, command_id: upper, time: 'bad' }), s.deps)).verdict, 'ack');
+    assert.deepEqual(s.replies().filter(m => m.data.state !== 'pending').map(m => m.data.error.code), ['device_unreachable'], 'one terminal outcome');
+    // A retry B under the same correlation, then B upper-cased under another correlation: a conflict, never a second run.
+    await handle(command({}, { id: B, command_id: B }), s.deps);
+    const count = s.replies().length;
+    const other = '0b8a6c1e-5d2f-4c3a-9e7b-1f2a3b4c5d70';
+    assert.equal((await handle(command({}, { id: B.toUpperCase(), command_id: B.toUpperCase(), correlationid: other }), s.deps)).why, 'command_id reused with another correlation');
+    assert.equal(s.replies().length, count);
+    assert.equal(reads, 1, 'the phone was read once for the whole correlation');
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 re-review: a legacy record whose pending publication failed is still started, never an uncertain write', async () => {
+  let down = true;
+  const s = scratch({ publishFails: message => down && message.data.state === 'pending' });
+  try {
+    s.journal.put(CID, { command_id: CID, fingerprint: fingerprint(command()), device_name: 'pixel-lab', correlation: CORR, received_at: new Date(T0 + 1000).toISOString(), state: 'received', pending: false, facts: [], reply: null });
+    assert.equal((await handle(command(), s.deps)).verdict, 'nak');
+    down = false;
+    assert.equal((await handle(command(), s.deps)).why, 'confirmed');
+    assert.equal(s.writes.length, 1);
+  } finally { s.cleanup(); }
 });
 
 test('MOBI-60 re-review: a corrupt journal alerts once, stays fail-closed and exits for RestartPreventExitStatus', async () => {

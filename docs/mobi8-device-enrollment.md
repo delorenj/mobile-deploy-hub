@@ -88,7 +88,7 @@ expires after seven days and there is no independent startup replay. A message t
 `status.json` (ref, pid, subscription time) beside the journal once its durable exists; `hosts:install` reads it back.
 
 A command id is matched against every journal record before its time chooses a key, so a resend of one command with a corrected or broken
-time is answered from the record it already has: one command id gets one terminal outcome, and never runs twice. The started state
+time (or an upper-cased uuid) is answered from the record it already has: one command id gets one terminal outcome, and never runs twice. The started state
 (`pending`) is saved before the `pending` reply is published, so a crash right after saying `pending` finishes the command on redelivery
 instead of answering it `expired`. A record this command's own add made but that has since been retired (or gone seed-missing) is answered
 `failed registry_refused`, never confirmed.

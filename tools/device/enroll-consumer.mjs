@@ -267,15 +267,20 @@ export async function handle(envelope, deps) {
     log(`HUB_ENROLL_POISON ${poison}`);
     return { verdict: 'term', why: poison };
   }
-  const id = envelope.command_id;
+  // A uuid is case-insensitive: every lookup of this command (its record, its replies, the first command id) ignores case, and the
+  // command keeps the spelling it was first stored under, so an upper-cased resend is the same command, never a second one.
+  const lid = envelope.command_id.toLowerCase();
+  const same = other => typeof other === 'string' && other.toLowerCase() === lid;
+  const stored = map => Object.keys(map ?? {}).find(same);
   const print = fingerprint(envelope);
   const invalidTime = typeof envelope.time !== 'string' || !RFC3339.test(envelope.time) || !Number.isFinite(Date.parse(envelope.time));
-  const correlationKey = invalidTime ? `invalid:${id.toLowerCase()}` : `correlation:${envelope.correlationid.toLowerCase()}`;
+  const correlationKey = invalidTime ? `invalid:${lid}` : `correlation:${envelope.correlationid.toLowerCase()}`;
   // Preserve previously installed command-keyed journal outcomes during migration.
   const entries = journal.entries();
   // A command id is resolved against every record before the time picks a key: a resend with a corrected (or broken) time is the same
   // command, answered from the record it already has, never run a second time or given a second terminal outcome.
-  const [priorKey, prior] = Object.entries(entries).find(([, stored]) => stored.command_id?.toLowerCase() === id.toLowerCase() || Object.hasOwn(stored.replies ?? {}, id) || Object.hasOwn(stored.pending_replies ?? {}, id)) ?? [];
+  const [priorKey, prior] = Object.entries(entries).find(([, record]) => same(record.command_id) || stored(record.replies) || stored(record.pending_replies)) ?? [];
+  const id = (prior && (stored(prior.replies) ?? stored(prior.pending_replies) ?? (same(prior.command_id) ? prior.command_id : undefined))) ?? envelope.command_id;
   if (prior && prior.correlation?.toLowerCase() !== envelope.correlationid.toLowerCase()) {
     log(`HUB_ENROLL_CONFLICT ${id}: command_id reused across correlations`);
     return { verdict: 'ack', why: 'command_id reused with another correlation' };
@@ -310,7 +315,7 @@ export async function handle(envelope, deps) {
       }
     }
     if (existed && malformed?.state === 'failed' && malformed.error.code === 'invalid_request' && entry.fingerprint === print && entry.outcome?.error?.code !== 'invalid_request') {
-      if (id === entry.command_id) { log(`HUB_ENROLL_CONFLICT ${id}: invalid replay`); return { verdict: 'ack', why: 'command_id reused with other content' }; }
+      if (same(entry.command_id)) { log(`HUB_ENROLL_CONFLICT ${id}: invalid replay`); return { verdict: 'ack', why: 'command_id reused with other content' }; }
       if (!entry.replies[id]) {
         entry.replies[id] = { fingerprint: print, data: { ...replyBase(envelope, deps.hostKey), ...malformed, timestamp: new Date(now()).toISOString() }, published: false };
         journal.put(key, entry);
@@ -319,7 +324,7 @@ export async function handle(envelope, deps) {
       return { verdict: 'ack', why: 'invalid_request' };
     }
     if (entry.fingerprint !== print) {
-      if (id === entry.command_id) {
+      if (same(entry.command_id)) {
         log(`HUB_ENROLL_CONFLICT ${id}: command_id reused`);
         return { verdict: 'ack', why: 'command_id reused with other content' };
       }
@@ -344,10 +349,10 @@ export async function handle(envelope, deps) {
       else {
         entry.pending_replies ??= {};
         if (!entry.pending_replies[id]) {
-          entry.pending_replies[id] = { data: { ...replyBase(envelope, deps.hostKey), state: 'pending', timestamp: new Date(now()).toISOString() }, published: Boolean(legacy && entry.pending && id === entry.command_id) };
-          // Started is durable before pending can reach the bus: a crash after saying pending never turns into expired.
+          entry.pending_replies[id] = { data: { ...replyBase(envelope, deps.hostKey), state: 'pending', timestamp: new Date(now()).toISOString() }, published: Boolean(legacy && entry.pending && same(entry.command_id)) };
+          // Started is durable before pending can reach the bus: a crash after saying pending never turns into expired. The state stays
+          // as it was: 'working' says a Registry write may be in flight, which a legacy record would then treat as uncertain.
           entry.pending = true;
-          entry.state = 'working';
           journal.put(key, entry);
         }
         if (!entry.pending_replies[id].published) {
@@ -375,7 +380,7 @@ export async function handle(envelope, deps) {
       entry.facts[index] = { ...fact, published: true };
       journal.put(key, entry);
     }
-    if (id === entry.command_id && entry.reply && !entry.replies[id]) entry.replies[id] = { ...entry.reply, fingerprint: print };
+    if (same(entry.command_id) && entry.reply && !entry.replies[id]) entry.replies[id] = { ...entry.reply, fingerprint: print };
     if (!entry.replies[id]) {
       const eventIds = entry.facts.map(fact => fact.id);
       const terminal = eventIds.length > 0 ? { event_ids: eventIds } : {};
@@ -385,7 +390,7 @@ export async function handle(envelope, deps) {
     if (!entry.replies[id].published) {
       reply(entry.replies[id].data);
       entry.replies[id].published = true;
-      if (id === entry.command_id) entry.reply = entry.replies[id];
+      if (same(entry.command_id)) entry.reply = entry.replies[id];
       journal.put(key, entry);
     }
     return { verdict: 'ack', why: entry.replies[id].data.state };
