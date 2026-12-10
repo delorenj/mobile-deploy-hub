@@ -355,7 +355,7 @@ location: holocene apps/web/app/hq/api/action/route.ts (ALLOWED_PREFIX proxy); a
 source_spec: `spec-14-3-push-the-relay.md`
 severity: low
 reason: apps/web/app/hq/api/action/route.ts forwards any path under /api/modules/hermes-fleet/ to the API, which includes server.ts:566 (POST /api/modules/hermes-fleet/agents/:agentId/services/:service/:action -> controlAgentUnit in fleet.ts). The guard selects api files by authorship (path, code mention, contracts import), never by what a /hq route proxies. fleet.ts was outside the scan by that rule until 0b2d0a9 added a doc comment mentioning /hq; this story's selector fix restores the earlier boundary, it does not create the gap. The action route itself is allowlisted for legacy-ok-dialect and its migration onto envelopes is DeloHQ Story 1.2's work. Reported by the blind layer.
-status: open
+status: done 2026-12-10
 
 ### DW-35: The shared SSE relay ignores write backpressure, so a browser that reads the hub stream slower than the hub sends buffers without bound in the Holocene API and the hub's own 8 MiB slow-client cut
 origin: spec-deferred 621d8c1af141
