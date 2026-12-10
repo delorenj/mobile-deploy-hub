@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acquireLease, listReservations, queueView, releaseReservation, reserve, withLock } from './lib/lock.mjs';
 import { readEvents } from './lib/events.mjs';
-import { MAC_HUB_DEVICE, refusedPlan, releaseFinished } from './commands/announce.mjs';
+import { MAC_HUB_DEVICE, playBlockOf, refusedPlan, releaseFinished } from './commands/announce.mjs';
 import { releaseFor } from './commands/common.mjs';
 import { main } from '../device/hub-device.mjs';
 import { hermetic } from './test-fixtures.mjs';
@@ -372,4 +372,14 @@ test('the verb is a process the Mac can run over ssh: a real child run releases 
     assert.deepEqual(out, { code: 0, text: `HUB_DEVICE_RESERVATION_RELEASED adb ${KEY}\n` });
     assert.deepEqual(listReservations('adb', { env: f.env }), []);
   } finally { f.cleanup(); }
+});
+
+test('only this attempt\'s blocked Play receipt becomes Play debt: a rerun that wrote none never inherits attempt 1\'s (MOBI-79 re-review)', () => {
+  const env = { GITHUB_RUN_ID: '5', GITHUB_RUN_ATTEMPT: '2' };
+  const play = { state: 'blocked_by_existing_code', package: 'io.example.app', planned_code: 5, console_max: 6, relation: 'newer', same_bundle: false, uploaded: false };
+  assert.deepEqual(playBlockOf({ receipt: { lane: 'android-play', run_id: '5', run_attempt: '2', play }, env }), play);
+  assert.equal(playBlockOf({ receipt: { lane: 'android-play', run_id: '5', run_attempt: '1', play }, env }), null, 'attempt 1\'s block');
+  assert.equal(playBlockOf({ receipt: { lane: 'android-play', run_id: '4', run_attempt: '2', play }, env }), null, 'another run');
+  assert.equal(playBlockOf({ receipt: { lane: 'android-play', run_id: '5', run_attempt: '2', play: { package: 'io.example.app', versionCode: 6 } }, env }), null, 'a successful upload is no block');
+  assert.equal(playBlockOf({ receipt: undefined, env }), null);
 });

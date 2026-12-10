@@ -77,6 +77,15 @@ export { MAC_HUB_DEVICE };
 // at its absolute path, never `rm`; a Mac without the verb, or one that does not answer, is logged and left to the ceiling.
 // The plan of THIS attempt refused before anything was spent. A plan-out artifact of an earlier attempt can still be what announce
 // downloads (a rerun whose plan failed before it wrote a receipt uploads none), so the receipt must name this run and attempt.
+// MOBI-79: the android-play receipt's typed Play block, only when it is this attempt's. A blocked upload fails the android
+// job, so any rerun reruns it; when that rerun writes no receipt (it failed at checkout, say) the earlier attempt's
+// android-out is still the one announce downloads, and its Play block must not become this attempt's Play debt.
+export function playBlockOf({ receipt, env }) {
+  if (receipt?.play?.state !== 'blocked_by_existing_code') return null;
+  const current = String(receipt.run_id ?? '') === String(env?.GITHUB_RUN_ID ?? '') && String(receipt.run_attempt ?? '') === String(env?.GITHUB_RUN_ATTEMPT ?? '');
+  return current ? receipt.play : null;
+}
+
 export function refusedPlan({ needs, receipt, env }) {
   return needs?.plan?.result === 'failure' && Boolean(receipt?.refused)
     && String(receipt.run_id ?? '') === String(env?.GITHUB_RUN_ID ?? '') && String(receipt.run_attempt ?? '') === String(env?.GITHUB_RUN_ATTEMPT ?? '');
@@ -193,7 +202,7 @@ export async function announce(config, { env = process.env, home = homedir(), fe
     policy, repo: env.GITHUB_REPOSITORY ?? '', slug: project.slug, store: Boolean(manifest?.ios?.store), required: gateFacts.completion?.required ?? null,
     dryRun: config.dryRun, platform: config.platform, iosLane, catchup: gateFacts.catchup ?? {}, deliveries: event.data.deliveries, testflight: tf, latest, latestUnread,
     version, androidCode: androidCode ? String(androidCode) : null, iosBuild, failure, bumped: !config.dryRun && receipts.plan?.bump?.committed === true,
-    run: { id: run.id, attempt: run.attempt, url: run.url }, commit, play: receipts['android-play']?.play ?? null,
+    run: { id: run.id, attempt: run.attempt, url: run.url }, commit, play: playBlockOf({ receipt: receipts['android-play'], env }),
   });
   await writeCompletion(config.out, judge(event.failure), log);
 
