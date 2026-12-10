@@ -13,6 +13,7 @@ import { hermetic } from '../ci/test-fixtures.mjs';
 import { ROUTES, handle as api } from '../hub-api/routes.mjs';
 import * as claims from './claims.mjs';
 import { enrollDevice } from './enroll.mjs';
+import { replyId } from './enroll-consumer.mjs';
 import { COMMAND_MAX_AGE_MS, CONSUMER_CONFIG, DURABLE, ENROLLED, EXIT_JOURNAL_CORRUPT, JOURNAL_CORRUPT, SUBJECT, TYPE, factId, fingerprint, handle, oneLine, poisonOf, serve, uuid5 } from './enroll-consumer.mjs';
 import { findEnrolled } from './enroll.mjs';
 import { verifyDeviceIdentity } from './enroll-validation.mjs';
@@ -518,6 +519,25 @@ test('MOBI-60 re-review 3: a journal whose entries are not records is corrupt', 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('MOBI-60 re-review 4: a reply retried after a lost PubAck carries the same id', async () => {
+  let lose = true;
+  const s = scratch({ verify: async () => ({ verified: false, details: {}, errors: ['device not found'] }) });
+  const publish = s.deps.publish;
+  // The bus took the terminal reply but its PubAck was lost: the publisher saw a failure.
+  s.deps.publish = message => { const ids = publish(message); if (lose && message.data.state === 'failed') { lose = false; throw new Error('no PubAck'); } return ids; };
+  try {
+    assert.equal((await handle(command(), s.deps)).verdict, 'nak');
+    s.deps.journal = new Journal({ file: join(s.root, 'state/journal.json'), now: s.deps.now });
+    assert.equal((await handle(command(), s.deps)).why, 'failed');
+    const terminal = s.replies().filter(m => m.data.state === 'failed');
+    assert.equal(terminal.length, 2);
+    // bb-emit derives the id from (command_id, state): the same pair is the same message, which JetStream dedupes.
+    assert.deepEqual(terminal[0].data, terminal[1].data, 'the journaled reply is sent again unchanged');
+    assert.equal(replyId(terminal[0].data.command_id, terminal[0].data.state), replyId(terminal[1].data.command_id, terminal[1].data.state));
+    assert.notEqual(replyId(CID, 'pending'), replyId(CID, 'failed'));
+  } finally { s.cleanup(); }
+});
+
 test('MOBI-60 re-review: a corrupt journal alerts once, stays fail-closed and exits for RestartPreventExitStatus', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hub-enroll-corrupt-'));
   try {
@@ -751,6 +771,15 @@ test('MOBI-60 contract: every reply and fact the consumer builds passes bb-emit 
     ['ios', s => handle(command({ platform: 'ios', serial: undefined }), s.deps)],
     ['expired', s => { s.tick(COMMAND_MAX_AGE_MS + 1000); return handle(command(), s.deps); }],
     ['pairing code', s => handle(command({ pairing_code: '1' }), s.deps)],
+    ['upper-cased resend of an unfinished command', async s => {
+      const publish = s.deps.publish;
+      let down = true;
+      s.deps.publish = message => { if (down && message.data.state === 'pending') { down = false; throw new Error('bus down'); } return publish(message); };
+      await handle(command(), s.deps);
+      const upper = CID.toUpperCase();
+      await handle(command({}, { id: upper, command_id: upper }), s.deps);
+      assert.ok(s.replies().every(reply => reply.data.command_id === reply.causation), 'every reply names its causation');
+    }],
   ];
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, HUB_BB_EMIT: BB_EMIT };
   let checked = 0;
@@ -764,6 +793,7 @@ test('MOBI-60 contract: every reply and fact the consumer builds passes bb-emit 
         assert.ok(ids, `${name}: ${message.type} printed ids`);
         assert.match(detail, /schema {6}yes/, `${name}: ${message.type} ${message.data.state ?? ''} was held to its JSON Schema`);
         if (message.type === TYPE) assert.equal(ids.subject, 'bloodbank.rpy.project.device.enroll');
+        if (message.kind === 'reply') assert.equal(ids.id, replyId(message.data.command_id, message.data.state), `${name}: bb-emit derives the reply id replyId names`);
         checked += 1;
       }
     } finally { s.cleanup(); }

@@ -52,6 +52,10 @@ export function uuid5(name) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+// The id bb-emit gives a reply (bloodbank validate.py project_device_enroll_reply_id): one per (command, state), so the same reply
+// published again after a lost PubAck carries the same id and JetStream (Nats-Msg-Id) and readers dedupe it.
+export const replyId = (commandId, state) => uuid5(`${TYPE}|reply|${commandId}|${state}`);
+
 // The id of the fact of `type` a command caused: one per (command, type), fixed before it is first published.
 export const factId = (commandId, type) => uuid5(`${type}|fact|${commandId}`);
 
@@ -246,8 +250,9 @@ async function run(envelope, deps, entry, save) {
   return complete(result.resource, result.outcome === 'already' && !ours, result.verification?.verified === true || entry.verified_before_write === true);
 }
 
-const replyBase = (envelope, hostKey) => ({
-  command_id: envelope.command_id, idempotency_key: envelope.idempotency_key, device_name: envelope.data.device_name, host: hostKey,
+// A reply carries the command id in the spelling its record keeps (causation uses the same), so an upper-cased resend stays valid.
+const replyBase = (envelope, hostKey, commandId = envelope.command_id) => ({
+  command_id: commandId, idempotency_key: envelope.idempotency_key, device_name: envelope.data.device_name, host: hostKey,
 });
 
 // Publishes through bb-emit, which holds the envelope to the contract; a refusal or a dead bus throws (the message is then naked).
@@ -291,6 +296,7 @@ export async function handle(envelope, deps) {
   const key = priorKey ?? (journal.get(correlationKey) ? correlationKey : (invalidTime ? correlationKey : (legacy?.[0] ?? correlationKey)));
   let entry = journal.get(key);
   const existed = entry !== null;
+  // bb-emit derives a reply's id from (data.command_id, data.state) (replyId): a reply retried after a lost PubAck is the same message.
   const reply = data => deps.publish({ type: TYPE, kind: 'reply', data, correlation: envelope.correlationid, causation: id });
   try {
     if (!entry) {
@@ -328,7 +334,7 @@ export async function handle(envelope, deps) {
       // this resend meets that answer above and is acked.
       if (same(entry.command_id)) { log(`HUB_ENROLL_WAIT ${id}: a resend with a broken time waits for the original`); return { verdict: 'nak', delayMs: RETRY_MS, why: 'waiting for the original delivery' }; }
       if (!entry.replies[id]) {
-        entry.replies[id] = { fingerprint: print, data: { ...replyBase(envelope, deps.hostKey), ...malformed, timestamp: new Date(now()).toISOString() }, published: false };
+        entry.replies[id] = { fingerprint: print, data: { ...replyBase(envelope, deps.hostKey, id), ...malformed, timestamp: new Date(now()).toISOString() }, published: false };
         journal.put(key, entry);
       }
       if (!entry.replies[id].published) { reply(entry.replies[id].data); entry.replies[id].published = true; journal.put(key, entry); }
@@ -342,7 +348,7 @@ export async function handle(envelope, deps) {
       const previous = entry.replies[id];
       if (previous && previous.fingerprint !== print) return { verdict: 'ack', why: 'command_id reused with other content' };
       if (!previous) {
-        entry.replies[id] = { fingerprint: print, data: { ...replyBase(envelope, deps.hostKey), ...failed('invalid_request', 'correlation already belongs to another request', false), timestamp: new Date(now()).toISOString() }, published: false };
+        entry.replies[id] = { fingerprint: print, data: { ...replyBase(envelope, deps.hostKey, id), ...failed('invalid_request', 'correlation already belongs to another request', false), timestamp: new Date(now()).toISOString() }, published: false };
         journal.put(key, entry);
       }
       if (!entry.replies[id].published) {
@@ -360,7 +366,7 @@ export async function handle(envelope, deps) {
       else {
         entry.pending_replies ??= {};
         if (!entry.pending_replies[id]) {
-          entry.pending_replies[id] = { data: { ...replyBase(envelope, deps.hostKey), state: 'pending', timestamp: new Date(now()).toISOString() }, published: Boolean(legacy && entry.pending && same(entry.command_id)) };
+          entry.pending_replies[id] = { data: { ...replyBase(envelope, deps.hostKey, id), state: 'pending', timestamp: new Date(now()).toISOString() }, published: Boolean(legacy && entry.pending && same(entry.command_id)) };
           // Started is durable before pending can reach the bus: a crash after saying pending never turns into expired. The state stays
           // as it was: 'working' says a Registry write may be in flight, which a legacy record would then treat as uncertain.
           entry.pending = true;
@@ -395,7 +401,7 @@ export async function handle(envelope, deps) {
     if (!entry.replies[id]) {
       const eventIds = entry.facts.map(fact => fact.id);
       const terminal = eventIds.length > 0 ? { event_ids: eventIds } : {};
-      entry.replies[id] = { fingerprint: print, data: { ...replyBase(envelope, deps.hostKey), ...entry.outcome, ...terminal }, published: false };
+      entry.replies[id] = { fingerprint: print, data: { ...replyBase(envelope, deps.hostKey, id), ...entry.outcome, ...terminal }, published: false };
       journal.put(key, entry);
     }
     if (!entry.replies[id].published) {
