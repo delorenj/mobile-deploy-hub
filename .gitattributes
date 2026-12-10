@@ -1,0 +1,2 @@
+# Append-only ledgers: every bmad-loop story appends at the tail while main moves; keep both sides.
+_bmad-output/implementation-artifacts/deferred-work.md merge=union
