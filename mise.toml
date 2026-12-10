@@ -159,7 +159,7 @@ tools = { node = "24" }
 run = "node tools/bucket-policy.mjs apply"
 
 [tasks.release]
-description = "Release the hub: mise run release -- X.Y.Z (check, conformance, tag, move v1, one strict dry run per app, v1 back if red)"
+description = "Release the hub: mise run release -- X.Y.Z [--take-lock] (one at a time: refs/hub/release-lock on origin, then check, conformance, tag, move v1, one strict dry run per app, v1 back if red)"
 tools = { node = "24", actionlint = "1.7.12" }
 run = "node tools/release.mjs"
 

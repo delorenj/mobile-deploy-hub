@@ -6,6 +6,10 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.87
+
+- Added (MOBI-83): a release lock. On 2026-12-10 two sessions ran `mise run release` in one checkout at the same time (v1.2.85 and v1.2.86) and nothing stopped the second; both move `v1`, and a red one force-moves it back. `mise run release` now takes `refs/hub/release-lock` on origin before the gate, with a lease that expects it to be absent, so the server lets exactly one release in from any checkout or machine. A second release exits at once with one line naming the running version, pid, host, start time and checkout, and changes no tag. The lock is dropped when the release ends (done, red, unknown or a failed gate) and on SIGINT, SIGTERM and SIGHUP, always with a lease on its own commit. A lock whose pid is gone on this host, or one older than 12 hours, is taken over and the release says so; `--take-lock` takes any lock. The gate's `mise run check` now runs asynchronously, so a SIGTERM during the gate stops the check and drops the lock instead of waiting for the suite.
+
 ## v1.2.86
 
 - Added (TOLT-371): `mise run autoship` keeps opted-in apps delivered without anyone typing `mise run ship`. Each pass judges the last real run by its completion verdict, never by a tag: a red run that spent its version gets one same-version rerun, then an alert; a green run that skipped the iPad and TestFlight waits while the Mac is offline and ships a new patch version once it is back (one redelivery, then an alert); landed code changes ship after a quiet window and a minimum interval. It ships through `ship`, so the watch, the verdict and the rerun are ship's. Every pass holds a per-app lock; a receipt per app stops the same commit from being dispatched twice. Tower opts in first (`apps.<repo>.auto_ship`); the Candybar `mobile-deploy-hub-autoship` stays paused until this release is installed.
