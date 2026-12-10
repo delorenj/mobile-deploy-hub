@@ -395,4 +395,4 @@ location: tools/ci/recovery.test.mjs:645-675 (fsmonitor case), :232-261 (binding
 source_spec: MOBI-65 (091d7ab: private bare GIT_DIR, restricted env, raw cat-file only), MOBI-67 (572df75, ccbbca9, a7f4668, 091d7ab)
 severity: low
 reason: The code is right: recovery.mjs:32-71 never loads the app repository's config and permits only raw cat-file by full SHA, and recovery.mjs:487-490 refuses before any provider read without bound, authenticated evidence. The tests would still pass under a regression that loaded app config for a command that does honour it, or that reached the adapter before the absent-archive refusal. Fix: assert the child git sees no app-repo config (for example a `git config --show-origin --list` probe through the same runner must list nothing from the app's .git/config), and add the absent-archive case to the matrix that proves no adapter/provider access.
-status: open
+status: done 2026-12-10

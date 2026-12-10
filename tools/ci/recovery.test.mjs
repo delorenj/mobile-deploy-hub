@@ -251,6 +251,9 @@ test('AC-01/02/03/08 R1 all binding failures refuse before adapter/provider', as
     ['omitted adapter', f => { f.request.files = ['tools/store.mjs']; }],
     ['bad store digest', f => { f.exported.artifacts[0].sha256 = 'bad'; f.refresh('ios-receipt'); }],
     ['unbound upload', f => { f.ios.store.uploaded = 'earlier'; delete f.ios.store.receipt_sha256; delete f.entries['ios-out']['testflight-upload.json']; f.refresh('ios-out'); }],
+    // MOBI-67/DW-39: a historical run with no retained archives is refused before any adapter or provider touch.
+    ['absent historical archives', f => { f.request.artifacts = {}; }],
+    ['absent ios-out archive', f => { delete f.request.artifacts['ios-out']; }],
   ];
   for (const [name, mutate] of cases) {
     const f = fixture(); let touches = 0;
@@ -672,6 +675,22 @@ for (const missing of ['none', 'original commit', 'reviewed commit', 'root tree'
     if (missing !== 'none') { assert.match(result.stderr, /git failed/); assert.deepEqual(result.calls, []); }
     else assert.equal(result.posts.length, 1);
     assert.equal(existsSync(marker), false, 'no app/environment-selected helper may run before refusal');
+  } finally { f.cleanup(); }
+});
+
+// MOBI-65/DW-39: a discriminating probe. Raw cat-file never runs core.fsmonitor, so the marker above cannot tell
+// whether the app's config was loaded. A repository format version Git refuses to open can: if any read opened the
+// app's own Git directory (its config included), Git would stop with "Expected git repo version"; the private bare
+// directory never reads it.
+for (const layout of ['worktree', 'bare']) test(`R4-1 actual CLI never opens the app's Git config; layout=${layout}`, async () => {
+  const f = fixture();
+  try {
+    if (layout === 'bare') f.request.appDir = join(f.appDir, '.git');
+    f.git(['config', 'core.repositoryformatversion', '99']);
+    const probe = spawnSync('git', ['-C', f.appDir, 'cat-file', '-t', f.originalSha], { encoding: 'utf8' });
+    assert.notEqual(probe.status, 0, 'the probe config must make the app repository unopenable to Git');
+    const result = await executable(f);
+    assert.equal(result.status, 0, result.stderr + result.stdout); assert.equal(result.posts.length, 1);
   } finally { f.cleanup(); }
 });
 
