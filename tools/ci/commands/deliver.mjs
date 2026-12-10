@@ -316,8 +316,10 @@ export async function deliver(config, { env = process.env, home = homedir(), fet
 // by its own receipt.json in its own folder.
 export function publicReceipts(receipts) {
   const kept = Object.fromEntries(Object.entries(receipts).filter(([name]) => !isEditionLane(name)));
+  // Every receipt's reason goes through publicReason, contention or not: a lock timeout in plan, gate or preflight-ios
+  // names the holder in its raw message too (DW-1).
   for (const [name, receipt] of Object.entries(kept)) {
-    if (receipt && typeof receipt === 'object' && ('editions' in receipt || 'contention' in receipt)) {
+    if (receipt && typeof receipt === 'object') {
       const { editions: _editions, contention: _contention, ...rest } = receipt;
       kept[name] = rest.reason === undefined ? rest : { ...rest, reason: publicReason(receipt) };
     }

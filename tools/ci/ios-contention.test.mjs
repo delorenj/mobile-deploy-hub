@@ -160,3 +160,19 @@ test('storeRecord keeps the receipt shape of the TestFlight record', () => {
   assert.deepEqual(record, { status: 'checked', version: '1.2.0', build: '12', groups: ['Owner Testing'], uploaded: null, state: null, review: null, reason: null });
   assert.equal(storeRecord({ config: { version: '1.2.3' }, env: {}, policy }).build, null);
 });
+
+test('DW-1: the bucket-bound receipts redact a lock timeout from a lane that recorded no contention', () => {
+  const raw = 'host lock adb is held by lease private-holder; gave up after 2 min';
+  const out = publicReceipts({
+    plan: { lane: 'plan', outcome: 'failure', reason: raw },
+    gate: { lane: 'gate', outcome: 'failure', reason: raw },
+    'preflight-ios': { lane: 'preflight-ios', outcome: 'failure', reason: raw.replace('adb', 'mac-ios') },
+    android: { lane: 'android', outcome: 'success' },
+  });
+  for (const lane of ['plan', 'gate', 'preflight-ios']) {
+    assert.doesNotMatch(out[lane].reason, /private-holder/, lane);
+    assert.match(out[lane].reason, /busy: the wait for it ran out \(HUB_LOCK_TIMEOUT\)/, lane);
+  }
+  assert.equal(out.android.reason, undefined);
+  assert.equal('reason' in out.android, false);
+});
