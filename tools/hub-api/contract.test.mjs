@@ -704,6 +704,7 @@ test('the document pins the Holocene module and its mirrored routes', () => {
   for (const term of ['`mobile-deploy-hub`', 'MOBILE_DEPLOY_HUB_API_URL', 'http://127.0.0.1:8794', 'HUB_NO_ROUTE', 'no-route', 'since', 'stale.mac']) {
     assert.ok(section.includes(term), `module section names ${term}`);
   }
+  assert.ok(section.includes("The page reads `capacity` and `utilisation` only when its panel opens, its window (1, 7, 14 or 30 days) changes or the operator refreshes, never on a stream frame, and renders the hub's figures as served (AD-54, AD-61)."));
   assert.doesNotMatch(section, /non-binding|proposal/i);
   assert.doesNotMatch(section, /^### |^\|/m, 'no shape heading or table');
   assert.match(section, /numeric `contract` 1 on both `\/health` and `\/status`/);

@@ -1032,6 +1032,8 @@ Base URL: `http://127.0.0.1:8795`, loopback only, no path prefix. The port is `a
 
 The Holocene module `mobile-deploy-hub` reads `MOBILE_DEPLOY_HUB_API_URL`, defaulting to `http://127.0.0.1:8794`. It mirrors `GET /health`, `GET /status`, `GET /stream`, `GET /discovery`, `GET /resources`, `GET /pools`, `GET /capacity`, `GET /utilisation`, `GET /history` and `GET /leases/{id}`.
 
+The page reads `capacity` and `utilisation` only when its panel opens, its window (1, 7, 14 or 30 days) changes or the operator refreshes, never on a stream frame, and renders the hub's figures as served (AD-54, AD-61).
+
 The module requires numeric `contract` 1 on both `/health` and `/status`; either read at another contract answers 502 `MDH_CONTRACT` for that read, and every write is refused. A 404 `HUB_NO_ROUTE` with reason `no-route` means the hub predates that route, while a 405 with reason `method` does not. In resource reachability, an absent `since` means the hub predates the field; a present `since: null` is a known field with no time.
 
 The contract is additive only: the module's allowlist projections ignore fields they do not know. `Status` and `StreamFrame` pass verbatim so the page can parse snapshots and stream frames alike. An old or unreachable `stale.mac` describes the Mac's view, never a down hub.
