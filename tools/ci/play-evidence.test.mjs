@@ -15,7 +15,7 @@ import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseConfig } from './lib/config.mjs';
-import { readBack, readOnlyRequest, universalApkOf, uploadBundle } from './lib/play.mjs';
+import { accessAdvice, playEditLock, probeAccess, probeRequest, readBack, withPlayEdit, readOnlyRequest, universalApkOf, uploadBundle } from './lib/play.mjs';
 import { play, release } from './commands/android.mjs';
 import { playReadback } from './commands/readback.mjs';
 import { hermetic, makeBundle } from './test-fixtures.mjs';
@@ -230,6 +230,105 @@ test('a versionCode whose universal APK Google has not generated yet says so and
       readBack({ pkg: 'io.example.app', versionCode: '4', token: 'tok', apkPath: join(f.out, 'x.apk'), fetchImpl: api.fetchImpl, log() {} }),
       /^Error: HUB_PLAY_READBACK_PENDING io\.example\.app versionCode=4: /);
   } finally { await f.cleanup(); }
+});
+
+// ---- MOBI-70(b): the pre-spend access probe ----
+
+test('probeRequest allows exactly open, list bundles, list APKs and delete; a commit, a track write or an upload is refused', () => {
+  const base = 'https://androidpublisher.googleapis.com/androidpublisher/v3/applications/io.example.app/edits';
+  for (const [method, url] of [['POST', base], ['GET', `${base}/E1/bundles`], ['GET', `${base}/E1/apks`], ['DELETE', `${base}/E1`]]) assert.equal(probeRequest(method, url, 'io.example.app'), url, `${method} ${url}`);
+  const refused = [
+    ['POST', `${base}/E1:commit`],
+    ['DELETE', `${base}/E1:commit`],
+    ['PUT', `${base}/E1/tracks/internal`],
+    ['POST', 'https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/io.example.app/edits/E1/bundles?uploadType=media'],
+    ['POST', `${base}/E1/bundles`],
+    ['GET', `${base}/E1/bundles?x=1`],
+    ['GET', base.replace('io.example.app', 'other.app') + '/E1/bundles'],
+    ['GET', `https://example.com/androidpublisher/v3/applications/io.example.app/edits/E1/bundles`],
+    ['GET', 'https://androidpublisher.googleapis.com/androidpublisher/v3/applications/io.example.app/generatedApks/4'],
+  ];
+  for (const [method, url] of refused) assert.throws(() => probeRequest(method, url, 'io.example.app'), /^Error: HUB_PLAY_ACCESS_REFUSED request /, `${method} ${url}`);
+});
+
+test('the probe opens an edit, reads the highest versionCode across bundles and APKs, deletes the edit and never commits', async () => {
+  const api = playApi({ bundles: [{ versionCode: 13 }, { versionCode: 9 }], apks: [{ versionCode: 7 }] });
+  const logs = [];
+  const result = await probeAccess({ pkg: 'io.example.app', token: 'tok', account: 'pub@example.iam.gserviceaccount.com', fetchImpl: api.fetchImpl, log: line => logs.push(line) });
+  assert.deepEqual(result, { edit: 'E1', max: 13, edit_deleted: true });
+  assert.deepEqual(api.calls.map(call => `${call.method} ${call.path}`), [
+    'POST /androidpublisher/v3/applications/io.example.app/edits',
+    'GET /androidpublisher/v3/applications/io.example.app/edits/E1/bundles',
+    'GET /androidpublisher/v3/applications/io.example.app/edits/E1/apks',
+    'DELETE /androidpublisher/v3/applications/io.example.app/edits/E1',
+  ]);
+  assert.match(logs.join('\n'), /^HUB_PLAY_ACCESS_OK io\.example\.app account=pub@example\.iam\.gserviceaccount\.com console_max_version_code=13 edit=E1 deleted, never committed$/m);
+});
+
+const refusing = (status, { at = 'open' } = {}) => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const parsed = new URL(url);
+    calls.push(`${init.method} ${parsed.pathname}`);
+    const fail = (at === 'open' && init.method === 'POST') || (at === 'list' && parsed.pathname.endsWith('/bundles'));
+    if (fail) return { ok: false, status, text: async () => '{"error":{"code":' + status + ',"message":"The caller does not have permission"}}' };
+    return { ok: true, status: 200, json: async () => (init.method === 'POST' ? { id: 'E9' } : {}) };
+  };
+  return { fetchImpl, calls };
+};
+
+test('a publisher that was never invited (403) is refused with the exact Play Console fix, and nothing is left open', async () => {
+  const api = refusing(403);
+  await assert.rejects(
+    probeAccess({ pkg: 'io.automaticai.holocene', token: 'tok', account: 'holocene-play@hub-play-publishers.iam.gserviceaccount.com', fetchImpl: api.fetchImpl, log() {} }),
+    error => /^HUB_PLAY_ACCESS_REFUSED io\.automaticai\.holocene 403: the publisher holocene-play@hub-play-publishers\.iam\.gserviceaccount\.com has no access to io\.automaticai\.holocene in Play Console\. Invite it once: .*Release to testing tracks.*Nothing was bumped/.test(error.message) && error.status === 403);
+  assert.deepEqual(api.calls, ['POST /androidpublisher/v3/applications/io.automaticai.holocene/edits'], 'no edit was opened, so nothing to delete');
+});
+
+test('a refusal after the edit opened still deletes it; an empty token and an unreachable Play refuse before any version is spent', async () => {
+  const api = refusing(500, { at: 'list' });
+  await assert.rejects(probeAccess({ pkg: 'io.example.app', token: 'tok', fetchImpl: api.fetchImpl, log() {} }), /^Error: HUB_PLAY_ACCESS_REFUSED io\.example\.app 500: Play answered 500/);
+  assert.equal(api.calls.at(-1), 'DELETE /androidpublisher/v3/applications/io.example.app/edits/E9');
+  await assert.rejects(probeAccess({ pkg: 'io.example.app', token: '', fetchImpl: async () => { throw new Error('contacted'); }, log() {} }), /^Error: HUB_PLAY_ACCESS_REFUSED io\.example\.app: PLAY_TOKEN is empty/);
+  await assert.rejects(probeAccess({ pkg: 'io.example.app', token: 'tok', fetchImpl: async () => { throw new Error('ECONNRESET'); }, log() {} }), /^Error: HUB_PLAY_ACCESS_REFUSED io\.example\.app: POST .* did not reach Play \(ECONNRESET\)\. Nothing was bumped/);
+  assert.match(accessAdvice(404, { pkg: 'io.example.app', account: 'a@b' }), /Play holds no app io\.example\.app/);
+});
+
+test('an edit the probe read but could not delete refuses the bump; it never reports access as fine', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push(init.method);
+    if (init.method === 'DELETE') return { ok: false, status: 500, text: async () => 'backend error' };
+    return { ok: true, status: 200, json: async () => (init.method === 'POST' ? { id: 'E1' } : {}) };
+  };
+  const logs = [];
+  await assert.rejects(probeAccess({ pkg: 'io.example.app', token: 'tok', fetchImpl, log: line => logs.push(line) }), /^Error: HUB_PLAY_ACCESS_REFUSED io\.example\.app: the probe's edit E1 was read but could not be deleted .*Nothing was bumped/);
+  assert.deepEqual(calls, ['POST', 'GET', 'GET', 'DELETE']);
+  assert.ok(!logs.some(line => line.startsWith('HUB_PLAY_ACCESS_OK')), logs.join('\n'));
+});
+
+test('every step that opens a Play edit holds one host lock per Play package (Google allows one open edit per publisher)', async () => {
+  assert.equal(playEditLock('io.automaticai.holocene'), 'play-edit-io-automaticai-holocene');
+  assert.equal(playEditLock('io.Example_App.x'), 'play-edit-io-example-app-x');
+  const taken = [];
+  const lock = async (name, fn, options) => { taken.push([name, options.timeoutMs, options.timeoutReason]); return fn(); };
+  assert.equal(await withPlayEdit('io.example.app', async () => 'done', { env: {}, log() {}, lock }), 'done');
+  assert.deepEqual(taken, [['play-edit-io-example-app', 15 * 60_000, 'play-edit']]);
+  // The real lock: a second holder waits until the first is done.
+  const dir = await mkdtemp(join(tmpdir(), 'play-edit-'));
+  try {
+    const env = { HUB_LOCK_DIR: dir };
+    const order = [];
+    let release;
+    const first = withPlayEdit('io.example.app', () => new Promise(done => { order.push('first in'); release = () => { order.push('first out'); done(); }; }), { env, log() {} });
+    await new Promise(done => setTimeout(done, 50));
+    const second = withPlayEdit('io.example.app', async () => { order.push('second in'); }, { env, log() {} });
+    await new Promise(done => setTimeout(done, 200));
+    assert.deepEqual(order, ['first in'], 'the second edit waits');
+    release();
+    await first; await second;
+    assert.deepEqual(order, ['first in', 'first out', 'second in']);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test('universalApkOf picks the universal entry', () => {

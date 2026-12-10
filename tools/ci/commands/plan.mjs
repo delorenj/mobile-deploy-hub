@@ -29,7 +29,8 @@ import { jobWriter, readObject } from '../lib/s3.mjs';
 import { parseVersionInfo } from '../lib/version.mjs';
 import { checkCaller, refusal } from '../lib/caller.mjs';
 import { androidLockOf, devicesForApp, findAndroid, targetAdb, targetLabel, targetMarker } from '../lib/android-target.mjs';
-import { defaultGroups, groupsLabel, iosVersionOf, tagOnlyOf, tagPrefixOf, testflightPolicyOf } from '../lib/policy.mjs';
+import { defaultGroups, groupsLabel, iosVersionOf, playTargetOf, tagOnlyOf, tagPrefixOf, testflightPolicyOf } from '../lib/policy.mjs';
+import { probeAccess, withPlayEdit } from '../lib/play.mjs';
 import { checkDisk, checkSecrets, firstLine, guarded, isoNow, peekS26, policyBanner, reachIpad, readMacLink, releaseFor, reserveFor, runOf, short, testflightHookEnv } from './common.mjs';
 import { callerReader, checkPins } from './gate.mjs';
 
@@ -168,7 +169,7 @@ async function eventPreflight({ config, manifest, devices, version, androidCode,
 // Away is the code findPhone attaches, never its wording: the message names the reason (absent, unauthorized, offline).
 const notOnAdb = error => error?.code === 'HUB_PHONE_AWAY';
 
-export async function plan(config, { env = process.env, home = homedir(), fetchImpl = fetch, s3Factory = null, log = console.log, macLinkNow = null, releaser = releaseReservation, adbRunner = runBounded, policyFile } = {}) {
+export async function plan(config, { env = process.env, home = homedir(), fetchImpl = fetch, playFetch = fetch, s3Factory = null, log = console.log, macLinkNow = null, releaser = releaseReservation, adbRunner = runBounded, policyFile } = {}) {
   const { policy } = policyBanner(log, policyFile);
   const manifest = await loadManifest(config.cwd, config.manifest);
   // The manifest as dispatched (github.sha): the bump must land on a main whose manifest the gate checked.
@@ -206,8 +207,21 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
     if (config.play) {
       if (!scope.android) throw new Error('--play needs the Android lane (platform both or android)');
       if (!manifest.android.bundle) throw new Error(`--play needs an android.bundle hook and ${manifest.android.package} declares none; Play stays blocked on the Play launch spec`);
-      // A dry run needs them too: it mints the Play token to prove the keyless exchange (it never contacts Play).
+      // A dry run needs them too: it mints the Play token for the access probe below (read-only; it never writes to Play).
       if (!env.HUB_WIF_PROVIDER || !env.HUB_PLAY_SA) throw new Error('a Play run, dry or real, needs wif_provider and play_sa (the caller passes vars.GCP_WIF_PROVIDER and vars.PLAY_SA_EMAIL)');
+    }
+    // MOBI-70(b): a --play run proves Play access before anything else waits or is spent: the publisher opens an edit on
+    // the Play app, reads its highest versionCode and deletes the edit (never committed). A 403 (publisher not invited in
+    // Play Console) or a 404 (no such app) refuses here, dry run or real, with the exact fix. Inside Actions the token
+    // comes from the plan job's keyless auth step and is required; a local plan without one says it skipped the probe.
+    let playAccess = null;
+    if (config.play) {
+      const target = playTargetOf(app, manifest.android.package);
+      if (env.GITHUB_ACTIONS === 'true' || env.PLAY_TOKEN) {
+        playAccess = { package: target.package, ...await withPlayEdit(target.package, () => probeAccess({ pkg: target.package, token: env.PLAY_TOKEN ?? '', account: env.HUB_PLAY_SA ?? '', fetchImpl: playFetch, log }), { env, log, timeoutMs: 10 * 60_000 }) };
+      } else {
+        log(`HUB_PLAY_ACCESS_SKIPPED ${target.package}: a local plan has no PLAY_TOKEN; the probe runs in the plan job of every --play deploy`);
+      }
     }
     const onMain = env.GITHUB_REF === 'refs/heads/main';
     if (!config.dryRun && !onMain) throw new Error(`a real deploy bumps main, so it must be dispatched on main (this run is on ${env.GITHUB_REF ?? 'no ref'})`);
@@ -307,6 +321,10 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
           log(`HUB_PLAN_REFUSED planned code ${bumped.android_code} is not above the published ${latest.android.code}`);
           throw new Error(`HUB_PLAN_REFUSED the build directory already published ${manifest.android.package} ${latest.android.version} (${latest.android.code}), at or above the planned ${bumped.android_code}; phones would refuse it as a downgrade. Bump past it`);
         }
+        if (playAccess && bumped.android_code !== undefined && bumped.android_code <= playAccess.max) {
+          log(`HUB_PLAN_REFUSED planned code ${bumped.android_code} is not above Play's ${playAccess.max}`);
+          throw new Error(`HUB_PLAN_REFUSED Play already holds ${playAccess.package} versionCode ${playAccess.max}, at or above the planned ${bumped.android_code}; the upload would be refused after the version was spent. Bump past it`);
+        }
         if (ipadKnown) {
           const byVersion = compareSemver(config.ipadVersion, bumped.version);
           const newer = byVersion > 0 || (byVersion === 0 && bumped.ios_build !== undefined && config.ipadBuild && compareBuild(config.ipadBuild, bumped.ios_build) > 0);
@@ -384,6 +402,7 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
       devices: { s26: phone, s26_state: s26, android_target: devices.android.resource ?? null, ipad: declared.ios && iosLane === 'run' ? { version: config.ipadVersion, build: config.ipadBuild || null } : null, ios_lane: laneNow },
       published: latest ? { android: latest.android ? { version: latest.android.version, code: latest.android.code } : null, ios: latest.ios ? { version: latest.ios.version, build: latest.ios.build } : null } : null,
       bloodbank: { commit: tree.commit, clean: tree.dirty ? tree.dirty.length === 0 : null },
+      play_access: playAccess ? { package: playAccess.package, console_max_version_code: playAccess.max, edit_deleted: playAccess.edit_deleted } : null,
       release_notes: releaseNotes,
     }), env);
     log(`HUB_PLAN version=${result.current.version} next=${next.version} android_code=${next.android_code ?? '-'} platform=${config.platform} bump=${config.bump} dry_run=${config.dryRun} s26=${s26} target=${devices.android.resource ?? '-'} ios_lane=${laneNow} ios_version=${iosVersion} groups=${store.groups.join(',')} build_sha=${short(result.sha)}`);

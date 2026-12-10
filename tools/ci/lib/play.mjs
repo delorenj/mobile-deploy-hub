@@ -13,6 +13,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { withLock } from './lock.mjs';
 
 const api = 'https://androidpublisher.googleapis.com/androidpublisher/v3/applications';
 const upload = 'https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications';
@@ -109,6 +110,83 @@ export async function uploadBundle({ pkg, track = 'internal', aab, token, expect
     try { await call('DELETE', `${api}/${pkg}/edits/${edit}`); log(`PLAY_EDIT_DELETED ${edit}`); } catch { /* the edit expires on its own */ }
     throw error;
   }
+}
+
+// ---------------------------------------------------------------------------------------------------- one open edit per publisher
+
+// Google: "Each user may have only a single edit open at a time. If you create a new edit, any existing edit you may have
+// open is invalidated." Every app has its own publisher, so two hub steps of one app that open edits at once (the access
+// probe of one run during the upload of another, a readback or a listing sync) would kill each other's edit; an upload
+// killed that way fails after its version was spent. Every step that opens a Play edit therefore holds this host lock,
+// one per Play package, in the hub's one lock dir (the Linux runners share big-chungus).
+export const playEditLock = pkg => `play-edit-${String(pkg).toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+
+export function withPlayEdit(pkg, fn, { env = process.env, log = console.log, timeoutMs = 15 * 60_000, lock = withLock } = {}) {
+  return lock(playEditLock(pkg), fn, { env, log, timeoutMs, timeoutReason: 'play-edit' });
+}
+
+// ---------------------------------------------------------------------------------------------------- pre-spend access probe
+
+// MOBI-70(b): the plan of every --play run (dry or real) proves, before the bump commit, that the publisher can open an
+// edit on the Play app and reads Play's highest versionCode, so a publisher that was never invited in Play Console (403)
+// or an app Play does not hold (404) refuses before a version is spent, not at the upload after it. Holocene Auto spent
+// six versions without reaching Play because a dry run never contacted Play (2026-12-09).
+const probeRefuse = detail => new Error(`HUB_PLAY_ACCESS_REFUSED ${detail}`);
+
+// Every request the probe may make, decided from method + path before any fetch: open an edit, list its bundles and
+// APKs, delete it. A commit, a track write, an upload or another host is refused by construction.
+export function probeRequest(method, url, pkg) {
+  let parsed;
+  try { parsed = new URL(url); } catch { throw probeRefuse(`request ${url}`); }
+  if (parsed.origin !== 'https://androidpublisher.googleapis.com') throw probeRefuse(`request ${method} ${parsed.origin} is not the Play API host`);
+  const m = method.toUpperCase();
+  const edits = `/androidpublisher/v3/applications/${pkg}/edits`;
+  if (parsed.search === '') {
+    if (m === 'POST' && parsed.pathname === edits) return parsed.toString();
+    const tail = parsed.pathname.startsWith(`${edits}/`) ? parsed.pathname.slice(`${edits}/`.length) : null;
+    if (tail && m === 'GET' && /^[^/:]+\/(bundles|apks)$/.test(tail)) return parsed.toString();
+    if (tail && m === 'DELETE' && /^[^/:]+$/.test(tail)) return parsed.toString();
+  }
+  throw probeRefuse(`request ${method} ${parsed.pathname}${parsed.search}: the access probe opens an edit only to list its bundles and APKs and delete it again`);
+}
+
+// What a refused Play answer means for the operator, by status. The account named is the caller's play_sa.
+export function accessAdvice(status, { pkg, account }) {
+  if (status === 401 || status === 403) return `the publisher ${account || '(play_sa)'} has no access to ${pkg} in Play Console. Invite it once: Play Console > Users and permissions > Invite new users > ${account || 'the play_sa address'}, app ${pkg}, with Release to testing tracks (and View app information)`;
+  if (status === 404) return `Play holds no app ${pkg} for this publisher. Create the app in Play Console (or fix the policy's store_package), then invite the publisher`;
+  return `Play answered ${status}; the Play API or the publisher is not usable right now`;
+}
+
+// Opens an edit, reads the highest versionCode Play holds (bundles and APKs, as the upload does), deletes the edit
+// whatever happens. Never commits. Returns { edit, max, edit_deleted }.
+export async function probeAccess({ pkg, token, account = '', fetchImpl = fetch, log = console.log }) {
+  if (!token) throw probeRefuse(`${pkg}: PLAY_TOKEN is empty; the keyless auth step before plan did not run or failed. Nothing was bumped`);
+  if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(pkg)) throw probeRefuse(`"${pkg}" is not a package name`);
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+  const call = async (method, url, { body } = {}) => {
+    const allowed = probeRequest(method, url, pkg);
+    let response;
+    try { response = await fetchImpl(allowed, { method, headers, body }); }
+    catch (error) { throw probeRefuse(`${pkg}: ${method} ${new URL(allowed).pathname} did not reach Play (${String(error?.message ?? error).slice(0, 200)}). Nothing was bumped`); }
+    if (!response.ok) {
+      const text = (await response.text().catch(() => '')).slice(0, 300).replace(/\s+/g, ' ');
+      const error = probeRefuse(`${pkg} ${response.status}: ${accessAdvice(response.status, { pkg, account })}. Nothing was bumped. (Play ${method} ${new URL(allowed).pathname}: ${text})`);
+      error.status = response.status;
+      throw error;
+    }
+    return response.status === 204 ? null : response.json();
+  };
+  const edit = (await call('POST', `${api}/${pkg}/edits`, { body: '{}' })).id;
+  let max = null;
+  let editDeleted = false;
+  try {
+    max = highestVersionCode(await call('GET', `${api}/${pkg}/edits/${edit}/bundles`), await call('GET', `${api}/${pkg}/edits/${edit}/apks`));
+  } finally {
+    try { await call('DELETE', `${api}/${pkg}/edits/${edit}`); editDeleted = true; }
+    catch (error) { if (max !== null) throw probeRefuse(`${pkg}: the probe's edit ${edit} was read but could not be deleted (${String(error?.message ?? error).replace(/^HUB_PLAY_ACCESS_REFUSED /, '').slice(0, 300)}); it was never committed and expires on its own. Nothing was bumped`); }
+  }
+  log(`HUB_PLAY_ACCESS_OK ${pkg} account=${account || '-'} console_max_version_code=${max} edit=${edit} deleted, never committed`);
+  return { edit, max, edit_deleted: editDeleted };
 }
 
 // ---------------------------------------------------------------------------------------------------- read-only readback

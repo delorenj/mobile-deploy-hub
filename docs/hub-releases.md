@@ -4,6 +4,13 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.74
+
+- New: the Play access probe (MOBI-70(b)). Every `--play` run, dry or real, proves Play access in the plan job before anything is spent: the job mints the keyless token (it gains `id-token: write`), and plan opens a Play edit on the Play package, reads the highest versionCode from its bundles and APKs, and deletes the edit (never committed; `probeRequest` allows nothing else). A publisher never invited in Play Console stops the run with `HUB_PLAY_ACCESS_REFUSED <package> 403` and the exact Console fix; a 404 names a missing Play app; a planned versionCode at or below Play's is `HUB_PLAN_REFUSED`. Nothing is bumped, tagged or pushed. A pass logs `HUB_PLAY_ACCESS_OK` and the plan receipt carries `play_access`. Every step that opens a Play edit (probe, upload, readback, listing) now holds the host lock `play-edit-<package>`, because Google's one-open-edit-per-publisher rule would let a probe invalidate another run's upload. The plan's Bloodbank contract check runs git without job credentials. Why: Holocene Auto shipped 0.2.12 to 0.2.17 green while Play, the car's only path, stayed at code 13, and no dry run could have told. No caller change: callers already grant `id-token: write`.
+- Fixed: the compliance declarations list Holocene Auto (`delorenj/holocene`, `apps/auto`), so the two compliance tests that went red when Holocene joined the policy are green.
+- Also ships since v1.2.73 (landed on main by the 2026-12-08 landing sweep): MOBI-11 TestFlight upload recovery evidence, MOBI-62 catch-up signer-migration guard, MOBI-12 Play controls spec, MOBI-57 iPad touch docs and helpers, MOBI-22 compliance advisory adapter.
+- Roll back by moving `v1` to v1.2.73.
+
 ## v1.2.73
 
 - New: private build pages get their Install APK button (MOBI-59). The policy gains `delivery.install_base`, `https://big-chungus.burro-salmon.ts.net:8794`, the tailnet-only origin of the Hub API's `GET /install/<slug>/android`. Every private app's page (Green In Between and any later private edition) links `<install_base>/install/<slug>/android` the next time its page is rendered, with no app change.

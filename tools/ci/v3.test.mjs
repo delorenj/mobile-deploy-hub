@@ -1238,6 +1238,49 @@ test('a --play run needs the keyless inputs, a dry run too, and the dry run neve
   } finally { await f.cleanup(); }
 });
 
+// MOBI-70(b): with a Play token, plan proves access before it spends anything. A 403 or a Play versionCode at or above the
+// planned one stops a real run with main, the tags and inflight.json untouched; access that works is in the receipt.
+test('a --play plan probes Play before the bump: a 403 or a Play code at or above the planned one spends no version', async () => {
+  const base = v3Manifest();
+  const f = await gitFixture({ manifest: { ...base, android: { ...base.android, bundle: 'true', bundle_artifact: 'artifacts/App.aab' } } });
+  try {
+    const host = await laneHost(f);
+    await host.installApk('io.example.app 0.2.1 4');
+    const env = { ...host.env, HUB_WIF_PROVIDER: 'projects/1/locations/global/workloadIdentityPools/github/providers/example-app', HUB_PLAY_SA: 'publish@example.iam.gserviceaccount.com', PLAY_TOKEN: 'tok' };
+    const playAt = (status, max = 0) => {
+      const calls = [];
+      const playFetch = async (url, init) => {
+        calls.push(`${init.method} ${new URL(url).pathname}`);
+        if (status !== 200) return { ok: false, status, text: async () => 'The caller does not have permission' };
+        const reply = value => ({ ok: true, status: 200, json: async () => value });
+        if (init.method === 'POST') return reply({ id: 'E1' });
+        if (url.endsWith('/bundles')) return reply({ bundles: [{ versionCode: max }] });
+        return reply({});
+      };
+      return { playFetch, calls };
+    };
+    const untouched = () => {
+      assert.equal(f.remote(['tag', '--list']), '', 'no version tag');
+      assert.equal(f.remote(['log', '-1', '--format=%s', 'main']), 'init', 'main did not move');
+      assert.deepEqual(host.s3.writes, [], 'no inflight.json');
+    };
+    const denied = playAt(403);
+    await assert.rejects(quiet(() => plan(host.configure('plan', ['--play', 'true', '--dry-run', 'false']), { env, home: f.root, fetchImpl: noLatest, playFetch: denied.playFetch, s3Factory: async () => host.s3 })), /HUB_PLAY_ACCESS_REFUSED io\.example\.app 403: the publisher publish@example\.iam\.gserviceaccount\.com has no access/);
+    assert.deepEqual(denied.calls, ['POST /androidpublisher/v3/applications/io.example.app/edits']);
+    assert.equal(host.adbCalls(), '', 'refused before the S26 wait');
+    untouched();
+    const ahead = playAt(200, 5);
+    await assert.rejects(quiet(() => plan(host.configure('plan', ['--play', 'true', '--dry-run', 'false']), { env, home: f.root, fetchImpl: noLatest, playFetch: ahead.playFetch, s3Factory: async () => host.s3 })), /HUB_PLAN_REFUSED Play already holds io\.example\.app versionCode 5, at or above the planned 5/);
+    untouched();
+    const fine = playAt(200, 4);
+    const planned = await quiet(() => plan(host.configure('plan', ['--play', 'true']), { env, home: f.root, fetchImpl: noLatest, playFetch: fine.playFetch }));
+    assert.equal(planned.bumped, false);
+    assert.ok(fine.calls.includes('DELETE /androidpublisher/v3/applications/io.example.app/edits/E1') && !fine.calls.some(call => call.includes(':commit')), fine.calls.join('\n'));
+    const receipt = JSON.parse(readFileSync(join(host.out ?? f.out, 'plan/hub-receipt-plan.json'), 'utf8'));
+    assert.deepEqual(receipt.play_access, { package: 'io.example.app', console_max_version_code: 4, edit_deleted: true });
+  } finally { await f.cleanup(); }
+});
+
 // ---------------------------------------------------------------------------------------------------- v1.1 downgrade guards
 
 import { apkKey as keyOfApk, publicUrl as urlOf } from './lib/latest.mjs';

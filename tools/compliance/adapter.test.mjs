@@ -25,7 +25,7 @@ test('current policy defines every app/lane; mappings cannot hide future apps', 
   const ds = declarations();
   const policy = JSON.parse(readFileSync(new URL('../ci/policy.json', import.meta.url)));
   assert.deepEqual(ds.map(d => [d.repo, d.platform]), Object.entries(policy.apps).flatMap(([repo, a]) => a.lanes.map(p => [repo, p])));
-  assert.equal(ds.length, 10);
+  assert.equal(ds.length, 11);
   for (const d of ds) { assert.ok(d.source); assert.ok(d.roots.length); }
   assert.equal(declarations({ apps: { 'a/new': { lanes: ['ios'] } } }, {})[0].source, null);
 });
@@ -120,7 +120,7 @@ test('all policy lanes produce a nonblocking license-held receipt without upstre
 
 test('CLI routes JSON only to stdout, diagnostics only to stderr and fails open', async () => {
   let out = '', err = ''; const streams = { stdout: { write: s => out += s }, stderr: { write: s => err += s } };
-  assert.equal(await main(['declarations'], streams), 0); assert.equal(JSON.parse(out).length, 10); assert.equal(err, '');
+  assert.equal(await main(['declarations'], streams), 0); assert.equal(JSON.parse(out).length, 11); assert.equal(err, '');
   out = ''; assert.equal(await main(['--bogus'], streams), 0); assert.equal(JSON.parse(out).status, 'unknown'); assert.match(err, /unknown/);
   assert.equal(sanitizedStream('token=do-not-retain\n[HIGH] APPLE-EXPORT sensitive source\n' + report()), '[HIGH] APPLE-EXPORT\n' + report());
 });

@@ -5,8 +5,8 @@
 //   gate           Linux, first: the policy (tools/ci/policy.json) on this run, the caller, the Mac's link, the S26,
 //                  the build directory's write probe; decides the iPad lane (run, or skipped: offline or metered)
 //   preflight-ios  Mac, no checkout: signing, profile, disk; the iPad's version, or unreachable (pending)
-//   plan           Linux: the S26 (away is pending), the event contract, downgrade guards, the bump (real: commit,
-//                  tag, atomic push to main) and inflight.json
+//   plan           Linux: the Play access probe (--play runs), the S26 (away is pending), the event contract,
+//                  downgrade guards, the bump (real: commit, tag, atomic push to main) and inflight.json
 //   android        Linux: build and check the APK, stage it for deliver, Quickdrop (real), install on the S26 or pending
 //   play           AAB to Play (real --play runs only); the upload is checked byte for byte against Play's own sha256,
 //                  and the exact AAB is retained (the private Release, else a run artifact)

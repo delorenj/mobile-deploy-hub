@@ -4,5 +4,6 @@
   "delorenj/gruvato": { "source": "gruvato", "framework": "tauri", "android": ["src-tauri/gen/android"], "ios": ["src-tauri/gen/apple"] },
   "AutomaticAI-io/navi": { "source": "navi", "framework": "expo", "android": ["android"], "ios": ["ios"] },
   "delorenj/earshot": { "source": "earshot", "framework": "native", "android": ["app/src/main", "supportkit/src/main"], "config": { "android": [["app/build.gradle.kts", "app/build.gradle"], ["supportkit/build.gradle.kts", "supportkit/build.gradle"], ["build.gradle.kts", "build.gradle"], ["settings.gradle.kts", "settings.gradle"], ["gradle/libs.versions.toml"]] } },
-  "delorenj/shortwave": { "source": "shortwave", "framework": "native", "android": ["app/src/main"], "config": { "android": [["app/build.gradle.kts", "app/build.gradle"], ["build.gradle.kts", "build.gradle"], ["settings.gradle.kts", "settings.gradle"], ["gradle/libs.versions.toml"]] } }
+  "delorenj/shortwave": { "source": "shortwave", "framework": "native", "android": ["app/src/main"], "config": { "android": [["app/build.gradle.kts", "app/build.gradle"], ["build.gradle.kts", "build.gradle"], ["settings.gradle.kts", "settings.gradle"], ["gradle/libs.versions.toml"]] } },
+  "delorenj/holocene": { "source": "holocene", "framework": "native", "android": ["apps/auto/app/src/main"], "config": { "android": [["apps/auto/app/build.gradle.kts", "apps/auto/app/build.gradle"], ["apps/auto/build.gradle.kts", "apps/auto/build.gradle"], ["apps/auto/settings.gradle.kts", "apps/auto/settings.gradle"], ["apps/auto/gradle/libs.versions.toml"]] } }
 }

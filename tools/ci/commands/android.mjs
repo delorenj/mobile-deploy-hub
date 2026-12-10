@@ -27,7 +27,7 @@ import { holdsOf, releaseReservation, withLock } from '../lib/lock.mjs';
 import { editionApkName, editionLane, isPublicEdition } from '../lib/editions.mjs';
 import { editionsOf, loadManifest } from '../lib/manifest.mjs';
 import { editionPinOf, loadPolicy, tagOf } from '../lib/policy.mjs';
-import { bundleFileName, digestOf, playHookEnv, uploadBundle } from '../lib/play.mjs';
+import { bundleFileName, digestOf, playHookEnv, uploadBundle, withPlayEdit } from '../lib/play.mjs';
 import { playTargetOf } from '../lib/policy.mjs';
 import { dropApk, s26OnLan } from '../lib/quickdrop.mjs';
 import { buildReceipt, setOutputs, sha256File, writeReceipt } from '../lib/receipt.mjs';
@@ -293,7 +293,8 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     if (!stagedSha) throw new Error(`HUB_PLAY_BUNDLE_REFUSED missing-stage: the android lane's receipt under ${join(config.out, 'android')} names no staged bundle sha256 for ${basename(spec.bundle_artifact)}; refusing to upload bytes nobody staged and checked`);
     const here = await sha256File(aab);
     if (here !== stagedSha) throw new Error(`HUB_PLAY_BUNDLE_REFUSED changed: the android lane staged sha256=${stagedSha} for ${basename(spec.bundle_artifact)} but this step reads sha256=${here}; the bundle changed between jobs`);
-    const uploaded = await uploadBundle({
+    // One open edit per publisher (withPlayEdit): a probe, readback or listing sync of this app waits for the upload.
+    const uploaded = await withPlayEdit(target.package, () => uploadBundle({
       pkg: target.package,
       track: config.track,
       aab,
@@ -302,7 +303,7 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
       status: config.playStatusExplicit ? config.playStatus : undefined,
       fetchImpl,
       log,
-    });
+    }), { env, log });
     // Retention of the exact uploaded bytes: the AAB is copied out under its release asset name with a sha256sum file
     // beside it; the release lane attaches both to the app's private Release, and the workflow's fallback keeps them as
     // a run artifact when there is no release lane (or the Release is not private).

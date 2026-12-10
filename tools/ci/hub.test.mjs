@@ -568,11 +568,19 @@ test('the reusable workflow is hardened: no hosted runners, no shell interpolati
   const gateJob = workflow.slice(workflow.indexOf('\n  gate:\n'), workflow.indexOf('\n  preflight-ios:\n'));
   for (const input of ['manifest', 'strict', 'metered', 'linux_runner', 'mac_runner', 'bump', 'dry_run']) assert.match(gateJob, new RegExp(`\\n {10}${input}: \\$\\{\\{ inputs\\.${input} \\}\\}`), input);
   assert.match(gateJob, /channel: \$\{\{ inputs\.android_channel \}\}/);
-  // Only the plan (bump push) and android (Release) jobs hold contents: write; only android holds id-token.
+  // Only the plan (bump push) and android (Release) jobs hold contents: write. id-token: plan (the Play access probe
+  // before the bump, MOBI-70(b)), android (the upload) and the read-only Play lanes.
   const bodies = workflow.slice(workflow.indexOf('\njobs:\n')).split(/\n {2}(?=[\w-]+:\n)/).slice(1);
   const writes = bodies.filter(body => /\n {6}contents: write\n/.test(body)).map(body => body.split(':')[0]);
   assert.deepEqual(writes, ['plan', 'android']);
-  assert.deepEqual(bodies.filter(body => /\n {6}id-token: write\n/.test(body)).map(body => body.split(':')[0]), ['android', 'play-readback', 'play-listing'], 'the readback and the listing lane mint the same keyless token the upload uses');
+  assert.deepEqual(bodies.filter(body => /\n {6}id-token: write\n/.test(body)).map(body => body.split(':')[0]), ['plan', 'android', 'play-readback', 'play-listing'], 'the probe, the readback and the listing lane mint the same keyless token the upload uses');
+  // MOBI-70(b): plan mints the token before its hub step for a --play run and hands it to plan, so Play access is proven
+  // before the version is spent.
+  const planJob = workflow.slice(workflow.indexOf('\n  plan:\n'), workflow.indexOf('\n  android:\n'));
+  assert.match(planJob, /- name: Authenticate to Google Cloud \(keyless, Play access probe\)\n\s+if: \$\{\{ inputs\.play && inputs\.platform != 'ios' && inputs\.wif_provider != '' && inputs\.play_sa != '' \}\}\n\s+id: auth\n/);
+  assert.ok(planJob.indexOf('Play access probe') < planJob.indexOf('command: plan'), 'the token is minted before plan runs');
+  assert.match(planJob, /command: plan\n[\s\S]*?play_token: \$\{\{ steps\.auth\.outputs\.access_token \}\}\n/);
+  assert.match(planJob, /access_token_scopes: https:\/\/www\.googleapis\.com\/auth\/androidpublisher\n\s+create_credentials_file: false\n/);
   // A Play dry run mints the token (the keyless exchange is proven before a version is spent); only a real run uploads.
   assert.match(workflow, /- name: Authenticate to Google Cloud \(keyless\)\n\s+if: \$\{\{ needs\.plan\.outputs\.play_lane == 'true' \}\}\n/);
   assert.match(workflow, /- name: Upload to Play\n\s+id: play\n\s+if: \$\{\{ !inputs\.dry_run && needs\.plan\.outputs\.play_lane == 'true' \}\}\n/);

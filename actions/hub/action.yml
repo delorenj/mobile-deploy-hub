@@ -97,7 +97,7 @@ inputs:
   play_sa:
     default: ''
   play_token:
-    description: Play access token from google-github-actions/auth, play, play-readback and play-listing steps only
+    description: Play access token from google-github-actions/auth, plan (the pre-spend access probe of a --play run), play, play-readback and play-listing steps only
     default: ''
   play_listing:
     description: Set to true for the play-listing command (the app's store/play/listing.json; dry_run true only diffs)

@@ -247,8 +247,10 @@ export function bloodbankTree({ env = process.env, home = homedir(), runner = at
   let real;
   try { real = realpathSync(bin); } catch { return { root: null, commit: null, dirty: null }; }
   const root = basename(dirname(real)) === 'bin' ? dirname(dirname(real)) : dirname(real);
-  const head = runner('git', ['-C', root, 'rev-parse', 'HEAD'], { env, timeout: 15_000 });
+  // git runs in a checkout this run does not own: it gets no job credential (PLAY_TOKEN, the OIDC request pair, tokens).
+  const gitEnv = Object.fromEntries(Object.entries(env).filter(([name]) => !isCredentialVariable(name)));
+  const head = runner('git', ['-C', root, 'rev-parse', 'HEAD'], { env: gitEnv, timeout: 15_000 });
   if (!head.ok) return { root, commit: null, dirty: null };
-  const status = runner('git', ['-C', root, 'status', '--porcelain', '--', ...contractPaths], { env, timeout: 15_000 });
+  const status = runner('git', ['-C', root, 'status', '--porcelain', '--', ...contractPaths], { env: gitEnv, timeout: 15_000 });
   return { root, commit: head.stdout.trim(), dirty: status.ok ? status.stdout.split('\n').map(line => line.slice(3).trim()).filter(Boolean) : null };
 }

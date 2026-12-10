@@ -7,6 +7,7 @@
 // by construction, so this lane cannot touch a release.
 import { join } from 'node:path';
 import { loadManifest } from '../lib/manifest.mjs';
+import { withPlayEdit } from '../lib/play.mjs';
 import { loadPolicy, playTargetOf } from '../lib/policy.mjs';
 import { buildReceipt, writeReceipt } from '../lib/receipt.mjs';
 import { checkCaller } from '../lib/caller.mjs';
@@ -33,7 +34,7 @@ export async function playListing(config, { env = process.env, fetchImpl, log = 
     const want = { text: resolveText(spec.text, path => read(path).toString('utf8')), images: desiredImages(spec.images, read) };
     const apply = !config.dryRun;
     log(`HUB_PLAY_LISTING_START ${target.package} ${spec.locale} ${apply ? 'commit' : 'dry run'}: ${Object.keys(want.images).join(', ') || 'no images'}${want.text ? '; text' : ''}`);
-    const result = await syncListing({ pkg: target.package, locale: spec.locale, want, token: env.PLAY_TOKEN, apply, fetchImpl, log });
+    const result = await withPlayEdit(target.package, () => syncListing({ pkg: target.package, locale: spec.locale, want, token: env.PLAY_TOKEN, apply, fetchImpl, log }), { env, log });
 
     // A committed run is read back in a fresh edit: Play must now serve exactly the repo's bytes.
     let verified = null;

@@ -13,7 +13,7 @@ import { apkIdentity, parseSigners, signerEnvironment, findApksigner } from '../
 import { run } from '../lib/exec.mjs';
 import { loadManifest } from '../lib/manifest.mjs';
 import { loadPolicy, playTargetOf } from '../lib/policy.mjs';
-import { readBack } from '../lib/play.mjs';
+import { readBack, withPlayEdit } from '../lib/play.mjs';
 import { buildReceipt, writeReceipt } from '../lib/receipt.mjs';
 import { callerReader } from './gate.mjs';
 import { guarded, policyBanner } from './common.mjs';
@@ -67,7 +67,7 @@ export async function playReadback(config, {
     const code = config.playReadback;
     const apkName = `${manifest.project.slug}-${code}-universal.apk`;
     const apkPath = join(out, apkName);
-    const read = await readBack({ pkg: target.package, versionCode: code, token: env.PLAY_TOKEN, apkPath, fetchImpl, log });
+    const read = await withPlayEdit(target.package, () => readBack({ pkg: target.package, versionCode: code, token: env.PLAY_TOKEN, apkPath, fetchImpl, log }), { env, log });
     // What the APK itself says it is: package + versionCode must be the asked one. The signer is recorded (it is
     // Play's own re-signing), and the readback answers whether it is the certificate Google said it used.
     const apkFacts = readApkIdentity({ apk: apkPath });
