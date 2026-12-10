@@ -431,9 +431,9 @@ test('a code Play already holds is a typed HUB_PLAY_CODE_BLOCKED: newer, equal w
     };
     // Run B (code 6) uploaded first; run A's 5 meets it.
     const newer = await attempt([{ versionCode: 4 }, { versionCode: 6, sha256: 'b'.repeat(64) }], 5);
-    assert.match(newer.message, /^HUB_PLAY_CODE_BLOCKED io\.example\.app versionCode 5 is not above the Console maximum 6 \(newer\): nothing uploaded, version 5 stays spent; a rerun meets the same maximum, so deploy again \(mise run ship\)/);
+    assert.match(newer.message, /^HUB_PLAY_CODE_BLOCKED io\.example\.app versionCode 5 is not above the Console maximum 6 \(newer\): nothing uploaded, version 5 stays spent; a rerun meets the same maximum, so deploy a new version to Play \(mise run deploy --dry-run false --play true\)/);
     assert.match(newer.message, /Another deploy of this app \(or a manual upload\) put a higher code on Play first; the edit is deleted$/);
-    assert.ok(newer.message.split('mise run ship')[0].replace('io.example.app', 'io.automaticai.holocene.longest').length < 260, 'the advice survives the 300-character public reason');
+    assert.ok(newer.message.split('mise run deploy')[0].replace('io.example.app', 'io.automaticai.holocene.longest').length < 260, 'the advice survives the 300-character public reason');
     assert.deepEqual(newer.play, { state: 'blocked_by_existing_code', package: 'io.example.app', track: 'internal', planned_code: 5, console_max: 6, relation: 'newer', same_bundle: false, uploaded: false });
     assert.equal(newer.refused, undefined, 'a spent code is never a pre-spend refusal: no place is given up for it');
     const other = await attempt([{ versionCode: 5, sha256: 'c'.repeat(64) }], 5);
@@ -441,8 +441,14 @@ test('a code Play already holds is a typed HUB_PLAY_CODE_BLOCKED: newer, equal w
     assert.match(other.message, /\(equal\): nothing uploaded, version 5 stays spent; .* Play holds a different bundle under the same code/);
     const same = await attempt([{ versionCode: 5, sha256: mine.toUpperCase() }], 5);
     assert.deepEqual([same.play.relation, same.play.same_bundle], ['equal', true]);
-    assert.match(same.message, /\(equal\): Play already holds this exact bundle under it \(an earlier attempt committed it\); nothing more is owed to Play/);
-    assert.doesNotMatch(same.message, /mise run ship/);
+    // The bundle listing is package-wide: matching bytes never claim the requested track releases them (review).
+    assert.match(same.message, /\(equal\): nothing uploaded; Play already holds this run's exact bundle under 5 \(an earlier attempt uploaded it\), and this step does not check which track releases it: confirm the internal track in Play Console$/);
+    assert.doesNotMatch(same.message, /mise run/);
+    assert.ok(same.message.length < 300, 'the whole same-bundle reason survives');
+    // Play holds this run's bytes under 5 and a newer 6 too: still same_bundle, whatever the maximum (review).
+    const sameAndNewer = await attempt([{ versionCode: 5, sha256: mine }, { versionCode: 6, sha256: 'b'.repeat(64) }], 5);
+    assert.deepEqual([sameAndNewer.play.relation, sameAndNewer.play.same_bundle], ['newer', true]);
+    assert.doesNotMatch(sameAndNewer.message, /mise run/);
   } finally { await f.cleanup(); }
 });
 

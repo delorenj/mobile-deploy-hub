@@ -97,18 +97,33 @@ test('0.3.19 (41445863722): red after the bump with the TestFlight upload failed
   assert.equal(c.commit, '3832680b'.padEnd(40, '0'), 'ship reads the build commit from here to judge a frozen-tools rerun');
 });
 
-test('a spent code Play already holds owes a new deploy, not a rerun that meets the same maximum (MOBI-79)', () => {
+test('a spent code Play already holds owes a new --play deploy as its own entry, never a rerun that meets the same maximum (MOBI-79)', () => {
+  const reason = 'HUB_PLAY_CODE_BLOCKED io.example.app versionCode 25 is not above the Console maximum 26 (newer): nothing uploaded, version 25 stays spent';
+  const play = { state: 'blocked_by_existing_code', package: 'io.example.app', track: 'internal', planned_code: 25, console_max: 26, relation: 'newer', same_bundle: false, uploaded: false };
   const facts = {
     runId: '41500000001', version: '0.3.20', androidCode: '25', iosBuild: '25', bumped: true, catchup: { android: 'live', ios: 'live' },
     deliveries: [lane('android', 'installed', { version: '0.3.20', build: 25 }), lane('ios', 'installed', { version: '0.3.20', build: 25 })],
     testflight: { status: 'assigned', reason: 'assigned' }, latest: latestFor('0.3.20', 25),
   };
-  const blocked = judge({ ...facts, failure: { job: 'android', stage: 'deliver', reason: 'HUB_PLAY_CODE_BLOCKED io.example.app versionCode 25 is not above the Console maximum 26 (newer): another deploy of this app (or a manual upload) put a higher code on Play first.' } });
+  const rerun = 'gh run rerun 41500000001 --repo delorenj/tower-of-lost-things --failed';
+  const blocked = judge({ ...facts, play, failure: { job: 'android', stage: 'deliver', reason } });
   assert.equal(blocked.verdict, 'RED', 'the spent code was not delivered to Play: the run stays red');
-  assert.deepEqual(blocked.owed.map(o => [o.target, o.command]), [['run', 'mise run ship']]);
-  assert.match(blocked.owed[0].why, /HUB_PLAY_CODE_BLOCKED/);
-  const other = judge({ ...facts, failure: { job: 'android', stage: 'deliver', reason: 'Play POST /edits:500 boom' } });
-  assert.deepEqual(other.owed.map(o => o.command), ['gh run rerun 41500000001 --repo delorenj/tower-of-lost-things --failed'], 'any other spent failure still owes its rerun');
+  assert.deepEqual(blocked.owed.map(o => [o.target, o.status, o.command]), [['Play', 'blocked', 'mise run deploy --dry-run false --play true']], 'ship never uploads to Play, so the debt is a --play deploy');
+  assert.match(blocked.owed[0].why, /^HUB_PLAY_CODE_BLOCKED/);
+  // Only the reason arrived (no android-play receipt): the prefix still finds it.
+  assert.deepEqual(judge({ ...facts, failure: { job: 'android', stage: 'deliver', reason } }).owed.map(o => o.command), ['mise run deploy --dry-run false --play true']);
+  // Another owed target (a failed iPad) keeps its rerun, and the Play debt is still owed beside it (review).
+  const withIpad = judge({ ...facts, play, deliveries: [facts.deliveries[0], lane('ios', 'failed', { version: '0.3.20', build: 25, reason: 'install failed' })], failure: { job: 'android', stage: 'deliver', reason } });
+  assert.deepEqual(withIpad.owed.map(o => [o.target, o.command]), [['iPad', rerun], ['Play', 'mise run deploy --dry-run false --play true']]);
+  // An ios-export failure outranks the Play block as the run's failure: the receipt's typed play still owes Play (review).
+  const outranked = judge({ ...facts, play, failure: { job: 'ios-export', stage: 'build', reason: 'export failed' } });
+  assert.deepEqual(outranked.owed.map(o => [o.target, o.command]), [['Play', 'mise run deploy --dry-run false --play true'], ['run', rerun]]);
+  // Play already holds this run's exact bytes: the debt is a look at the track, not a new version.
+  const same = judge({ ...facts, play: { ...play, same_bundle: true }, failure: { job: 'android', stage: 'deliver', reason } });
+  assert.deepEqual(same.owed.map(o => o.command), ['confirm the internal track releases versionCode 25 in Play Console']);
+  // Any other spent failure still owes its rerun, and a dry run owes no Play.
+  assert.deepEqual(judge({ ...facts, failure: { job: 'android', stage: 'deliver', reason: 'Play POST /edits:500 boom' } }).owed.map(o => o.command), [rerun]);
+  assert.ok(!judge({ ...facts, dryRun: true, bumped: false, play, failure: { job: 'android', stage: 'deliver', reason } }).owed.some(o => o.target === 'Play'));
 });
 
 // ---------------------------------------------------------------------------------------------------- what makes pending durable

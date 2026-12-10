@@ -16,6 +16,7 @@
 // whose lane would not run is `skipped` (INCOMPLETE: a real run would leave it owed, so `ship` stops before spending a
 // version). The announce job writes the verdict as the completion-out artifact; `deploy.mjs ship` reads it.
 import { defaultGroups, groupsLabel, requiredTargets } from './policy.mjs';
+import { PLAY_REDEPLOY } from './play.mjs';
 import { publicReason } from './receipt.mjs';
 
 export const verdicts = Object.freeze(['COMPLETE', 'INCOMPLETE', 'RED']);
@@ -124,6 +125,7 @@ function owedCommand(target, { repo, slug, run, runRed, bumped, iosLane, dryRun,
 export function completionOf({
   policy, repo, slug, store = false, dryRun = false, platform = 'both', iosLane = 'run', catchup = {}, deliveries = [], testflight = null,
   latest = null, latestUnread = false, version = null, androidCode = null, iosBuild = null, failure = null, bumped = false, run = {}, required: givenRequired = null, commit = null,
+  play = null,
 }) {
   const app = policy.apps[repo] ?? null;
   const required = givenRequired ?? requiredTargets(policy, app ?? { lanes: [] }, { store });
@@ -141,10 +143,19 @@ export function completionOf({
   context.latestUrl = context.slug ? `${policy.delivery.s3.public}/${context.slug}/latest.json` : null;
   const owed = targets.filter(target => !satisfied(target, dryRun)).map(target => ({ target: target.target, status: target.status, why: target.why, command: owedCommand(target, context) }));
   // A red run that spent its version owes its rerun even when every target is otherwise fine (a deliver step failed).
-  // MOBI-79: Play already holds this code or a higher one. A rerun meets the same maximum, so the debt is a new deploy.
-  const codeBlocked = runRed && /^HUB_PLAY_CODE_BLOCKED /.test(failure.reason ?? '');
-  if (runRed && bumped && owed.length === 0 && codeBlocked) owed.push({ target: 'run', status: 'failed', why: `${failure.job} failed at ${failure.stage}: ${failure.reason}`, command: 'mise run ship' });
-  else if (runRed && bumped && owed.length === 0 && run?.id) owed.push({ target: 'run', status: 'failed', why: `${failure.job} failed at ${failure.stage}: ${failure.reason}`, command: `gh run rerun ${run.id} --repo ${repo} --failed` });
+  // MOBI-79: Play already holds this code or a higher one. A rerun of this run meets the same maximum, so the Play debt is
+  // its own entry, owed alongside any other target and whichever failure the run reports first (an ios-export failure
+  // can outrank it): a new version deployed with --play (ship never uploads to Play), or, when Play already holds this
+  // run's exact bytes, a look at the track in Play Console. The android-play receipt's typed `play` says so; the failure
+  // reason's prefix is the fallback when that receipt did not arrive.
+  const failureBlocked = runRed && /^HUB_PLAY_CODE_BLOCKED /.test(failure.reason ?? '');
+  const playBlocked = play?.state === 'blocked_by_existing_code' ? play : (failureBlocked ? {} : null);
+  const runOwed = owed.length === 0;
+  if (playBlocked && bumped && !dryRun) {
+    const why = failureBlocked ? failure.reason : `HUB_PLAY_CODE_BLOCKED ${playBlocked.package ?? ''} versionCode ${playBlocked.planned_code ?? '?'} is not above the Console maximum ${playBlocked.console_max ?? '?'} (${playBlocked.relation ?? '?'})`;
+    owed.push({ target: 'Play', status: 'blocked', why, command: playBlocked.same_bundle ? `confirm the ${playBlocked.track ?? 'requested'} track releases versionCode ${playBlocked.planned_code} in Play Console` : PLAY_REDEPLOY });
+  }
+  if (runRed && bumped && runOwed && run?.id && !failureBlocked) owed.push({ target: 'run', status: 'failed', why: `${failure.job} failed at ${failure.stage}: ${failure.reason}`, command: `gh run rerun ${run.id} --repo ${repo} --failed` });
   if (runRed && !bumped && owed.length === 0) owed.push({ target: 'run', status: 'failed', why: `${failure.job} failed at ${failure.stage} before the bump (nothing was spent): ${failure.reason}`, command: blocked ? (iosLane === 'skip-metered' ? 'mise run ship --metered allow' : 'mise run ship') : 'mise run ship' });
   const clean = targets.map(({ catchupFailed: _a, catchupOff: _b, unpublished: _c, unread: _d, ...rest }) => rest);
   const result = {

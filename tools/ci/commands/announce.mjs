@@ -193,7 +193,7 @@ export async function announce(config, { env = process.env, home = homedir(), fe
     policy, repo: env.GITHUB_REPOSITORY ?? '', slug: project.slug, store: Boolean(manifest?.ios?.store), required: gateFacts.completion?.required ?? null,
     dryRun: config.dryRun, platform: config.platform, iosLane, catchup: gateFacts.catchup ?? {}, deliveries: event.data.deliveries, testflight: tf, latest, latestUnread,
     version, androidCode: androidCode ? String(androidCode) : null, iosBuild, failure, bumped: !config.dryRun && receipts.plan?.bump?.committed === true,
-    run: { id: run.id, attempt: run.attempt, url: run.url }, commit,
+    run: { id: run.id, attempt: run.attempt, url: run.url }, commit, play: receipts['android-play']?.play ?? null,
   });
   await writeCompletion(config.out, judge(event.failure), log);
 
