@@ -120,7 +120,7 @@ if(a[0]==='install'){if(a[1]!=='-r'||a[2]!=='--user'||a[3]!=='10')throw Error('n
 if(a[0]==='pull'){copyFileSync(r+'/installed.apk',a[2]);console.log('1 file pulled');process.exit(0);}
 if(a.shift()!=='shell')throw Error('unknown');
 if(a.join(' ')==='pm has-feature android.hardware.type.automotive'){if(existsSync(r+'/hang-feature')){writeFileSync(r+'/adb-child.pid',String(process.pid));await new Promise(done=>setTimeout(done,30000));}console.log(existsSync(r+'/phone')?'false':'true');process.exit(0);}
-if(a.join(' ')==='am get-current-user'){console.log(existsSync(r+'/wrong-user')?'0':'10');process.exit(0);}
+if(a.join(' ')==='am get-current-user'){if(existsSync(r+'/user-error'))process.exit(42);console.log(existsSync(r+'/invalid-user')?'unknown':existsSync(r+'/wrong-user')?'0':'10');process.exit(0);}
 if(a[0]==='getprop'){console.log(a[1]==='ro.product.model'?'Fixture AAOS':'emulator-5554');process.exit(0);}
 if(a[0]==='dumpsys'&&a[1]==='package'){if(existsSync(r+'/installed.apk')){const p=JSON.parse(readFileSync(r+'/installed.apk'));console.log(\`Packages:\\n  Package [\${p.package}] (1):\\n    versionCode=\${p.versionCode}\\n    versionName=\${p.versionName}\\n\`);}process.exit(0);}
 if(a[0]==='pm'&&a[1]==='path'){if(a[2]!=='--user'||!['10','0'].includes(a[3])||a[4]!=='${pkg}')throw Error('wrong user/package query');if(a[3]==='10'&&existsSync(r+'/unreadable-user-path'))process.exit(42);if(a[3]==='10'&&(existsSync(r+'/missing-user')||existsSync(r+'/persistent-missing-user')||existsSync(r+'/foreign-global')))process.exit(0);console.log('package:/data/app/fixture/base.apk');process.exit(0);}
@@ -208,6 +208,70 @@ test('target discovery checks AVD, AAOS feature and foreground user; a phone is 
   assert.equal(peek.state, 'unknown');
   assert.equal(androidPreflightTarget(() => JSON.stringify(policySource()), repo, 'v1').id, resource);
   assert.equal(androidPreflightTarget(() => { throw Error('offline'); }, repo, 'v1').kind, 'unknown');
+});
+
+test('MOBI-76 real plan releases a wrong-user reservation and the next run and failed rerun take a fresh place', async t => {
+  const f = fixture(t);
+  const other = { ...f.env, GITHUB_RUN_ID: '55' };
+  const before = f.git(f.root, ['--git-dir', join(f.root, 'origin.git'), 'rev-parse', 'main']);
+  reserve(resource, { env: f.env, log() {} });
+  reserve(resource, { env: other, now: () => Date.now() + 1000, log() {} });
+  f.put(join(f.root, 'wrong-user'), '');
+  const releases = [];
+  await assert.rejects(plan(f.config('plan', ['--dry-run', 'false']), { env: f.env, home: f.root, policyFile: f.policyPath, fetchImpl: noLatest, releaser: (name, options) => { releases.push([name, options.reason]); return releaseReservation(name, options); }, log() {} }), e => /foreground user/.test(e.message) && e.refused === 'android-target');
+  assert.deepEqual(releases, [[resource, 'refused']]);
+  assert.deepEqual(listReservations(resource, { env: f.env }).map(r => r.key), [runKey(other)], 'only the refusing run is released');
+  assert.ok(readEvents({ env: f.env }).some(e => e.event === 'release' && e.hold_kind === 'reservation' && e.run_key === runKey(f.env) && e.reason === 'refused'));
+  assert.equal(f.git(f.root, ['--git-dir', join(f.root, 'origin.git'), 'rev-parse', 'main']), before);
+  assert.equal(f.git(f.app, ['tag', '--list']), '');
+  assert.equal(json(join(f.out, 'plan/hub-receipt-plan.json')).refused, 'android-target');
+  rmSync(join(f.root, 'wrong-user'));
+  // No reservation grace can block this other run; bounded fake time makes a stale place fail quickly.
+  let clock = Date.now();
+  await withLock(resource, () => {}, { env: other, timeoutMs: 20, pollMs: 10, now: () => clock, sleep: async ms => { clock += ms; }, log() {} });
+  releaseReservation(resource, { env: other });
+  const rerun = { ...f.env, GITHUB_RUN_ATTEMPT: '2' };
+  const planned = await plan(f.config('plan'), { env: rerun, home: f.root, policyFile: f.policyPath, fetchImpl: noLatest, log() {} });
+  assert.equal(planned.version, '0.2.12');
+  assert.equal(listReservations(resource, { env: rerun }).length, 0);
+});
+
+test('MOBI-76 target refusals are explicit; failed and malformed probes remain transient', async t => {
+  const f = fixture(t);
+  const opts = { env: f.env, home: f.root, policyFile: f.policyPath, fetchImpl: noLatest, log() {} };
+  for (const marker of ['wrong-avd', 'phone']) {
+    reserve(resource, { env: f.env, log() {} });
+    f.put(join(f.root, marker), '');
+    await assert.rejects(plan(f.config('plan'), opts), e => e.refused === 'android-target');
+    assert.equal(listReservations(resource, { env: f.env }).length, 0, marker);
+    rmSync(join(f.root, marker));
+  }
+  const noTarget = deviceSource(); delete noTarget.android_targets;
+  f.put(f.env.HUB_DEVICES, noTarget);
+  reserve(resource, { env: f.env, log() {} });
+  await assert.rejects(plan(f.config('plan'), opts), e => e.refused === 'android-target' && /not declared/.test(e.message));
+  assert.equal(listReservations(resource, { env: f.env }).length, 0);
+  f.put(f.env.HUB_DEVICES, deviceSource());
+  for (const marker of ['user-error', 'invalid-user']) {
+    const first = reserve(resource, { env: f.env, log() {} });
+    f.put(join(f.root, marker), '');
+    await assert.rejects(plan(f.config('plan'), opts), e => !e.refused);
+    const rerun = { ...f.env, GITHUB_RUN_ATTEMPT: '2' };
+    assert.equal(reserve(resource, { env: rerun, log() {} }).status, 'reused');
+    assert.equal(listReservations(resource, { env: rerun })[0].reserved_at, first.reservation.reserved_at);
+    rmSync(join(f.root, marker));
+    const planned = await plan(f.config('plan'), { ...opts, env: rerun });
+    assert.equal(planned.version, '0.2.12');
+    assert.equal(listReservations(resource, { env: rerun }).length, 1);
+    releaseReservation(resource, { env: rerun });
+  }
+  const devices = devicesForApp(deviceSource(), candidate);
+  const adb = { startServer() {}, devices: () => [{ id: target.serial, state: 'device' }], avd: () => target.avd, feature: () => 'true', currentUser: () => 10, prop: () => 'wrong' };
+  await assert.rejects(findAndroid(adb, { ...devices, android: { ...devices.android, model: 'expected' } }), e => e.refused === 'android-target');
+  await assert.rejects(findAndroid({ ...adb, avd: () => '' }, devices), e => !e.refused);
+  await assert.rejects(findAndroid({ ...adb, feature: () => 'unknown' }, devices), e => !e.refused);
+  const phone = { startServer() {}, devices: () => [{ id: 'phone', state: 'device' }], prop: (_id, name) => name === 'ro.serialno' ? 'SERIAL' : 'wrong' };
+  await assert.rejects(findAndroid(phone, { android: { serial: 'SERIAL', model: 'expected' } }), e => e.refused === 'android-target');
 });
 
 test('monorepo plan rehearses only Auto version files; Android dry run targets AAOS and never installs', async t => {

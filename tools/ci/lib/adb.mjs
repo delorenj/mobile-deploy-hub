@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { androidSdk, findApksigner, parseSigners, signerEnvironment } from './android.mjs';
 import { isCredentialVariable } from './config.mjs';
 import { runBounded } from './exec.mjs';
+import { refuseTarget } from './target-refusal.mjs';
 import { pause, sleep as realSleep } from './pause.mjs';
 
 export const adbPath = (env = process.env, home = homedir()) => env.HUB_ADB || join(androidSdk(env, home), 'platform-tools/adb');
@@ -200,7 +201,10 @@ export async function findPhone(adb, { serial, model, waitMs = 180_000, pollMs =
       try { found = await adb.prop(device.id, 'ro.serialno'); } catch { continue; }
       if (found !== serial) continue;
       const actual = await adb.prop(device.id, 'ro.product.model');
-      if (model && actual !== model) throw new Error(`adb device ${device.id} has serial ${serial} but model ${actual}, not ${model}`);
+      if (model && actual !== model) {
+        const message = `adb device ${device.id} has serial ${serial} but model ${actual}, not ${model}`;
+        throw actual ? refuseTarget(message) : new Error(message);
+      }
       signal?.throwIfAborted();
       log(`${label} ${model ?? ''} serial=${serial} adb=${device.id}`);
       return device.id;
