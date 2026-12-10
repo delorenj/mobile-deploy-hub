@@ -4,6 +4,11 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.77
+
+- Fixed (MOBI-76): a plan that refused before the bump kept the run's Reservation of its Android target, so the next deploy of that target waited out the refused run's grace (10 minutes) for a run that could not go on. The Holocene dry run of v1.2.75 stalled 03:10 to 03:20Z behind the `--play` probe run that Play refused with 403. A refusal (an error marked `refused`: a policy or pin refusal, the Play probe's 401/403/404 or missing token, a planned code at or below the S26's, the build directory's or Play's, an iPad that runs a newer build, a lane or Play input that does not fit the manifest) now logs `HUB_PLAN_REFUSED_RELEASE <lock>` and releases the run's place, as plan already did for a run that skips the Android lane. A failure that is not a refusal (Play 5xx or 429, a network error, a lock timeout) keeps the place for `gh run rerun --failed`, and a rerun after a release plans as a newcomer. Tests in `v3.test.mjs` fail on v1.2.76.
+- No caller change. Roll back: move `v1` back to v1.2.76.
+
 ## v1.2.76
 
 - Fixed (MOBI-70(b) independent review): a committed Play listing sync read its result back in a second Play edit after the `play-edit-<package>` lock had been released, so an upload of another run could open its edit in between and be invalidated by the verification after its version was spent. The sync and the verification now share one hold of the lock; `play-listing.test.mjs` proves every edit of a committed listing run opens while the lock is held.

@@ -1281,6 +1281,75 @@ test('a --play plan probes Play before the bump: a 403 or a Play code at or abov
   } finally { await f.cleanup(); }
 });
 
+test('a plan refused before the bump gives up the run\'s Reservation; a Play failure that is not a refusal keeps it, and a rerun plans without one (MOBI-76)', async () => {
+  const base = v3Manifest();
+  const f = await gitFixture({ manifest: { ...base, android: { ...base.android, bundle: 'true', bundle_artifact: 'artifacts/App.aab' } } });
+  try {
+    const host = await laneHost(f);
+    await host.installApk('io.example.app 0.2.1 4');
+    const env = { ...host.env, HUB_WIF_PROVIDER: 'projects/1/locations/global/workloadIdentityPools/github/providers/example-app', HUB_PLAY_SA: 'publish@example.iam.gserviceaccount.com', PLAY_TOKEN: 'tok' };
+    const playAt = (status, max = 0) => async (url, init) => {
+      if (status !== 200) return { ok: false, status, text: async () => 'nope' };
+      const reply = value => ({ ok: true, status: 200, json: async () => value });
+      if (init.method === 'POST') return reply({ id: 'E1' });
+      if (url.endsWith('/bundles')) return reply({ bundles: [{ versionCode: max }] });
+      return reply({});
+    };
+    const reserved = () => listReservations('adb', { env }).length;
+    const attempt = async (status, max, args = ['--play', 'true', '--dry-run', 'false']) => {
+      const logs = [];
+      const asked = [];
+      const releaser = (name, options) => { asked.push([name, options.reason]); return releaseReservation(name, options); };
+      const run = () => plan(host.configure('plan', args), { env, home: f.root, fetchImpl: noLatest, playFetch: playAt(status, max), s3Factory: async () => host.s3, releaser, log: line => logs.push(line) });
+      return { run, logs, asked };
+    };
+
+    // Play refuses the publisher (403): nothing spent, the place is given up at once.
+    reserve('adb', { env, log: () => {} });
+    assert.equal(reserved(), 1);
+    const denied = await attempt(403);
+    await assert.rejects(quiet(denied.run), /HUB_PLAY_ACCESS_REFUSED io\.example\.app 403/);
+    assert.deepEqual(denied.asked, [['adb', 'refused']]);
+    assert.equal(reserved(), 0, 'a refused plan holds no place in line');
+    assert.ok(denied.logs.some(line => /^HUB_PLAN_REFUSED_RELEASE adb: refused \(play-access\)/.test(line)), denied.logs.join('\n'));
+    assert.ok(denied.logs.includes('HUB_RESERVATION_RELEASED adb delorenj--example-app--777'), denied.logs.join('\n'));
+
+    // Play is down (503): a failure a rerun may get past; the place stays for `gh run rerun --failed`.
+    reserve('adb', { env, log: () => {} });
+    const down = await attempt(503);
+    await assert.rejects(quiet(down.run), /HUB_PLAY_ACCESS_REFUSED io\.example\.app 503/);
+    assert.deepEqual(down.asked, []);
+    assert.equal(reserved(), 1, 'a transient failure keeps the place');
+
+    // Play already holds the planned code: the beforeCommit refusal gives the place up too, and nothing was spent.
+    const ahead = await attempt(200, 5);
+    await assert.rejects(quiet(ahead.run), /HUB_PLAN_REFUSED Play already holds io\.example\.app versionCode 5/);
+    assert.deepEqual(ahead.asked, [['adb', 'refused']]);
+    assert.equal(reserved(), 0);
+    assert.equal(f.remote(['tag', '--list']), '', 'no version tag');
+
+    // The rerun after the fix (Play now below the plan) finds no Reservation and plans as a newcomer would.
+    const fixed = await attempt(200, 4, ['--play', 'true']);
+    const planned = await quiet(fixed.run);
+    assert.equal(planned.bumped, false);
+    assert.deepEqual(fixed.asked, []);
+    assert.equal(reserved(), 0);
+  } finally { await f.cleanup(); }
+});
+
+test('only a refusal before anything is spent is marked: the probe marks 401/403/404 and a missing token, never a 5xx, a 429 or a network error (MOBI-76)', async () => {
+  const { probeAccess } = await import('./lib/play.mjs');
+  const answer = status => async () => ({ ok: false, status, text: async () => '' });
+  for (const status of [401, 403, 404]) {
+    await assert.rejects(probeAccess({ pkg: 'io.example.app', token: 't', fetchImpl: answer(status), log() {} }), error => error.refused === 'play-access' && error.status === status);
+  }
+  for (const status of [429, 500, 503]) {
+    await assert.rejects(probeAccess({ pkg: 'io.example.app', token: 't', fetchImpl: answer(status), log() {} }), error => error.refused === undefined && error.status === status);
+  }
+  await assert.rejects(probeAccess({ pkg: 'io.example.app', token: 't', fetchImpl: async () => { throw new Error('ECONNRESET'); }, log() {} }), error => error.refused === undefined && /did not reach Play/.test(error.message));
+  await assert.rejects(probeAccess({ pkg: 'io.example.app', token: '', fetchImpl: answer(200), log() {} }), error => error.refused === 'play-access');
+});
+
 // ---------------------------------------------------------------------------------------------------- v1.1 downgrade guards
 
 import { apkKey as keyOfApk, publicUrl as urlOf } from './lib/latest.mjs';

@@ -132,6 +132,9 @@ export function withPlayEdit(pkg, fn, { env = process.env, log = console.log, ti
 // or an app Play does not hold (404) refuses before a version is spent, not at the upload after it. Holocene Auto spent
 // six versions without reaching Play because a dry run never contacted Play (2026-12-09).
 const probeRefuse = detail => new Error(`HUB_PLAY_ACCESS_REFUSED ${detail}`);
+// MOBI-76: an answer a rerun would get again (no token, no such package, 401/403/404) is marked `refused`, so plan gives up
+// the run's place in line; a network error, a 5xx or a 429 is a failure that keeps it.
+const probeDenied = detail => Object.assign(probeRefuse(detail), { refused: 'play-access' });
 
 // Every request the probe may make, decided from method + path before any fetch: open an edit, list its bundles and
 // APKs, delete it. A commit, a track write, an upload or another host is refused by construction.
@@ -160,8 +163,8 @@ export function accessAdvice(status, { pkg, account }) {
 // Opens an edit, reads the highest versionCode Play holds (bundles and APKs, as the upload does), deletes the edit
 // whatever happens. Never commits. Returns { edit, max, edit_deleted }.
 export async function probeAccess({ pkg, token, account = '', fetchImpl = fetch, log = console.log }) {
-  if (!token) throw probeRefuse(`${pkg}: PLAY_TOKEN is empty; the keyless auth step before plan did not run or failed. Nothing was bumped`);
-  if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(pkg)) throw probeRefuse(`"${pkg}" is not a package name`);
+  if (!token) throw probeDenied(`${pkg}: PLAY_TOKEN is empty; the keyless auth step before plan did not run or failed. Nothing was bumped`);
+  if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(pkg)) throw probeDenied(`"${pkg}" is not a package name`);
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
   const call = async (method, url, { body } = {}) => {
     const allowed = probeRequest(method, url, pkg);
@@ -172,6 +175,7 @@ export async function probeAccess({ pkg, token, account = '', fetchImpl = fetch,
       const text = (await response.text().catch(() => '')).slice(0, 300).replace(/\s+/g, ' ');
       const error = probeRefuse(`${pkg} ${response.status}: ${accessAdvice(response.status, { pkg, account })}. Nothing was bumped. (Play ${method} ${new URL(allowed).pathname}: ${text})`);
       error.status = response.status;
+      if ([401, 403, 404].includes(response.status)) error.refused = 'play-access';
       throw error;
     }
     return response.status === 204 ? null : response.json();

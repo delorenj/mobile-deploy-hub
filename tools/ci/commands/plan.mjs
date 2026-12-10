@@ -31,7 +31,7 @@ import { checkCaller, refusal } from '../lib/caller.mjs';
 import { androidLockOf, devicesForApp, findAndroid, targetAdb, targetLabel, targetMarker } from '../lib/android-target.mjs';
 import { defaultGroups, groupsLabel, iosVersionOf, playTargetOf, tagOnlyOf, tagPrefixOf, testflightPolicyOf } from '../lib/policy.mjs';
 import { probeAccess, withPlayEdit } from '../lib/play.mjs';
-import { checkDisk, checkSecrets, firstLine, guarded, isoNow, peekS26, policyBanner, reachIpad, readMacLink, releaseFor, reserveFor, runOf, short, testflightHookEnv } from './common.mjs';
+import { checkDisk, checkSecrets, firstLine, guarded, isoNow, peekS26, policyBanner, reachIpad, readMacLink, refuse, releaseFor, reserveFor, runOf, short, testflightHookEnv } from './common.mjs';
 import { callerReader, checkPins } from './gate.mjs';
 
 // ---------------------------------------------------------------------------------------------------- preflight-ios
@@ -174,10 +174,26 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
   const manifest = await loadManifest(config.cwd, config.manifest);
   // The manifest as dispatched (github.sha): the bump must land on a main whose manifest the gate checked.
   const dispatchedManifest = readFileSync(join(config.cwd, config.manifest), 'utf8');
-  return guarded('plan', join(config.out, 'plan'), config, env, async track => {
+  // MOBI-76: a plan that refuses before the bump spent nothing and gets the same answer on a rerun, so it gives up the run's
+  // place on the Android target (the gate reserved it) instead of holding it through its grace while other runs wait. A
+  // failure that is not a refusal keeps the place for `gh run rerun --failed`; a rerun after a release waits as a newcomer.
+  let held = null;
+  let spent = false;
+  try {
+    return await planGuarded();
+  } catch (error) {
+    if (error?.refused && !spent && held) {
+      log(`HUB_PLAN_REFUSED_RELEASE ${held}: refused (${error.refused}) before anything was spent; the run gives up its place`);
+      releaseFor(held, { releaser, env, log, reason: 'refused' });
+    }
+    throw error;
+  }
+
+  function planGuarded() { return guarded('plan', join(config.out, 'plan'), config, env, async track => {
     const app = policy.apps[env.GITHUB_REPOSITORY ?? ''] ?? null;
     const devices = devicesForApp(loadDevices(env), app);
     const lock = androidLockOf(app);
+    held = lock;
     const label = targetLabel(devices);
     const marker = targetMarker(devices);
     if (env.GITHUB_ACTIONS === 'true') {
@@ -190,7 +206,7 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
       if (manifest.project.slug !== app.slug) throw refusal('slug', `the manifest's project.slug is ${manifest.project.slug}; the policy lists this repository as ${app.slug}`);
       checkPins({ app, manifest });
     }
-    if (!policy.bump.levels.includes(config.bump)) throw new Error(`HUB_GATE_REFUSED bump: ${config.bump} is not one of ${policy.bump.levels.join(', ')}`);
+    if (!policy.bump.levels.includes(config.bump)) throw refusal('bump', `${config.bump} is not one of ${policy.bump.levels.join(', ')}`);
     const declared = scopeOf({ platform: config.platform, manifest });
     // The iPad lane runs only when the gate said so (the Mac online and within its data budget).
     const iosLane = config.iosLane || 'run';
@@ -198,17 +214,17 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
     // A run that skips the Android lane has no later job that takes the target: whatever place it holds on its lock ends here
     // (Story 2.6, AD-7). A no-op when the gate reserved nothing.
     if (!scope.android) releaseFor(lock, { releaser, env, log, reason: 'skipped' });
-    if (config.platform === 'android' && !manifest.android) throw new Error('platform android but the manifest has no android section');
-    if (config.platform === 'ios' && !manifest.ios) throw new Error('platform ios but the manifest has no ios section');
-    if (config.testflight && !manifest.ios?.store) throw new Error(`TestFlight is for an app with ios.store; ${manifest.project.slug} has no App Store Connect app in its manifest`);
+    if (config.platform === 'android' && !manifest.android) throw refuse('platform', 'platform android but the manifest has no android section');
+    if (config.platform === 'ios' && !manifest.ios) throw refuse('platform', 'platform ios but the manifest has no ios section');
+    if (config.testflight && !manifest.ios?.store) throw refuse('testflight', `TestFlight is for an app with ios.store; ${manifest.project.slug} has no App Store Connect app in its manifest`);
     // The gate decides TestFlight from the caller opt-in (or an explicit completion policy). When iOS skips,
     // its gate output is false under the current policy, so no TestFlight work is attempted in plan.
     if (config.testflight && !scope.ios) log(`HUB_TESTFLIGHT_SKIPPED the iOS lane does not run (ios_lane=${iosLane}); TestFlight cannot run on this lane`);
     if (config.play) {
-      if (!scope.android) throw new Error('--play needs the Android lane (platform both or android)');
-      if (!manifest.android.bundle) throw new Error(`--play needs an android.bundle hook and ${manifest.android.package} declares none; Play stays blocked on the Play launch spec`);
+      if (!scope.android) throw refuse('play', '--play needs the Android lane (platform both or android)');
+      if (!manifest.android.bundle) throw refuse('play', `--play needs an android.bundle hook and ${manifest.android.package} declares none; Play stays blocked on the Play launch spec`);
       // A dry run needs them too: it mints the Play token for the access probe below (read-only; it never writes to Play).
-      if (!env.HUB_WIF_PROVIDER || !env.HUB_PLAY_SA) throw new Error('a Play run, dry or real, needs wif_provider and play_sa (the caller passes vars.GCP_WIF_PROVIDER and vars.PLAY_SA_EMAIL)');
+      if (!env.HUB_WIF_PROVIDER || !env.HUB_PLAY_SA) throw refuse('play', 'a Play run, dry or real, needs wif_provider and play_sa (the caller passes vars.GCP_WIF_PROVIDER and vars.PLAY_SA_EMAIL)');
     }
     // MOBI-70(b): a --play run proves Play access before anything else waits or is spent: the publisher opens an edit on
     // the Play app, reads its highest versionCode and deletes the edit (never committed). A 403 (publisher not invited in
@@ -224,8 +240,8 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
       }
     }
     const onMain = env.GITHUB_REF === 'refs/heads/main';
-    if (!config.dryRun && !onMain) throw new Error(`a real deploy bumps main, so it must be dispatched on main (this run is on ${env.GITHUB_REF ?? 'no ref'})`);
-    if (scope.ios && !config.ipadVersion) throw new Error('the iPad state is unknown: preflight-ios must run before plan when the iOS lane runs');
+    if (!config.dryRun && !onMain) throw refuse('ref', `a real deploy bumps main, so it must be dispatched on main (this run is on ${env.GITHUB_REF ?? 'no ref'})`);
+    if (scope.ios && !config.ipadVersion) throw refuse('ipad', 'the iPad state is unknown: preflight-ios must run before plan when the iOS lane runs');
     await setOutputs({
       schema: 2,
       project_slug: manifest.project.slug,
@@ -315,28 +331,29 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
         // consume a version. The final snapshot uses the actual bump SHA after the transaction succeeds.
         authoredNotes(config.cwd, { current: bumped.version, previous: latest?.version ?? null, previousCommit: latest?.commit ?? null, commit: env.GITHUB_SHA || '0000000' });
         if (phone && bumped.android_code !== undefined && bumped.android_code <= phone.versionCode) {
-          throw new Error(`${label} already has ${manifest.android.package} versionCode ${phone.versionCode}, at or above the planned ${bumped.android_code}; Android would refuse the update. Bump past it (--bump minor) or find out what installed that build`);
+          throw refuse('downgrade', `${label} already has ${manifest.android.package} versionCode ${phone.versionCode}, at or above the planned ${bumped.android_code}; Android would refuse the update. Bump past it (--bump minor) or find out what installed that build`);
         }
         if (scope.android && latest?.android && bumped.android_code !== undefined && bumped.android_code <= latest.android.code) {
           log(`HUB_PLAN_REFUSED planned code ${bumped.android_code} is not above the published ${latest.android.code}`);
-          throw new Error(`HUB_PLAN_REFUSED the build directory already published ${manifest.android.package} ${latest.android.version} (${latest.android.code}), at or above the planned ${bumped.android_code}; phones would refuse it as a downgrade. Bump past it`);
+          throw refuse('downgrade', `HUB_PLAN_REFUSED the build directory already published ${manifest.android.package} ${latest.android.version} (${latest.android.code}), at or above the planned ${bumped.android_code}; phones would refuse it as a downgrade. Bump past it`);
         }
         if (playAccess && bumped.android_code !== undefined && bumped.android_code <= playAccess.max) {
           log(`HUB_PLAN_REFUSED planned code ${bumped.android_code} is not above Play's ${playAccess.max}`);
-          throw new Error(`HUB_PLAN_REFUSED Play already holds ${playAccess.package} versionCode ${playAccess.max}, at or above the planned ${bumped.android_code}; the upload would be refused after the version was spent. Bump past it`);
+          throw refuse('downgrade', `HUB_PLAN_REFUSED Play already holds ${playAccess.package} versionCode ${playAccess.max}, at or above the planned ${bumped.android_code}; the upload would be refused after the version was spent. Bump past it`);
         }
         if (ipadKnown) {
           const byVersion = compareSemver(config.ipadVersion, bumped.version);
           const newer = byVersion > 0 || (byVersion === 0 && bumped.ios_build !== undefined && config.ipadBuild && compareBuild(config.ipadBuild, bumped.ios_build) > 0);
           if (newer) {
             log(`HUB_IPAD_NEWER the iPad runs ${config.ipadVersion} (${config.ipadBuild}), newer than the planned ${bumped.version} (${bumped.ios_build ?? '-'})`);
-            throw new Error(`HUB_IPAD_NEWER the iPad already runs ${manifest.ios.bundle} ${config.ipadVersion} (${config.ipadBuild}), newer than the planned ${bumped.version}; the hub never downgrades it. Bump past it`);
+            throw refuse('downgrade', `HUB_IPAD_NEWER the iPad already runs ${manifest.ios.bundle} ${config.ipadVersion} (${config.ipadBuild}), newer than the planned ${bumped.version}; the hub never downgrades it. Bump past it`);
           }
         }
         track.stage = 'version';
       },
       message: ({ current: from, bumped, level }) => `chore(release): v${bumped.version}\n\nVersion ${from.version} -> ${bumped.version} (${level}) by mobile-deploy-hub, ${runUrl}.`,
     });
+    spent = true;
     const next = result.next;
     // The iOS marketing version and the beta groups of this deploy (policy testflight block): the lanes read them as
     // HUB_IOS_VERSION and HUB_TESTFLIGHT_GROUPS. Without a block: the deploy's version, Owner Testing.
@@ -407,5 +424,5 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
     }), env);
     log(`HUB_PLAN version=${result.current.version} next=${next.version} android_code=${next.android_code ?? '-'} platform=${config.platform} bump=${config.bump} dry_run=${config.dryRun} s26=${s26} target=${devices.android.resource ?? '-'} ios_lane=${laneNow} ios_version=${iosVersion} groups=${store.groups.join(',')} build_sha=${short(result.sha)}`);
     return { ...outputs, schema: 2, run_android: scope.android, run_ios: scope.ios };
-  });
+  }); }
 }

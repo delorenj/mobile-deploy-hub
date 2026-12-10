@@ -72,6 +72,13 @@ export function releaseFor(name, { releaser = releaseReservation, env = process.
   }
 }
 
+// MOBI-76: a refusal is an answer the same inputs get again on a rerun (a policy or pin refusal, a Play publisher that was
+// never invited, a planned code at or below one already published). A step that refuses before it spends anything marks the
+// error with `refused`, and plan then releases the run's place in line: a run that cannot go on without a person's fix must not
+// hold the target through its grace while other runs wait. A failure without the mark (an S26 that is away, Play answering 5xx,
+// a lock wait that timed out) keeps the place, so `gh run rerun --failed` is still served there.
+export const refuse = (what, message) => Object.assign(new Error(message), { refused: what });
+
 // A lane writes its receipt on failure too: the stage it reached and a one-line reason, for announce.
 export async function guarded(lane, dir, config, env, fn) {
   const track = { stage: 'preflight', receipt: {} };
