@@ -119,9 +119,22 @@ test('all policy lanes produce a nonblocking license-held receipt without upstre
 });
 
 test('CLI routes JSON only to stdout, diagnostics only to stderr and fails open', async () => {
-  let out = '', err = ''; const streams = { stdout: { write: s => out += s }, stderr: { write: s => err += s } };
+  // The adapter is Node 24 only; the running Node is a seam, so this holds on check.yml's Node 26 leg too (MOBI-21).
+  let out = '', err = ''; const streams = { stdout: { write: s => out += s }, stderr: { write: s => err += s }, node: '24.11.0' };
   assert.equal(await main(['declarations'], streams), 0); assert.equal(JSON.parse(out).length, 11); assert.equal(err, '');
   out = ''; assert.equal(await main(['--bogus'], streams), 0); assert.equal(JSON.parse(out).status, 'unknown'); assert.match(err, /unknown/);
+  for (const node of ['26.1.0', '22.12.0']) {
+    out = ''; err = '';
+    assert.equal(await main(['declarations'], { ...streams, node }), 0, `Node ${node} fails open`);
+    assert.deepEqual([JSON.parse(out).status, JSON.parse(out).reason, JSON.parse(out).effect.blocks_build], ['unknown', 'invalid_invocation_or_input', false]);
+    assert.match(err, /unknown/);
+  }
+  // With no seam, main reads the Node it runs on: declarations on 24, the fail-open answer on any other leg.
+  out = ''; err = '';
+  const { node: _, ...real } = streams;
+  assert.equal(await main(['declarations'], real), 0);
+  if (process.versions.node.split('.')[0] === '24') assert.equal(JSON.parse(out).length, 11);
+  else assert.equal(JSON.parse(out).reason, 'invalid_invocation_or_input');
   assert.equal(sanitizedStream('token=do-not-retain\n[HIGH] APPLE-EXPORT sensitive source\n' + report()), '[HIGH] APPLE-EXPORT\n' + report());
 });
 

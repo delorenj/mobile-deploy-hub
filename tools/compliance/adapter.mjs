@@ -59,9 +59,10 @@ export async function advisory({ repo, platform, checkout, upstreamDir = null, t
   } finally { rmSync(scratch, { force: true, recursive: true }); }
 }
 
-export async function main(args, { stdout = process.stdout, stderr = process.stderr } = {}) {
+// `node` is the running Node's version, a seam so both answers are tested on every Node leg (check.yml runs 24 and 26).
+export async function main(args, { stdout = process.stdout, stderr = process.stderr, node = process.versions.node } = {}) {
   try {
-    if (Number(process.versions.node.split('.')[0]) !== 24) throw new Error('node24_required');
+    if (Number(String(node).split('.')[0]) !== 24) throw new Error('node24_required');
     const [command, ...rest] = args;
     if (command === 'declarations' && rest.length === 0) stdout.write(`${JSON.stringify(declarations(), null, 2)}\n`);
     else if (command === 'verify-upstream' && rest.length === 1) stdout.write(`${JSON.stringify(verifyUpstream(resolve(rest[0])), null, 2)}\n`);
