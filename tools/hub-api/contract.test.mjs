@@ -696,11 +696,27 @@ test('the error codes of the document are in the exit table, with the same exit'
   for (const code of Object.keys(EXIT_CODES).filter(name => name.startsWith('HUB_API_') || name === 'HUB_NO_ROUTE')) assert.ok(code in contract.codes, `${code} is in the exit table but not in the document`);
 });
 
-test('the document gives the base URL and the Holocene proposal', () => {
+test('the document pins the Holocene module and its mirrored routes', () => {
   const text = readFileSync(DOC, 'utf8');
-  assert.match(text, /http:\/\/127\.0\.0\.1:8794/);
-  assert.match(text, /`mobile-deploy-hub`/);
-  assert.match(text, /MOBILE_DEPLOY_HUB_API_URL/);
+  const headings = [...text.matchAll(/^## (.+)$/gm)];
+  assert.equal(headings.at(-1)?.[1], 'The Holocene module', 'module section is last');
+  const section = text.slice(headings.at(-1).index);
+  for (const term of ['`mobile-deploy-hub`', 'MOBILE_DEPLOY_HUB_API_URL', 'http://127.0.0.1:8794', 'HUB_NO_ROUTE', 'no-route', 'since', 'stale.mac']) {
+    assert.ok(section.includes(term), `module section names ${term}`);
+  }
+  assert.doesNotMatch(section, /non-binding|proposal/i);
+  assert.doesNotMatch(section, /^### |^\|/m, 'no shape heading or table');
+  assert.match(section, /numeric `contract` 1 on both `\/health` and `\/status`/);
+  assert.match(section, /either read at another contract answers 502 `MDH_CONTRACT` for that read, and every write is refused/);
+  assert.match(section, /404 `HUB_NO_ROUTE` with reason `no-route` means the hub predates that route, while a 405 with reason `method` does not/);
+  assert.match(section, /an absent `since` means the hub predates the field; a present `since: null` is a known field with no time/);
+  assert.match(section, /`Status` and `StreamFrame` pass verbatim/);
+  assert.match(section, /old or unreachable `stale\.mac` describes the Mac's view, never a down hub/);
+  const routes = [...section.matchAll(/`(GET \/[^`]+)`/g)].map(match => match[1]);
+  for (const route of routes) assert.ok(contract.routes.includes(route), `${route} is not in the Routes table`);
+  for (const route of ['GET /health', 'GET /status', 'GET /stream', 'GET /discovery', 'GET /resources', 'GET /pools', 'GET /capacity', 'GET /utilisation', 'GET /history', 'GET /leases/{id}']) {
+    assert.ok(routes.includes(route), `module section does not name ${route}`);
+  }
 });
 
 // Story 11.10 (AD-57, AD-58, AD-59, AD-64): every additive field Epic 11 ships has a dated note at the top of the document, and so has the Story 11.9
