@@ -373,7 +373,7 @@ async function underReaper(id, fn, env) {
 // `reason` (optional) is the slot release's `reason` (a service's undelivered grant says `undelivered`), else `by-id`.
 // `alreadyReleased` (Story 7.8: a force-release, which ended the slot itself and holds the reaper lock) skips the gate and slot releases
 // and the reaper lock (it is not re-entrant) and only tears the record down: no hold-ending event is written here.
-export async function releaseEmulator(id, { env = process.env, log = () => {}, graceMs, sleep, now, reason = null, alreadyReleased = false } = {}) {
+export async function releaseEmulator(id, { env = process.env, log = () => {}, graceMs, sleep, now, reason = null, actor = null, alreadyReleased = false } = {}) {
   if (typeof id !== 'string' || !LEASE_ID.test(id)) throw failure('HUB_EMULATOR_USAGE', `release emulator needs a lease id (lowercase letters, digits and dashes), not "${id ?? ''}"`);
   if (alreadyReleased) {
     const record = readRecord(env, id);
@@ -381,13 +381,13 @@ export async function releaseEmulator(id, { env = process.env, log = () => {}, g
     const result = await teardown(record, { env, log, graceMs, sleep, now });
     return { outcome: result.ok ? 'released' : 'stuck', slot: record.slot, record, result };
   }
-  const queued = releaseLease(GATE, id, { env });
+  const queued = releaseLease(GATE, id, { env, actor });
   const record = readRecord(env, id);
   const slot = record?.slot ?? slotHolding(env, id);
   if (!record && !slot) return { outcome: queued.released || queued.cancelled ? 'cancelled' : 'none' };
   // The slot goes first, so a process still making this emulator sees its lease is gone before its processes stop. The
   // record keeps the slot out of the pool until the teardown below has finished.
-  if (slot) releaseLease(slot, id, { env, reason });
+  if (slot) releaseLease(slot, id, { env, reason, actor });
   let result = { ok: true, signalled: [], survivors: [] };
   if (record) result = await underReaper(id, () => teardown(record, { env, log, graceMs, sleep, now }), env);
   if (!result.ok) return { outcome: 'stuck', slot, record, result };

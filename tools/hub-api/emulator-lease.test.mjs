@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { hostname } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { loadDevices } from '../ci/lib/devices.mjs';
 import { readEvents } from '../ci/lib/events.mjs';
@@ -92,9 +93,23 @@ test('a word lease: 200 Lease with the emulator keys, booted in a worker, a slot
     assert.deepEqual([request?.actor, acquire?.actor], [ACTOR, ACTOR], 'the Pool request and the slot acquire name who asked');
     assert.deepEqual([acquire.claimant.kind, acquire.claimant.holder, acquire.lease_id], ['agent', 'agent-a', 'emu-1']);
 
-    assert.equal((await s.release('emu-1')).status, 200);
+    assert.equal((await s.release('emu-1', { actor: { holder: 'operator', via: 'control-surface' } })).status, 200);
+    assert.deepEqual(s.events().find(event => event.event === 'release' && event.lock === 'emulator-1')?.actor, { holder: 'operator', via: 'control-surface' });
     s.clean();
     s.gone();
+  } finally { s.cleanup(); }
+});
+
+test('release of a queued emulator records the API actor on the gate cancel', async () => {
+  const s = service();
+  try {
+    const queue = join(s.env.HUB_LOCK_DIR, 'emulator.queue');
+    mkdirSync(queue, { recursive: true });
+    writeFileSync(join(queue, '000000000000010-000000-00000009.json'), JSON.stringify({ lease_id: 'emu-queued', holder: 'agent-a', why: 'waiting', host: hostname(), pid: process.pid, enqueued_at: new Date().toISOString() }));
+    const actor = { holder: 'operator', via: 'control-surface' };
+    const answer = await s.release('emu-queued', { actor });
+    assert.equal(answer.body.outcome, 'cancelled');
+    assert.deepEqual(s.events().find(event => event.event === 'cancel' && event.lock === 'emulator')?.actor, actor);
   } finally { s.cleanup(); }
 });
 

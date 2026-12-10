@@ -56,7 +56,8 @@ test('the emulator and its adb server both boot through heavy (the spawn seam), 
     assert.equal(pidOf('emulator').pid, emulatorRun.pid, 'the recorded emulator pid is the live emulator\'s');
     assert.equal(pidOf('adb-server').pid, server.pid, 'the recorded adb server pid is the live adb server\'s');
     for (const entry of [pidOf('emulator'), pidOf('adb-server')]) assert.equal(liveStart(entry.pid), entry.start);
-    assert.equal((await f.run(['release', vars.HUB_LEASE_ID])).code, 0);
+    assert.equal((await f.run(['release', 'emulator', vars.HUB_LEASE_ID, '--holder', 'ops'])).code, 0);
+    assert.deepEqual(logged(f).find(event => event.event === 'release' && event.lock === 'emulator-1')?.actor, { holder: 'ops', via: 'cli' });
     f.clean();
   } finally { f.cleanup(); }
 });

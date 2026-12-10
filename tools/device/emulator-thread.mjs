@@ -5,7 +5,7 @@
 //
 // `op` is `provision` (the lazy reap, then `provision`: args are provision's own plain options: id, holder, why, forMs, waitMs,
 // holderPid, profileName, pool, claimantKind, actor, pollMs, graceMs, bootTimeoutMs, bootPollMs) or `release` (`releaseEmulator`: id,
-// graceMs, reason) or `force-release` (Story 7.8, AD-44: `forceReleaseSlot`, the reaper lock, the one `force-release` event and the
+// graceMs, reason, actor) or `force-release` (Story 7.8, AD-44: `forceReleaseSlot`, the reaper lock, the one `force-release` event and the
 // teardown, all in the worker: args `slot`, `lease_id`, `actor`, `why`, `graceMs`, `reaperWaitMs`; the answer is its own, `{released,
 // reason, owner, outcome, survivors}`). `process.pid` is the same in a worker, so a slot taken during the boot is tied to the service's pid: a service that
 // dies mid-boot leaves an orphan the next `reap` tears down (`holder gone`).
@@ -90,7 +90,7 @@ async function work() {
     } else if (op === 'force-release') {
       result = await forceReleaseSlot(args.slot, { lease_id: args.lease_id, actor: args.actor, why: args.why, env, log, graceMs: args.graceMs, ...(args.reaperWaitMs ? { reaperWaitMs: args.reaperWaitMs } : {}) });
     } else {
-      result = await releaseEmulator(args.id, { env, log, graceMs: args.graceMs, reason: args.reason ?? null });
+      result = await releaseEmulator(args.id, { env, log, graceMs: args.graceMs, reason: args.reason ?? null, actor: args.actor });
     }
     parentPort.postMessage({ type: 'done', result });
   } catch (error) {

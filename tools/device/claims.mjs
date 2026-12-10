@@ -1112,7 +1112,7 @@ export function releaseHeld(lock, id, { env = process.env } = {}) {
 }
 
 // An emulator lease: its slot, record and processes, torn down. Returns emulator.mjs's result ({outcome, slot, record, result}).
-export const releaseEmulator = async (id, ctx) => releaseEmulatorLease(checkEmulatorLeaseId(id), { env: ctx.env, log: ctx.log, graceMs: ctx.emulator.graceMs });
+export const releaseEmulator = async (id, ctx) => releaseEmulatorLease(checkEmulatorLeaseId(id), { env: ctx.env, log: ctx.log, graceMs: ctx.emulator.graceMs, actor: ctx.actor });
 
 // The last resort when a process exits without its normal release: SIGKILL to the recorded processes, then the slot.
 export function releaseEmulatorNow(id, { env = process.env } = {}) {
@@ -1184,16 +1184,16 @@ export function releaseAny(ctx, actor = null) {
 
 // One release for every kind: `{any: true}` frees whichever phone lease is held, `{emulator: id}` an emulator lease, and `{id}`
 // whatever holds that id (an emulator lease first, else a phone's). A deploy job's ticket id is refused (HUB_DEVICE_JOB_ID),
-// and so is a target that names nothing (HUB_USAGE). `target.actor` ({holder, via}, optional) is recorded on a phone's `release` and
+// and so is a target that names nothing (HUB_USAGE). `target.actor` ({holder, via}, optional) is recorded on `release` and
 // `cancel` events (Story 7.3).
 export async function release(target, ctx) {
   const actor = checkActor(target?.actor);
   if (target?.any) return releaseAny(ctx, actor);
-  if (target?.emulator !== undefined) return { kind: EMULATOR, id: target.emulator, ...await releaseEmulator(target.emulator, ctx) };
+  if (target?.emulator !== undefined) return { kind: EMULATOR, id: target.emulator, ...await releaseEmulator(target.emulator, { ...ctx, actor }) };
   const job = jobTicket(target?.id);
   if (job) throw failure(job.code, job.message);
   if (!target?.id) throw usage('release needs a lease id, an emulator lease id, or any');
-  if (isEmulatorLease(ctx.env, target.id)) return { kind: EMULATOR, id: target.id, ...await releaseEmulator(target.id, ctx) };
+  if (isEmulatorLease(ctx.env, target.id)) return { kind: EMULATOR, id: target.id, ...await releaseEmulator(target.id, { ...ctx, actor }) };
   return releasePhone(target.id, ctx, actor);
 }
 
@@ -1341,7 +1341,7 @@ export async function serviceRelease(id, input, ctx) {
   if (!isEmulatorLease(local.env, id)) return releaseAnswer(id, await release({ id, actor: input.actor }, local));
   const give = local.releaseOffThread ?? ((given, seams) => offThread('release', given, seams));
   let result;
-  try { result = await give({ id, graceMs: local.emulator.graceMs }, { env: local.env, log: local.log }); } catch (error) { throw emulatorFailure(error, null); }
+  try { result = await give({ id, actor: input.actor, graceMs: local.emulator.graceMs }, { env: local.env, log: local.log }); } catch (error) { throw emulatorFailure(error, null); }
   return releaseAnswer(id, { kind: EMULATOR, id, ...result });
 }
 

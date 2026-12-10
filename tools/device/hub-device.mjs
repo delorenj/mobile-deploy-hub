@@ -449,7 +449,7 @@ async function release(parsed, context) {
     if (parsed.flags.any) throw usage('release emulator takes a lease id, not --any');
     if (parsed.words.length > 3) throw usage('release emulator takes at most one lease id');
     const id = claims.checkEmulatorLeaseId(parsed.words.length === 3 ? parsed.words[2] : env.HUB_LEASE_ID);
-    return printEmulatorRelease(await claims.release({ emulator: id }, context), context);
+    return printEmulatorRelease(await claims.release({ emulator: id, actor: cliActor(parsed, env) }, context), context);
   }
   if (parsed.words.length > 2) throw usage('release takes at most one lease id');
   if (parsed.flags.any && parsed.words[1]) throw usage('release takes --any or an id, not both');
