@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { hermetic, makeBundle } from './test-fixtures.mjs';
 import { parseConfig } from './lib/config.mjs';
 import { play } from './commands/android.mjs';
-import { playBlockOf } from './commands/announce.mjs';
+import { playBlockOf, announce } from './commands/announce.mjs';
 import { completionOf } from './lib/completion.mjs';
 import { loadPolicy } from './lib/policy.mjs';
 import { notePlayOrder, clearPlayOrder, playOrderNotes } from './lib/play-order.mjs';
@@ -105,6 +105,27 @@ test('fail closed on unrelated, ambiguous, malformed, draft, halted, and APK-onl
   });
 });
 
+test('malformed codes anywhere in bundle or track evidence and contradictory fractions fail closed', async t => {
+  const cases = [
+    ['nested track code', [{ versionCode: 6 }], [{ status: 'completed', versionCodes: [[6]] }]],
+    ['array bundle code', [{ versionCode: [6] }], [{ status: 'completed', versionCodes: ['6'] }]],
+    ['boolean track code', [{ versionCode: 6 }], [{ status: 'completed', versionCodes: [true] }]],
+    ['object track code', [{ versionCode: 6 }], [{ status: 'completed', versionCodes: [{}] }]],
+    ['boolean bundle code', [{ versionCode: 6 }, { versionCode: true }], [{ status: 'completed', versionCodes: ['6'] }]],
+    ['object bundle code', [{ versionCode: 6 }, { versionCode: {} }], [{ status: 'completed', versionCodes: ['6'] }]],
+    ['malformed sibling release', [{ versionCode: 6 }], [{ status: 'completed', versionCodes: ['6'] }, { status: 'completed', versionCodes: [[7]] }]],
+    ['contradictory completed fraction', [{ versionCode: 6 }], [{ status: 'completed', versionCodes: ['6'], userFraction: 0.1 }]],
+    ['null completed fraction', [{ versionCode: 6 }], [{ status: 'completed', versionCodes: ['6'], userFraction: null }]],
+  ];
+  for (const [name, bundles, releases] of cases) await t.test(name, async () => {
+    const f = fixture(); try {
+      const remote = api(), low = f.setup(50, 5); remote.bundles.push(...bundles); remote.answer({ track: 'internal', releases });
+      await assert.rejects(invoke(low, remote), error => error.play?.state === 'blocked_by_existing_code');
+      assert.equal(receipt(low).outcome, 'failure');
+    } finally { f.done(); }
+  });
+});
+
 test('retry of the exact existing bundle is not claimed as a new upload', async () => {
   const f = fixture(); try {
     const remote = api(), run = f.setup(40, 5);
@@ -126,6 +147,35 @@ test('completed release evidence is scoped to the requested package and track', 
     assert.equal(result.evidence.release_status, 'completed');
     const paths = remote.calls.filter(call => call.path.includes('/tracks/'));
     assert.equal(paths.length, 1); assert.match(paths[0].path, /applications\/io\.example\.app\/edits\/e\/tracks\/internal$/);
+  } finally { f.done(); }
+});
+
+test('announce preserves supersession only with unchanged successful Android receipt', async () => {
+  const f = fixture();
+  try {
+    const { root } = f, app = join(root, 'announce-app'), out = join(root, 'announce-out'), receipts = join(out, 'receipts');
+    mkdirSync(app, { recursive: true }); mkdirSync(receipts, { recursive: true });
+    const repo = 'delorenj/tower-of-lost-things', pinned = loadPolicy().policy.apps[repo];
+    writeFileSync(join(app, 'mobile-deploy.json'), JSON.stringify({ schema: 2, project: { slug: pinned.slug, name: 'Example' }, version: { read: 'true', bump: 'true' }, android: { package: pinned.android.package, export: 'true', artifact: 'a/App.apk', signer_sha256: pinned.android.signer_sha256 } }));
+    const playFacts = { state: 'superseded', uploaded: false, package: pkg, track: 'internal', planned_code: 5, superseding_code: 6, evidence: { source: 'play-edit-track-and-bundles', release_status: 'completed' } };
+    const android = { lane: 'android', outcome: 'success', run_id: '42', run_attempt: '1', delivery: { status: 'installed', verified: true, build: '5' } };
+    const playReceipt = { lane: 'android-play', outcome: 'success', run_id: '42', run_attempt: '1', play: playFacts };
+    const save = r => writeFileSync(join(receipts, `hub-receipt-${r.lane}.json`), JSON.stringify(r));
+    [{ lane: 'gate', outcome: 'success', gate: { completion: { required: { android: true, ios: false, testflight: false } } } }, { lane: 'plan', outcome: 'success', version: '0.3.20', android_code: 5, sha: 'b'.repeat(40), bump: { committed: true } }, android, playReceipt].forEach(save);
+    const needs = { gate: { result: 'success' }, plan: { result: 'success' }, android: { result: 'success' }, 'deliver-android': { result: 'success' } };
+    const env = { ...process.env, GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: '42', GITHUB_RUN_ATTEMPT: '2', GITHUB_SHA: 'c'.repeat(40), HUB_LOCK_DIR: join(root, 'locks'), HUB_BB_EMIT: '/bin/true', HUB_NEEDS: JSON.stringify(needs), HUB_RECEIPTS: receipts };
+    const config = { ...parseConfig(['announce', '--out', out, '--dry-run', 'false', '--platform', 'android'], env), cwd: app };
+    const run = async () => { await announce(config, { env, home: root, fetchImpl: async () => ({ status: 404, ok: false, text: async () => '' }), credentials: null, log() {}, lostMac: null, releaser: () => ({ status: 'none' }), runner: () => '' }); return JSON.parse(readFileSync(join(out, 'completion/completion.json'))); };
+    let result = await run();
+    assert.equal(result.play.state, 'superseded'); assert.match(result.summary, /Play 5 not uploaded/);
+    save({ ...android, run_attempt: '2' });
+    result = await run(); assert.equal(result.play, undefined, 'new Android attempt cannot reuse the old Play receipt');
+    save(android); needs.android.result = 'failure'; env.HUB_NEEDS = JSON.stringify(needs);
+    result = await run(); assert.equal(result.play, undefined, 'failed Android does not validate a stale success');
+    const priorBlocked = { ...playReceipt, outcome: 'failure', play: { state: 'blocked_by_existing_code' } };
+    assert.equal(playBlockOf({ receipt: priorBlocked, androidReceipt: android, needs: { android: { result: 'success' } }, env }), null);
+    assert.equal(playBlockOf({ receipt: { ...playReceipt, run_id: 'other' }, androidReceipt: android, needs: { android: { result: 'success' } }, env }), null);
+    assert.equal(playBlockOf({ receipt: playReceipt, androidReceipt: null, needs: { android: { result: 'success' } }, env }), null);
   } finally { f.done(); }
 });
 

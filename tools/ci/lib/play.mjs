@@ -107,8 +107,15 @@ export async function uploadBundle({ pkg, track = 'internal', aab, token, expect
       let evidence = null;
       try {
         const observed = await call('GET', `${api}/${pkg}/edits/${edit}/tracks/${encodeURIComponent(track)}`, { signal: AbortSignal.timeout(60_000) });
-        const validCode = value => /^(?:[1-9]\d{0,9})$/.test(String(value)) && Number.isSafeInteger(Number(value));
-        if (observed?.track === track && Array.isArray(observed.releases) && Array.isArray(bundles?.bundles) && observed.releases.every(release => release && ['draft', 'inProgress', 'halted', 'completed'].includes(release.status) && Array.isArray(release.versionCodes) && release.versionCodes.length > 0 && release.versionCodes.every(validCode) && (release.status !== 'inProgress' || (typeof release.userFraction === 'number' && release.userFraction > 0 && release.userFraction < 1)))) {
+        const validCode = value => (typeof value === 'string' || typeof value === 'number') && /^(?:[1-9]\d{0,9})$/.test(String(value)) && Number.isSafeInteger(Number(value));
+        const validRelease = release => release && typeof release === 'object' && !Array.isArray(release)
+          && ['draft', 'inProgress', 'halted', 'completed'].includes(release.status)
+          && Array.isArray(release.versionCodes) && release.versionCodes.length > 0 && release.versionCodes.every(validCode)
+          && (['inProgress', 'halted'].includes(release.status)
+            ? typeof release.userFraction === 'number' && Number.isFinite(release.userFraction) && release.userFraction > 0 && release.userFraction < 1
+            : !Object.hasOwn(release, 'userFraction'));
+        if (observed?.track === track && Array.isArray(observed.releases) && observed.releases.every(validRelease)
+          && Array.isArray(bundles?.bundles) && bundles.bundles.every(bundle => bundle && typeof bundle === 'object' && !Array.isArray(bundle) && validCode(bundle.versionCode))) {
           const candidates = [];
           for (const release of observed.releases) {
             if (release.status !== 'completed') continue;

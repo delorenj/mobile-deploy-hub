@@ -7,6 +7,7 @@ A section is plain text read in a terminal: everything after its heading up to t
 ## v1.2.82
 
 - MOBI-79: Play ordering is best effort, not a guarantee: the bounded wait can expire or an older rerun can re-register after the check. If the package-wide maximum blocks the old code, the hub now reads the requested track and bundle listing inside the same edit. Only a strictly newer bundle on a completed release of that track counts as superseding it; draft, halted, partial rollout, malformed, missing or unreadable evidence keeps the existing typed failure. No old bundle is uploaded or retained on a superseded result. The receipt and completion report its planned and superseding codes, package, track and evidence.
+- Independent-review correction: bundle and track codes must be scalar, every release and bundle listing must be well-formed, and a completed release cannot carry a rollout fraction. A successful supersession survives an announce-only retry when the successful Android and Play receipts identify the same run and attempt; stale failure receipts never carry over.
 - No caller change. This section is a candidate for the next hub release, not a release or rollout.
 
 ## v1.2.81
