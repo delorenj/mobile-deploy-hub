@@ -1050,6 +1050,11 @@ So that I know the state of my devices from any browser where I am signed in (FR
 **When** they run
 **Then** they drive `parseStatus` and the board model with fixtures for each state — live, stale, hub down, Mac asleep, an older hub without `signals` — with no live hub (NFR-5).
 
+**Given** any holder or repo the page renders, on every surface (board, Hold actions, the signals strip and the history and capacity panel)
+**When** it renders
+**Then** each holder is shown exactly as the hub gave it, with no mapping to an agent, pane, project or the signed-in person's email, and the page reads only its own module, plus at most Holocene's existing pjangler read `GET /api/modules/projects` for a repo link, never a second project lookup (AD-66 Display, NFR-6)
+**And** because that read carries no repo identity and a project is never guessed from a repo name (HOLOC-70), a repo renders as given and links only to its own run (UX-DR11); a mounted-page test with holders shaped like panes, project ids and own-mapped hosts, and a source pin over every page module, hold this (added for DW-37 after the epic shipped; Holocene 64178c9, `display-contract.test.ts` and the mounted-page test in `deploy-hub-app.test.tsx`).
+
 ### Story 16.2: The signals strip
 
 As Jarad,

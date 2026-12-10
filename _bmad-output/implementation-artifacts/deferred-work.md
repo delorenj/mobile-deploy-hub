@@ -379,4 +379,4 @@ location: holocene apps/web/app (the Epic 16 page)
 source_spec: `spec-15-4-the-actor-is-the-authenticated-person-recorded-as-given.md`
 severity: low
 reason: AD-66 Display and Story 15.4's third AC are page-facing; the module side is pinned here (no read maps a holder, the module adds no project lookup, the existing read is GET /api/modules/projects in holocene apps/api/src/project-identity.ts:84). Epic 16 stories (epics-v1c.md 1018-1190) mention holders only for Job Hold rows ("shows its holder only") and never name the pjangler link.
-status: open
+status: done 2026-12-10
