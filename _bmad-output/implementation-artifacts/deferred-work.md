@@ -380,3 +380,19 @@ source_spec: `spec-15-4-the-actor-is-the-authenticated-person-recorded-as-given.
 severity: low
 reason: AD-66 Display and Story 15.4's third AC are page-facing; the module side is pinned here (no read maps a holder, the module adds no project lookup, the existing read is GET /api/modules/projects in holocene apps/api/src/project-identity.ts:84). Epic 16 stories (epics-v1c.md 1018-1190) mention holders only for Job Hold rows ("shows its holder only") and never name the pjangler link.
 status: done 2026-12-10
+
+### DW-38: The iPad touch fence checks supervisor liveness and then dispatches the WDA request in a separate step, and macOS identifies a process by a one-second `ps lstart`, so a supervisor that dies in that gap, or a same-second PID reuse on the Mac, can still precede one touch.
+origin: review 2026-12-10 (MOBI-66 close-out, adversarial verify)
+location: tools/device/ipad-wda.mjs:9-33 (readRunner/runnerFence, then wda's ctx.request); tools/device/ipad-safety.mjs:16-30 (alive, macOS ps fallback); tools/ci/lib/lock.mjs:650-663
+source_spec: MOBI-66 (fixed by 921b41e: an observed zombie, reaped or reused supervisor fails alive())
+severity: low
+reason: The original failure (a dead-but-unreaped supervisor authorizing touch) is closed whenever the zombie is observed. What is left is check-then-act: death between alive(supervisor) and the HTTP dispatch is not re-observed, and the runner child's own parent fence retires asynchronously. Closing it needs the request bound to the supervisor's lifetime (for example the supervisor as the only process that sends WDA input, holding a pidfd/kqueue NOTE_EXIT watch that aborts the request's signal) and a finer macOS start identity (proc_pidinfo pbi_start_tvsec+usec via a tiny helper, or ps -o etimes plus boot time).
+status: open
+
+### DW-39: Two recovery regressions do not discriminate what they name: the fsmonitor marker passes even if the app's config were loaded (raw cat-file never runs fsmonitor), and the absent-historical-archive refusal is pinned on bindRecovery but not in the entry-point refusal matrix.
+origin: review 2026-12-10 (MOBI-65 and MOBI-67 close-out, adversarial verify)
+location: tools/ci/recovery.test.mjs:645-675 (fsmonitor case), :232-261 (binding-failure matrix), :737-743 (Tower absent archive)
+source_spec: MOBI-65 (091d7ab: private bare GIT_DIR, restricted env, raw cat-file only), MOBI-67 (572df75, ccbbca9, a7f4668, 091d7ab)
+severity: low
+reason: The code is right: recovery.mjs:32-71 never loads the app repository's config and permits only raw cat-file by full SHA, and recovery.mjs:487-490 refuses before any provider read without bound, authenticated evidence. The tests would still pass under a regression that loaded app config for a command that does honour it, or that reached the adapter before the absent-archive refusal. Fix: assert the child git sees no app-repo config (for example a `git config --show-origin --list` probe through the same runner must list nothing from the app's .git/config), and add the absent-archive case to the matrix that proves no adapter/provider access.
+status: open
