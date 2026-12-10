@@ -730,6 +730,9 @@ test('the document pins the Holocene module and its mirrored routes', () => {
   assert.match(section, /actor's `holder` is the `X-Forwarded-User` header set by the edge's google-auth, recorded verbatim/, 'identity header and verbatim actor');
   assert.match(section, /write without a usable header is refused 403 `MDH_NO_IDENTITY` and never forwarded; reads stay open/, 'identity refusal and open reads');
   assert.match(section, /release rather than force-release is the module's `ownHolders` config, never a hub rule; the hub has no holder check/, 'ownership is module configuration, not hub authority');
+  assert.match(section, /Each module call class has its own bound, and the browser closing never aborts a forwarded write/, 'class bounds and browser disconnect');
+  assert.match(section, /write that times out after it was sent answers 504 `MDH_UNKNOWN`, meaning it may have applied \(the `HUB_API_UNKNOWN` meaning\); a page client must resolve it from the board and never repeat it/, 'ambiguous writes');
+  assert.match(section, /page mints a fresh `l-` or `e-` id before each submit and the module forwards it unchanged, so a repeat of the same id and holder can never take a second Lease/, 'fresh lease ids');
   assert.match(section, /holder is never mapped to an agent, pane or project/, 'holders are not mapped');
   assert.match(section, /module answers the signed-in holder and the holders `ownHolders` maps to it at its own identity read, `\/api\/modules\/mobile-deploy-hub\/identity`, as `\{holder, own\}` \(`holder` null and `own` empty without an identity\), never calling the hub/, 'module identity read');
 });
