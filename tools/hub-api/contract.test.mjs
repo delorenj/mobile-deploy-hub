@@ -727,6 +727,11 @@ test('the document pins the Holocene module and its mirrored routes', () => {
   assert.match(section, /Reservation cancel names its lock by `name`/);
   assert.match(section, /forwards `why` as given/);
   assert.match(section, /Hub problems pass through unchanged/);
+  assert.match(section, /actor's `holder` is the `X-Forwarded-User` header set by the edge's google-auth, recorded verbatim/, 'identity header and verbatim actor');
+  assert.match(section, /write without a usable header is refused 403 `MDH_NO_IDENTITY` and never forwarded; reads stay open/, 'identity refusal and open reads');
+  assert.match(section, /release rather than force-release is the module's `ownHolders` config, never a hub rule; the hub has no holder check/, 'ownership is module configuration, not hub authority');
+  assert.match(section, /holder is never mapped to an agent, pane or project/, 'holders are not mapped');
+  assert.match(section, /module answers the signed-in holder and the holders `ownHolders` maps to it at its own identity read, `\/api\/modules\/mobile-deploy-hub\/identity`, as `\{holder, own\}` \(`holder` null and `own` empty without an identity\), never calling the hub/, 'module identity read');
 });
 
 // Story 11.10 (AD-57, AD-58, AD-59, AD-64): every additive field Epic 11 ships has a dated note at the top of the document, and so has the Story 11.9
