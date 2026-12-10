@@ -2,12 +2,12 @@
 // it compiles. Everything runs against a temp HUB_LOCK_DIR/HUB_EVENT_DIR with an injected clock and policy; no device, no host state.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { RESERVABLE, acquireLease, holdsOf, listLocks, liveLease, listReservations, queueView, readOwner, releaseLease, reserve, runKey, withLock } from './lib/lock.mjs';
+import { RESERVABLE, acquireLease, acquirePool, holdsOf, listLocks, liveLease, listReservations, queueView, readOwner, releaseLease, reserve, runKey, withLock } from './lib/lock.mjs';
 import { readEvents } from './lib/events.mjs';
 import { loadPolicy } from './lib/policy.mjs';
 import { hermetic } from './test-fixtures.mjs';
@@ -600,5 +600,124 @@ test('a delivery goes onto the ticket and the request, acquire, timeout and rele
     for (const bad of [{}, { repo: 'x', run: '5', version: '1.0.0' }, { ...delivery, run: 5 }, { ...delivery, version: 'bad version' }, { ...delivery, extra: 1 }, 'x', []]) {
       await assert.rejects(withLock('adb', async () => {}, { env: f.env, log: f.log, delivery: bad }), /bad delivery/);
     }
+  } finally { f.cleanup(); }
+});
+
+// ---------------------------------------------------------------------------------------------------- MOBI-55: a dead holder behind its own Reservation
+
+// A pid that was alive a moment ago on this host and is not now: a run cancelled while it held the lock.
+const deadPid = () => spawnSync(process.execPath, ['-e', '']).pid;
+// The job lock a cancelled run left behind: its pid is dead on this host, so the lock reads `holder-gone`. Its own Reservation
+// is still first in line, and that Reservation's grace cannot start while a lock exists. Before MOBI-55 every acquirer saw the
+// head Reservation blocking, never judged the lock, and waited until its deadline (run 46324029045: 13 min, HUB_LOCK_TIMEOUT).
+const deadHolder = (f, name = 'adb', run = 5) => {
+  const path = join(f.root, `locks/${name}.lock`);
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, 'owner.json'), JSON.stringify({ pid: deadPid(), host: hostname(), repo: 'delorenj/example', run: String(run), started_at: new Date(f.clock.at).toISOString(), kind: 'job' }));
+  return path;
+};
+const reclaimThenGrace = f => {
+  const names = events(f).map(event => event.event);
+  const reclaim = names.indexOf('reclaim');
+  assert.ok(reclaim >= 0, `the dead holder's lock is reclaimed: ${names}`);
+  assert.equal(events(f)[reclaim].reason, 'holder-gone');
+  assert.ok(names.indexOf('grace') > reclaim, `the grace starts once the lock is free: ${names}`);
+  assert.ok(f.logs.some(line => line.startsWith('HUB_LOCK_RECLAIMED adb')), f.logs.join('\n'));
+};
+
+test('MOBI-55: a job behind a dead holder\'s lock and its head Reservation reclaims the lock, waits out the grace and is served', async () => {
+  const f = fixture();
+  try {
+    take(f, f.runEnv(5));
+    deadHolder(f);
+    f.clock.at += 1000;
+    const sleep = async ms => { f.clock.at += ms; };
+    const got = [];
+    await withLock('adb', async () => { got.push('run 6'); }, { env: f.runEnv(6, 'android'), log: f.log, pollMs: 30_000, timeoutMs: 30 * MIN, now: f.now, sleep, timers: fakeTimers() });
+    assert.deepEqual(got, ['run 6']);
+    reclaimThenGrace(f);
+    const acquire = events(f).find(event => event.event === 'acquire');
+    assert.ok(acquire.waited_ms >= 10 * MIN && acquire.waited_ms <= 11 * MIN, `waited the grace and no longer: ${acquire.waited_ms}`);
+  } finally { f.cleanup(); }
+});
+
+test('MOBI-55: a Lease behind a dead holder\'s lock and its head Reservation reclaims the lock, waits out the grace and is served', async () => {
+  const f = fixture();
+  try {
+    take(f, f.runEnv(5));
+    deadHolder(f);
+    f.clock.at += 1000;
+    const sleep = async ms => { f.clock.at += ms; };
+    const got = await acquireLease('adb', { holder: 'agent-a', why: 'proof', forMs: MIN, waitMs: 30 * MIN, id: 'patient', env: f.plain, log: f.log, now: f.now, sleep, pollMs: 60_000 });
+    assert.equal(got.lease_id, 'patient');
+    assert.ok(Date.parse(got.started_at) >= T0 + 10 * MIN && Date.parse(got.started_at) <= T0 + 12 * MIN, got.started_at);
+    reclaimThenGrace(f);
+  } finally { f.cleanup(); }
+});
+
+test('MOBI-55: a Pool request whose only free member has a dead holder\'s lock and head Reservation reclaims it and is served after the grace', async () => {
+  const f = fixture();
+  try {
+    take(f, f.runEnv(5));
+    deadHolder(f);
+    // the other member is held by a live Lease for the whole wait
+    await acquireLease('s24', { holder: 'agent-z', why: 'busy', forMs: 120 * MIN, id: 'busy', env: f.plain, log: f.log, now: f.now });
+    f.clock.at += 1000;
+    const sleep = async ms => { f.clock.at += ms; };
+    const got = await acquirePool('phone', ['s24', 'adb'], { holder: 'pooler', why: 'any phone', forMs: MIN, waitMs: 30 * MIN, id: 'pooled', env: f.plain, log: f.log, now: f.now, sleep, pollMs: 60_000 });
+    assert.equal(got.name, 'adb');
+    assert.equal(got.record.lease_id, 'pooled');
+    assert.ok(Date.parse(got.record.started_at) >= T0 + 10 * MIN && Date.parse(got.record.started_at) <= T0 + 12 * MIN, got.record.started_at);
+    reclaimThenGrace(f);
+  } finally { f.cleanup(); }
+});
+
+test('MOBI-55: a live holder behind its head Reservation is never reclaimed; the waiter still times out on it', async () => {
+  const f = fixture();
+  try {
+    take(f, f.runEnv(5));
+    mkdirSync(f.lock);
+    writeFileSync(join(f.lock, 'owner.json'), JSON.stringify({ pid: process.pid, host: hostname(), repo: 'delorenj/example', run: '5', started_at: new Date(T0).toISOString(), kind: 'job' }));
+    f.clock.at += 1000;
+    const sleep = async ms => { f.clock.at += ms; };
+    await assert.rejects(acquireLease('adb', { holder: 'agent-a', why: 'proof', forMs: MIN, waitMs: 20 * MIN, id: 'patient', env: f.plain, log: f.log, now: f.now, sleep, pollMs: 60_000 }), error => error.code === 'HUB_LOCK_TIMEOUT');
+    assert.ok(existsSync(join(f.lock, 'owner.json')), 'the live holder keeps its lock');
+    assert.equal(events(f).filter(event => event.event === 'reclaim' || event.event === 'grace').length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('MOBI-55: behind a head Reservation a live job past staleMs (`too-old`) is not reclaimed; that guess waits for the free-lock path', async () => {
+  const f = fixture();
+  try {
+    take(f, f.runEnv(5));
+    mkdirSync(f.lock);
+    writeFileSync(join(f.lock, 'owner.json'), JSON.stringify({ pid: process.pid, host: hostname(), repo: 'delorenj/example', run: '5', started_at: new Date(T0).toISOString(), kind: 'job' }));
+    f.clock.at += 1000;
+    const sleep = async ms => { f.clock.at += ms; };
+    // the lock was made an hour before the clock and staleMs is one minute: the live holder reads too-old, and the head
+    // Reservation still blocks
+    utimesSync(f.lock, (T0 - 60 * MIN) / 1000, (T0 - 60 * MIN) / 1000);
+    await assert.rejects(acquireLease('adb', { holder: 'agent-a', why: 'proof', forMs: MIN, waitMs: 20 * MIN, id: 'patient', env: f.plain, log: f.log, now: f.now, sleep, pollMs: 60_000, staleMs: MIN }), error => error.code === 'HUB_LOCK_TIMEOUT');
+    assert.ok(existsSync(join(f.lock, 'owner.json')), 'the live holder keeps its lock');
+    assert.equal(events(f).filter(event => event.event === 'reclaim').length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('MOBI-55: a try (no wait) behind a dead holder\'s lock and its head Reservation answers busy and writes nothing; the next wait reclaims', async () => {
+  const f = fixture();
+  try {
+    take(f, f.runEnv(5));
+    deadHolder(f);
+    f.clock.at += 1000;
+    const before = events(f).length;
+    await assert.rejects(acquireLease('adb', { holder: 'agent-a', why: 'probe', forMs: MIN, id: 'probe', env: f.plain, log: f.log, now: f.now }), error => error.code === 'HUB_LOCK_TIMEOUT');
+    await assert.rejects(acquirePool('phone', ['adb'], { holder: 'pooler', why: 'probe', forMs: MIN, id: 'probe-pool', env: f.plain, log: f.log, now: f.now }), error => error.code === 'HUB_LOCK_TIMEOUT');
+    await assert.rejects(withLock('adb', async () => {}, { env: f.runEnv(6), log: f.log, timeoutMs: 0, now: f.now, timers: fakeTimers() }), error => error.code === 'HUB_LOCK_TIMEOUT');
+    assert.ok(existsSync(join(f.lock, 'owner.json')), 'a try leaves the lock where it is');
+    assert.deepEqual(events(f).slice(before).filter(event => event.event === 'reclaim' || event.event === 'grace'), []);
+    const sleep = async ms => { f.clock.at += ms; };
+    const got = await acquireLease('adb', { holder: 'agent-a', why: 'proof', forMs: MIN, waitMs: 30 * MIN, id: 'patient', env: f.plain, log: f.log, now: f.now, sleep, pollMs: 60_000 });
+    assert.equal(got.lease_id, 'patient');
+    reclaimThenGrace(f);
   } finally { f.cleanup(); }
 });

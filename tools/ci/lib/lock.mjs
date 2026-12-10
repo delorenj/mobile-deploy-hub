@@ -335,6 +335,24 @@ function retire(name, path, judged, { as = null, reason = null, fields = {}, env
   return true;
 }
 
+// MOBI-55: a waiter judges the lock even while a blocker stands ahead of it. A run cancelled while it held the lock leaves its
+// lock and its own Reservation behind; that Reservation blocks until its grace is over, and the grace never starts while a lock
+// exists (startGrace). Without this every waiter sat behind the dead holder until its own deadline (run 46324029045: 13 min,
+// HUB_LOCK_TIMEOUT) or the Reservation's ceiling. Only a holder proven gone is retired here: a dead pid on this host
+// (`holder-gone`), a Lease past its expiry (`expired`) or a lock never finished (`abandoned`). `too-old` is an age guess that a
+// live job over staleMs (or one on another host) also reads, so behind a blocker it waits for the free-lock path; `gone` (no
+// lock) has nothing to retire. Only a wait calls this: a try (no wait) writes nothing when busy (hub-api-contract, POST
+// /leases). True when this caller retired the lock.
+const PROVEN_GONE = new Set(['holder-gone', 'expired', 'abandoned']);
+function reclaimBehind(name, path, { now, staleMs, host, hostId, startOf, env, log, beforeRetire }) {
+  const owner = readOwner(path);
+  const verdict = staleness(path, owner, { now, staleMs, host, hostId, startOf });
+  if (!PROVEN_GONE.has(verdict)) return false;
+  if (!retire(name, path, owner, { as: 'reclaim', reason: verdict, env, now, log, hostId, beforeRetire })) return false;
+  log(`HUB_LOCK_RECLAIMED ${name} from ${describe(owner)}`);
+  return true;
+}
+
 // A deploy job's or the catch-up's hold of a host lock. A Queued name (AD-4) joins the FIFO as a `job` or `hub-job` ticket
 // and is served in order through queueView; every other name (s3-*, s3-index, emulator-reaper) is the bare mkdir path with no
 // ticket and no event. Either way a wait that runs out throws code HUB_LOCK_TIMEOUT with a message that starts
@@ -1459,6 +1477,7 @@ export async function acquirePool(pool, members, {
             return null;
           }
         }
+        if (!tryOnly) reclaimBehind(name, path, { now, staleMs, host, hostId, startOf, env, log });
         startGrace(name, current, { env, now, hostId });
         states.set(name, 'held');
         holds.set(name, { owner: readOwner(path), blockers });
@@ -1658,6 +1677,7 @@ async function queuedLock(name, fn, { env, timeoutMs, pollMs, staleMs, log, slee
         }
       }
       if (blockers.length > 0) {
+        if (!tryOnly) reclaimBehind(name, path, { now, staleMs, host, hostId, startOf, env, log, beforeRetire });
         startGrace(name, current, { env, now, hostId, own: tryOnly ? reserved?.key ?? null : null });
         const owner = readOwner(path);
         yieldTo(owner);
@@ -1838,6 +1858,7 @@ export async function acquireLease(name, {
         }
       }
       if (blockers.length > 0) {
+        if (!tryOnly) reclaimBehind(name, path, { now, staleMs, host, hostId, startOf, env, log, beforeRetire });
         startGrace(name, current, { env, now, hostId });
         if (now() >= deadline) { const owner = readOwner(path); throw timedOut(`${heldText(name, owner, blockers, `lease ${lease_id}`)}; gave up after ${Math.round(waitMs / 1000)}s`, owner); }
         report(readOwner(path), blockers);
