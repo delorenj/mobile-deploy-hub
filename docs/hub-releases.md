@@ -5,6 +5,11 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
 
+
+## v1.2.84
+
+- Fixed: the Android launch smoke and the catch-up gave each adb call 2 s, and `dumpsys` over wireless adb on the S26 took longer, which failed Tower's first real deploy on v1.2.83 after the build itself had passed. Each call now gets 8 s, with an overall cap of 60 s.
+
 ## v1.2.83
 
 - Changed: `completion.lane_unavailable` is `skip`. An offline or over-budget Mac no longer refuses the whole real deploy: the iOS lane is skipped, Android ships, and TestFlight stays owed until the next real deploy with the Mac home. Reason: Tower went six days without a household build because the Mac was asleep (owner, 2026-12-10). `--platform android` on a store app is still refused.

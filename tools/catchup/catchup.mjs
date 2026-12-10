@@ -40,7 +40,7 @@ import { createAdb, findPhone } from '../ci/lib/adb.mjs';
 import { apkIdentity, verifySigner } from '../ci/lib/android.mjs';
 import { sanitizeReason } from '../ci/lib/announce.mjs';
 import { loadDevices } from '../ci/lib/devices.mjs';
-import { launchSmoke } from '../ci/lib/launch-smoke.mjs';
+import { launchSmoke, smokeOperationMs } from '../ci/lib/launch-smoke.mjs';
 import { createDevicectl, createIpad } from '../ci/lib/devicectl.mjs';
 import { runBounded } from '../ci/lib/exec.mjs';
 import { devicesForApp, findAndroid, targetEnv } from '../ci/lib/android-target.mjs';
@@ -796,12 +796,12 @@ async function qaProof(ctx, phone, adb, item, id, message, kind = 'installed') {
     const paths = phone.users.map(user => adb.baseApk(id, item.block.package, user));
     if (paths.some(path => !path)) throw stageError('verify', 'a QA user has no installed APK');
     const perUser = phone.users.length > 1 ? qaInstallUsers(
-      adb.smokeCall(id, ['shell', 'dumpsys', 'package', '--checkin', item.block.package], 2000),
-      adb.smokeCall(id, ['shell', 'dumpsys', 'package', item.block.package], 2000), item.block.package, phone.users,
+      adb.smokeCall(id, ['shell', 'dumpsys', 'package', '--checkin', item.block.package], smokeOperationMs),
+      adb.smokeCall(id, ['shell', 'dumpsys', 'package', item.block.package], smokeOperationMs), item.block.package, phone.users,
     ) : null;
     return paths.map((path, index) => {
       if (adb.sha256(id, path) !== item.block.sha256) throw stageError('verify', 'QA installed APK bytes changed during proof');
-      const stat = adb.smokeCall(id, ['shell', 'stat', '-c', '%d:%i:%s:%y:%z', path], 2000).trim();
+      const stat = adb.smokeCall(id, ['shell', 'stat', '-c', '%d:%i:%s:%y:%z', path], smokeOperationMs).trim();
       if (!/^\d+:\d+:\d+:.+:.+$/.test(stat)) throw stageError('verify', 'installed APK generation unavailable');
       return { path, stat, user: perUser?.[index] ?? null };
     });
@@ -812,7 +812,7 @@ async function qaProof(ctx, phone, adb, item, id, message, kind = 'installed') {
   let proved = same && Array.isArray(prior.proved_users) ? prior.proved_users.filter(user => phone.users.includes(user)) : [];
   let active = phone.users[0];
   if (phone.users.length > 1) {
-    const raw = adb.smokeCall(id, ['shell', 'am', 'get-current-user'], 2000).trim();
+    const raw = adb.smokeCall(id, ['shell', 'am', 'get-current-user'], smokeOperationMs).trim();
     if (!/^\d+$/.test(raw)) throw stageError('verify', 'Android foreground user unavailable');
     active = Number(raw);
     if (!phone.users.includes(active) || proved.includes(active)) return outcome(item, 'android', 'idle', { message: `waiting for an unproved allowed user on ${phone.name} to become foreground` });

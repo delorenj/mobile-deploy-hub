@@ -4,8 +4,8 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as sleepDefault } from 'node:timers/promises';
 
 export const observationMs = 8000;
-export const smokeOperationMs = 2000;
-export const smokeMaximumMs = 30000;
+export const smokeOperationMs = 8000;
+export const smokeMaximumMs = 60000;
 const componentPattern = /^[A-Za-z][\w.]*\/[A-Za-z0-9_.$]+$/;
 const pkgPattern = /^[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)+$/;
 const oneLine = value => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 250);

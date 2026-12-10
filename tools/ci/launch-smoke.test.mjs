@@ -50,7 +50,7 @@ test('healthy process observes full window and restores launcher or another app 
     assert.equal((await f.run()).status, 'passed');
     assert.equal(f.elapsed(), observationMs);
     assert.ok(f.calls.some(c => c.args.join(' ').includes(`--user 0 -n ${prior}`)));
-    assert.ok(f.calls.every(c => c.id === 'emulator-5554' && c.timeout <= 2000));
+    assert.ok(f.calls.every(c => c.id === 'emulator-5554' && c.timeout <= 8000));
   }
 });
 
