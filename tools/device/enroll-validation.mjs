@@ -2,7 +2,7 @@
 // Handles device identity verification, validation, and security checks
 
 import { runBounded } from '../ci/lib/exec.mjs';
-import { adbPath } from '../ci/lib/adb.mjs';
+import { adbPath, idMatchesSerial, parseDeviceList } from '../ci/lib/adb.mjs';
 
 // Device identity validation schema
 export const IDENTITY_SCHEMA = {
@@ -119,8 +119,15 @@ export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPa
     
     // Only verify serial for now (UDID would require different approach)
     if (identity.serial) {
+      // The adb id that is this phone: its serial over USB, `adb-<serial>-<suffix>` over Wireless debugging (ci/lib/adb.mjs). A list
+      // that cannot be read leaves the serial itself, and the getprop below answers for it.
+      let target = identity.serial;
+      try {
+        const attached = parseDeviceList(await run(adb, ['devices'], { timeout: 10_000, env })).filter(device => device.state === 'device');
+        target = attached.find(device => device.id === identity.serial)?.id ?? attached.find(device => idMatchesSerial(device.id, identity.serial))?.id ?? identity.serial;
+      } catch { /* the getprop below reports an adb that cannot answer */ }
       // Get device properties via ADB
-      const properties = await run(adb, ['-s', identity.serial, 'shell', 'getprop'], { timeout: 10_000, env });
+      const properties = await run(adb, ['-s', target, 'shell', 'getprop'], { timeout: 10_000, env });
       
       // Parse properties
       const modelMatch = properties.match(/\[ro.product.model\]:\s*\[(.+)\]/);

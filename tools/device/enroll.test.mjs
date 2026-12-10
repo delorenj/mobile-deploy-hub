@@ -152,7 +152,13 @@ test('MOBI-8: verifyDeviceIdentity reads one phone by serial (read-only getprop)
   const env = { HUB_ADB: '/fake/adb' };
   const ok = await verifyDeviceIdentity({ serial: 'QAENROLL001', model: 'SM-S948U' }, { env, run });
   assert.deepEqual([ok.verified, ok.details.model, ok.details.manufacturer, ok.errors], [true, 'SM-S948U', 'Samsung', []]);
-  assert.deepEqual(calls, [['/fake/adb', '-s', 'QAENROLL001', 'shell', 'getprop']]);
+  assert.deepEqual(calls, [['/fake/adb', 'devices'], ['/fake/adb', '-s', 'QAENROLL001', 'shell', 'getprop']]);
+  // Over Wireless debugging the adb id embeds the serial: the read goes to that id, never to a serial adb does not know.
+  const wireless = [];
+  const overWifi = async (command, args) => { wireless.push(args); return args[0] === 'devices'
+    ? 'List of devices attached\nadb-OTHER1-x._adb-tls-connect._tcp\tdevice\nadb-QAENROLL001-NGdiLU._adb-tls-connect._tcp\tdevice\n' : GETPROP; };
+  assert.equal((await verifyDeviceIdentity({ serial: 'QAENROLL001', model: 'SM-S948U' }, { env, run: overWifi })).verified, true);
+  assert.deepEqual(wireless.at(-1), ['-s', 'adb-QAENROLL001-NGdiLU._adb-tls-connect._tcp', 'shell', 'getprop']);
   const wrongModel = await verifyDeviceIdentity({ serial: 'QAENROLL001', model: 'Pixel 7' }, { env, run });
   assert.deepEqual([wrongModel.verified, wrongModel.errors], [false, ['model mismatch: expected Pixel 7, detected SM-S948U']]);
   const silent = await verifyDeviceIdentity({ serial: 'QAENROLL001' }, { env, run: async () => '' });
