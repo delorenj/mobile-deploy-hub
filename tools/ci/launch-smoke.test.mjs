@@ -29,7 +29,7 @@ function fixture(options = {}) {
     if (cmd.startsWith('logcat ')) {
       logReads++;
       if (options.timeout && logReads === 2) { clock = 27000; throw new Error('adb timed out'); }
-      return logReads === 1 ? (options.stale ?? '') : (finalCrash ? fatal : options.afterLogs && logReads < options.afterLogs ? '' : (options.log ?? ''));
+      return logReads === 1 ? (options.stale ?? '') : (finalCrash ? fatal : options.transientFatal && logReads === 3 ? fatal.split('\n')[0] : options.afterLogs && logReads < options.afterLogs ? '' : (options.log ?? ''));
     }
     if (cmd.includes('am start')) return options.refuse && cmd.includes(`${pkg}/.Main`) ? 'Error: Activity not started' : (cmd.includes(`${pkg}/.Main`) && options.start !== undefined ? options.start : 'Status: ok');
     if (cmd === `shell pidof ${pkg}`) {
@@ -119,6 +119,17 @@ test('malformed braced and different hosting components are not joined', async (
   for (const bad of [event.replace('{io.', '{{io.'), event.replace('Main}', 'Main}}'), event.replace('activity,', 'service,'), event.replace('/.Main}', '/.Other}')]) {
     await assert.rejects(fixture({ eventAfter: bad, log: fatal, noFocus: true, start: 'Status: timeout' }).run(), error => !error.crashed);
   }
+});
+
+test('incomplete PID-joined fatal never passes or invents a throwable', async () => {
+  const header = fatal.split('\n')[0];
+  for (const afterLogs of [undefined, 5]) {
+    await assert.rejects(fixture({ log: header, afterLogs }).run(), error => !error.crashed && !error.exception && /no readable throwable/.test(error.message));
+  }
+  await assert.rejects(fixture({ transientFatal: true }).run(), error => !error.crashed && !error.exception && /no readable throwable/.test(error.message));
+  for (const log of [header.replaceAll('10123', '10124'), header.replaceAll('42', '43')]) assert.equal((await fixture({ log }).run()).status, 'passed');
+  assert.equal(firstCrash([header], pkg, uid), null, 'unjoined header cannot identify a process');
+  assert.equal(firstCrash([header], pkg, uid, 42).unreadable, true);
 });
 
 test('custom Throwable and unreadable attributable fatal cannot pass', async () => {

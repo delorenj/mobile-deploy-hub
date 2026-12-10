@@ -38,8 +38,8 @@ export function firstCrash(lines, pkg, uid, expectedPid = null) {
     const parsedUid = /^\d+$/.test(owner) ? Number(owner) : userId ? Number(userId[1]) * 100000 + 10000 + Number(userId[2]) : NaN;
     if (parsedUid !== uid || (expectedPid !== null && String(expectedPid) !== pid)) continue;
     if (/^FATAL EXCEPTION:/.test(message)) {
-      if (current?.process) return { pid: Number(current.pid), unreadable: true };
-      current = { pid, process: false }; continue;
+      if (current && (current.process === true || (current.process === null && expectedPid !== null))) return { pid: Number(current.pid), unreadable: true };
+      current = { pid, process: null }; continue;
     }
     if (!current || current.pid !== pid) continue;
     const process = /^Process:\s*([^,]+),\s*PID:\s*(\d+)/.exec(message);
@@ -50,7 +50,7 @@ export function firstCrash(lines, pkg, uid, expectedPid = null) {
       if (text) return { pid: Number(pid), unreadable: true };
     }
   }
-  return current?.process ? { pid: Number(current.pid), unreadable: true } : null;
+  return current && (current.process === true || (current.process === null && expectedPid !== null)) ? { pid: Number(current.pid), unreadable: true } : null;
 }
 
 const fatalFault = crash => crash.unreadable ? fault('attributable fatal exception has no readable throwable header') : Object.assign(fault(crash.exception), { crashed: true, exception: crash.exception });
