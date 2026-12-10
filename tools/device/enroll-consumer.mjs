@@ -3,8 +3,8 @@
 // handler as `hub-device enroll` (tools/device/enroll.mjs: adb readback first, then the Registry's one writer, the Hub API), and answers on
 // `bloodbank.rpy.project.device.enroll`. Contract: bloodbank schemas/bloodbank/project/device.enroll.json and docs/event-naming.md.
 //
-// Scope is authorized-only: the phone must already be authorized for adb on this host. No pairing code or secret ever arrives (the payload
-// is closed, and a field outside it is answered invalid_request without being written anywhere); the pairing journey is MOBI-82. iOS is
+// Scope is authorized-only: the phone must already be authorized for adb on this host. Pairing fields and secret references as separate
+// fields are refused; permitted string values cannot be generically classified for secrets. Pairing is MOBI-82. iOS is
 // answered unavailable before any adb call or Registry read.
 //
 // Delivery: one command at a time. The journal (enroll-journal.mjs) records each command before the consumer acts and its outcome before
@@ -13,7 +13,7 @@
 // state, a fact's per command and type), so one published twice across a crash is deduplicated by JetStream (Nats-Msg-Id) or by its
 // reader. The Registry add carries the command_id as its request_id: a crash after the add is found again by that id, before any adb
 // call, and asking the add again answers the same record. The message is acked only after its terminal reply is acknowledged; a bus
-// failure naks it for a later retry, with no delivery limit (a reply is owed however long the bus is down). A command older than
+// failure naks it for a later retry, with no delivery limit while the command remains in the seven-day stream. A command older than
 // COMMAND_MAX_AGE_MS is answered failed/expired and not run (docs/command-staleness.md in bloodbank). A command reusing a known
 // command_id with other content changes nothing: the first one's answer stands, and the reuse is logged and acked.
 //
@@ -73,7 +73,7 @@ export function fingerprint(envelope) {
 // another type) is poison: terminated and logged, since a reply could not be built for it.
 export function poisonOf(envelope) {
   if (envelope === null || typeof envelope !== 'object' || Array.isArray(envelope)) return 'the message is not a JSON object';
-  if (envelope.type !== TYPE || envelope.kind !== 'command') return `type ${oneLine(envelope.type)} kind ${oneLine(envelope.kind)} is not a ${TYPE} command`;
+  if (envelope.type !== TYPE || envelope.kind !== 'command') return `message is not a ${TYPE} command`;
   if (typeof envelope.command_id !== 'string' || !UUID.test(envelope.command_id)) return 'command_id is not a uuid';
   if (typeof envelope.idempotency_key !== 'string' || !UUID.test(envelope.idempotency_key)) return 'idempotency_key is not a uuid';
   if (typeof envelope.correlationid !== 'string' || !UUID.test(envelope.correlationid)) return 'correlationid is not a uuid';
@@ -95,9 +95,22 @@ function refusal(envelope, { now, hostKey }, started) {
   const sent = typeof envelope.time === 'string' && RFC3339.test(envelope.time) ? Date.parse(envelope.time) : NaN;
   if (!Number.isFinite(sent)) return failed('invalid_request', 'the command time is missing or not an RFC 3339 date-time', false);
   if (!started && now() - sent > COMMAND_MAX_AGE_MS) return failed('expired', `the command is ${Math.round((now() - sent) / 1000)} s old; this hub acts on one at most ${COMMAND_MAX_AGE_MS / 1000} s old, so send it again`, true);
+  const fields = {
+    model: [128, /^[A-Za-z0-9\s_-]+$/], serial: [128, /^[A-Za-z0-9]+$/], udid: [128, /^[A-Za-z0-9-]+$/],
+    host: [120, /^[A-Za-z0-9_.-]+$/], requested_by: [120, /^[A-Za-z0-9_.@:-]+$/],
+    display_name: [80, /^[^\u0000-\u001f\u007f]+$/], why: [200, /^[^\u0000-\u001f\u007f]+$/],
+  };
+  for (const [key, [max, pattern]] of Object.entries(fields)) {
+    const value = data[key];
+    if ((key === 'requested_by' && value === undefined) || (value !== undefined && (typeof value !== 'string' || value.length > max || !pattern.test(value)))) {
+      return failed('invalid_request', `invalid data.${key}`, false);
+    }
+  }
+  if (data.platform === 'android' && data.udid !== undefined) return failed('invalid_request', 'android cannot include udid', false);
+  if (data.platform === 'ios' && data.serial !== undefined) return failed('invalid_request', 'ios cannot include serial', false);
   if (data.platform === 'ios') return unavailable('platform_unavailable', 'iOS enrollment is not available on this hub');
   if (data.platform !== 'android') return failed('invalid_request', 'platform must be android or ios', false);
-  if (data.host !== undefined && data.host !== hostKey) return unavailable('host_unavailable', `this consumer enrolls devices on ${hostKey}, not ${oneLine(data.host)}`);
+  if (data.host !== undefined && data.host !== hostKey) return unavailable('host_unavailable', 'this consumer cannot enroll devices on the requested host');
   for (const key of ['serial', 'model', 'requested_by']) {
     if (typeof data[key] !== 'string' || data[key] === '') return failed('invalid_request', `an android enrollment needs data.${key}`, false);
   }
@@ -113,21 +126,21 @@ function registryOutcome(error, envelope, { registryList, now }) {
   if (error?.code === 'HUB_REGISTRY_DUPLICATE') {
     const value = data[error.reason];
     const holder = (() => { try { return registryList().find(record => record.id === error.holder); } catch { return undefined; } })();
-    const facts = typeof value === 'string' && typeof error.holder === 'string' ? [{
+    const facts = ['serial', 'udid'].includes(error.reason) && typeof value === 'string' && holder && holder.id === error.holder ? [{
       type: COLLISION,
       data: {
         device_name: data.device_name, timestamp: new Date(now()).toISOString(),
         collisions: [{ type: error.reason, value, existing_device_id: error.holder, ...(holder?.name ? { existing_device_name: holder.name } : {}), severity: 'conflict' }],
       },
     }] : [];
-    return { outcome: failed('registry_collision', error.message, false), facts };
+    return { outcome: failed('registry_collision', 'the Registry reports an identity collision', false), facts };
   }
-  if (error?.code === 'HUB_REGISTRY_NAME') return { outcome: failed('registry_refused', error.message, false), facts: [] };
-  if (error?.code === 'HUB_USAGE') return { outcome: failed('invalid_request', error.message, false), facts: [] };
+  if (error?.code === 'HUB_REGISTRY_NAME') return { outcome: failed('registry_refused', 'the Registry refused the device name', false), facts: [] };
+  if (error?.code === 'HUB_USAGE') return { outcome: failed('invalid_request', 'the Registry refused the request', false), facts: [] };
   if (error?.code === 'HUB_API_DOWN' || error?.code === 'HUB_API_UNKNOWN' || error?.code === 'HUB_API_RESTARTING') {
     return { outcome: failed('registry_unavailable', `the Registry did not answer (${error.code})`, true), facts: [] };
   }
-  return { outcome: failed('internal', `the hub failed: ${error?.message ?? error}`, true), facts: [] };
+  return { outcome: failed('internal', 'the hub could not complete enrollment', true), facts: [] };
 }
 
 const enrolledFact = (resource, now) => {
@@ -163,11 +176,11 @@ async function run(envelope, deps) {
     }
     return registryOutcome(error, envelope, deps);
   }
-  if (result.outcome === 'invalid') return { outcome: failed('invalid_request', result.problems.join('; '), false), facts: [] };
+  if (result.outcome === 'invalid') return { outcome: failed('invalid_request', 'the enrollment request is invalid', false), facts: [] };
   if (result.outcome === 'unverified') {
     const errors = result.verification.errors ?? [];
     const mismatch = errors.some(error => /mismatch/.test(error));
-    return { outcome: failed(mismatch ? 'identity_mismatch' : 'device_unreachable', errors.join('; ') || 'the phone did not read back', !mismatch), facts: [] };
+    return { outcome: failed(mismatch ? 'identity_mismatch' : 'device_unreachable', mismatch ? 'device identity did not match' : 'device identity could not be read', !mismatch), facts: [] };
   }
   if (result.outcome === 'already') {
     const ours = result.resource.request_id === requestId;
@@ -256,9 +269,9 @@ export async function handle(envelope, deps) {
       journal.put(id, entry);
     }
     return { verdict: 'ack', why: entry.reply.data.state };
-  } catch (error) {
-    log(`HUB_ENROLL_RETRY ${id}: ${oneLine(error?.message ?? error)}`);
-    return { verdict: 'nak', delayMs: RETRY_MS, why: oneLine(error?.message ?? error) };
+  } catch {
+    log(`HUB_ENROLL_RETRY ${id}: processing or publication failed`);
+    return { verdict: 'nak', delayMs: RETRY_MS, why: 'processing or publication failed' };
   }
 }
 

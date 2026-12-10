@@ -55,7 +55,8 @@ bb-emit --type bloodbank.project.device.enroll --kind command --strict \
   --data '{"platform":"android","device_name":"pixel-lab","model":"SM-S948U","serial":"QAENROLL001","requested_by":"holocene"}'
 ```
 
-Command data (closed: any other key, a pairing code included, is refused `invalid_request` and never stored): `platform`
+Command data (closed: any other key, a pairing code or secret reference supplied as a separate field included, is refused `invalid_request`
+and not stored; permitted strings are not generically classified as secrets, so producers must never put pairing material in them): `platform`
 (`android`|`ios`), `device_name` (a Registry slug), `model`, `serial` (Android), `udid` (iOS), optional `display_name` (at most 80,
 kept on the Registry record), `host`, `why`, `requested_by`.
 
@@ -74,8 +75,8 @@ installed release (`hosts:install` renders, restarts and reads it back). It pull
 
 Delivery is at least once, so the consumer keeps a journal (`~/.local/state/mobile-deploy-hub/enroll/journal.json`, written
 atomically, 0600; no command data in it) keyed by `command_id`. A redelivered command is answered from it without running again; a
-reply or fact the bus refused is retried on the next delivery (nak after 30 s, no delivery limit: a reply is owed however long the bus
-is down) without republishing what already went out. Every publication is `bb-emit --ack` (JetStream PubAck, `Nats-Msg-Id` = the
+reply or fact the bus refused is retried on the next delivery (nak after 30 s, no delivery limit while the command remains in the seven-day
+stream; there is no independent startup replay after stream expiry) without republishing what already went out. Every publication is `bb-emit --ack` (JetStream PubAck, `Nats-Msg-Id` = the
 envelope id) with an id fixed before it is sent: a reply's per (command, state), a fact's `uuid5("<type>|fact|<command_id>")`. A
 publication repeated across a crash carries the same id, so JetStream drops it inside its duplicate window and a reader dedupes it
 after. The Registry add carries the `command_id` as its `request_id` (docs/hub-api-contract.md): a delivery that stopped after the add

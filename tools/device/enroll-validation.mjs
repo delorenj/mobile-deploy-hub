@@ -136,8 +136,10 @@ export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPa
         errors.push(`serial mismatch: expected ${identity.serial}, detected ${detectedSerial ?? 'none'}`);
       }
       
-      // Verify model if provided
-      if (identity.model && detectedModel && detectedModel !== identity.model) {
+      // A requested model must be present as well as equal; an empty readback is not verification.
+      if (identity.model && !detectedModel) {
+        errors.push('model readback missing');
+      } else if (identity.model && detectedModel !== identity.model) {
         errors.push(`model mismatch: expected ${identity.model}, detected ${detectedModel}`);
       }
       

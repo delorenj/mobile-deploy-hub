@@ -15,6 +15,7 @@ import * as claims from './claims.mjs';
 import { enrollDevice } from './enroll.mjs';
 import { COMMAND_MAX_AGE_MS, CONSUMER_CONFIG, DURABLE, ENROLLED, SUBJECT, TYPE, factId, fingerprint, handle, oneLine, poisonOf, uuid5 } from './enroll-consumer.mjs';
 import { findEnrolled } from './enroll.mjs';
+import { verifyDeviceIdentity } from './enroll-validation.mjs';
 import { Journal, KEEP_MS } from './enroll-journal.mjs';
 
 hermetic();
@@ -196,6 +197,26 @@ test('MOBI-60: a fact that reached the bus before a crash is sent again with the
   } finally { s.cleanup(); }
 });
 
+test('MOBI-60 review: missing model readback is not verified', async () => {
+  const result = await verifyDeviceIdentity({ model: 'SM-S948U', serial: SERIAL }, {
+    adbPath: 'fake-adb', run: async () => `[ro.serialno]: [${SERIAL}]\n`,
+  });
+  assert.equal(result.verified, false);
+  assert.ok(result.errors.includes('model readback missing'));
+});
+
+test('MOBI-60 review: platform fields are closed and foreign host is not echoed', async () => {
+  for (const data of [{ udid: 'IOS-UDID' }, { host: '482915' }]) {
+    const s = scratch();
+    try {
+      await handle(command(data), s.deps);
+      assert.equal(s.verified.length, 0);
+      assert.doesNotMatch(JSON.stringify(s.published) + readFileSync(join(s.root, 'state/journal.json'), 'utf8'), /482915|IOS-UDID/);
+      assert.equal(s.replies().at(-1).data.error.code, data.udid ? 'invalid_request' : 'host_unavailable');
+    } finally { s.cleanup(); }
+  }
+});
+
 test('MOBI-60: uuid5 matches Python\'s uuid5 over the URL namespace', () => {
   // python3 -c 'import uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, "bloodbank.project.device.enroll|reply|x|pending"))'
   assert.equal(uuid5('bloodbank.project.device.enroll|reply|x|pending'), '7275af40-d8c7-55ea-9545-7d2c745119bd');
@@ -226,7 +247,7 @@ test('MOBI-60: a phone that reads back as another is failed identity_mismatch be
     await handle(command({ serial: 'OTHER999' }), s.deps);
     const failed = s.replies().at(-1).data;
     assert.equal(failed.state, 'failed');
-    assert.deepEqual(failed.error, { code: 'identity_mismatch', message: `serial mismatch: expected OTHER999, detected ${SERIAL}`, retryable: false });
+    assert.deepEqual(failed.error, { code: 'identity_mismatch', message: 'device identity did not match', retryable: false });
     assert.equal(s.writes.length, 0);
     assert.equal(s.facts().length, 0);
   } finally { s.cleanup(); }
@@ -239,7 +260,7 @@ test('MOBI-60: a phone adb cannot read is device_unreachable and retryable; the 
     const { error } = s.replies().at(-1).data;
     assert.equal(error.code, 'device_unreachable');
     assert.equal(error.retryable, true);
-    assert.equal(error.message, "device verification failed: <path>: device 'QAENROLL001' not found");
+    assert.equal(error.message, 'device identity could not be read');
   } finally { s.cleanup(); }
 });
 
@@ -248,7 +269,7 @@ test('MOBI-60: iOS and another host are unavailable before any adb call or Regis
     const s = scratch();
     try {
       s.deps.registryList = () => assert.fail('the Registry is not read');
-      await handle(command(JSON.parse(JSON.stringify(data))), s.deps);
+      await handle(JSON.parse(JSON.stringify(command(data))), s.deps);
       assert.deepEqual(s.replies().map(reply => [reply.data.state, reply.data.error.code, reply.data.error.retryable]), [['unavailable', code, false]]);
       assert.equal(s.verified.length, 0);
       assert.equal(s.writes.length, 0);
@@ -346,20 +367,19 @@ test('MOBI-60: the durable pulls only the enroll subject, one at a time, with ex
   assert.equal(DURABLE, 'mobile-deploy-hub-enroll');
   assert.equal(CONSUMER_CONFIG.filter_subject, 'bloodbank.cmd.project.device.enroll');
   assert.equal(CONSUMER_CONFIG.max_ack_pending, 1);
-  assert.equal(CONSUMER_CONFIG.max_deliver, -1, 'a reply is owed however long the bus is down');
+  assert.equal(CONSUMER_CONFIG.max_deliver, -1, 'retries have no delivery-count limit while the command remains in the stream');
 });
 
-test('MOBI-60 journal: an unreadable file is moved aside and the journal starts empty; finished records age out', () => {
+test('MOBI-60 journal: a corrupt journal fails closed; finished records age out', () => {
   const root = mkdtempSync(join(tmpdir(), 'hub-enroll-journal-'));
   try {
     const file = join(root, 'journal.json');
     writeFileSync(file, '{not json');
-    const logs = [];
     let clock = T0;
-    const journal = new Journal({ file, now: () => clock, log: line => logs.push(line) });
-    assert.equal(journal.get(CID), null);
-    assert.ok(readdirSync(root).some(name => name.startsWith('journal.json.corrupt-')));
-    assert.match(logs[0], /^HUB_ENROLL_JOURNAL_CORRUPT/);
+    assert.throws(() => new Journal({ file, now: () => clock }), /HUB_ENROLL_JOURNAL_CORRUPT/);
+    assert.equal(readFileSync(file, 'utf8'), '{not json');
+    rmSync(file);
+    const journal = new Journal({ file, now: () => clock });
     journal.put('done-one', { state: 'done', reply: { published: true } });
     journal.put('open-one', { state: 'working', reply: null });
     clock += KEEP_MS + 1;
@@ -369,6 +389,11 @@ test('MOBI-60 journal: an unreadable file is moved aside and the journal starts 
     const reread = new Journal({ file, now: () => clock });
     assert.deepEqual(Object.keys(reread.entries()).sort(), ['fresh', 'open-one']);
     assert.equal(existsSync(`${file}.part`), false);
+    const many = Object.fromEntries(Array.from({ length: 2001 }, (_, i) => [String(i), { state: 'done', reply: { published: true }, updated_at: new Date(clock).toISOString() }]));
+    writeFileSync(file, JSON.stringify({ version: 1, entries: many }));
+    const large = new Journal({ file, now: () => clock });
+    large.put('new', { state: 'received' });
+    assert.equal(Object.keys(large.entries()).length, 2002, 'no count-based eviction during retention');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
