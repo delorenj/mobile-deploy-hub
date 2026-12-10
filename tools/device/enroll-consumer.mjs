@@ -407,15 +407,22 @@ export async function handle(envelope, deps) {
     contractRefusal = null;
   }
   const legacies = Object.entries(entries).filter(([storedKey, stored]) => !storedKey.startsWith('correlation:') && !storedKey.startsWith('invalid:') && stored.correlation?.toLowerCase() === envelope.correlationid.toLowerCase());
-  let legacy = legacies[0];
-  // A command refused before it could start (Bloodbank-invalid, outside this consumer's rules, or expired with nothing started under its
-  // correlation) is answered under its own command id and never claims the correlation.
-  const unstarted = contractRefusal ?? refusal(envelope, deps, false);
   const correlationRecord = journal.get(`correlation:${envelope.correlationid.toLowerCase()}`);
-  const occupant = correlationRecord ?? (legacy ? legacy[1] : null);
   const occupants = [...(correlationRecord ? [[`correlation:${envelope.correlationid.toLowerCase()}`, correlationRecord]] : []), ...legacies];
   const releasable = record => record.state === 'done' && record.pending !== true && Object.keys(record.pending_replies ?? {}).length === 0
     && !record.awaiting_registry && !record.legacy_uncertain && ['invalid_request', 'expired'].includes(record.outcome?.error?.code);
+  // Refusals never own a correlation. Do not choose between multiple accepted records, even when only one matches: either may have an
+  // unresolved Registry write. A previously refused command still retrieves its own immutable answer.
+  const owners = occupants.filter(([, record]) => !releasable(record));
+  if (owners.length > 1 && !(prior && releasable(prior))) {
+    log(`HUB_ENROLL_AMBIGUOUS ${id}: multiple operations hold correlation ${envelope.correlationid}`);
+    return { verdict: 'nak', delayMs: RETRY_MS, why: 'multiple operations hold the correlation' };
+  }
+  let selected = owners[0] ?? occupants[0];
+  // A command refused before it could start (Bloodbank-invalid, outside this consumer's rules, or expired with nothing started under its
+  // correlation) is answered under its own command id and never claims the correlation.
+  const unstarted = contractRefusal ?? refusal(envelope, deps, false);
+  const occupant = selected?.[1] ?? null;
   const isolated = !priorKey && (invalidTime || unstarted?.error?.code === 'invalid_request' || (unstarted?.error?.code === 'expired' && !occupant));
   // A correlation an earlier command holds only with a refusal it got before starting (invalid or expired, never pending) is released to a
   // new valid command: that record moves under its own command id, where its command ids still find it.
@@ -425,10 +432,11 @@ export async function handle(envelope, deps) {
       journal.move(fromKey, `invalid:${String(record.command_id).toLowerCase()}`);
       log(`HUB_ENROLL_RELEASED ${record.command_id}: its ${record.outcome.error.code} answer no longer holds correlation ${envelope.correlationid}`);
     }
-    legacy = undefined;
+    selected = undefined;
   }
   const isolatedKey = `invalid:${lid}`;
-  const key = priorKey ?? (isolated ? isolatedKey : (journal.get(correlationKey) ? correlationKey : (legacy?.[0] ?? correlationKey)));
+  const key = priorKey ?? (isolated ? isolatedKey : (selected?.[0] ?? correlationKey));
+  const legacy = legacies.some(([legacyKey]) => legacyKey === key);
   let entry = journal.get(key);
   const existed = entry !== null;
   // bb-emit derives a reply's id from (data.command_id, data.state) (replyId): a reply retried after a lost PubAck is the same message.

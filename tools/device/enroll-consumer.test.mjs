@@ -928,6 +928,53 @@ test('MOBI-60 return review: a correlation is released only when every record un
 });
 
 const BB_HERE = process.env.HUB_TEST_BB ?? join(process.env.HOME ?? '', 'code/33GOD/bloodbank/bin/bb');
+test('MOBI-60 legacy ownership: a refused record never hides the accepted operation in either insertion order', async () => {
+  const FIRST = 'c8f1f7d1-2244-4d22-8a01-112233445566';
+  for (const reverse of [false, true]) {
+    const s = scratch();
+    try {
+      const at = new Date(T0).toISOString();
+      const refused = { command_id: CID, fingerprint: fingerprint(command({ model: 'Other' })), device_name: 'pixel-lab', correlation: CORR, received_at: at, state: 'done', pending: false, facts: [], reply: null,
+        replies: { [CID]: { fingerprint: fingerprint(command({ model: 'Other' })), data: { state: 'failed', error: { code: 'expired' } }, published: true } },
+        outcome: { state: 'failed', error: { code: 'expired', message: 'old', retryable: true }, timestamp: at } };
+      const started = { protocol: 2, command_id: FIRST, fingerprint: fingerprint(command()), device_name: 'pixel-lab', correlation: CORR, received_at: at, state: 'working', pending: true, awaiting_registry: true, verified_before_write: true, facts: [], reply: null, replies: {}, pending_replies: { [FIRST]: { data: {}, published: true } } };
+      const records = [[CID, refused], [FIRST, started]];
+      if (reverse) records.reverse();
+      for (const [key, value] of records) s.journal.put(key, value);
+      assert.deepEqual(await handle(corrected(), s.deps), { verdict: 'ack', why: 'confirmed' });
+      assert.equal(s.writes.length, 1);
+      assert.equal(s.writes[0].request_id, FIRST);
+      assert.equal(s.verified.length, 0, 'the verified operation resumes without another device read');
+      assert.equal(s.replies().at(-1).data.command_id, OTHER);
+      assert.equal(s.replies().at(-1).data.state, 'confirmed');
+      assert.equal(s.journal.get(CID).outcome.error.code, 'expired');
+      assert.deepEqual(await handle(command({ model: 'Other' }), s.deps), { verdict: 'ack', why: 'failed' });
+      assert.equal(s.writes.length, 1);
+    } finally { s.cleanup(); }
+  }
+});
+
+test('MOBI-60 legacy ownership: distinct accepted operations fail closed regardless of matching fingerprint', async () => {
+  const FIRST = 'c8f1f7d1-2244-4d22-8a01-112233445566';
+  const SECOND = 'b8f1f7d1-2244-4d22-8a01-112233445577';
+  for (const sameFingerprint of [false, true]) for (const reverse of [false, true]) {
+    const s = scratch();
+    try {
+      const at = new Date(T0).toISOString();
+      const working = (id, payload) => ({ protocol: 2, command_id: id, fingerprint: fingerprint(payload), device_name: 'pixel-lab', correlation: CORR, received_at: at, state: 'working', pending: true, awaiting_registry: true, verified_before_write: true, facts: [], reply: null, replies: {}, pending_replies: { [id]: { data: {}, published: true } } });
+      const records = [[`correlation:${CORR}`, working(FIRST, command())], [SECOND, working(SECOND, command(sameFingerprint ? {} : { model: 'Other' }))]];
+      if (reverse) records.reverse();
+      for (const [key, value] of records) s.journal.put(key, value);
+      const before = s.journal.entries();
+      assert.equal((await handle(corrected(), s.deps)).verdict, 'nak');
+      assert.equal((await handle(command({}, { id: FIRST, command_id: FIRST }), s.deps)).verdict, 'nak');
+      assert.deepEqual(s.journal.entries(), before);
+      assert.deepEqual(s.published, []);
+      assert.equal(s.writes.length + s.verified.length, 0);
+    } finally { s.cleanup(); }
+  }
+});
+
 test('MOBI-60 return review: a missing registered schema is "cannot check", so the command waits', { skip: !existsSync(BB_HERE) && 'no bloodbank checkout' }, async () => {
   const verify = bloodbankVerifier({ env: { PATH: process.env.PATH, HUB_BB: BB_HERE, BLOODBANK_SCHEMAS_DIR: '/nonexistent-bloodbank-schemas' } });
   assert.throws(() => verify(command()), /could not check/);
