@@ -659,7 +659,10 @@ for (const scenario of cliCases) {
       }
     }
     const driver = join(f.root, 'probe.mjs'); writeFileSync(driver, `await (${probe.toString()})();\n`);
-    const result = await command('bwrap', ['--ro-bind', '/', '/', '--bind', f.root, f.root, '--bind', f.root, '/tmp', '--dev-bind', '/dev/null', '/dev/null', '--unshare-net', '--clearenv',
+    // /tmp is the fixture root, mounted first: a later mount at /tmp would hide the fixture itself when it lives under /tmp (CI's TMPDIR)
+    // and the checkout when it does (a worktree in /tmp). Both are bound again at their own paths after it.
+    const checkout = resolve(new URL('../..', import.meta.url).pathname);
+    const result = await command('bwrap', ['--ro-bind', '/', '/', '--bind', f.root, '/tmp', '--bind', f.root, f.root, '--ro-bind', checkout, checkout, '--dev-bind', '/dev/null', '/dev/null', '--unshare-net', '--clearenv',
       ...Object.entries({ PATH: bin, HOME: f.root, TMPDIR: f.root, FIXTURE_ROOT: f.root, NODE_OPTIONS: `--import=${join(f.root, 'platform.mjs')}`, LC_ALL: 'C', TZ: 'UTC',
         ...Object.fromEntries(Object.entries(f.env).filter(([key]) => key.startsWith('HUB_'))) }).flatMap(([key, value]) => ['--setenv', key, value]),
       process.execPath, driver], { timeout: scenario.zombie ? 40_000 : 25_000 });
