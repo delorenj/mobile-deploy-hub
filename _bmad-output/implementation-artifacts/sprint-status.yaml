@@ -173,7 +173,7 @@ development_status:
   epic-14-retrospective: optional
 
   epic-15: backlog
-  15-1-registermobiledeployhubroutes-serves-the-mirrored-reads: backlog
+  15-1-registermobiledeployhubroutes-serves-the-mirrored-reads: done
   15-2-the-module-reads-the-contract-defensively-and-degrades-per-s: backlog
   15-3-page-writes-are-an-allowlist-built-server-side: backlog
   15-4-the-actor-is-the-authenticated-person-recorded-as-given: backlog

@@ -356,3 +356,11 @@ source_spec: `spec-14-3-push-the-relay.md`
 severity: low
 reason: apps/web/app/hq/api/action/route.ts forwards any path under /api/modules/hermes-fleet/ to the API, which includes server.ts:566 (POST /api/modules/hermes-fleet/agents/:agentId/services/:service/:action -> controlAgentUnit in fleet.ts). The guard selects api files by authorship (path, code mention, contracts import), never by what a /hq route proxies. fleet.ts was outside the scan by that rule until 0b2d0a9 added a doc comment mentioning /hq; this story's selector fix restores the earlier boundary, it does not create the gap. The action route itself is allowlisted for legacy-ok-dialect and its migration onto envelopes is DeloHQ Story 1.2's work. Reported by the blind layer.
 status: open
+
+### DW-35: The shared SSE relay ignores write backpressure, so a browser that reads the hub stream slower than the hub sends buffers without bound in the Holocene API and the hub's own 8 MiB slow-client cut
+origin: spec-deferred 621d8c1af141
+location: holocene apps/api/src/sse-relay.ts withPings() (source "data" handler)
+source_spec: `spec-15-1-registermobiledeployhubroutes-serves-the-mirrored-reads.md`
+severity: low
+reason: sse-relay.ts withPings() calls out.write(frame) on every upstream "data" event and never pauses the source when write() returns false, so the relay drains the hub at full speed while the PassThrough grows. The hub disconnects a client only when more than 8 MiB is buffered on its own socket, which the relay never lets happen. Pre-existing in the relay (Candybar's schedule stream behaves the same since 14.1); Story 15.1 reuses it unchanged as its spec requires. Real exposure is small (one operator viewer, status frames of a few KiB, one frame per change). Fix in sse-relay.ts: pause the source on a false write and resume on "drain", or end the viewer past a byte bound. Reported by the blind and edge-case layers.
+status: open
