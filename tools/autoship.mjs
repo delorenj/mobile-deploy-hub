@@ -25,11 +25,11 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { loadPolicy } from './ci/lib/policy.mjs';
 import { withLock } from './ci/lib/lock.mjs';
 import { lastRealRun, macRunnerState, parseArguments, readCompletion, realGh, rerunWindowDays, ship } from './deploy.mjs';
 
+import { isEntry } from './ci/lib/entry.mjs';
 const REAL = run => /\bREAL\b/.test(run.displayTitle ?? '');
 const short = sha => String(sha ?? '').slice(0, 8);
 // Targets only the Mac can build: a skipped iOS lane leaves both owed, and no catch-up can pay them.
@@ -234,4 +234,4 @@ export async function main(argv = process.argv.slice(2)) {
   }
   if (failed) process.exitCode = 1;
 }
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) main().catch(error => { console.error(error.message); process.exitCode = 1; });
+if (isEntry(import.meta.url)) main().catch(error => { console.error(error.message); process.exitCode = 1; });

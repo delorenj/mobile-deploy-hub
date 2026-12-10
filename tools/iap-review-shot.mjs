@@ -12,6 +12,7 @@ import { basename } from 'node:path';
 import { ascClient } from './ci/lib/asc.mjs';
 import { md5 } from './ci/lib/listing.mjs';
 
+import { isEntry } from './ci/lib/entry.mjs';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 export async function findPurchase(client, bundleId, productId) {
@@ -57,7 +58,7 @@ export async function replaceShot(client, iapId, file, { poll = 60, wait = 2000 
   throw new Error('Apple did not finish processing the screenshot in time; run this again without --apply to see its state');
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isEntry(import.meta.url)) {
   const args = process.argv.slice(2).filter(a => a !== '--apply');
   const apply = process.argv.includes('--apply');
   const [bundleId, productId, file] = args;

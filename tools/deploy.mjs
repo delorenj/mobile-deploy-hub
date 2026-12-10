@@ -21,7 +21,7 @@
 // With no block, the deployed v1.2.25 defaults apply: no required devices or TestFlight, unavailable lanes skip,
 // and red runs require an explicit same-version rerun. `deploy` remains the primitive for narrowed runs.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
@@ -748,7 +748,10 @@ async function terminalPrompt(question) {
   try { return await rl.question(question); } finally { rl.close(); }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Apps fetch this file alone (templates/mise-ship.toml), so it imports nothing from the hub: the realpath
+// test of tools/ci/lib/entry.mjs, inline. It holds when the file is reached through a symlink.
+const realOrNull = path => { try { return realpathSync(resolve(path)); } catch { return null; } };
+if (process.argv[1] && realOrNull(process.argv[1]) === realOrNull(fileURLToPath(import.meta.url))) {
   try {
     const options = parseArguments(process.argv.slice(2));
     const deps = { gh: realGh, git: realGit, adb: realAdb, prompt: process.stdin.isTTY ? terminalPrompt : null };

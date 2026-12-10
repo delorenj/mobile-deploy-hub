@@ -16,9 +16,9 @@
 // `--check` reads and prints the job's state and kicks nothing (hand test, no side effect).
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
 import { connectionError } from '../../tools/ci/lib/handoff.mjs';
 
+import { isEntry } from '../../tools/ci/lib/entry.mjs';
 const HOST = process.env.HUB_MAC_HOST ?? 'hub-mac';
 const LABEL = 'sh.delo.mobile-deploy-hub.catchup';
 const WAIT_MS = Number(process.env.HUB_KICK_WAIT_MS ?? 20 * 60_000);
@@ -90,4 +90,4 @@ export function main(argv = process.argv.slice(2)) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+if (isEntry(import.meta.url)) main();

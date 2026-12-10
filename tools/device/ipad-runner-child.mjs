@@ -1,9 +1,8 @@
 // Internal runner watchdog: parent death must stop its exact xcodebuild group.
 import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { alive, command, fail, guarded, leaseFence } from './ipad-safety.mjs';
 
+import { isEntry } from '../ci/lib/entry.mjs';
 export async function runnerChild(args, { env = process.env, platform = process.platform, run = command } = {}) {
   const parent = JSON.parse(env.HUB_IPAD_SUPERVISOR ?? 'null');
   const lease = leaseFence({ env, platform });
@@ -13,7 +12,7 @@ export async function runnerChild(args, { env = process.env, platform = process.
   } };
   return guarded(fence, signal => run('xcodebuild', args, { env, signal, detached: false, group: process.pid, timeout: Math.max(1, Date.parse(lease.check().expires_at) - Date.now() - 5000), onOutput: text => process.stdout.write(text) }));
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (isEntry(import.meta.url)) {
   // Only the supervisor's detached child may own this group: never kill a login
   // shell's group if someone invokes this internal entrypoint by hand.
   const pgid = spawnSync('ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8', timeout: 5000 });

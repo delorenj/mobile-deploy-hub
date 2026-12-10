@@ -3,10 +3,10 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { declarations, inventoryLane, policyPath, readRegular, sha256 } from './inventory.mjs';
 import { parseReport, runIsolated } from './sandbox.mjs';
 
+import { isEntry } from '../ci/lib/entry.mjs';
 export const upstream = Object.freeze(JSON.parse(readFileSync(new URL('./upstream.json', import.meta.url))));
 const digest = sha256(readFileSync(policyPath));
 
@@ -76,4 +76,4 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
     return 0;
   }
 }
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) process.exitCode = await main(process.argv.slice(2));
+if (isEntry(import.meta.url)) process.exitCode = await main(process.argv.slice(2));

@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-import { realpathSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
 import { readFarmSnapshot } from './farm-snapshot.mjs';
 
+import { isEntry } from '../ci/lib/entry.mjs';
 export async function main(argv = [], { stdout = line => process.stdout.write(`${line}\n`), stderr = line => process.stderr.write(`${line}\n`), ...options } = {}) {
   if (argv.length !== 0 && !(argv.length === 1 && argv[0] === '--json')) {
     stderr('usage: hub-farm-snapshot [--json]');
@@ -17,7 +16,7 @@ export async function main(argv = [], { stdout = line => process.stdout.write(`$
   }
 }
 
-if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
+if (isEntry(import.meta.url)) {
   process.stdout.on('error', error => { if (error.code === 'EPIPE') process.exit(0); throw error; });
   process.exitCode = await main(process.argv.slice(2));
 }

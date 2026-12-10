@@ -6,6 +6,12 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.93
+
+- Fixed: autoship did nothing under Candybar. Candybar starts it through `~/.local/share/mobile-deploy-hub/current`, a symlink to the release, and node gives a module its resolved path, so autoship's "am I the program" test compared two different spellings of one file and every fire exited 0 in about 50 ms without running. It only ran when started from inside the release directory, which is how `--plan` was checked by hand.
+- One test for every hub program: `isEntry(import.meta.url)` (`tools/ci/lib/entry.mjs`) follows symlinks on both sides. The 22 programs that compared `process.argv[1]` by hand now use it (release, hosts, smoke, conformance, catchup, macwatch, the iPad tools, the ios-catchup kick and the rest). `tools/deploy.mjs` carries the same test inline, because every app fetches that one file alone and it must import nothing from the hub; the ones that already used `realpathSync(process.argv[1])` (hub-device, hub-client, the Hub API, the Host Agent, the health probe) were right and are unchanged.
+- `tools/ci/entry.test.mjs` starts a program through a symlinked release tree, starts autoship that way (a silent exit 0 fails it), fails any hub program that compares `process.argv[1]` without following symlinks, and holds `tools/deploy.mjs` to `node:` imports only.
+
 ## v1.2.87
 
 - Added (MOBI-83): a release lock. On 2026-12-10 two sessions ran `mise run release` in one checkout at the same time (v1.2.85 and v1.2.86) and nothing stopped the second; both move `v1`, and a red one force-moves it back. `mise run release` now takes `refs/hub/release-lock` on origin before the gate, with a lease that expects it to be absent, so the server lets exactly one release in from any checkout or machine. The lock commit carries a random nonce, so two releases never push the same commit.

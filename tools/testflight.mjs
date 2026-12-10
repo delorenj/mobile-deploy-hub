@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
 import { recoverTestflight } from './ci/recovery.mjs';
 
+import { isEntry } from './ci/lib/entry.mjs';
 // A JSON request is an evidence locator, never a policy, command or credential.
 export async function testflightMain(argv, { recover = recoverTestflight, log = console.log, error = console.error, options = {} } = {}) {
   if (argv.length !== 2 || argv[0] !== 'recover') {
@@ -23,4 +23,4 @@ export async function testflightMain(argv, { recover = recoverTestflight, log = 
 }
 
 // Installed front doors are often symlinks; compare real paths, not file:// argv.
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) process.exitCode = await testflightMain(process.argv.slice(2));
+if (isEntry(import.meta.url)) process.exitCode = await testflightMain(process.argv.slice(2));

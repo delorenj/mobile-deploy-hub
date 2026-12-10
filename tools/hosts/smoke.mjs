@@ -51,7 +51,6 @@
 import { execFile } from 'node:child_process';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { fileURLToPath } from 'node:url';
 import * as nodeFs from 'node:fs';
 import { sleep as realSleep } from '../ci/lib/pause.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
@@ -62,6 +61,7 @@ import { HUB_API_UNIT, releaseName } from '../hosts.mjs';
 import { CAPACITY_FLAGS } from '../registry/capacity.mjs';
 import { ID_PATTERN, RETRY_MS } from '../hub-api/stream.mjs';
 
+import { isEntry } from '../ci/lib/entry.mjs';
 export const LEASABLE_WITHIN_MS = 60_000;
 export const TRY_EVERY_MS = 2000;
 export const HEALTH_TIMEOUT_MS = 5000;
@@ -1376,6 +1376,6 @@ export async function runEntry(argv, { smoke = hubSmoke, makeCli = hubDeviceCli,
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isEntry(import.meta.url)) {
   runEntry(process.argv.slice(2)).then(code => { process.exitCode = code; });
 }

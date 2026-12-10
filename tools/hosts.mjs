@@ -33,6 +33,7 @@ import { createS3, readObject, writerCredentials } from './ci/lib/s3.mjs';
 import { HOST_KEY_FILE, HOST_PLATFORMS, hostKey as claimsHostKey } from './device/claims.mjs';
 import { HOST_AGENT_SERVICE, HUB_API_CONTRACT, HUB_API_SERVICE, request } from './hub-client.mjs';
 
+import { isEntry } from './ci/lib/entry.mjs';
 const hubRoot = fileURLToPath(new URL('..', import.meta.url));
 const ssh = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20'];
 
@@ -386,6 +387,6 @@ export async function hostsInstall({ allowDowngrade = process.argv.includes('--a
   log(`HOSTS_OK ${ref}`);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isEntry(import.meta.url)) {
   hostsInstall().catch(error => { console.error(`::error::${error.message}`); process.exitCode = 1; });
 }

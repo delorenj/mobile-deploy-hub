@@ -2,10 +2,10 @@
 // A foreground supervisor owns one runner and one session for one existing Lease.
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { BUNDLE, UDID, alive, context, fail, guarded, identity, lifetime, plainFile, processes, sameIdentity, stop } from './ipad-safety.mjs';
 import { loadBackup, verifyBackup } from './ipad-tower-save.mjs';
 
+import { isEntry } from '../ci/lib/entry.mjs';
 function readRunner(ctx, dir) {
   const record = JSON.parse(plainFile(join(dir, 'runner.json')));
   if (record.format !== 1 || JSON.stringify(record.lease) !== JSON.stringify(ctx.fence.take)
@@ -165,6 +165,6 @@ export async function wdaMain(args, options = {}) {
     await screenshot(ctx, runner, session, out, signal);
   });
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (isEntry(import.meta.url)) {
   wdaMain(process.argv.slice(2)).catch(error => { console.error(`REFUSED: ${error.message}`); process.exitCode = 1; });
 }

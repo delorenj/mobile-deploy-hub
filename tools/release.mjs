@@ -40,6 +40,7 @@ import { check as checkBucketPolicy } from './bucket-policy.mjs';
 import { conformance } from './conformance.mjs';
 import { loadPolicy } from './ci/lib/policy.mjs';
 
+import { isEntry } from './ci/lib/entry.mjs';
 const hubRoot = fileURLToPath(new URL('..', import.meta.url));
 const workflowPath = resolve(hubRoot, '.github/workflows/mobile-deploy.yml');
 export const notesPath = resolve(hubRoot, 'docs/hub-releases.md');
@@ -425,7 +426,7 @@ async function releaseLocked(version, { log, dryRuns, lock }) {
   return { tag, commit, runs };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isEntry(import.meta.url)) {
   const [version, ...rest] = process.argv.slice(2);
   // After a signal the gate's red is only the interruption, already said: do not report it as a failed check.
   let interrupted = null;

@@ -36,6 +36,7 @@ import { withLock } from './ci/lib/lock.mjs';
 import { loadPolicy } from './ci/lib/policy.mjs';
 import { alias, createS3, mcEnvironment, publishPages, readObject, readSecret, writerCredentials } from './ci/lib/s3.mjs';
 
+import { isEntry } from './ci/lib/entry.mjs';
 const hubRoot = fileURLToPath(new URL('..', import.meta.url));
 export const committedFile = resolve(hubRoot, 'tools/ci/bucket-policy.json');
 export const adminItem = 'op://DeLoSecrets/hwatizsoschtnq5oleume6kdpu';
@@ -264,6 +265,6 @@ export async function main(argv = process.argv.slice(2), { log = console.log, ..
   return 2;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isEntry(import.meta.url)) {
   main().then(code => { process.exitCode = code; }, error => { console.error(`::error::${error.message}`); process.exitCode = 1; });
 }

@@ -11,7 +11,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { ascClient, opRead } from './ci/lib/asc.mjs';
 import {
   adminGroups, categoryKeys, checkScreenshots, desiredState, diffState, formatChange, md5, moneyText, parseListing, planCalls,
@@ -19,6 +18,7 @@ import {
 } from './ci/lib/listing.mjs';
 import { loadPolicy } from './ci/lib/policy.mjs';
 
+import { isEntry } from './ci/lib/entry.mjs';
 const editable = ['PREPARE_FOR_SUBMISSION', 'DEVELOPER_REJECTED', 'REJECTED', 'METADATA_REJECTED', 'INVALID_BINARY'];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const attrs = r => r?.attributes ?? {};
@@ -271,7 +271,7 @@ function parseArgs(argv) {
   return { cmd, dir, ...flags };
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isEntry(import.meta.url)) {
   try {
     const args = parseArgs(process.argv.slice(2));
     if (!['pull', 'push'].includes(args.cmd) || !args.dir) throw new Error('usage: node tools/listing.mjs pull|push <app-repo-dir> [--apply] [--repo owner/name] [--screenshots dir] [--only screenshots|fields]');

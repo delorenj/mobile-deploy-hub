@@ -24,8 +24,6 @@
 // or a command from an event payload, and no rule comes from an input: the policy is the file at the hub tag. Inside
 // a workflow job every command first checks that the run was started by the app's own deploy.yml (checkCallerRef),
 // so a second workflow that `uses:` this action or the reusable workflow does nothing.
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { android, play, release, releaseArguments } from './commands/android.mjs';
 import { announce } from './commands/announce.mjs';
 import { deliver, mergeLatest } from './commands/deliver.mjs';
@@ -38,6 +36,7 @@ import { checkCallerRef } from './lib/caller.mjs';
 import { parseConfig } from './lib/config.mjs';
 import { loadPolicy } from './lib/policy.mjs';
 
+import { isEntry } from './lib/entry.mjs';
 export { android, announce, checkManifest, checkRun, deliver, gate, ios, iosExport, keepInOutbox, mergeLatest, newerOnDevice, plan, play, playListing, playReadback, preflightIos, release, releaseArguments, sampleEvent };
 
 export async function main(argv = process.argv.slice(2), env = process.env) {
@@ -47,7 +46,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   return commands[config.command](config, { env });
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isEntry(import.meta.url)) {
   main().catch(error => {
     const [first, ...rest] = error.message.split('\n');
     console.error(`::error::${first}`);

@@ -2,6 +2,7 @@
 // never decides whether an earlier job ran an upload or a new upload is safe.
 import { spawnSync } from 'node:child_process';
 
+import { isEntry } from './entry.mjs';
 export function readHistory({ env = process.env, request = path => {
   const result = spawnSync('gh', ['api', path], { env: { PATH: env.PATH, GH_TOKEN: env.GH_TOKEN, GH_HOST: 'github.com' }, encoding: 'utf8', timeout: 30_000, maxBuffer: 16 * 1024 * 1024 });
   // Do not copy provider error text: it can contain request details or credentials.
@@ -49,7 +50,7 @@ export function readHistory({ env = process.env, request = path => {
   return { proof: 'transport-only', repository, run_id: runId, run_attempt: attempt, prior };
 }
 
-if (process.argv[1] && process.argv[1].endsWith('/history-probe.mjs')) {
+if (isEntry(import.meta.url)) {
   try {
     const result = readHistory();
     console.log(`HUB_IOS_HISTORY_TRANSPORT_READ ${JSON.stringify(result)}`);

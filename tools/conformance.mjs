@@ -14,12 +14,12 @@
 // listed below with the reason, the form they must keep and when they end.
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { callerHash } from './ci/lib/caller.mjs';
 import { parseManifest } from './ci/lib/manifest.mjs';
 import { loadPolicy } from './ci/lib/policy.mjs';
 
+import { isEntry } from './ci/lib/entry.mjs';
 // A workflow exception holds only while the file keeps its documented form (`when`); a hub reference is never excepted.
 // The trigger keys of a workflow's top-level `on:` block (two-space indented), or null for another form.
 export function triggersOf(text) {
@@ -169,7 +169,7 @@ export function conformance({ policy = loadPolicy().policy, open = remoteRepo, l
   return problems;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isEntry(import.meta.url)) {
   const problems = conformance();
   if (problems.length > 0) {
     console.error(`::error::${problems.length} conformance problems; every app deploys only through the hub (mise run deploy)`);

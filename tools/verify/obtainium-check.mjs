@@ -11,10 +11,10 @@
 // use a private adb server. Exit 0 = every check passed, 1 = a check failed, 2 = usage or setup error.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join, basename } from 'node:path';
-import { pathToFileURL } from 'node:url';
 
+import { isEntry } from '../ci/lib/entry.mjs';
 export const OBTAINIUM = { pkg: 'dev.imranr.obtainium', repo: 'ImranR98/Obtainium', signer: 'b353601f6a1d5fd6603ae2f50be80cf301367b86b6ab8b1f66243da96cd57362' };
 
 // ---- pure helpers (unit-tested) ------------------------------------------------------------------------------------
@@ -207,4 +207,4 @@ function main() {
   })();
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+if (isEntry(import.meta.url)) main();

@@ -14,13 +14,11 @@
 // It reads and cancels through big-chungus's gh login (the job token cannot cancel); it never touches a device or the
 // build directory.
 import { spawnSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { loadDevices } from './lib/devices.mjs';
 import { loadPolicy } from './lib/policy.mjs';
 
+import { isEntry } from './lib/entry.mjs';
 const macJobs = Object.freeze(['preflight-ios', 'ios']);
 const jobNamed = (jobs, name) => jobs.find(job => new RegExp(`(^|/ )${name}$`).test(job.name ?? '')) ?? null;
 const done = job => job?.status === 'completed';
@@ -99,8 +97,7 @@ export async function watch({ policy = loadPolicy().policy, devices = loadDevice
 }
 
 // The unit starts it through ~/.local/share/mobile-deploy-hub/current, a symlink: compare real paths.
-const invoked = path => { try { return realpathSync(resolve(path)); } catch { return null; } };
-if (process.argv[1] && invoked(process.argv[1]) === invoked(fileURLToPath(import.meta.url))) {
+if (isEntry(import.meta.url)) {
   process.env.HOME ||= homedir();
   watch().catch(error => { console.error(`HUB_MACWATCH_ERROR ${error.message.split('\n')[0]}`); process.exitCode = 1; });
 }

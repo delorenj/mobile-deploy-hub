@@ -31,10 +31,9 @@
 //
 // latest.json is the hub's contract (tools/ci/lib/latest.mjs parses, validates and updates it); the rules come from
 // tools/ci/policy.json at the code this runs; writes go through the hub's builds writer (tools/ci/lib/s3.mjs).
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { basename, dirname, join } from 'node:path';
 import { accessOf, isAnonymous, linkCacheControl, linkLifetimeS } from '../ci/lib/access.mjs';
 import { createAdb, findPhone } from '../ci/lib/adb.mjs';
 import { apkIdentity, verifySigner } from '../ci/lib/android.mjs';
@@ -57,6 +56,7 @@ import { catchupEvent, sendCatchupEvent } from './report.mjs';
 import { qaInstallUsers } from './qa-install-generation.mjs';
 import { createStore, downloadVerified } from './store.mjs';
 
+import { isEntry } from '../ci/lib/entry.mjs';
 export { platforms };
 
 const semver = /^\d+\.\d+\.\d+$/;
@@ -1729,8 +1729,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 }
 
 // The units start it through ~/.local/share/mobile-deploy-hub/current, a symlink: compare real paths.
-const invoked = path => { try { return realpathSync(resolve(path)); } catch { return null; } };
-if (process.argv[1] && invoked(process.argv[1]) === invoked(fileURLToPath(import.meta.url))) {
+if (isEntry(import.meta.url)) {
   main().then(code => { process.exitCode = code; }, error => {
     console.error(`HUB_CATCHUP_ERROR ${String(error?.message ?? error).split('\n')[0]}`);
     process.exitCode = 1;

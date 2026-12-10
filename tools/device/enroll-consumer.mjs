@@ -25,7 +25,6 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { bbEmit, emittedIds } from '../ci/lib/announce.mjs';
 import { retirement } from '../registry/match.mjs';
 import * as claims from './claims.mjs';
@@ -34,6 +33,7 @@ import { createEnrollmentEvent, createVerificationEvent } from './enroll-events.
 import { Journal, stateDir } from './enroll-journal.mjs';
 import { Nats } from './lib/nats.mjs';
 
+import { isEntry } from '../ci/lib/entry.mjs';
 export const TYPE = 'bloodbank.project.device.enroll';
 export const ENROLLED = 'bloodbank.project.device.enrolled';
 export const VERIFIED = 'bloodbank.project.device.verified';
@@ -622,7 +622,7 @@ export async function serve({ env = process.env, log = line => process.stdout.wr
   throw new Error('the bus connection closed');
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntry(import.meta.url)) {
   serve().catch(error => {
     process.stderr.write(`HUB_ENROLL_STOPPED ${oneLine(error?.message ?? error)}\n`);
     process.exit(error?.code === JOURNAL_CORRUPT ? EXIT_JOURNAL_CORRUPT : 1);

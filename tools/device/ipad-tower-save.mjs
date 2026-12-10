@@ -3,9 +3,9 @@ import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { BUNDLE, UDID, FILES, context, copyArgs, fail, guarded, identity, plainFile, sameIdentity, stop, stopped } from './ipad-safety.mjs';
 
+import { isEntry } from '../ci/lib/entry.mjs';
 export const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const sums = entries => FILES.map(name => `${entries[name]}  ${name}\n`).join('');
 export function loadBackup(dir) {
@@ -83,6 +83,6 @@ export async function saveMain(args, options = {}) {
     console.log(`VERIFY OK: stopped installed target matches ${dir}/SHA256SUMS`);
   });
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (isEntry(import.meta.url)) {
   saveMain(process.argv.slice(2)).catch(error => { console.error(`REFUSED: ${error.message}`); process.exitCode = 1; });
 }
