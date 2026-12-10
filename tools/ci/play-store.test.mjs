@@ -33,8 +33,13 @@ test('Green In Between pins its Play app and upload certificate; apps that uploa
   assert.equal(gib.store_package, 'io.lasertoast.gib');
   assert.equal(gib.store_upload_sha256, UPLOAD);
   assert.notEqual(gib.store_upload_sha256, gib.signer_sha256, 'the Play upload key is not the debug device signer');
+  const navi = policy.apps['AutomaticAI-io/navi'].android;
+  assert.equal(navi.package, 'io.automaticai.ipm.navi');
+  assert.equal(navi.store_package, 'io.automaticai.navi');
+  assert.equal(navi.store_upload_sha256, 'd360401a98e178f7b78db20917fae63414bf57e2a1d2a991c4cb2eb5c772433f');
+  assert.notEqual(navi.signer_sha256, navi.store_upload_sha256);
   for (const [repo, app] of Object.entries(policy.apps)) {
-    if (repo === GIB || !app.android) continue;
+    if (repo === GIB || repo === 'AutomaticAI-io/navi' || !app.android) continue;
     assert.equal(app.android.store_package, undefined, `${repo} uploads to Play under its device package, as before`);
   }
 });

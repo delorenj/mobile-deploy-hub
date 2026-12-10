@@ -23,7 +23,7 @@
     "AutomaticAI-io/navi": {
       "slug": "navi", "lanes": ["android", "ios"], "tag_prefix": "navi-v", "version": "tag",
       "testflight": { "groups": ["Owner Testing", "Client Review"], "train": "minor" },
-      "android": { "package": "io.automaticai.ipm.navi", "signer_sha256": "d09a011f872cc3e25f5b6c46e66a5e07c68c1240566bc0d4b66bf41e0fff3a3c", "public": true },
+      "android": { "package": "io.automaticai.ipm.navi", "signer_sha256": "d09a011f872cc3e25f5b6c46e66a5e07c68c1240566bc0d4b66bf41e0fff3a3c", "public": true, "store_package": "io.automaticai.navi", "store_upload_sha256": "d360401a98e178f7b78db20917fae63414bf57e2a1d2a991c4cb2eb5c772433f" },
       "ios": { "bundle": "io.automaticai.ipm.navi" }
     },
     "delorenj/earshot": {
