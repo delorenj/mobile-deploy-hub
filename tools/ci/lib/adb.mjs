@@ -128,6 +128,7 @@ export function createAdb({ env: given = process.env, home = homedir(), runner =
     devices: () => parseDeviceList(call(['devices'])),
     prop: (id, name) => call(['-s', id, 'shell', 'getprop', name]).trim(),
     avd: id => call(['-s', id, 'emu', 'avd', 'name']).trim().split(/\r?\n/)[0],
+    smokeCall: (id, args, timeout) => call(['-s', id, ...args], timeout),
     currentUser: id => parseAndroidUser(call(['-s', id, 'shell', 'am', 'get-current-user'])),
     feature: (id, name) => call(['-s', id, 'shell', 'pm', 'has-feature', name]).trim(),
     installed: (id, pkg) => parsePackage(call(['-s', id, 'shell', 'dumpsys', 'package', pkg], 60_000), pkg),

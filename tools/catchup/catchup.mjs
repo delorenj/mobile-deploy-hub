@@ -40,6 +40,7 @@ import { createAdb, findPhone } from '../ci/lib/adb.mjs';
 import { apkIdentity, verifySigner } from '../ci/lib/android.mjs';
 import { sanitizeReason } from '../ci/lib/announce.mjs';
 import { loadDevices } from '../ci/lib/devices.mjs';
+import { launchSmoke } from '../ci/lib/launch-smoke.mjs';
 import { createDevicectl, createIpad } from '../ci/lib/devicectl.mjs';
 import { runBounded } from '../ci/lib/exec.mjs';
 import { devicesForApp, findAndroid, targetEnv } from '../ci/lib/android-target.mjs';
@@ -260,7 +261,7 @@ export function defaultLog(env = process.env) {
 // ---------------------------------------------------------------------------------------------------- outcomes
 
 const markerOf = { installed: 'HUB_CATCHUP_INSTALLED', confirmed: 'HUB_CATCHUP_CONFIRMED', repaired: 'HUB_CATCHUP_REPAIRED' };
-const statusOf = { installed: 'installed', confirmed: 'installed', repaired: 'repaired', ahead: 'skipped', failure: 'failure', 'signer-mismatch': 'signer-mismatch' };
+const statusOf = { installed: 'installed', confirmed: 'installed', repaired: 'repaired', ahead: 'skipped', failure: 'failure', crashed: 'crashed', 'signer-mismatch': 'signer-mismatch' };
 
 function outcome(item, platform, kind, fields) {
   const { app, latest, block } = item;
@@ -271,6 +272,7 @@ const stageError = (stage, message) => Object.assign(new Error(message), { stage
 
 function failure(item, platform, error, fallbackStage = 'install') {
   // A signer migration's own message already names its step; only an install's Failure [...] is the install's.
+  if (error?.crashed) return outcome(item, platform, 'crashed', { stage: 'verify', reason: String(error.exception).slice(0, 200) });
   const adbFailure = /^signer migration: /.test(error?.message ?? '') ? null : /Failure \[[A-Z_]+[^\]]*\]/.exec(error?.message ?? '')?.[0];
   const reason = adbFailure ? `adb install -r refused it: ${adbFailure}` : oneLine(error);
   return outcome(item, platform, 'failure', { stage: error?.stage ?? fallbackStage, reason: reason.slice(0, 200) });
@@ -356,7 +358,7 @@ async function settle(ctx, result) {
     const guidance = signerMigrationGuidance(result.slug, result.signer_mismatch);
     ctx.log(`HUB_CATCHUP_SIGNER_MISMATCH ${where}: ${result.reason}`);
     ctx.log(`HUB_CATCHUP_OPERATOR ${where}: ${guidance.context}; ${guidance.warning}`);
-  } else if (result.kind === 'failure') ctx.log(`HUB_CATCHUP_PENDING ${where}: attempt failed at ${result.stage}: ${result.reason}`);
+  } else if (result.kind === 'failure' || result.kind === 'crashed') ctx.log(`HUB_CATCHUP_${result.kind === 'crashed' ? 'CRASHED' : 'PENDING'} ${where}: attempt failed at ${result.stage}: ${result.reason}`);
   else ctx.log(`${result.marker ?? markerOf[result.kind]} ${where}: ${result.message}${named}`);
   // Story 11.4 (AD-58): an installed or confirmed build closes its pending delivery in the Event Log with one `delivered`
   // event on the device's lock. Written before the record, because the device runs the build whatever the recording does;
@@ -385,7 +387,7 @@ async function settle(ctx, result) {
       noteRefused(who.lock, { delivery: who.delivery, installed: result.was, installedBy: who.holders, since: who.since, from: who.from }, { env: ctx.env });
     } catch { /* the Event Log is never fatal (AD-9) */ }
   }
-  return result.kind !== 'failure' && result.kind !== 'signer-mismatch';
+  return !['failure', 'crashed', 'signer-mismatch'].includes(result.kind);
 }
 
 // ---------------------------------------------------------------------------------------------------- reading
@@ -498,6 +500,8 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock 
       const base = user === null ? ctx.adb.baseApk(id, pkg, user) : signature.userBase;
       const onDevice = base === null ? null : ctx.adb.sha256(id, base);
       if (onDevice === block.sha256) {
+        if (ctx.mode !== 'live') return outcome(item, 'android', 'would-install', { message: `${label} already has matching bytes; live mode would launch-smoke before confirmation` });
+        await (ctx.launchSmoke ?? launchSmoke)({ adb: ctx.adb, id, pkg, user });
         const mine = ctx.journal.mine(item.app.slug, 'android', block);
         return outcome(item, 'android', mine ? 'installed' : 'confirmed', { message: `${label} already runs ${plan.was}, base.apk sha256 matches${mine ? ' (installed by an earlier catch-up pass)' : ' (installed from the link or Quickdrop)'}` });
       }
@@ -541,6 +545,7 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock 
     if (base === null) throw stageError('verify', `readback: ${label} has no package for Android user ${user} after the install`);
     const onDevice = ctx.adb.sha256(id, base);
     if (onDevice !== block.sha256) throw stageError('verify', `readback: base.apk on ${label} has sha256 ${String(onDevice).slice(0, 12)}, the build has ${block.sha256.slice(0, 12)}`);
+    await (ctx.launchSmoke ?? launchSmoke)({ adb: ctx.adb, id, pkg, user });
     ctx.journal.put(item.app.slug, 'android', block);
     return outcome(item, 'android', 'installed', { message: `installed over ${over}; readback ${describe(block.version, block.code)}, base.apk sha256 matches` });
   } catch (error) {
@@ -776,6 +781,7 @@ const qaSkip = (ctx, phone) => (app, block) => {
   if (!qaSame(entry, block)) return null;
   if (entry.status === 'installed') return `on the ${phone.name}`;
   if (entry.status === 'skipped') return `skipped on the ${phone.name} (it runs a newer build)`;
+  if (entry.status === 'crashed') return `crashed on the ${phone.name} (catchup.mjs qa-retry ${phone.lock} ${app.slug})`;
   if (entry.status === 'failed') return `failed on the ${phone.name} (gave up; catchup.mjs qa-retry ${phone.lock} ${app.slug})`;
   return null;
 };
@@ -804,6 +810,8 @@ async function qaApp(ctx, phone, adb, item, id) {
     if (plan.action === 'compare-bytes' && missing.length === 0) {
       const onDevice = adb.sha256(id, adb.baseApk(id, pkg, phone.users[0]));
       if (onDevice === block.sha256) {
+        if (ctx.mode !== 'live') return outcome(item, 'android', 'would-install', { message: `the ${name} already has matching bytes; live mode would launch-smoke before confirmation` });
+        for (const user of phone.users) await (ctx.launchSmoke ?? launchSmoke)({ adb, id, pkg, user });
         const mine = qaSame(ctx.qaState.get(phone, item.app.slug), block);
         return outcome(item, 'android', mine ? 'installed' : 'confirmed', { message: `the ${name} already runs ${plan.was}, base.apk sha256 matches${mine ? ' (installed by an earlier catch-up pass)' : ' (installed from the link or by hand)'}` });
       }
@@ -825,6 +833,7 @@ async function qaApp(ctx, phone, adb, item, id) {
       const onDevice = adb.sha256(id, adb.baseApk(id, pkg, user));
       if (onDevice !== block.sha256) throw stageError('verify', `readback: base.apk on the ${name} (user ${user}) has sha256 ${String(onDevice).slice(0, 12)}, the build has ${block.sha256.slice(0, 12)}`);
     }
+    for (const user of phone.users) await (ctx.launchSmoke ?? launchSmoke)({ adb, id, pkg, user });
     return outcome(item, 'android', 'installed', { message: `installed over ${over} on ${asked}; readback ${describe(block.version, block.code)}, base.apk sha256 matches` });
   } catch (error) {
     return failure(item, 'android', error);
@@ -837,8 +846,8 @@ async function qaSend(ctx, phone, slug, block, entry, { name, hubRef }) {
     if (entry.event) ctx.qaState.put(phone, slug, { ...entry, event: null });
     return true;
   }
-  const failed = entry.event.status === 'failed';
-  const device = failed ? { status: 'failed', reason: entry.reason } : { status: 'installed', by: entry.event.by };
+  const failed = ['failed', 'crashed'].includes(entry.event.status);
+  const device = failed ? { status: entry.event.status, reason: entry.reason } : { status: 'installed', by: entry.event.by };
   const event = await eventFor({ ...ctx, devices: { ...ctx.devices, android: qaKnown(phone) } }, { name, slug, platform: 'android', block, device, hubRef });
   try {
     ctx.emit(event);
@@ -860,7 +869,7 @@ async function qaSettle(ctx, phone, result) {
     ctx.log(`HUB_CATCHUP_WATCH ${where}: would ${would}: ${result.message ?? result.reason}`);
     return true;
   }
-  if (result.kind === 'failure') ctx.log(`HUB_CATCHUP_PENDING ${where}: attempt failed at ${result.stage}: ${result.reason}`);
+  if (result.kind === 'failure' || result.kind === 'crashed') ctx.log(`HUB_CATCHUP_${result.kind === 'crashed' ? 'CRASHED' : 'PENDING'} ${where}: attempt failed at ${result.stage}: ${result.reason}`);
   else ctx.log(`${result.marker ?? markerOf[result.kind]} ${where}: ${result.message}`);
   const facts = factsOf(result);
   const prior = ctx.qaState.get(phone, result.slug);
@@ -870,6 +879,8 @@ async function qaSettle(ctx, phone, result) {
   let entry;
   if (facts.status === 'installed') {
     entry = { ...base, status: 'installed', failures: 0, since, by: facts.by, reason: null, event: { status: 'installed', by: facts.by } };
+  } else if (facts.status === 'crashed') {
+    entry = { ...base, status: 'crashed', failures: same ? (prior.failures ?? 0) : 0, since, by: null, reason: facts.reason, event: { status: 'crashed' } };
   } else if (facts.status === 'skipped') {
     entry = { ...base, status: 'skipped', failures: 0, since, by: null, reason: String(result.reason ?? 'skipped').slice(0, 300), event: null };
   } else {
@@ -885,7 +896,7 @@ async function qaSettle(ctx, phone, result) {
   }
   ctx.qaState.put(phone, result.slug, entry);
   const sent = await qaSend(ctx, phone, result.slug, result.block, entry, { name: facts.name, hubRef: facts.hub_ref });
-  return result.kind !== 'failure' && sent;
+  return !['failure', 'crashed'].includes(result.kind) && sent;
 }
 
 // An event the bus refused is sent by the next pass, exactly once, while latest.json still names that release.
@@ -994,7 +1005,8 @@ export function qaRetry(ctx, lock, slug) {
   if (!phone) throw new Error(`${lock} is not a dedicated QA phone here`);
   if (!ctx.settings.apps.some(app => app.slug === slug)) throw new Error(`${slug} is not an app in the policy`);
   const entry = ctx.qaState.get(phone, slug);
-  if (!entry || !['failed', 'pending'].includes(entry.status)) throw new Error(`${slug} on the ${phone.name} is ${entry?.status ?? 'not recorded'}; qa-retry starts over a failed or pending build only`);
+  if (!entry || !['failed', 'pending', 'crashed'].includes(entry.status)) throw new Error(`${slug} on the ${phone.name} is ${entry?.status ?? 'not recorded'}; qa-retry starts over a failed or pending build only`);
+  if (entry.event && entry.status === 'crashed') throw new Error('the crash event is still unsent; retry after the next resend');
   ctx.qaState.drop(phone, slug);
   ctx.log(`HUB_CATCHUP_REPORTED ${slug} android on the ${phone.name}: back to pending; the next pass tries again`);
   return true;
@@ -1181,8 +1193,12 @@ export function transition(device, facts, { maxFailures, now }) {
     if (!['installed', 'skipped'].includes(device.status)) return null;
     return { change: { status: 'installed', since, by: 'catch-up', reason: String(facts.reason ?? 'repaired: displaced by an older build').slice(0, 300), event_pending: true }, event: true };
   }
+  if (facts.status === 'crashed') {
+    if (!['pending', 'installed', 'skipped'].includes(device.status) || !facts.reason) return null;
+    return { change: { status: 'crashed', since, by: null, reason: String(facts.reason).slice(0, 300), event_pending: true }, event: true };
+  }
   if (facts.status === 'installed') {
-    if (device.status === 'installed') return null;
+    if (device.status === 'installed' || device.status === 'crashed') return null;
     return { change: { status: 'installed', since, by: facts.by, reason: null, event_pending: true }, event: true };
   }
   if (facts.status === 'signer-mismatch') {
@@ -1216,7 +1232,7 @@ export async function record(ctx, facts) {
       // A newer deploy moved the pointer (or a rerun replaced the bytes) while this pass worked. The install still
       // happened, so its event goes out (best effort: there is no block left to mark); the block is left alone.
       ctx.log(`HUB_CATCHUP_REPORTED ${where} ${facts.status}: latest.json now names ${block ? `${describe(block.version, buildOf(block, facts.platform))}${sameRelease ? ' with other bytes' : ''}` : 'no build'}; that block is left alone`);
-      if (facts.status !== 'installed' || !ctx.settings.events) return { moved: true, sent: false };
+      if (!['installed', 'crashed'].includes(facts.status) || !ctx.settings.events) return { moved: true, sent: false };
       const run = facts.run ?? {};
       const repo = run.repo ?? app.repo;
       if (!/^\d{1,20}$/.test(String(run.id ?? '')) || !/^[0-9a-f]{7,40}$/.test(facts.commit ?? '') || !sha256Pattern.test(facts.sha256 ?? '')) {
@@ -1230,7 +1246,8 @@ export async function record(ctx, facts) {
         run: { repo, id: String(run.id), attempt: Number(run.attempt ?? 1), url: run.url ?? `https://github.com/${repo}/actions/runs/${run.id}` },
         correlation: facts.correlation ?? null,
       };
-      const event = await eventFor(ctx, { name: facts.name ?? latest.name, slug: facts.slug, platform: facts.platform, block: old, device: { status: 'installed', by: facts.by }, hubRef: facts.hub_ref ?? null });
+      const device = facts.status === 'crashed' ? { status: 'crashed', reason: facts.reason } : { status: 'installed', by: facts.by };
+      const event = await eventFor(ctx, { name: facts.name ?? latest.name, slug: facts.slug, platform: facts.platform, block: old, device, hubRef: facts.hub_ref ?? null });
       try {
         ctx.emit(event);
         ctx.log(`HUB_CATCHUP_REPORTED ${where}: ${event.type} sent: ${event.data.summary}`);
@@ -1288,9 +1305,9 @@ export async function retry(ctx, slug, platform, { expect = null } = {}) {
     const block = latest?.[platform];
     if (!block) throw new Error(`builds/${latestKey(slug)} has no ${platform} build`);
     if (expect && (block.device.status !== expect.status || block.key !== expect.key || block.sha256 !== expect.sha256)) return null;
-    if (!['failed', 'pending', 'signer-mismatch'].includes(block.device.status)) throw new Error(`${slug} ${platform} is ${block.device.status}; retry starts over a failed, pending or signer-mismatch device only`);
+    if (!['failed', 'pending', 'signer-mismatch', 'crashed'].includes(block.device.status)) throw new Error(`${slug} ${platform} is ${block.device.status}; retry starts over a failed, pending or signer-mismatch device only`);
     if (block.device.status === 'signer-mismatch' && platform !== 'android') throw new Error('signer-mismatch is Android only');
-    if (block.device.status === 'signer-mismatch' && block.device.event_pending && !await flushEvent(ctx, slug, latest, platform)) throw new Error('the mismatch event is still unsent; retry after the next resend');
+    if (['signer-mismatch', 'crashed'].includes(block.device.status) && block.device.event_pending && !await flushEvent(ctx, slug, latest, platform)) throw new Error('the mismatch event is still unsent; retry after the next resend');
     const { event_pending: unsent, ...device } = latest[platform].device;
     if (unsent) ctx.log(`HUB_CATCHUP_REPORTED ${slug} ${platform}: the unsent ${device.status} event is dropped by the retry`);
     const next = validateLatest({ ...latest, [platform]: { ...block, device: { ...device, status: 'pending', since: stamp(ctx.now()), by: null, reason: 'catch-up retry requested', failures: block.device.status === 'signer-mismatch' ? block.device.failures : 0 } } });
@@ -1308,7 +1325,7 @@ const argPatterns = Object.freeze({
   platform: /^(android|ios)$/,
   version: semver,
   build: buildPattern,
-  status: /^(installed|repaired|skipped|failure)$/,
+  status: /^(installed|repaired|skipped|failure|crashed)$/,
   by: /^(catch-up|manual)$/,
   reason: reasonPattern,
   stage: /^(install|verify)$/,

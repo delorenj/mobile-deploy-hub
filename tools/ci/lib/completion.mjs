@@ -80,7 +80,7 @@ function deviceTarget({ platform, delivery, dryRun, latest, latestUnread = false
   const target = platform === 'android' ? 'S26' : 'iPad';
   if (!delivery) return { target, platform, status: 'missing', durable: false, why: `this run has no ${target} delivery` };
   const reason = delivery.reason ?? null;
-  if (delivery.status === 'failed') return { target, platform, status: 'failed', durable: false, why: reason ?? `the ${target} refused the build` };
+  if (['failed', 'crashed'].includes(delivery.status)) return { target, platform, status: 'failed', durable: false, why: reason ?? `the ${target} refused the build` };
   if (delivery.status === 'skipped') return { target, platform, status: 'skipped', durable: false, why: reason ?? `the ${target} lane did not run` };
   if (dryRun) return { target, platform, status: 'checked', durable: null, why: reason ?? 'built and checked (dry run)' };
   if (delivery.status === 'installed') return { target, platform, status: 'installed', durable: true, why: 'installed and read back in the run' };
@@ -89,7 +89,7 @@ function deviceTarget({ platform, delivery, dryRun, latest, latestUnread = false
   const build = platform === 'android' ? androidCode : (delivery.build ?? iosBuild);
   const names = Boolean(block) && block.version === version && (platform === 'android' ? String(block.code) === String(build) : String(block.build) === String(build));
   if (names && block.device?.status === 'installed') return { target, platform, status: 'installed', durable: true, why: `installed by ${block.device.by ?? 'the catch-up'} since the run` };
-  if (names && block.device?.status === 'failed') return { target, platform, status: 'failed', durable: false, why: `the catch-up gave up on ${version}: ${block.device.reason ?? 'no reason'}`, catchupFailed: true };
+  if (names && ['failed', 'crashed'].includes(block.device?.status)) return { target, platform, status: 'failed', durable: false, why: `the catch-up gave up on ${version}: ${block.device.reason ?? 'no reason'}`, catchupFailed: true };
   const mode = catchup?.[platform] ?? null;
   if (!block && latestUnread) return { target, platform, status: 'pending', durable: false, why: 'pending, but latest.json could not be read after deliver, so it cannot be shown durable', unread: true };
   if (!names) {

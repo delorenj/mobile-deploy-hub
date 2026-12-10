@@ -295,6 +295,25 @@ test('a dry run builds and verifies both editions; APKs, staging and receipts st
   } finally { await h.cleanup(); }
 });
 
+test('a phone deploy crash after readback yields failed receipt and no verified install', async () => {
+  const h = await appHost();
+  try {
+    await writeFile(join(h.state, 'installed.apk'), 'io.example.app 0.2.1 4');
+    const planned = await quiet(() => plan(h.configure('plan', ['--dry-run', 'false']), { env: h.env, home: h.root, fetchImpl: notFound, s3Factory: async () => h.s3 }));
+    git(h.app, ['checkout', '-q', planned.build_sha], h.env);
+    const config = h.configure('android', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]);
+    const smoke = async ({ id, pkg, user }) => {
+      assert.equal(id, 'adb-R5GL43A7PCH-zz._adb-tls-connect._tcp');
+      assert.equal(pkg, 'io.example.app'); assert.equal(user, null);
+      assert.match(h.adbCalls(), /sha256sum/);
+      throw Object.assign(new Error('java.lang.VerifyError: rejected class'), { crashed: true, exception: 'java.lang.VerifyError: rejected class', stage: 'verify' });
+    };
+    await assert.rejects(quiet(() => android(config, { env: h.env, home: h.root, smoke })), /VerifyError/);
+    const receipt = JSON.parse(readFileSync(join(h.out, 'android', 'hub-receipt-android.json'), 'utf8'));
+    assert.deepEqual([receipt.outcome, receipt.delivery.status, receipt.delivery.verified], ['failure', 'crashed', false]);
+  } finally { await h.cleanup(); }
+});
+
 test('a real run installs only the device edition on the S26 and in Quickdrop; the private Release carries both', async () => {
   const h = await appHost();
   try {
@@ -302,7 +321,7 @@ test('a real run installs only the device edition on the S26 and in Quickdrop; t
     const planned = await quiet(() => plan(h.configure('plan', ['--dry-run', 'false']), { env: h.env, home: h.root, fetchImpl: notFound, s3Factory: async () => h.s3 }));
     git(h.app, ['checkout', '-q', planned.build_sha], h.env);
     const real = h.configure('android', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]);
-    const lane = await quiet(() => android(real, { env: h.env, home: h.root, quickdropLink: async () => ({ onLan: true, reason: 'test' }) }));
+    const lane = await quiet(() => android(real, { env: h.env, home: h.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: true, reason: 'test' }) }));
     assert.deepEqual([lane.delivery.status, lane.delivery.verified], ['installed', true]);
     const installs = h.adbCalls().split('\n').filter(line => /\binstall\b/.test(line));
     assert.equal(installs.length, 1, 'exactly one install');
@@ -534,7 +553,7 @@ test('a private edition rides the Release only when GitHub says the repository i
   try {
     const planned = await quiet(() => plan(h.configure('plan', ['--dry-run', 'false']), { env: h.env, home: h.root, fetchImpl: notFound, s3Factory: async () => h.s3 }));
     git(h.app, ['checkout', '-q', planned.build_sha], h.env);
-    await quiet(() => android(h.configure('android', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: h.env, home: h.root, quickdropLink: async () => ({ onLan: true, reason: 'test' }) }));
+    await quiet(() => android(h.configure('android', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: h.env, home: h.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: true, reason: 'test' }) }));
     await quiet(() => release(h.configure('release', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: { ...h.env, GH_TOKEN: 'token', GH_PRIVATE: 'false' }, fetchImpl: notFound, s3Factory: async () => h.s3 }));
     const created = readFileSync(join(h.root, 'gh.log'), 'utf8').split('\n').find(line => line.startsWith('gh release create'));
     assert.doesNotMatch(created, /beta/, 'a public repository\'s Release carries no private edition');

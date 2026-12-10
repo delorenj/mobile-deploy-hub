@@ -21,7 +21,7 @@ export function catchupEvent({ name, slug, platform, block, device, run, commit,
   const android = platform === 'android';
   const known = devices[platform];
   const build = buildOf(block, platform);
-  const failed = ['failed', 'signer-mismatch'].includes(device.status);
+  const failed = ['failed', 'signer-mismatch', 'crashed'].includes(device.status);
   const mismatch = device.status === 'signer-mismatch';
   const reason = sanitizeReason(device.reason, failed ? 'the catch-up install failed' : 'installed');
   const delivery = {
@@ -33,7 +33,7 @@ export function catchupEvent({ name, slug, platform, block, device, run, commit,
     verified: !failed,
     status: failed ? 'failed' : 'installed',
     device: known.name,
-    ...(failed ? { stage: failureStage(device.reason), reason } : { by: device.by === 'manual' ? 'manual' : 'catch-up' }),
+    ...(failed ? { stage: device.status === 'crashed' ? 'verify' : failureStage(device.reason), reason } : { by: device.by === 'manual' ? 'manual' : 'catch-up' }),
   };
   const runUrl = typeof run?.url === 'string' && /^https:\/\//.test(run.url) ? run.url : null;
   // MOBI-17: a private page's link is presigned by the caller (pageUrl); `false` means there is none to give.

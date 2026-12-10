@@ -15,7 +15,7 @@ const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 const isoPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 const keyPattern = /^[a-z0-9][a-z0-9.-]*\/\d+\.\d+\.\d+\/[A-Za-z0-9._-]+$/;
 
-export const statuses = Object.freeze(['installed', 'pending', 'skipped', 'failed', 'signer-mismatch']);
+export const statuses = Object.freeze(['installed', 'pending', 'skipped', 'failed', 'signer-mismatch', 'crashed']);
 // The one public wording of a delivery that waited for a busy device and ran out of wait (FR-30): coarse, never a holder. A
 // pending device shows it as its reason, possibly followed by the catch-up note (`; catch-up off ...`).
 export const busyReason = name => `${name} busy`;
@@ -141,6 +141,7 @@ export function validateDevice(where, device) {
   if (device.by !== null && !installers.includes(device.by)) fail(`${where}.by must be null or one of ${installers.join(', ')}`);
   text(`${where}.reason`, device.reason, { max: 300, nullable: true });
   count(`${where}.failures`, device.failures);
+  if (device.status === 'crashed' && (device.by !== null || !device.reason)) fail(`${where} crashed needs by null and an exception reason`);
   if (device.status === 'signer-mismatch') {
     if (device.by !== null || !device.reason?.startsWith('signer-mismatch:')) fail(`${where} signer-mismatch needs by null and a signer-mismatch reason`);
     validateSignerMismatch(`${where}.signer_mismatch`, device.signer_mismatch);
@@ -200,6 +201,7 @@ export function validateIos(where, block, base) {
     if (block.install_url !== installUrl(block.manifest_url)) fail(`${where}.install_url must point at ${where}.manifest_url`);
   }
   validateDevice(`${where}.device`, block.device);
+  if (block.device.status === 'crashed') fail(`${where}.device crashed is Android only`);
   if (block.device.status === 'signer-mismatch' || 'signer_mismatch' in block.device) fail(`${where}.device signer-mismatch evidence is Android only`);
   validateBlockRun(where, block);
 }

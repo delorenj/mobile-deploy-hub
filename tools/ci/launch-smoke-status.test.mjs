@@ -7,6 +7,8 @@ import { transition } from '../catchup/catchup.mjs';
 import { catchupEvent } from '../catchup/report.mjs';
 import { completionOf } from './lib/completion.mjs';
 import { loadPolicy } from './lib/policy.mjs';
+import { deliveriesFrom } from './lib/announce.mjs';
+import { preserveCrashForAnnouncement } from './commands/announce.mjs';
 
 hermetic();
 
@@ -31,9 +33,9 @@ test('failed Android lane preserves its crashed delivery for publication', () =>
 test('same release and bytes never loses crash evidence to a rerun pending or readback', () => {
   const current = sampleLatest();
   current.android.device = crash();
-  for (const status of ['pending', 'installed']) {
+  for (const status of ['pending', 'installed', 'crashed']) {
     const next = structuredClone(current.android);
-    next.device = { ...next.device, status, by: status === 'installed' ? 'deploy' : null, reason: null };
+    next.device = { ...next.device, status, by: status === 'installed' ? 'deploy' : null, reason: status === 'crashed' ? 'java.lang.Error: later' : null };
     const { slug, name, version, commit, hub_ref, run, correlation } = current;
     const merged = mergeLatest({ current, candidates: { android: next }, top: { slug, name, version, commit, hub_ref, run, correlation }, stamp, log: () => {} });
     assert.equal(merged.latest.android.device.status, 'crashed');
@@ -60,6 +62,25 @@ test('a crash maps to an existing failed event and is never verified', () => {
   assert.equal(event.data.deliveries[0].verified, false);
   assert.equal(event.data.deliveries[0].status, 'failed');
   assert.match(event.data.reason, /VerifyError/);
+});
+
+test('deploy announcement converts a crashed receipt to contract failed, even with inconsistent job success', () => {
+  const args = { declared: { android: true, ios: false }, platform: 'android', devices: { android: { name: 'S26', model: 'phone' } }, needs: { android: { result: 'success' } }, receipts: { android: { outcome: 'failure', stage: 'verify', delivery: { status: 'crashed', reason: exception, verified: false } } }, version: '0.2.2' };
+  const result = deliveriesFrom(args);
+  assert.equal(result.failure.stage, 'verify');
+  assert.equal(result.deliveries[0].status, 'failed');
+  assert.equal(result.deliveries[0].verified, false);
+});
+
+test('same build crash suppresses a rerun success announcement; other runs and bytes are untouched', () => {
+  const latest = sampleLatest(); latest.android.device = crash();
+  const receipts = { android: { outcome: 'success', delivery: { status: 'installed', verified: true, sha256: latest.android.sha256 } } };
+  const env = { GITHUB_RUN_ID: latest.android.run.id };
+  const args = { latest, version: latest.android.version, androidCode: latest.android.code, receipts, env };
+  const retained = preserveCrashForAnnouncement(args);
+  assert.deepEqual([retained.android.delivery.status, retained.android.delivery.verified, retained.android.delivery.reason], ['crashed', false, exception]);
+  assert.equal(preserveCrashForAnnouncement({ ...args, env: { GITHUB_RUN_ID: '1' } }), receipts);
+  assert.equal(preserveCrashForAnnouncement({ ...args, receipts: { android: { delivery: { sha256: 'f'.repeat(64) } } } }).android.delivery.status, undefined);
 });
 
 test('completion does not treat a crashed latest pointer as durable pending', () => {

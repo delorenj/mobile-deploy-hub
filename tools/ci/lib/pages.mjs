@@ -60,7 +60,7 @@ p, li { margin: 4px 0; }
 .button.secondary { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
 .status-installed { color: var(--accent); }
 .status-pending, .status-skipped { color: var(--warn); }
-.status-failed, .status-signer-mismatch { color: var(--bad); }
+.status-failed, .status-signer-mismatch, .status-crashed { color: var(--bad); }
 ul { padding-left: 20px; }
 a { color: var(--accent); }
 code { font-size: 0.85rem; overflow-wrap: anywhere; }

@@ -181,6 +181,7 @@ function linuxHost({ mode = 'live', s3 = fakeS3(), emit, writer, pages = async (
     emit: emit ?? (event => { if (bus.down) throw new Error('bb-emit --strict refused the event:\nNATS 127.0.0.1:4222 refused the connection'); events.push(event); }),
     pages: pages ?? undefined, adbWaitMs: 300, lockWaitMs,
   });
+  ctx.launchSmoke = async () => ({ status: 'passed' });
   const phone = {
     install: text => writeFileSync(join(state, 'apps', `${text.split(' ')[0]}.apk`), text),
     installed: () => { try { return readFileSync(join(state, 'apps', `${pkg}.apk`), 'utf8'); } catch { return null; } },
@@ -697,6 +698,39 @@ test('the event names the deploy that published the block, not the newest deploy
   } finally { host.cleanup(); }
 });
 
+test('launch smoke crash records one failed event, preserves release identity and resends after bus recovery', async () => {
+  const host = linuxHost();
+  try {
+    const published = latestDoc();
+    publish(host.s3, { latest: published, apk: apkText() });
+    host.phone.install(apkText({ version: '0.2.1', code: 3 }));
+    host.ctx.launchSmoke = async ({ id, pkg: selected, user }) => {
+      assert.equal(id, 'adb-R5GL43A7PCH-zz._adb-tls-connect._tcp');
+      assert.equal(selected, pkg); assert.equal(user, null);
+      assert.match(host.phone.calls(), /install -r /);
+      throw Object.assign(new Error('launch smoke: java.lang.VerifyError: broken'), { crashed: true, exception: 'java.lang.VerifyError: broken', stage: 'verify' });
+    };
+    host.bus.down = true;
+    assert.equal((await androidPass(host.ctx)).errors, 1);
+    let latest = latestOf(host.s3);
+    assert.equal(latest.android.device.status, 'crashed');
+    assert.match(latest.android.device.reason, /VerifyError/);
+    assert.equal(latest.android.device.event_pending, true);
+    assert.deepEqual([latest.android.sha256, latest.android.run, latest.android.correlation], [published.android.sha256, published.android.run, published.android.correlation]);
+    await assert.rejects(retry(host.ctx, slug, 'android'), /still unsent/);
+    host.bus.down = false;
+    await androidPass(host.ctx); await androidPass(host.ctx);
+    latest = latestOf(host.s3);
+    assert.equal(latest.android.device.status, 'crashed');
+    assert.equal(host.events.length, 1);
+    assert.equal(host.events[0].type, 'bloodbank.project.deployment.failed');
+    assert.equal(host.events[0].data.deliveries[0].verified, false);
+    assert.equal(host.events[0].data.stage, 'verify');
+    assert.equal(host.events[0].correlation, published.android.correlation);
+    assert.ok(![...readEvents({ env: host.env })].some(event => event.event === 'delivered'));
+  } finally { host.cleanup(); }
+});
+
 test('CONFIRMED: the same bytes are already on the S26 (from the link or Quickdrop): recorded as manual, nothing installed', async () => {
   const host = linuxHost();
   try {
@@ -1082,7 +1116,7 @@ test('watch mode reads and logs what it would do: no download, no install, no wr
 
     host.phone.install(apkText());
     await androidPass(host.ctx);
-    assert.match(host.lines(/^HUB_CATCHUP_WATCH /)[1], /would record installed by a person \(HUB_CATCHUP_CONFIRMED\)/);
+    assert.match(host.lines(/HUB_CATCHUP_WATCH/).join('\n'), /live mode would launch-smoke before confirmation/);
     assert.deepEqual([host.s3.writer.writes.length, host.events.length], [0, 0]);
 
     writeMode('live', { env: host.env, home: host.root });
@@ -2069,6 +2103,28 @@ test('QA: a dedicated phone behind the build is brought to it in place, under it
     assert.doesNotMatch(host.qa.calls(), /install|dumpsys|devices/);
     assert.equal(host.events.length, 1, 'one event per status change');
     assert.match(host.lines(/HUB_CATCHUP_IDLE qa S24 live/).at(-1), /nothing pending \(tower-of-lost-things 0\.2\.2 \(4\) on the S24/);
+  } finally { host.cleanup(); }
+});
+
+test('QA launch crash remains failed and resends once without overwriting the policy target', async () => {
+  const host = linuxHost();
+  try {
+    publish(host.s3, { latest: latestDoc(), apk: apkText() });
+    host.qa.install(apkText({ version: '0.2.1', code: 3 }));
+    host.ctx.launchSmoke = async ({ id, pkg: selected, user }) => {
+      assert.equal(id, 'R5CX31AEJDA'); assert.equal(selected, pkg); assert.equal(user, 0);
+      throw Object.assign(new Error('VerifyError'), { crashed: true, exception: 'java.lang.VerifyError: broken', stage: 'verify' });
+    };
+    host.bus.down = true;
+    assert.equal((await qaPass(host.ctx)).errors, 1);
+    assert.equal(host.qa.stateFile().deliveries[`s24/${slug}`].status, 'crashed');
+    assert.throws(() => qaRetry(host.ctx, 's24', slug), /still unsent/);
+    host.bus.down = false;
+    await qaPass(host.ctx); await qaPass(host.ctx);
+    assert.equal(host.events.length, 1);
+    assert.equal(host.events[0].type, 'bloodbank.project.deployment.failed');
+    assert.equal(host.events[0].data.deliveries[0].verified, false);
+    assert.equal(latestOf(host.s3).android.device.status, 'pending');
   } finally { host.cleanup(); }
 });
 

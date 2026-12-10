@@ -867,7 +867,7 @@ test('a dry run end to end: the plan bumps nothing on origin, the S26 gets nothi
     assert.equal(planReceipt.bump.rehearsed, true);
     assert.deepEqual(planReceipt.devices.s26, { versionCode: 4, versionName: '0.2.1' });
 
-    const lane = await quiet(() => android(host.configure('android', ['--version', out.version, '--android-code', out.android_code, '--build-sha', out.build_sha, '--bump-patch', out.bump_patch]), { env: host.env, home: f.root }));
+    const lane = await quiet(() => android(host.configure('android', ['--version', out.version, '--android-code', out.android_code, '--build-sha', out.build_sha, '--bump-patch', out.bump_patch]), { env: host.env, home: f.root, smoke: async () => {} }));
     assert.equal(lane.delivery.verified, false);
     assert.doesNotMatch(host.adbCalls(), /\binstall\b/, 'a dry run never installs');
     assert.equal(readFileSync(join(host.state, 'installed.apk'), 'utf8'), 'io.example.app 0.2.1 4', 'the phone still runs the old build');
@@ -917,7 +917,7 @@ test('a real run end to end: bump pushed, APK installed in place and read back, 
     git(f.app, ['checkout', '-q', planned.build_sha], f.env);
     const out = host.outputs();
     assert.equal(out.bump_patch, '', 'a real run carries no patch: the lanes check out the bump commit');
-    const lane = await quiet(() => android(host.configure('android', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: host.env, home: f.root }));
+    const lane = await quiet(() => android(host.configure('android', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: host.env, home: f.root, smoke: async () => {} }));
     assert.equal(lane.delivery.verified, true);
     assert.match(host.adbCalls(), /install -r .*App\.apk/);
     assert.equal(readFileSync(join(host.state, 'installed.apk'), 'utf8'), 'io.example.app 0.2.2 5 ');
@@ -950,7 +950,7 @@ test('a whole deploy run writes its events in order, each stamped with the pinne
     reserveFor('adb', { env: jobEnv('gate'), log: () => {} });
     const planned = await quiet(() => plan(as('plan', 'plan', ['--dry-run', 'false']), { env: jobEnv('plan'), home: f.root, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
     git(f.app, ['checkout', '-q', planned.build_sha], f.env);
-    const lane = await quiet(() => android(as('android', 'android', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: jobEnv('android'), home: f.root }));
+    const lane = await quiet(() => android(as('android', 'android', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: jobEnv('android'), home: f.root, smoke: async () => {} }));
     assert.equal(lane.delivery.verified, true);
     const needs = JSON.stringify({ gate: { result: 'success' }, plan: { result: 'success', outputs: host.outputs() }, android: { result: 'success' }, deliver: { result: 'success' } });
     await quiet(() => announce(as('announce', 'announce', ['--dry-run', 'false']), { env: { ...jobEnv('announce'), HUB_RECEIPTS: f.out, HUB_NEEDS: needs }, home: f.root, fetchImpl: noLatest }));
@@ -983,14 +983,14 @@ test('Re-run failed jobs finishes a deploy: same build verified without reinstal
     // (Story 2.6, AD-7), so the next Claimant is not held up by a run that no longer needs the phone.
     reserve('adb', { env: host.env, log: () => {} });
     assert.equal(listReservations('adb', { env: host.env }).length, 1);
-    const same = await quiet(() => android(real, { env: host.env, home: f.root }));
+    const same = await quiet(() => android(real, { env: host.env, home: f.root, smoke: async () => {} }));
     assert.equal(same.delivery.verified, true);
     assert.deepEqual(listReservations('adb', { env: host.env }), [], 'a lane that ended in success released its Reservation');
     assert.deepEqual([...readEvents({ env: host.env })].filter(event => event.hold_kind === 'reservation').map(event => event.event), ['claim', 'release']);
     assert.doesNotMatch(host.adbCalls(), /\binstall\b/, 'the same bytes are not installed again');
     // The rebuilt APK differs (Godot exports are not byte-reproducible): same versionCode, in place, data kept.
     await rm(join(host.state, 'calls.log'), { force: true });
-    const rebuilt = await quiet(() => android(real, { env: { ...host.env, APK_SALT: 'attempt-2' }, home: f.root }));
+    const rebuilt = await quiet(() => android(real, { env: { ...host.env, APK_SALT: 'attempt-2' }, home: f.root, smoke: async () => {} }));
     assert.equal(rebuilt.delivery.verified, true);
     assert.match(host.adbCalls(), /install -r /);
     assert.equal(readFileSync(join(host.state, 'installed.apk'), 'utf8'), 'io.example.app 0.2.2 5 attempt-2');
@@ -1000,7 +1000,7 @@ test('Re-run failed jobs finishes a deploy: same build verified without reinstal
     // A phone ahead of the plan is never downgraded.
     await host.installApk('io.example.app 0.2.9 9');
     reserve('adb', { env: host.env, log: () => {} });
-    await assert.rejects(quiet(() => android(real, { env: host.env, home: f.root })), /versionCode 9, above the planned 5/);
+    await assert.rejects(quiet(() => android(real, { env: host.env, home: f.root, smoke: async () => {} })), /versionCode 9, above the planned 5/);
     assert.equal(listReservations('adb', { env: host.env }).length, 1, 'a failed lane never releases: grace and the ceiling end it, and a rerun keeps its place');
   } finally { await f.cleanup(); }
 });
@@ -1034,7 +1034,7 @@ test('an away S26 is pending, not a stop: the plan still bumps, and the lane pub
     assert.equal(planned.s26, 'away');
     assert.ok(logs.some(line => /^HUB_S26_PENDING /.test(line)), logs.join('\n'));
     const out = host.outputs();
-    const lane = await quiet(() => android(host.configure('android', ['--version', out.version, '--android-code', out.android_code, '--build-sha', out.build_sha, '--bump-patch', out.bump_patch]), { env: host.env, home: f.root }));
+    const lane = await quiet(() => android(host.configure('android', ['--version', out.version, '--android-code', out.android_code, '--build-sha', out.build_sha, '--bump-patch', out.bump_patch]), { env: host.env, home: f.root, smoke: async () => {} }));
     assert.deepEqual([lane.delivery.status, lane.delivery.verified, lane.delivery.reason], ['pending', false, "not on big-chungus's adb"]);
     assert.equal(lane.staged.name, 'example-app-0.2.2-5.apk');
     assert.ok(existsSync(join(f.root, '.cache/mobile-deploy-hub/staging/delorenj-example-app/777/android/example-app-0.2.2-5.apk')), 'staged for deliver');
@@ -1210,7 +1210,7 @@ test('an away S26 is pending, and a pending android lane releases the run\'s Res
     assert.equal(planned.s26, 'away');
     assert.equal(listReservations('adb', { env: host.env }).length, 1, 'plan keeps it: the Android lane still runs');
     const out = host.outputs();
-    const lane = await quiet(() => android(host.configure('android', ['--version', out.version, '--android-code', out.android_code, '--build-sha', out.build_sha, '--bump-patch', out.bump_patch]), { env: host.env, home: f.root }));
+    const lane = await quiet(() => android(host.configure('android', ['--version', out.version, '--android-code', out.android_code, '--build-sha', out.build_sha, '--bump-patch', out.bump_patch]), { env: host.env, home: f.root, smoke: async () => {} }));
     assert.equal(lane.delivery.status, 'pending');
     assert.deepEqual(listReservations('adb', { env: host.env }), [], 'pending is a lane that ended well: released inside the hold');
     assert.deepEqual([...readEvents({ env: host.env })].filter(event => event.hold_kind === 'reservation').map(event => event.event), ['claim', 'release']);

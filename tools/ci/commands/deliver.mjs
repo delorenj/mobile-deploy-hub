@@ -43,8 +43,8 @@ import { catchupNote, firstLine, guarded, installCurrent, isoNow, parseNeeds, po
 export function deviceOf(device, receipt, { stamp, catchup = null, host = 'this host' }) {
   const delivery = receipt?.delivery;
   const failed = receipt?.outcome === 'failure' && receipt.stage !== 'deliver';
-  const status = failed ? 'failed' : ['installed', 'pending', 'skipped', 'failed'].includes(delivery?.status) ? delivery.status : 'pending';
-  let why = failed ? publicReason(receipt) ?? delivery?.reason : delivery?.reason;
+  const status = delivery?.status === 'crashed' ? 'crashed' : failed ? 'failed' : ['installed', 'pending', 'skipped', 'failed'].includes(delivery?.status) ? delivery.status : 'pending';
+  let why = status === 'crashed' ? delivery.reason : failed ? publicReason(receipt) ?? delivery?.reason : delivery?.reason;
   if (status === 'pending') why = catchupNote(why, catchup, host);
   return { name: device.name, model: device.model ?? device.name, status, since: stamp, by: status === 'installed' ? 'deploy' : null, reason: why ? String(why).slice(0, 300) : null, failures: 0 };
 }
@@ -68,7 +68,7 @@ export function mergeLatest({ current, candidates, top, stamp, log = console.log
     }
     const before = latest[platform];
     const rerun = before && before.version === next.version && (platform === 'android' ? before.code === next.code : before.build === next.build);
-    const keep = rerun && before.device.status === 'installed' && ['pending', 'skipped'].includes(next.device.status);
+    const keep = rerun && ((before.device.status === 'installed' && ['pending', 'skipped'].includes(next.device.status)) || (platform === 'android' && before.sha256 === next.sha256 && before.device.status === 'crashed'));
     latest[platform] = keep ? { ...next, device: before.device } : next;
     pointer[platform] = 'replaced';
     moved = true;

@@ -1,0 +1,86 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { launchSmoke, newLogLines, firstCrash, observationMs } from './lib/launch-smoke.mjs';
+import { hermetic } from './test-fixtures.mjs';
+hermetic();
+
+const pkg = 'io.example.app';
+const uid = 10123;
+const fatal = [
+  '1700000001.000 10123 42 42 E AndroidRuntime: FATAL EXCEPTION: main',
+  '1700000001.001 10123 42 42 E AndroidRuntime: Process: io.example.app, PID: 42',
+  '1700000001.002 10123 42 42 E AndroidRuntime: java.lang.VerifyError: rejected class',
+].join('\n');
+function fixture(options = {}) {
+  let clock = 0, logReads = 0, pids = 0, fgReads = 0;
+  const calls = [];
+  const prior = options.prior ?? 'com.launcher/.Home';
+  const foreground = component => `topResumedActivity=ActivityRecord{abcd u0 ${component} t1}`;
+  const adb = { smokeCall(id, args, timeout) {
+    calls.push({ id, args, timeout });
+    const cmd = args.join(' ');
+    if (options.fail && cmd.includes(options.fail)) throw new Error('adb unavailable');
+    if (cmd === 'shell am get-current-user') return '0\n';
+    if (cmd === 'shell dumpsys activity activities') return foreground(++fgReads === 1 ? prior : (options.badRestore ? 'io.other/.Screen' : prior));
+    if (cmd.includes('resolve-activity')) return options.noLauncher ? 'No activity found' : `${pkg}/.Main\n`;
+    if (cmd.includes('list packages -U')) return `package:${pkg} uid:${uid}\n`;
+    if (cmd.startsWith('logcat ')) {
+      logReads++;
+      if (options.timeout && logReads === 2) { clock = 27000; throw new Error('adb timed out'); }
+      return logReads === 1 ? (options.stale ?? '') : (options.afterLogs && logReads < options.afterLogs ? '' : (options.log ?? ''));
+    }
+    if (cmd.includes('am start')) return options.refuse && cmd.includes(`${pkg}/.Main`) ? 'Error: Activity not started' : 'Status: ok';
+    if (cmd === `shell pidof ${pkg}`) {
+      pids++;
+      if (options.noPid) return '';
+      return options.restart && pids > 1 ? '43' : '42';
+    }
+    if (cmd.startsWith('shell cat /proc/')) return `Uid:\t${uid}\t${uid}\n42 (app) S ${Array(18).fill('0').join(' ')} 123 0\n`;
+    throw new Error(`unexpected ${cmd}`);
+  } };
+  return { calls, run: () => launchSmoke({ adb, id: 'emulator-5554', pkg, user: options.user ?? 0, now: () => clock, sleep: async ms => { clock += ms; } }), elapsed: () => clock };
+}
+
+test('healthy process observes full window and restores launcher or another app on same target', async () => {
+  for (const prior of ['com.launcher/.Home', 'io.other/.Screen']) {
+    const f = fixture({ prior });
+    assert.equal((await f.run()).status, 'passed');
+    assert.equal(f.elapsed(), observationMs);
+    assert.ok(f.calls.some(c => c.args.join(' ').includes(`--user 0 -n ${prior}`)));
+    assert.ok(f.calls.every(c => c.id === 'emulator-5554' && c.timeout <= 2000));
+  }
+});
+
+test('crash before pid read is attributed and restored', async () => {
+  const f = fixture({ log: fatal, noPid: true });
+  await assert.rejects(f.run(), e => e.crashed && /VerifyError/.test(e.exception));
+  assert.ok(f.calls.some(c => c.args.join(' ').includes('-n com.launcher/.Home')));
+});
+
+test('delayed fatal is detected; timeout restores the previous foreground', async () => {
+  const delayed = fixture({ log: fatal, afterLogs: 5 });
+  await assert.rejects(delayed.run(), error => error.crashed && /VerifyError/.test(error.exception));
+  assert.ok(delayed.elapsed() > 0);
+  const timed = fixture({ timeout: true });
+  await assert.rejects(timed.run(), /timed out/);
+  assert.ok(timed.calls.some(call => call.args.join(' ').includes('-n com.launcher/.Home')));
+});
+
+test('new matching fatal excludes stale, wrong uid and other process', () => {
+  assert.equal(firstCrash(newLogLines(fatal, fatal), pkg, uid), null);
+  assert.equal(firstCrash(fatal.replaceAll('10123', '10124').split('\n'), pkg, uid), null);
+  assert.equal(firstCrash(fatal.replace('Process: io.example.app,', 'Process: io.other.app,').split('\n'), pkg, uid), null);
+  assert.equal(firstCrash(fatal.split('\n'), pkg, uid).exception, 'java.lang.VerifyError: rejected class');
+});
+
+test('restart, missing process, launcher refusal, wrong user, unavailable ADB or logcat and restoration failure refuse', async () => {
+  for (const [options, pattern] of [[{ restart: true }, /replaced/], [{ noPid: true }, /missing or ambiguous/], [{ noLauncher: true }, /launcher/], [{ refuse: true }, /launcher refused/], [{ user: 10 }, /not foreground/], [{ fail: 'get-current-user' }, /adb unavailable/], [{ fail: 'logcat' }, /unavailable/], [{ badRestore: true }, /restoration failed/]]) {
+    await assert.rejects(fixture(options).run(), error => !error.crashed && pattern.test(error.message));
+  }
+});
+
+test('stale, unrelated package and unrelated user fatal lines never fail a healthy launch', async () => {
+  for (const options of [{ stale: fatal, log: fatal }, { log: fatal.replaceAll('10123', '10124') }, { log: fatal.replace('Process: io.example.app,', 'Process: io.other.app,') }]) {
+    assert.equal((await fixture(options).run()).status, 'passed');
+  }
+});

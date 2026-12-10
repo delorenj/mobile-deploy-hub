@@ -110,6 +110,10 @@ export function deliveriesFrom({ declared, platform = 'both', devices, needs, re
     if (name === 'ios' && iosSkipReasons[iosLane] && !gateFailure) return { delivery: { ...base, status: 'skipped', reason: iosSkipReasons[iosLane] } };
     if (name === 'ios' && lostMac?.job === 'ios' && !receipt && broke(result(job))) return { delivery: { ...base, status: 'skipped', reason: sanitizeReason(lostMac.reason) } };
     const outcome = result(job);
+    if (name === 'android' && from.status === 'crashed') {
+      const failure = { job, stage: 'verify', reason: sanitizeReason(from.reason, 'Android launch crashed') };
+      return { delivery: { ...base, status: 'failed', stage: failure.stage, reason: failure.reason }, failure };
+    }
     // The lane reached its device: its receipt is a success, or it failed only at a publishing step (stage deliver).
     const reached = receipt?.outcome === 'success' || (receipt?.outcome === 'failure' && receipt.stage === 'deliver');
     if (ok(outcome) && !receipt) {

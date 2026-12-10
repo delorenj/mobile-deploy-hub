@@ -1,0 +1,137 @@
+// Shared post-install Android launch proof. All operations use the same createAdb instance and device.
+// Never clear logcat: compare snapshots, and refuse proof if the crash ring rotated beyond the baseline.
+import { performance } from 'node:perf_hooks';
+import { setTimeout as sleepDefault } from 'node:timers/promises';
+
+export const observationMs = 8000;
+export const smokeOperationMs = 2000;
+export const smokeMaximumMs = 30000;
+const componentPattern = /^[A-Za-z][\w.]*\/[A-Za-z0-9_.$]+$/;
+const pkgPattern = /^[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)+$/;
+const oneLine = value => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 250);
+const fault = reason => Object.assign(new Error(`launch smoke: ${reason}`), { stage: 'verify' });
+
+export function foregroundOf(output) {
+  const match = /\b(?:topResumedActivity|mResumedActivity)[=:]\s*ActivityRecord\{\S+\s+u(\d+)\s+([A-Za-z][\w.]*\/[A-Za-z0-9_.$]+)/.exec(output ?? '');
+  return match ? { user: Number(match[1]), component: match[2] } : null;
+}
+
+// A snapshot is safe only when the previous tail can still be found in order. It can be empty.
+export function newLogLines(before, after) {
+  const old = before.split(/\r?\n/).filter(Boolean);
+  const fresh = after.split(/\r?\n/).filter(Boolean);
+  if (!old.length) return fresh;
+  for (let n = Math.min(old.length, fresh.length); n > 0; n--) {
+    if (old.slice(-n).every((line, index) => line === fresh[index])) return fresh.slice(n);
+  }
+  throw fault('crash log rotated or became unavailable during observation');
+}
+
+// logcat -v epoch,uid: only a fatal record from the installed UID and exact process name counts.
+export function firstCrash(lines, pkg, uid) {
+  let current = null;
+  for (const line of lines) {
+    const match = /^\s*\d+(?:\.\d+)?\s+(\S+)\s+(\d+)\s+\d+\s+\w\s+AndroidRuntime\s*:\s*(.*)$/.exec(line);
+    if (!match) continue;
+    const [, owner, pid, message] = match;
+    const userId = /^u(\d+)_a(\d+)$/.exec(owner);
+    const parsedUid = /^\d+$/.test(owner) ? Number(owner) : userId ? Number(userId[1]) * 100000 + 10000 + Number(userId[2]) : NaN;
+    if (parsedUid !== uid) continue;
+    if (/^FATAL EXCEPTION:/.test(message)) { current = { pid, process: false }; continue; }
+    if (!current || current.pid !== pid) continue;
+    const process = /^Process:\s*([^,]+),\s*PID:\s*(\d+)/.exec(message);
+    if (process) { current.process = process[1] === pkg && process[2] === pid; continue; }
+    if (current.process && /^(?:[\w.$]+(?:Exception|Error)|java\.lang\.Throwable)(?::|$)/.test(message.trim())) return { pid: Number(pid), exception: oneLine(message) };
+  }
+  return null;
+}
+
+export async function launchSmoke({ adb, id, pkg, user = null, now = () => performance.now(), sleep = sleepDefault }) {
+  if (!pkgPattern.test(pkg ?? '')) throw fault('invalid package');
+  let foreground = null;
+  let launched = false;
+  let resultError = null;
+  const started = now();
+  const deadline = started + smokeMaximumMs - 2 * smokeOperationMs - 500;
+  const call = args => {
+    const remaining = deadline - now();
+    if (remaining <= 0) throw fault('overall deadline exceeded');
+    return adb.smokeCall(id, args, Math.max(1, Math.min(smokeOperationMs, Math.floor(remaining))));
+  };
+  try {
+    const readUser = () => {
+      const raw = call(['shell', 'am', 'get-current-user']).trim();
+      if (!/^\d+$/.test(raw)) throw fault('Android user unavailable');
+      return Number(raw);
+    };
+    const selected = user === null ? readUser() : user;
+    if (!Number.isSafeInteger(selected) || selected < 0) throw fault('Android user unavailable');
+    const active = readUser();
+    if (selected !== active) throw fault(`Android user ${selected} is not foreground; will not switch user`);
+    foreground = foregroundOf(call(['shell', 'dumpsys', 'activity', 'activities']));
+    if (!foreground || foreground.user !== selected || !componentPattern.test(foreground.component)) throw fault('prior foreground unavailable for selected user');
+    const resolved = call(['shell', 'cmd', 'package', 'resolve-activity', '--brief', '--user', String(selected), '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', pkg]).trim().split(/\r?\n/).pop();
+    if (!componentPattern.test(resolved ?? '') || !resolved.startsWith(`${pkg}/`)) throw fault('package has no resolvable launcher');
+    const packageLine = call(['shell', 'cmd', 'package', 'list', 'packages', '-U', '--user', String(selected), pkg]).split(/\r?\n/).find(line => line.startsWith(`package:${pkg} `));
+    const uid = Number(/\buid:(\d+)\b/.exec(packageLine ?? '')?.[1]);
+    if (!Number.isSafeInteger(uid) || uid < 10000 || Math.floor(uid / 100000) !== selected) throw fault('package UID unavailable for selected user');
+    const snapshot = () => call(['logcat', '-b', 'crash', '-d', '-v', 'epoch', '-v', 'uid']);
+    const baseline = snapshot();
+    launched = true;
+    let startResult = '';
+    let startError = null;
+    try { startResult = call(['shell', 'am', 'start', '-W', '--user', String(selected), '-n', resolved]); } catch (error) { startError = error; }
+    const initialCrash = firstCrash(newLogLines(baseline, snapshot()), pkg, uid);
+    if (initialCrash) throw Object.assign(fault(initialCrash.exception), { crashed: true, exception: initialCrash.exception });
+    if (startError) throw startError;
+    if (/\b(?:Error|Exception|Permission Denial|SecurityException)\b/i.test(startResult)) throw fault(`launcher refused: ${oneLine(startResult)}`);
+    const end = now() + observationMs;
+    let identity = null;
+    do {
+      const next = snapshot();
+      const crash = firstCrash(newLogLines(baseline, next), pkg, uid);
+      if (crash) throw Object.assign(fault(crash.exception), { crashed: true, exception: crash.exception });
+      let pids;
+      try { pids = call(['shell', 'pidof', pkg]).trim().split(/\s+/).filter(Boolean); }
+      catch { pids = []; }
+      if (pids.length !== 1 || !/^\d+$/.test(pids[0])) {
+        await sleep(500);
+        const late = firstCrash(newLogLines(baseline, snapshot()), pkg, uid);
+        if (late) throw Object.assign(fault(late.exception), { crashed: true, exception: late.exception });
+        throw fault('launch process missing or ambiguous');
+      }
+      const pid = pids[0];
+      const proc = call(['shell', 'cat', `/proc/${pid}/status`, `/proc/${pid}/stat`]);
+      const actualUid = Number(/^Uid:\s+(\d+)/m.exec(proc)?.[1]);
+      const stat = /^\d+\s+\(.+\)\s+(.+)$/m.exec(proc)?.[1]?.split(/\s+/);
+      const startTime = stat?.[19];
+      if (actualUid !== uid || !/^\d+$/.test(startTime ?? '')) throw fault('launch process identity unavailable or belongs to another user');
+      const current = `${pid}:${startTime}`;
+      if (identity && identity !== current) throw fault('launch process exited or was replaced');
+      identity = current;
+      const left = end - now();
+      if (left <= 0) break;
+      await sleep(Math.min(500, left));
+    } while (true);
+  } catch (error) {
+    resultError = error?.stage === 'verify' ? error : fault(oneLine(error?.message ?? error));
+  } finally {
+    if (launched && foreground) {
+      try {
+        const restored = adb.smokeCall(id, ['shell', 'am', 'start', '-W', '--user', String(foreground.user), '-n', foreground.component], smokeOperationMs);
+        if (/\b(?:Error|Exception|Permission Denial|SecurityException)\b/i.test(restored)) throw new Error(oneLine(restored));
+        const seen = foregroundOf(adb.smokeCall(id, ['shell', 'dumpsys', 'activity', 'activities'], smokeOperationMs));
+        if (!seen || seen.user !== foreground.user || seen.component !== foreground.component) throw new Error('foreground readback differs');
+      } catch (error) {
+        const reason = `foreground restoration failed: ${oneLine(error?.message ?? error)}`;
+        if (resultError) {
+          resultError.message += `; ${reason}`;
+          if (resultError.crashed) resultError.exception = `${resultError.exception}; ${reason}`;
+        }
+        else resultError = fault(reason);
+      }
+    }
+  }
+  if (resultError) throw resultError;
+  return { status: 'passed', user: user ?? null };
+}

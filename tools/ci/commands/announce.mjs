@@ -115,6 +115,13 @@ export function releaseFinished({ env, needs, devices, planRefused = false, rele
   return done;
 }
 
+export function preserveCrashForAnnouncement({ latest, version, androidCode, receipts, env }) {
+  const block = latest?.android;
+  const delivery = receipts.android?.delivery;
+  if (!block || block.device?.status !== 'crashed' || block.version !== version || String(block.code) !== String(androidCode) || block.sha256 !== delivery?.sha256 || String(block.run?.id) !== String(env.GITHUB_RUN_ID)) return receipts;
+  return { ...receipts, android: { ...receipts.android, delivery: { ...delivery, status: 'crashed', verified: false, reason: block.device.reason } } };
+}
+
 export async function announce(config, { env = process.env, home = homedir(), fetchImpl = fetch, log = console.log, lostMac = undefined, credentials = undefined, credentialsFor = null, now = () => new Date(), releaser = releaseReservation, runner = runBounded } = {}) {
   const { policy } = policyBanner(log);
   const app = policy.apps[env.GITHUB_REPOSITORY ?? ''];
@@ -190,7 +197,7 @@ export async function announce(config, { env = process.env, home = homedir(), fe
   if (linked.dropped.length > 0) log(`::warning::HUB_LINKS_DROPPED ${linked.dropped.join(', ')}: private, and there were no keys to sign a link`);
   // The notification says a private link is missing, so nobody waits for an Install APK button that will not come.
   const withheld = linked.dropped.length > 0 ? [`${linked.dropped.map(field => (field === 'apk' ? 'Install APK' : 'Builds')).join(' and ')} link withheld (no signing keys)`] : [];
-  const event = deploymentEvent({ project, declared, platform: config.platform, devices, needs, receipts, version, androidCode: androidCode ? String(androidCode) : '', commit, iosLane, published: linked.published, env, lostMac: lost, extraDeliveries, extras: withheld });
+  let event = deploymentEvent({ project, declared, platform: config.platform, devices, needs, receipts, version, androidCode: androidCode ? String(androidCode) : '', commit, iosLane, published: linked.published, env, lostMac: lost, extraDeliveries, extras: withheld });
   // The page and Release both reference this immutable per-version record. Notification text stays a short
   // operational status (the Bloodbank schema caps it); its page button opens the full authored notes.
   if (published.page && !config.dryRun) {
@@ -209,6 +216,8 @@ export async function announce(config, { env = process.env, home = homedir(), fe
   if (!config.dryRun) {
     try { const text = await readObject(policy, latestKey(project.slug), { fetchImpl, env, credentials: keys }); latest = text ? parseLatest(text, { slug: project.slug }) : null; } catch (error) { latestUnread = true; log(`HUB_COMPLETION_LATEST ${firstLine(error.message)}: a pending device cannot be shown durable`); }
   }
+  const retainedReceipts = preserveCrashForAnnouncement({ latest, version, androidCode, receipts, env });
+  if (retainedReceipts !== receipts) event = deploymentEvent({ project, declared, platform: config.platform, devices, needs, receipts: retainedReceipts, version, androidCode: androidCode ? String(androidCode) : '', commit, iosLane, published: linked.published, env, lostMac: lost, extraDeliveries, extras: withheld });
   const run = runOf(env);
   const judge = failure => completionOf({
     policy, repo: env.GITHUB_REPOSITORY ?? '', slug: project.slug, store: Boolean(manifest?.ios?.store), required: gateFacts.completion?.required ?? null,

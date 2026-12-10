@@ -20,6 +20,7 @@ import { checkBundleIdentity, verifyPlayBundle } from '../lib/aab.mjs';
 import { apkIdentity, verifySigner } from '../lib/android.mjs';
 import { hookEnvironment } from '../lib/config.mjs';
 import { loadDevices } from '../lib/devices.mjs';
+import { launchSmoke } from '../lib/launch-smoke.mjs';
 import { hook, run } from '../lib/exec.mjs';
 import { exportGodot } from '../lib/godot.mjs';
 import { apkName, busyReason } from '../lib/latest.mjs';
@@ -40,7 +41,7 @@ import { applyBump, checkAppReceipt, exists, guarded, policyBanner, readPlanRece
 // Away is the code findPhone attaches, never its wording: the message names the reason (absent, unauthorized, offline).
 const notOnAdb = error => error?.code === 'HUB_PHONE_AWAY';
 
-async function androidLane(config, manifest, { env, home, track, policy, log, quickdropLink, lockOptions }) {
+async function androidLane(config, manifest, { env, home, track, policy, log, quickdropLink, lockOptions, smoke }) {
   const spec = manifest.android ?? (() => { throw new Error('the manifest has no android section'); })();
   const app = policy.apps[env.GITHUB_REPOSITORY ?? ''] ?? null;
   const devices = devicesForApp(loadDevices(env), app);
@@ -140,6 +141,14 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
         log(`${marker}_PENDING ${config.version} (${planned}) is published for a later install`);
         return;
       }
+      const checkLaunch = async () => {
+        track.stage = 'verify';
+        try { await smoke({ adb, id, pkg: spec.package, user }); }
+        catch (error) {
+          Object.assign(delivery, { verified: false, status: error.crashed ? 'crashed' : 'failed', reason: error.crashed ? error.exception : error.message });
+          throw error;
+        }
+      };
       const before = adb.installed(id, spec.package);
       const was = before ? `${before.versionName} (${before.versionCode})` : 'nothing';
       if (before && before.versionCode > planned) throw new Error(`${label} has versionCode ${before.versionCode}, above the planned ${planned}; Android would refuse the update (the hub never downgrades)`);
@@ -149,7 +158,8 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
         if (before.versionName !== config.version) throw new Error(`${label} has versionCode ${planned} as ${before.versionName}, not ${config.version}; something else installed that code`);
         const base = adb.baseApk(id, spec.package, user);
         const onDevice = base === null ? null : adb.sha256(id, base);
-        if (onDevice === sha256) {
+        if (onDevice === sha256 && !config.dryRun) {
+          await checkLaunch();
           Object.assign(delivery, { verified: true, status: 'installed', reason: null });
           notes.push(`${label} already runs ${was} with this APK (base.apk sha256 matches); not installed again`);
           log(`${marker}_CURRENT ${was} sha256 verified`);
@@ -172,6 +182,7 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
       if (base === null) throw new Error(`readback: ${label} has no package for Android user ${user} after the install`);
       const onDevice = adb.sha256(id, base);
       if (onDevice !== sha256) throw new Error(`readback: base.apk on ${label} has sha256 ${onDevice}, the built APK has ${sha256}`);
+      await checkLaunch();
       Object.assign(delivery, { verified: true, status: 'installed', reason: null });
       notes.push(`installed on ${label} over ${was}; readback ${config.version} (${planned}), base.apk sha256 matches`);
       log(`${marker}_INSTALLED ${config.version} (${planned}) over ${was}, sha256 verified`);
@@ -253,11 +264,11 @@ async function buildEdition(config, manifest, { name, spec }, { env, home, hooks
   return { edition: name, package: spec.package, apk, sha256, signer, bytes, staged: { name: apkFile, bytes, sha256 }, public: Boolean(spec.public) };
 }
 
-export async function android(config, { env = process.env, home = homedir(), log = console.log, quickdropLink = null, policyFile, lockOptions = {} } = {}) {
+export async function android(config, { env = process.env, home = homedir(), log = console.log, quickdropLink = null, policyFile, lockOptions = {}, smoke = launchSmoke } = {}) {
   const { policy } = policyBanner(log, policyFile);
   const manifest = await loadManifest(config.cwd, config.manifest);
   rearmPlayOrder({ config, manifest, policy, env, log });
-  return guarded('android', join(config.out, 'android'), config, env, track => androidLane(config, manifest, { env, home, track, policy, log, quickdropLink, lockOptions }));
+  return guarded('android', join(config.out, 'android'), config, env, track => androidLane(config, manifest, { env, home, track, policy, log, quickdropLink, lockOptions, smoke }));
 }
 
 // MOBI-79 review: `gh run rerun --failed` reruns the android job but not the plan, and announce cleared the run's Play-order

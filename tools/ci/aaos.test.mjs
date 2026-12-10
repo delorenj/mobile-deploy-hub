@@ -367,7 +367,7 @@ test('monorepo plan rehearses only Auto version files; Android dry run targets A
 test('signed APK identity, signer, in-place AAOS install and byte readback; no Quickdrop or Play dependency', async t => {
   const f = fixture(t); f.install();
   const config = f.config('android', ['--dry-run', 'false', '--version', '0.2.11', '--android-code', '13', '--build-sha', f.env.GITHUB_SHA]);
-  const lane = await android(config, { env: f.env, home: f.root, policyFile: f.policyPath, log() {}, quickdropLink: () => assert.fail('AAOS must not enter phone Quickdrop') });
+  const lane = await android(config, { env: f.env, home: f.root, policyFile: f.policyPath, smoke: async () => {}, log() {}, quickdropLink: () => assert.fail('AAOS must not enter phone Quickdrop') });
   assert.equal(lane.delivery.status, 'installed'); assert.equal(lane.delivery.verified, true);
   assert.equal(lane.quickdrop.status, 'skipped');
   assert.ok(f.calls().some(call => call.args.slice(2, 6).join(' ') === 'install -r --user 10'));
@@ -417,6 +417,7 @@ test('delayed catch-up uses AAOS lock/server/user and QA never installs the AAOS
   const events = [], locks = [];
   const ctx = linuxContext({ env: f.env, home: f.root, devices: deviceSource(), settings: settingsFrom(p), fetchImpl: noLatest, writer: { putJson() {} }, log() {}, emit: e => events.push(e), pages() {}, adbWaitMs: 1, lockWaitMs: 5 });
   ctx.store = { latest: async () => latest, inflight: async () => null, url: () => block.url };
+  ctx.launchSmoke = async () => {};
   ctx.fetchApk = async () => apk; ctx.checkApk = () => {};
   ctx.lock = async (name, fn) => { locks.push(name); return fn(); };
   ctx.record = async () => ({ changed: true });
@@ -510,12 +511,28 @@ async function until(predicate, message, ms = 6000) {
 }
 const laneConfig = f => f.config('android', ['--dry-run', 'false', '--version', '0.2.11', '--android-code', '13', '--build-sha', f.env.GITHUB_SHA]);
 
+test('MOBI-63 target crash after byte readback fails the lane and its receipt', async t => {
+  const f = fixture(t); f.install();
+  const smoke = async ({ adb, id, pkg: selected, user }) => {
+    assert.equal(id, target.serial); assert.equal(selected, pkg); assert.equal(user, 10);
+    assert.equal(typeof adb.smokeCall, 'function');
+    assert.ok(f.calls().some(call => call.args.includes('sha256sum')));
+    assert.ok(readOwner(join(f.env.HUB_LOCK_DIR, `${resource}.lock`)));
+    throw Object.assign(new Error('launch smoke: java.lang.VerifyError: fixture'), { stage: 'verify', crashed: true, exception: 'java.lang.VerifyError: fixture' });
+  };
+  await assert.rejects(android(laneConfig(f), { env: f.env, home: f.root, policyFile: f.policyPath, smoke, log() {} }), /VerifyError/);
+  const receipt = json(join(f.out, 'android', 'hub-receipt-android.json'));
+  assert.equal(receipt.outcome, 'failure');
+  assert.deepEqual([receipt.delivery.status, receipt.delivery.verified], ['crashed', false]);
+  assert.match(receipt.delivery.reason, /VerifyError/);
+});
+
 for (const state of ['missing-user', 'matching-user', 'other-bytes', 'persistent-missing-user', 'wrong-readback-bytes']) {
   test(`equal global Android code requires pinned-user package and byte readback: ${state}`, async t => {
     const f = fixture(t); f.install(13, '0.2.11');
     if (state === 'other-bytes') f.put(join(f.root, 'installed.apk'), JSON.stringify({ package: pkg, versionName: '0.2.11', versionCode: 13, salt: 'old bytes' }));
     else if (state !== 'matching-user') f.put(join(f.root, state), '');
-    const run = () => android(laneConfig(f), { env: f.env, home: f.root, policyFile: f.policyPath, log() {} });
+    const run = () => android(laneConfig(f), { env: f.env, home: f.root, policyFile: f.policyPath, smoke: async () => {}, log() {} });
     if (state === 'persistent-missing-user') await assert.rejects(run(), /readback: .*no package for Android user 10/);
     else if (state === 'wrong-readback-bytes') await assert.rejects(run(), /readback: base.apk .*sha256/);
     else {
@@ -624,6 +641,7 @@ function catchupFixture(t) {
   const policy = loadPolicy(f.policyPath).policy;
   writeMode('live', { env: f.env, home: f.root });
   const ctx = linuxContext({ env: f.env, home: f.root, devices: deviceSource(), settings: settingsFrom(policy), fetchImpl: noLatest, writer: { putJson() {} }, log() {}, emit() {}, pages() {}, adbWaitMs: 1, lockWaitMs: 200 });
+  ctx.launchSmoke = async () => {};
   ctx.fetchApk = async () => apk; ctx.checkApk = () => {};
   ctx.record = async () => ({ changed: true });
   return { f, ctx, latest, block };
