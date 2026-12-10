@@ -28,8 +28,8 @@ hub-device enroll --name N --model M [--serial S] [--host H] [--verify] [--why <
    stderr and the exit is still 0 (`--json` carries `event: false`).
 
 The output is `HUB_DEVICE_ENROLLED <name> <id>` and `HUB_DEVICE_REV <n>`, or with `--json` the Registry's 201 body plus `enrolled`,
-`already_enrolled` and `event`. Nothing in the output or the event carries a credential or a pairing code; the verify step reads only
-`ro.product.model`, `ro.product.manufacturer` and `ro.serialno`.
+`already_enrolled` and `event`. The verify step reads only `ro.product.model`, `ro.product.manufacturer` and `ro.serialno`; producers
+must not place pairing material or credentials in permitted free-text values, which are not classified for secrets.
 
 ## Scope
 
