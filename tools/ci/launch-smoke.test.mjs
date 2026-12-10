@@ -12,7 +12,7 @@ const fatal = [
   '1700000001.002 10123 42 42 E AndroidRuntime: java.lang.VerifyError: rejected class',
 ].join('\n');
 function fixture(options = {}) {
-  let clock = 0, logReads = 0, pids = 0, fgReads = 0;
+  let clock = 0, logReads = 0, pids = 0, fgReads = 0, finalCrash = false;
   const calls = [];
   const prior = options.prior ?? 'com.launcher/.Home';
   const foreground = component => `topResumedActivity=ActivityRecord{abcd u0 ${component} t1}`;
@@ -21,17 +21,19 @@ function fixture(options = {}) {
     const cmd = args.join(' ');
     if (options.fail && cmd.includes(options.fail)) throw new Error('adb unavailable');
     if (cmd === 'shell am get-current-user') return '0\n';
-    if (cmd === 'shell dumpsys activity activities') return foreground(++fgReads === 1 ? prior : (options.badRestore ? 'io.other/.Screen' : prior));
+    if (cmd === 'shell dumpsys activity top') return options.noTop ? '' : `ACTIVITY ${pkg}/.Main abc pid=${options.topPid ?? '42'}`;
+    if (cmd === 'shell dumpsys activity activities') { fgReads++; return foreground(fgReads === 1 ? prior : fgReads === 2 ? (options.noFocus ? prior : `${pkg}/.Main`) : (options.badRestore ? 'io.other/.Screen' : prior)); }
     if (cmd.includes('resolve-activity')) return options.noLauncher ? 'No activity found' : `${pkg}/.Main\n`;
     if (cmd.includes('list packages -U')) return `package:${pkg} uid:${uid}\n`;
     if (cmd.startsWith('logcat ')) {
       logReads++;
       if (options.timeout && logReads === 2) { clock = 27000; throw new Error('adb timed out'); }
-      return logReads === 1 ? (options.stale ?? '') : (options.afterLogs && logReads < options.afterLogs ? '' : (options.log ?? ''));
+      return logReads === 1 ? (options.stale ?? '') : (finalCrash ? fatal : options.afterLogs && logReads < options.afterLogs ? '' : (options.log ?? ''));
     }
-    if (cmd.includes('am start')) return options.refuse && cmd.includes(`${pkg}/.Main`) ? 'Error: Activity not started' : 'Status: ok';
+    if (cmd.includes('am start')) return options.refuse && cmd.includes(`${pkg}/.Main`) ? 'Error: Activity not started' : (cmd.includes(`${pkg}/.Main`) && options.start !== undefined ? options.start : 'Status: ok');
     if (cmd === `shell pidof ${pkg}`) {
       pids++;
+      if (options.finalFatal && clock >= observationMs) finalCrash = true;
       if (options.noPid) return '';
       return options.restart && pids > 1 ? '43' : '42';
     }
@@ -77,6 +79,15 @@ test('restart, missing process, launcher refusal, wrong user, unavailable ADB or
   for (const [options, pattern] of [[{ restart: true }, /replaced/], [{ noPid: true }, /missing or ambiguous/], [{ noLauncher: true }, /launcher/], [{ refuse: true }, /launcher refused/], [{ user: 10 }, /not foreground/], [{ fail: 'get-current-user' }, /adb unavailable/], [{ fail: 'logcat' }, /unavailable/], [{ badRestore: true }, /restoration failed/]]) {
     await assert.rejects(fixture(options).run(), error => !error.crashed && pattern.test(error.message));
   }
+});
+
+test('launch status and causal activity PID are required; final boundary crash is read', async () => {
+  for (const start of ['', 'Status: timeout\nLaunchState: UNKNOWN', 'unknown']) await assert.rejects(fixture({ start }).run(), /did not report success/);
+  await assert.rejects(fixture({ noFocus: true }).run(), /not the foreground/);
+  await assert.rejects(fixture({ noTop: true }).run(), /identity unavailable/);
+  await assert.rejects(fixture({ topPid: '43' }).run(), /replaced/);
+  await assert.rejects(fixture({ finalFatal: true }).run(), error => error.crashed && /VerifyError/.test(error.exception));
+  assert.equal(firstCrash(fatal.split('\n'), pkg, uid, 43), null);
 });
 
 test('stale, unrelated package and unrelated user fatal lines never fail a healthy launch', async () => {

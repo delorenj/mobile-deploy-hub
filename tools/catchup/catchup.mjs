@@ -501,6 +501,7 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock 
       const onDevice = base === null ? null : ctx.adb.sha256(id, base);
       if (onDevice === block.sha256) {
         if (ctx.mode !== 'live') return outcome(item, 'android', 'would-install', { message: `${label} already has matching bytes; live mode would launch-smoke before confirmation` });
+        if (typeof ctx.adb.inUse === 'function' && ctx.adb.inUse(id, pkg)) return outcome(item, 'android', 'idle', { message: `${pkg} is on screen on ${label}; launch smoke waits until it is not in use` });
         await (ctx.launchSmoke ?? launchSmoke)({ adb: ctx.adb, id, pkg, user });
         const mine = ctx.journal.mine(item.app.slug, 'android', block);
         return outcome(item, 'android', mine ? 'installed' : 'confirmed', { message: `${label} already runs ${plan.was}, base.apk sha256 matches${mine ? ' (installed by an earlier catch-up pass)' : ' (installed from the link or Quickdrop)'}` });
@@ -789,6 +790,30 @@ const qaSkip = (ctx, phone) => (app, block) => {
 // The device a QA phone's event names, in the shape the S26's `devices.android` has.
 const qaKnown = phone => ({ name: phone.name, model: phone.model, serial: phone.serial });
 
+async function qaProof(ctx, phone, adb, item, id, message, kind = 'installed') {
+  const prior = ctx.qaState.get(phone, item.app.slug);
+  const same = qaSame(prior, item.block) && prior?.proof_run === String(item.block.run.id) && prior?.proof_commit === item.block.commit;
+  let proved = same && Array.isArray(prior.proved_users) ? prior.proved_users.filter(user => phone.users.includes(user)) : [];
+  let active = phone.users[0];
+  if (phone.users.length > 1) {
+    const raw = adb.smokeCall(id, ['shell', 'am', 'get-current-user'], 2000).trim();
+    if (!/^\d+$/.test(raw)) throw stageError('verify', 'Android foreground user unavailable');
+    active = Number(raw);
+    if (!phone.users.includes(active) || proved.includes(active)) return outcome(item, 'android', 'idle', { message: `waiting for an unproved allowed user on ${phone.name} to become foreground` });
+  }
+  try { await (ctx.launchSmoke ?? launchSmoke)({ adb, id, pkg: item.block.package, user: active }); }
+  catch (error) {
+    if (error?.deferred) return outcome(item, 'android', 'idle', { message: error.message });
+    throw error;
+  }
+  proved = [...new Set([...proved, active])];
+  if (phone.users.some(user => !proved.includes(user))) {
+    ctx.qaState.put(phone, item.app.slug, { version: item.block.version, build: String(item.block.code), sha256: item.block.sha256, status: 'pending', failures: same ? prior.failures ?? 0 : 0, since: same ? prior.since : stamp(ctx.now()), by: null, reason: 'waiting for remaining Android users to become foreground', event: null, proved_users: proved, proof_kind: same && prior.proof_kind ? prior.proof_kind : kind, proof_run: String(item.block.run.id), proof_commit: item.block.commit });
+    return outcome(item, 'android', 'idle', { message: `launch proof retained for user ${active}; waiting for remaining users` });
+  }
+  return outcome(item, 'android', same && prior.proof_kind ? prior.proof_kind : kind, { message });
+}
+
 async function qaApp(ctx, phone, adb, item, id) {
   const { block } = item;
   const pkg = block.package;
@@ -811,9 +836,8 @@ async function qaApp(ctx, phone, adb, item, id) {
       const onDevice = adb.sha256(id, adb.baseApk(id, pkg, phone.users[0]));
       if (onDevice === block.sha256) {
         if (ctx.mode !== 'live') return outcome(item, 'android', 'would-install', { message: `the ${name} already has matching bytes; live mode would launch-smoke before confirmation` });
-        for (const user of phone.users) await (ctx.launchSmoke ?? launchSmoke)({ adb, id, pkg, user });
-        const mine = qaSame(ctx.qaState.get(phone, item.app.slug), block);
-        return outcome(item, 'android', mine ? 'installed' : 'confirmed', { message: `the ${name} already runs ${plan.was}, base.apk sha256 matches${mine ? ' (installed by an earlier catch-up pass)' : ' (installed from the link or by hand)'}` });
+        if (typeof adb.inUse === 'function' && adb.inUse(id, pkg)) return outcome(item, 'android', 'idle', { message: `${pkg} is on screen on the ${name}; launch smoke waits until it is not in use` });
+        return await qaProof(ctx, phone, adb, item, id, `the ${name} already runs ${plan.was}, base.apk sha256 matches`, 'confirmed');
       }
       reinstall = true;
     }
@@ -833,8 +857,7 @@ async function qaApp(ctx, phone, adb, item, id) {
       const onDevice = adb.sha256(id, adb.baseApk(id, pkg, user));
       if (onDevice !== block.sha256) throw stageError('verify', `readback: base.apk on the ${name} (user ${user}) has sha256 ${String(onDevice).slice(0, 12)}, the build has ${block.sha256.slice(0, 12)}`);
     }
-    for (const user of phone.users) await (ctx.launchSmoke ?? launchSmoke)({ adb, id, pkg, user });
-    return outcome(item, 'android', 'installed', { message: `installed over ${over} on ${asked}; readback ${describe(block.version, block.code)}, base.apk sha256 matches` });
+    return await qaProof(ctx, phone, adb, item, id, `installed over ${over} on ${asked}; readback ${describe(block.version, block.code)}, base.apk sha256 matches`);
   } catch (error) {
     return failure(item, 'android', error);
   }

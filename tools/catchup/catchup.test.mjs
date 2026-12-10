@@ -151,6 +151,7 @@ case "$1" in
         if [ -n "$user" ]; then [ -f "$st/user-$user-$last" ] || [ -f "$st/has-user-$user-$last" ] || exit 1; fi
         echo "package:/data/app/$last/base.apk" ;;
       "dumpsys activity") if [ -f "$st/playing" ]; then echo "  topResumedActivity=ActivityRecord{1a2b u0 $(cat "$st/playing")/com.godot.game.GodotApp t9}"; else echo "  topResumedActivity=ActivityRecord{1a2b u0 com.android.launcher3/.Launcher t1}"; fi ;;
+      "am get-current-user") if [ -f "$st/active-user" ]; then cat "$st/active-user"; else echo 0; fi ;;
       "dumpsys power") if [ -f "$st/asleep" ]; then echo "  mWakefulness=Asleep"; else echo "  mWakefulness=Awake"; fi ;;
       "sha256sum /data/app/"*) p=\${2#/data/app/}; p=\${p%/base.apk}; sha256sum "$st/apps/$p.apk" | cut -d' ' -f1 | sed "s#\\$#  $2#" ;;
       *) echo "fake adb: unknown shell $*" >&2; exit 1 ;;
@@ -200,6 +201,7 @@ function linuxHost({ mode = 'live', s3 = fakeS3(), emit, writer, pages = async (
     away: () => writeFileSync(join(state, 'qa/away'), ''),
     back: () => rmSync(join(state, 'qa/away'), { force: true }),
     refuse: on => (on ? writeFileSync(join(state, 'qa/refuse'), '') : rmSync(join(state, 'qa/refuse'), { force: true })),
+    active: user => writeFileSync(join(state, 'qa/active-user'), String(user)),
     playing: name => (name ? writeFileSync(join(state, 'qa/playing'), name) : rmSync(join(state, 'qa/playing'), { force: true })),
     calls: () => { try { return readFileSync(join(state, 'qa-calls.log'), 'utf8'); } catch { return ''; } },
     clearCalls: () => rmSync(join(state, 'qa-calls.log'), { force: true }),
@@ -2103,6 +2105,57 @@ test('QA: a dedicated phone behind the build is brought to it in place, under it
     assert.doesNotMatch(host.qa.calls(), /install|dumpsys|devices/);
     assert.equal(host.events.length, 1, 'one event per status change');
     assert.match(host.lines(/HUB_CATCHUP_IDLE qa S24 live/).at(-1), /nothing pending \(tower-of-lost-things 0\.2\.2 \(4\) on the S24/);
+  } finally { host.cleanup(); }
+});
+
+test('QA multiuser proof accumulates only for active users and survives restart and event resend', async () => {
+  for (const order of [[0, 10], [10, 0]]) {
+    const host = linuxHost({ qaUsers: [0, 10] });
+    try {
+      publish(host.s3, { latest: latestDoc(), apk: apkText() });
+      host.qa.install(apkText(), { users: [0, 10] });
+      const proved = [];
+      host.ctx.launchSmoke = async ({ user }) => { proved.push(user); };
+      host.qa.active(order[0]);
+      await qaPass(host.ctx); await qaPass(host.ctx); await qaPass(host.ctx);
+      let entry = host.qa.stateFile().deliveries[`s24/${slug}`];
+      assert.equal(entry.status, 'pending'); assert.equal(entry.failures, 0);
+      assert.deepEqual(entry.proved_users, [order[0]]); assert.equal(host.events.length, 0);
+      host.ctx.qaState = createQaState({ env: host.env, home: host.root });
+      host.qa.active(order[1]); host.bus.down = true;
+      await qaPass(host.ctx);
+      entry = host.qa.stateFile().deliveries[`s24/${slug}`];
+      assert.equal(entry.status, 'installed'); assert.ok(entry.event); assert.deepEqual(proved, order);
+      host.bus.down = false; await qaPass(host.ctx); await qaPass(host.ctx);
+      assert.equal(host.events.length, 1); assert.equal(host.events[0].type, 'bloodbank.project.deployment.completed');
+    } finally { host.cleanup(); }
+  }
+});
+
+test('QA proof from earlier bytes cannot satisfy a newer release', async () => {
+  const host = linuxHost({ qaUsers: [0, 10] });
+  try {
+    publish(host.s3, { latest: latestDoc(), apk: apkText() });
+    host.qa.install(apkText(), { users: [0, 10] });
+    host.qa.active(0); await qaPass(host.ctx);
+    const text = apkText({ version: '0.2.3', code: 5 });
+    publish(host.s3, { latest: latestDoc({ android: androidBlock({ version: '0.2.3', code: 5, text }) }), apk: text });
+    host.qa.install(text, { users: [0, 10] }); host.qa.active(10); await qaPass(host.ctx);
+    const entry = host.qa.stateFile().deliveries[`s24/${slug}`];
+    assert.equal(entry.version, '0.2.3'); assert.deepEqual(entry.proved_users, [10]); assert.equal(entry.status, 'pending');
+  } finally { host.cleanup(); }
+});
+
+test('matching bytes in-use defers smoke on both phone paths', async () => {
+  const host = linuxHost();
+  try {
+    publish(host.s3, { latest: latestDoc(), apk: apkText() });
+    host.phone.install(apkText()); host.qa.install(apkText());
+    host.phone.playing(pkg); host.qa.playing(pkg);
+    let calls = 0; host.ctx.launchSmoke = async () => { calls++; };
+    await androidPass(host.ctx); await qaPass(host.ctx);
+    assert.equal(calls, 0); assert.equal(latestOf(host.s3).android.device.status, 'pending');
+    assert.equal(host.qa.stateFile(), null); assert.equal(host.events.length, 0);
   } finally { host.cleanup(); }
 });
 

@@ -28,7 +28,7 @@ export function newLogLines(before, after) {
 }
 
 // logcat -v epoch,uid: only a fatal record from the installed UID and exact process name counts.
-export function firstCrash(lines, pkg, uid) {
+export function firstCrash(lines, pkg, uid, expectedPid = null) {
   let current = null;
   for (const line of lines) {
     const match = /^\s*\d+(?:\.\d+)?\s+(\S+)\s+(\d+)\s+\d+\s+\w\s+AndroidRuntime\s*:\s*(.*)$/.exec(line);
@@ -36,7 +36,7 @@ export function firstCrash(lines, pkg, uid) {
     const [, owner, pid, message] = match;
     const userId = /^u(\d+)_a(\d+)$/.exec(owner);
     const parsedUid = /^\d+$/.test(owner) ? Number(owner) : userId ? Number(userId[1]) * 100000 + 10000 + Number(userId[2]) : NaN;
-    if (parsedUid !== uid) continue;
+    if (parsedUid !== uid || (expectedPid !== null && String(expectedPid) !== pid)) continue;
     if (/^FATAL EXCEPTION:/.test(message)) { current = { pid, process: false }; continue; }
     if (!current || current.pid !== pid) continue;
     const process = /^Process:\s*([^,]+),\s*PID:\s*(\d+)/.exec(message);
@@ -67,7 +67,7 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
     const selected = user === null ? readUser() : user;
     if (!Number.isSafeInteger(selected) || selected < 0) throw fault('Android user unavailable');
     const active = readUser();
-    if (selected !== active) throw fault(`Android user ${selected} is not foreground; will not switch user`);
+    if (selected !== active) throw Object.assign(fault(`Android user ${selected} is not foreground; will not switch user`), { deferred: true });
     foreground = foregroundOf(call(['shell', 'dumpsys', 'activity', 'activities']));
     if (!foreground || foreground.user !== selected || !componentPattern.test(foreground.component)) throw fault('prior foreground unavailable for selected user');
     const resolved = call(['shell', 'cmd', 'package', 'resolve-activity', '--brief', '--user', String(selected), '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', pkg]).trim().split(/\r?\n/).pop();
@@ -81,26 +81,33 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
     let startResult = '';
     let startError = null;
     try { startResult = call(['shell', 'am', 'start', '-W', '--user', String(selected), '-n', resolved]); } catch (error) { startError = error; }
-    const initialCrash = firstCrash(newLogLines(baseline, snapshot()), pkg, uid);
-    if (initialCrash) throw Object.assign(fault(initialCrash.exception), { crashed: true, exception: initialCrash.exception });
     if (startError) throw startError;
-    if (/\b(?:Error|Exception|Permission Denial|SecurityException)\b/i.test(startResult)) throw fault(`launcher refused: ${oneLine(startResult)}`);
+    if (!/^Status:\s*ok\s*$/mi.test(startResult) || /\b(?:Error|Exception|Permission Denial|SecurityException)\b/i.test(startResult)) throw fault(`launcher refused or did not report success: ${oneLine(startResult) || 'empty output'}`);
+    const focused = foregroundOf(call(['shell', 'dumpsys', 'activity', 'activities']));
+    if (!focused || focused.user !== selected || focused.component !== resolved) throw fault('launched activity is not the foreground activity');
+    const top = call(['shell', 'dumpsys', 'activity', 'top']);
+    const escaped = resolved.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const launchedPid = new RegExp(`^\\s*ACTIVITY\\s+${escaped}\\s+.*\\bpid=(\\d+)\\b`, 'm').exec(top)?.[1];
+    if (!launchedPid) throw fault('launched activity process identity unavailable');
+    const initialCrash = firstCrash(newLogLines(baseline, snapshot()), pkg, uid, launchedPid);
+    if (initialCrash) throw Object.assign(fault(initialCrash.exception), { crashed: true, exception: initialCrash.exception });
     const end = now() + observationMs;
     let identity = null;
     do {
       const next = snapshot();
-      const crash = firstCrash(newLogLines(baseline, next), pkg, uid);
+      const crash = firstCrash(newLogLines(baseline, next), pkg, uid, launchedPid);
       if (crash) throw Object.assign(fault(crash.exception), { crashed: true, exception: crash.exception });
       let pids;
       try { pids = call(['shell', 'pidof', pkg]).trim().split(/\s+/).filter(Boolean); }
       catch { pids = []; }
       if (pids.length !== 1 || !/^\d+$/.test(pids[0])) {
         await sleep(500);
-        const late = firstCrash(newLogLines(baseline, snapshot()), pkg, uid);
+        const late = firstCrash(newLogLines(baseline, snapshot()), pkg, uid, launchedPid);
         if (late) throw Object.assign(fault(late.exception), { crashed: true, exception: late.exception });
         throw fault('launch process missing or ambiguous');
       }
       const pid = pids[0];
+      if (pid !== launchedPid) throw fault('launch process exited or was replaced');
       const proc = call(['shell', 'cat', `/proc/${pid}/status`, `/proc/${pid}/stat`]);
       const actualUid = Number(/^Uid:\s+(\d+)/m.exec(proc)?.[1]);
       const stat = /^\d+\s+\(.+\)\s+(.+)$/m.exec(proc)?.[1]?.split(/\s+/);
@@ -110,7 +117,11 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
       if (identity && identity !== current) throw fault('launch process exited or was replaced');
       identity = current;
       const left = end - now();
-      if (left <= 0) break;
+      if (left <= 0) {
+        const finalCrash = firstCrash(newLogLines(baseline, snapshot()), pkg, uid, launchedPid);
+        if (finalCrash) throw Object.assign(fault(finalCrash.exception), { crashed: true, exception: finalCrash.exception });
+        break;
+      }
       await sleep(Math.min(500, left));
     } while (true);
   } catch (error) {
