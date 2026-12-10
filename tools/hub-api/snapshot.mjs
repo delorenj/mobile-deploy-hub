@@ -40,7 +40,10 @@ const emptySnapshot = env => ({
   live_starts: new Map(),
 });
 
-export function createSnapshot({ env = process.env, now = Date.now, maxAgeMs = JOB_POLL_MS, observe = observeOffThread, startOf = processStart, liveStartOf = liveStart, log } = {}) {
+// A bounded gather frees cold reads and cancels the worker; reads, not the deadline, start retries.
+const GATHER_DEADLINE_MS = 10_000;
+
+export function createSnapshot({ env = process.env, now = Date.now, maxAgeMs = JOB_POLL_MS, observe = observeOffThread, startOf = processStart, liveStartOf = liveStart, log, deadline = () => AbortSignal.timeout(GATHER_DEADLINE_MS) } = {}) {
   const say = lineLog(log);
   const failed = error => { try { say(`HUB_API_OBSERVE_FAILED ${oneLine(error)}`); } catch { /* the log is best effort */ } };
   const fallbackStart = cachedProcessStart({ startOf, now: () => now(), ttlMs: maxAgeMs });
@@ -53,7 +56,16 @@ export function createSnapshot({ env = process.env, now = Date.now, maxAgeMs = J
     // Stamped when the host was asked, not when it answered: a slow gather must not make its snapshot look fresher than it is.
     const at = now();
     try {
-      const seen = await observe({ env });
+      const signal = deadline();
+      let onAbort;
+      const aborted = new Promise((_, reject) => {
+        onAbort = () => reject(signal.reason);
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      });
+      let seen;
+      try { seen = await Promise.race([observe({ env, signal }), aborted]); }
+      finally { signal.removeEventListener('abort', onAbort); }
       current = {
         taken_at: at,
         inventory: seen.inventory,

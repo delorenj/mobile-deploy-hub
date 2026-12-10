@@ -169,6 +169,36 @@ test('a failed gather keeps the last good snapshot', async () => {
   assert.deepEqual(r.lines, ['HUB_API_OBSERVE_FAILED boom']);
 });
 
+test('a deadline releases a hung gather, aborts its worker, and ignores late results while retrying', async () => {
+  const controllers = [];
+  let finish;
+  let calls = 0;
+  let firstSignal;
+  const lines = [];
+  const snapshot = createSnapshot({
+    env: {}, now: () => T0, log: line => lines.push(line),
+    deadline: () => { const controller = new AbortController(); controllers.push(controller); return controller.signal; },
+    observe: ({ signal }) => {
+      calls += 1;
+      if (calls === 1) { firstSignal = signal; return new Promise(resolve => { finish = resolve; }); }
+      return Promise.resolve({ inventory: found(), adb: adb() });
+    },
+  });
+  const ready = snapshot.ready();
+  assert.equal(calls, 1);
+  controllers[0].abort(new Error('gather deadline'));
+  await ready;
+  assert.equal(firstSignal.aborted, true);
+  assert.equal(snapshot.read().taken_at, null);
+  assert.match(lines[0], /gather deadline/);
+  await snapshot.refresh();
+  assert.equal(calls, 2);
+  assert.deepEqual(snapshot.read().inventory, found());
+  finish({ inventory: { adb_servers: [], emulators: [], xvfb: [] }, adb: adb() });
+  await flush();
+  assert.deepEqual(snapshot.read().inventory, found(), 'a late result cannot replace the retry');
+});
+
 test('an observe that throws before its first await still settles (the in-flight slot is always released)', async () => {
   const lines = [];
   let calls = 0;
