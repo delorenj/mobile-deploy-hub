@@ -197,13 +197,12 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
 
   function planGuarded() { return guarded('plan', join(config.out, 'plan'), config, env, async track => {
     const app = policy.apps[env.GITHUB_REPOSITORY ?? ''] ?? null;
-    const devices = devicesForApp(loadDevices(env), app);
     const lock = androidLockOf(app);
     held = lock;
-    // Any attempt of this run may have reserved mac-ios (Reservations are keyed by run, not attempt), and a rerun's gate can skip the
-    // iPad lane its first attempt ran. So a refusal asks the Mac whenever the run can have an iPad lane at all; an unreachable Mac
-    // is logged and left to the ceiling (fourth review).
-    macHost = manifest.ios && config.platform !== 'android' ? devices.mac?.host ?? null : null;
+    const declaredDevices = loadDevices(env);
+    // Any attempt may have reserved mac-ios, even when this attempt skips the lane. Resolve its host before target routing can refuse.
+    macHost = manifest.ios && config.platform !== 'android' ? declaredDevices.mac?.host ?? null : null;
+    const devices = devicesForApp(declaredDevices, app);
     const label = targetLabel(devices);
     const marker = targetMarker(devices);
     if (env.GITHUB_ACTIONS === 'true') {
