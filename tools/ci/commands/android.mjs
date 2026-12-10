@@ -28,7 +28,7 @@ import { editionApkName, editionLane, isPublicEdition } from '../lib/editions.mj
 import { editionsOf, loadManifest } from '../lib/manifest.mjs';
 import { editionPinOf, loadPolicy, tagOf } from '../lib/policy.mjs';
 import { bundleFileName, digestOf, playHookEnv, uploadBundle, withPlayEdit } from '../lib/play.mjs';
-import { clearPlayOrder, notePlayOrder, playOrderDeadline, waitForLowerCodes } from '../lib/play-order.mjs';
+import { clearPlayOrder, markPlayUploaded, notePlayOrder, playOrderDeadline, playUploaded, waitForLowerCodes } from '../lib/play-order.mjs';
 import { playTargetOf } from '../lib/policy.mjs';
 import { dropApk, s26OnLan } from '../lib/quickdrop.mjs';
 import { buildReceipt, setOutputs, sha256File, writeReceipt } from '../lib/receipt.mjs';
@@ -267,6 +267,10 @@ export function rearmPlayOrder({ config, manifest, policy, env = process.env, lo
   if (config.dryRun || !config.play || !config.androidCode || !manifest?.android?.bundle_artifact) return null;
   try {
     const target = playTargetOf(policy.apps[env.GITHUB_REPOSITORY ?? ''], manifest.android.package);
+    if (playUploaded({ pkg: target.package, code: config.androidCode, env })) {
+      log(`HUB_PLAY_ORDER_SKIPPED ${target.package} versionCode=${config.androidCode}: an earlier attempt of this run already uploaded it, so no later upload waits for it`);
+      return null;
+    }
     return notePlayOrder({ pkg: target.package, code: config.androidCode, env, log });
   } catch (error) {
     log(`::warning::HUB_PLAY_ORDER_NOTE_FAILED ${String(error?.message).split('\n')[0]}; this upload is not ordered`);
@@ -326,6 +330,7 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
         fetchImpl,
         log,
       }), { env, log });
+      markPlayUploaded({ pkg: target.package, code: uploaded.versionCode, env });
     } finally {
       clearPlayOrder({ pkg: target.package, env, log });
     }

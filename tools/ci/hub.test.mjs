@@ -12,7 +12,7 @@ import { loadPolicy } from './lib/policy.mjs';
 import { testflightHookEnv } from './commands/common.mjs';
 import { findApksigner, parseSigners, signerEnvironment, verifySigner } from './lib/android.mjs';
 import { highestVersionCode, uploadBundle } from './lib/play.mjs';
-import { clearPlayOrder, notePlayOrder, playOrderNotes } from './lib/play-order.mjs';
+import { clearPlayOrder, notePlayOrder, playOrderNotes, playUploaded } from './lib/play-order.mjs';
 import { buildReceipt, hubRef, setOutputs, summaryMarkdown, writeReceipt } from './lib/receipt.mjs';
 import { exportGodot, scriptErrors } from './lib/godot.mjs';
 import { play } from './hub.mjs';
@@ -507,6 +507,7 @@ test('the play command uploads after another run\'s lower code of the app, recor
     const receipt = JSON.parse(await readFile(join(f.out, 'android/hub-receipt-android-play.json'), 'utf8'));
     assert.deepEqual(receipt.play.order, { waited_ms: 45_000, timed_out: false, ahead: [] });
     assert.deepEqual(playOrderNotes({ pkg: 'io.example.app', env, now: () => at }), [], 'this run\'s note is gone once it uploaded');
+    assert.equal(playUploaded({ pkg: 'io.example.app', code: 4, env }), true, 'and a rerun of the job will not note 4 again');
     // A refused upload clears its note too, so no later run waits for a code that will never reach Play.
     notePlayOrder({ pkg: 'io.example.app', code: 4, env, log() {} });
     const blocked = playApi({ bundles: [{ versionCode: 5 }] });

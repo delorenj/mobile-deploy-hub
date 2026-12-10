@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { clearPlayOrder, notePlayOrder, playOrderDeadline, playOrderDir, playOrderNotes, PLAY_ORDER_RESERVE_MS, PLAY_ORDER_TTL_MS, PLAY_ORDER_WAIT_MS, waitForLowerCodes } from './lib/play-order.mjs';
+import { clearPlayOrder, markPlayUploaded, notePlayOrder, playOrderDeadline, playUploaded, playOrderDir, playOrderNotes, PLAY_ORDER_RESERVE_MS, PLAY_ORDER_TTL_MS, PLAY_ORDER_WAIT_MS, waitForLowerCodes } from './lib/play-order.mjs';
 import { rearmPlayOrder } from './commands/android.mjs';
 
 const PKG = 'io.example.app';
@@ -147,5 +147,18 @@ test('a rerun\'s android lane notes the run\'s code again (the plan does not rer
     assert.equal(playOrderNotes({ pkg: 'io.example.store', env }).length, 1);
     assert.equal(rearmPlayOrder({ config: real, manifest, policy: null, env, log: line => logs.push(line) }), null, 'a broken policy never fails the lane');
     assert.match(logs.at(-1), /^::warning::HUB_PLAY_ORDER_NOTE_FAILED /);
+    // An earlier attempt uploaded 5 and a later step failed: the rerun never notes 5 again (re-review).
+    clearPlayOrder({ env, log() {} });
+    assert.equal(markPlayUploaded({ pkg: 'io.example.store', code: 5, env }), true);
+    assert.equal(rearmPlayOrder({ config: real, manifest, policy, env, log: line => logs.push(line) }), null);
+    assert.match(logs.at(-1), /^HUB_PLAY_ORDER_SKIPPED io\.example\.store versionCode=5: an earlier attempt of this run already uploaded it/);
+    assert.deepEqual(playOrderNotes({ pkg: 'io.example.store', env }), [], 'the mark is not a note');
+    assert.equal(playUploaded({ pkg: 'io.example.store', code: 6, env }), false, 'another code is not marked');
+    assert.equal(playUploaded({ pkg: 'io.example.store', code: 5, env: s.run(101) }), false, 'another run is not marked');
+    // An expired mark is swept with the notes.
+    const later = () => Date.now() + PLAY_ORDER_TTL_MS + 1;
+    assert.equal(playUploaded({ pkg: 'io.example.store', code: 5, env, now: later }), false);
+    playOrderNotes({ pkg: 'io.example.store', env, now: later });
+    assert.deepEqual(readdirSync(playOrderDir('io.example.store', env)), []);
   } finally { s.done(); }
 });

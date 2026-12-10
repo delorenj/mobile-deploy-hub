@@ -7,6 +7,8 @@
 // when it ends (uploaded or not), and announce clears the run's notes at the end of every run, so a run that never reaches its
 // upload (a failed build, a cancelled run) holds nobody past its own end. A rerun (`gh run rerun --failed`) does not rerun the
 // plan, so the android lane notes the run's code again when it starts (review): while the rerun builds, later uploads wait.
+// A code this run already uploaded (an earlier attempt's Play step succeeded, a later step failed) is marked `<run>.uploaded`
+// and never noted again, so a rerun of the Release holds nobody (re-review).
 //
 // The wait is bounded twice: PLAY_ORDER_WAIT_MS, and the android job's own deadline less PLAY_ORDER_RESERVE_MS for the upload
 // and the steps after it (playOrderDeadline; GitHub kills the job at timeout-minutes with no receipt, which would spend the
@@ -29,6 +31,7 @@ export const PLAY_ORDER_RESERVE_MS = 10 * 60_000;
 export const PLAY_ORDER_POLL_MS = 15_000;
 export const PLAY_ORDER_TTL_MS = 180 * 60_000;
 const PREFIX = 'play-order-';
+const UPLOADED = '.uploaded';
 
 export const playOrderDir = (pkg, env = process.env) => join(lockDir(env), `${PREFIX}${String(pkg).toLowerCase().replace(/[^a-z0-9]+/g, '-')}`);
 const iso = ms => new Date(ms).toISOString();
@@ -60,13 +63,39 @@ export function playOrderDeadline({ env = process.env, start = jobStart, reserve
   return Number.isFinite(began) ? began + timeout - reserveMs : null;
 }
 
+// Marks `code` as uploaded to Play by this run, for the run's later attempts (rearm). Never throws.
+export function markPlayUploaded({ pkg, code, env = process.env, now = Date.now, ttlMs = PLAY_ORDER_TTL_MS } = {}) {
+  const key = runKey(env);
+  const planned = Number(code);
+  if (key === null || !pkg || !Number.isSafeInteger(planned)) return false;
+  try {
+    writeFileAtomic(join(playOrderDir(pkg, env), `${key}${UPLOADED}`), `${JSON.stringify({ package: pkg, code: planned, run_key: key, expires_at: iso(now() + ttlMs) })}\n`);
+    return true;
+  } catch { return false; }
+}
+
+// Whether this run already uploaded `code` of `pkg` (an unexpired mark for the same code).
+export function playUploaded({ pkg, code, env = process.env, now = Date.now } = {}) {
+  const key = runKey(env);
+  if (key === null || !pkg) return false;
+  try {
+    const mark = JSON.parse(readFileSync(join(playOrderDir(pkg, env), `${key}${UPLOADED}`), 'utf8'));
+    return mark?.code === Number(code) && Date.parse(mark.expires_at) > now();
+  } catch { return false; }
+}
+
 // Every live note of `pkg`, lowest code first. Unreadable, foreign-package or expired notes are skipped (an expired one is
 // also removed, by whoever sees it first).
 export function playOrderNotes({ pkg, env = process.env, now = Date.now } = {}) {
   const dir = playOrderDir(pkg, env);
   let names = [];
-  try { names = readdirSync(dir).filter(name => name.endsWith('.json') && !name.startsWith('.')); } catch { return []; }
+  try { names = readdirSync(dir).filter(name => !name.startsWith('.')); } catch { return []; }
   const at = now();
+  // Expired upload marks go with the notes.
+  for (const name of names.filter(name => name.endsWith(UPLOADED))) {
+    try { if (!(Date.parse(JSON.parse(readFileSync(join(dir, name), 'utf8')).expires_at) > at)) rmSync(join(dir, name), { force: true }); } catch { rmSync(join(dir, name), { force: true }); }
+  }
+  names = names.filter(name => name.endsWith('.json'));
   const notes = [];
   for (const name of names) {
     let record = null;
