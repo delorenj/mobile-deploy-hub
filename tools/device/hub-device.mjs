@@ -116,7 +116,7 @@ import { NO_ANSWER, NO_DEVICECTL, NO_SERVER } from '../registry/reachability.mjs
 import { call } from '../hub-client.mjs';
 import * as claims from './claims.mjs';
 import { emitEnrollmentEvent } from './enroll-events.mjs';
-import { generateCapabilities, validateEnrollmentInput, verifyDeviceIdentity } from './enroll-validation.mjs';
+import { enrollDevice } from './enroll.mjs';
 import { NAMED, forwardHold, hubView, namedRecords, peerView, placeOf, transportOf, withPlace, wrongHost } from './forward.mjs';
 
 // This tool's own parse and usage refusals; the library's carry the same code, so both exit 2 through the table.
@@ -869,30 +869,24 @@ async function enrollCommand(parsed, context) {
   const holder = flags.holder ?? env.HUB_DEVICE_HOLDER ?? `${env.USER ?? 'unknown'}@${hostname()}`;
   const host = flags.host ?? (context.hostKey ?? claims.hostKey)({ env });
   const why = flags.why ?? 'device enrollment';
-  const problems = validateEnrollmentInput({ name: flags.name, identity, holder, why });
-  if (problems.length > 0) throw usage(problems.join('; '));
+  if (flags.verify && identity.serial === undefined) throw usage('--verify needs --serial: the phone is read by its adb serial');
 
-  if (flags.verify) {
-    if (identity.serial === undefined) throw usage('--verify needs --serial: the phone is read by its adb serial');
-    const verification = await (context.enroll?.verify ?? verifyDeviceIdentity)(identity, { env });
-    if (!verification.verified) {
-      stderr(`HUB_DEVICE_UNVERIFIED ${flags.name}: ${verification.errors.join('; ')}`);
-      return 1;
-    }
+  const result = await enrollDevice({ name: flags.name, identity, host, holder, why, via: 'cli', verify: flags.verify === true }, context, {
+    ...(context.enroll?.verify ? { verify: context.enroll.verify } : {}),
+  });
+  if (result.outcome === 'invalid') throw usage(result.problems.join('; '));
+  if (result.outcome === 'unverified') {
+    stderr(`HUB_DEVICE_UNVERIFIED ${flags.name}: ${result.verification.errors.join('; ')}`);
+    return 1;
   }
-
   // The same name and identity already enrolled: nothing to write, nothing to announce.
-  const live = claims.registryList({ audience: 'local' }, context).resources;
-  const existing = live.find(record => record.name === flags.name && ['serial', 'udid'].some(key => identity[key] !== undefined && record.identity?.[key] === identity[key]));
-  if (existing) {
-    if (flags.json) stdout(JSON.stringify({ enrolled: false, already_enrolled: true, resource: existing }));
-    else stdout(`HUB_DEVICE_ENROLLED ${existing.name} ${existing.id} already-enrolled`);
+  if (result.outcome === 'already') {
+    if (flags.json) stdout(JSON.stringify({ enrolled: false, already_enrolled: true, resource: result.resource }));
+    else stdout(`HUB_DEVICE_ENROLLED ${result.resource.name} ${result.resource.id} already-enrolled`);
     return claims.EXIT_OK;
   }
 
-  const body = { actor: { holder, via: 'cli' }, kind: 'phone', name: flags.name, host, identity, capabilities: generateCapabilities(identity), why };
-  const answer = await claims.registryWrite('add', { body }, context);
-  const done = answer.body;
+  const done = { rev: result.rev, resource: result.resource };
   const announced = await emitEnrollmentEvent(done.resource, { env, ...(context.enroll?.emit ? { emit: context.enroll.emit } : {}) });
   if (!announced.success) stderr(`HUB_DEVICE_ENROLL_EVENT_FAILED ${done.resource.id}: ${announced.error.split('\n')[0]}`);
   if (flags.json) stdout(JSON.stringify({ enrolled: true, already_enrolled: false, event: announced.success, ...done }));

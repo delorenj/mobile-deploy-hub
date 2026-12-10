@@ -1,0 +1,24 @@
+# The enroll consumer (mobile-deploy-hub MOBI-60, tools/device/enroll-consumer.mjs): Bloodbank's bloodbank.cmd.project.device.enroll, pulled on the
+# durable mobile-deploy-hub-enroll and answered on bloodbank.rpy.project.device.enroll. units/install.sh renders the release ref and the node 24
+# directory into this; `mise run hosts:install` enables and restarts it and reads its status.json back as proof of a subscription. It is an
+# event-driven consumer, not a job: there is no .timer. It sets no HUB_LOCK_DIR, so it shares the default lock dir and Registry with the Hub API.
+[Unit]
+Description=Mobile Deploy Hub enroll consumer: device enrollment commands from Bloodbank
+Documentation=https://github.com/delorenj/mobile-deploy-hub/blob/main/docs/mobi8-device-enrollment.md
+After=mobile-deploy-hub-api.service
+Wants=mobile-deploy-hub-api.service
+
+[Service]
+Type=simple
+Environment=HOME=%h
+Environment=HUB_ENROLL_REF=@REF@
+# %h/.local/bin first: bb-emit (the publisher) and adb's launchers live there.
+Environment=PATH=%h/.local/bin:@NODE@/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=@NODE@/bin/node %h/.local/share/mobile-deploy-hub/releases/@REF@/tools/device/enroll-consumer.mjs
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

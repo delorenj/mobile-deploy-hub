@@ -34,9 +34,8 @@ The output is `HUB_DEVICE_ENROLLED <name> <id>` and `HUB_DEVICE_REV <n>`, or wit
 ## Scope
 
 - **Android only.** An iPad or iPhone is not enrolled here; the iOS lane stays a seeded Resource.
-- **No HTTP enrollment route yet.** Holocene's add-device wizard (HOLOC-25) does not call one, and the Registry already has a writer
-  route (`POST /registry/resources`). The interface stays unavailable until that consumer is ready, and when it is, it calls the
-  Registry route with the validation of `enroll-validation.mjs` in front of it, not a second writer.
+- **No HTTP enrollment route.** Holocene's add-device wizard (HOLOC-25, HOLOC-83) asks over Bloodbank instead (MOBI-60, below). Both
+  front doors share `enroll.mjs` `enrollDevice`, which writes through the Registry route; there is no second writer.
 - **Bloodbank schemas.** `bb-emit` holds an event to the schemas of the Bloodbank checkout (`schemas/bloodbank/project`). The
   `bloodbank.project.device.enrolled`, `.verified` and `.collision` types are registered there since Bloodbank `f751859` (schemas
   `device.*.json`, `assert_project_device_invariants`): `data` is exactly the event's `published` object, the bucket is
@@ -45,13 +44,53 @@ The output is `HUB_DEVICE_ENROLLED <name> <id>` and `HUB_DEVICE_REV <n>`, or wit
   and `collision` have builders and schemas, ready for the callers that announce them. A dead bus still reports
   `HUB_DEVICE_ENROLL_EVENT_FAILED` and the enrollment stands.
 
+## The Bloodbank command (MOBI-60)
+
+Holocene enrolls a phone by publishing the command `bloodbank.project.device.enroll` (subject `bloodbank.cmd.project.device.enroll`,
+schema `schemas/bloodbank/project/device.enroll.json` in Bloodbank since `1e2f35b`). The hub answers with replies of the same type on
+`bloodbank.rpy.project.device.enroll`, correlated to the command (`correlationid`) and caused by it (`causationid = command_id`).
+
+```
+bb-emit bloodbank.project.device.enroll --kind command --strict \
+  --data '{"platform":"android","device_name":"pixel-lab","model":"SM-S948U","serial":"QAENROLL001","requested_by":"holocene"}'
+```
+
+Command data (closed: any other key, a pairing code included, is refused `invalid_request` and never stored): `platform`
+(`android`|`ios`), `device_name` (a Registry slug), `model`, `serial` (Android), `udid` (iOS), optional `display_name` (at most 80,
+kept on the Registry record), `host`, `why`, `requested_by`.
+
+The consumer is `tools/device/enroll-consumer.mjs`, run on big-chungus by the user unit `mobile-deploy-hub-enroll.service` from the
+installed release (`hosts:install` renders, restarts and reads it back). It pulls the durable `mobile-deploy-hub-enroll` on
+`BLOODBANK_COMMANDS`, one message at a time with explicit acks, and per command:
+
+1. **Refuses at once**, with no `pending`, what it cannot run: unknown keys or a bad request (`invalid_request`), a command older than
+   900 s (`failed expired`, retryable; the bound Bloodbank's `streams.json` declares), iOS (`unavailable platform_unavailable`; MOBI-82
+   owns the pairing journey) and another host (`unavailable host_unavailable`).
+2. Publishes **`pending`**, then runs `enrollDevice` with `verify` (the read-only adb identity check) and `via: control-surface`.
+3. Answers **`confirmed`** with `device_id` and `already_enrolled` (and the `enrolled` fact's id in `event_ids` for a new device), or
+   **`failed`** with `identity_mismatch`, `device_unreachable` (retryable), `registry_collision` (plus a `device.collision` fact
+   naming the live device that holds the serial), `registry_refused`, `registry_unavailable` (retryable) or `internal` (retryable).
+   Error messages are one line with paths replaced by `<path>`.
+
+Delivery is at least once, so the consumer keeps a journal (`~/.local/state/mobile-deploy-hub/enroll/journal.json`, written
+atomically, 0600; no command data in it) keyed by `command_id`. A redelivered command is answered from it without running again; a
+reply or fact the bus refused is retried on the next delivery (nak after 30 s) without republishing what already went out; a delivery
+that stopped mid-enrollment re-reads the Registry and claims a record created since it started. A reused `command_id` with other
+content is logged `HUB_ENROLL_CONFLICT` and acked with no answer; a message that cannot be answered at all (no uuid `command_id`,
+wrong type) is terminated. Reply ids are deterministic per (command, state), so a reader dedupes a repeat by id. The consumer writes
+`status.json` beside the journal once its durable exists; that file, not a running process, is what `hosts:install` reads back.
+
 ## Files
 
 - `tools/device/hub-device.mjs`: the `enroll` verb (`enrollCommand`) and its flags.
+- `tools/device/enroll.mjs`: `enrollDevice`, the one enrollment path both front doors call.
+- `tools/device/enroll-consumer.mjs`, `enroll-journal.mjs`, `lib/nats.mjs`: the Bloodbank command consumer (MOBI-60), its journal and
+  the JetStream client (vendored from pilot).
 - `tools/device/enroll-validation.mjs`: name, identity and input rules, the read-only adb identity check, capabilities.
 - `tools/device/enroll-events.mjs`: the event envelopes and `emitBloodbankEvent`, which never throws.
 - `tools/device/enroll.test.mjs`: hermetic tests through `main()` (an in-process Hub API, no adb, no bb-emit, no real registry).
 
 ## Tests
 
-`node --test tools/device/enroll.test.mjs`. The adb read and the emitter are the two seams `main` takes as `enroll: {verify, emit}`.
+`node --test tools/device/enroll.test.mjs tools/device/enroll-consumer.test.mjs`. The consumer tests run the real enrollment path
+against an in-process Hub API and hold every reply and fact they build to `bb-emit --check` when a Bloodbank checkout is present. The adb read and the emitter are the two seams `main` takes as `enroll: {verify, emit}`.

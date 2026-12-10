@@ -1,0 +1,356 @@
+// MOBI-60: the enroll consumer's handler against the real enrollment path (enroll.mjs -> claims.registryWrite -> the Hub API's handle()
+// over a temp lock dir, as enroll.test.mjs does), with the adb readback and the bus publisher as seams. No port is bound, no adb or bus is
+// touched. The last tests hold the replies and facts it builds to Bloodbank's real contract through `bb-emit --check` (nothing published).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { bbEmit, emittedIds } from '../ci/lib/announce.mjs';
+import { loadDevices } from '../ci/lib/devices.mjs';
+import { loadPolicy } from '../ci/lib/policy.mjs';
+import { hermetic } from '../ci/test-fixtures.mjs';
+import { ROUTES, handle as api } from '../hub-api/routes.mjs';
+import * as claims from './claims.mjs';
+import { enrollDevice } from './enroll.mjs';
+import { COMMAND_MAX_AGE_MS, CONSUMER_CONFIG, DURABLE, SUBJECT, TYPE, fingerprint, handle, oneLine, poisonOf } from './enroll-consumer.mjs';
+import { Journal, KEEP_MS } from './enroll-journal.mjs';
+
+hermetic();
+
+const policy = loadPolicy().policy;
+const T0 = Date.parse('2026-12-10T12:00:00Z');
+const SERIAL = 'QAENROLL001';
+const CID = '4f6d8e2a-1b3c-4d5e-8f70-a1b2c3d4e5f6';
+const KEY = '9b1c1f9e-5d2a-5c3b-8e4f-0a1b2c3d4e5f';
+const CORR = '0b8a6c1e-5d2f-4c3a-9e7b-1f2a3b4c5d6e';
+
+const command = (data = {}, extra = {}) => ({
+  specversion: '1.0', id: CID, source: 'urn:33god:service:holocene', type: TYPE, subject: SUBJECT, time: new Date(T0).toISOString(),
+  datacontenttype: 'application/json', correlationid: CORR, causationid: null, producer: 'holocene', service: 'holocene', domain: 'project',
+  kind: 'command', command_id: CID, idempotency_key: KEY, delivery: 'single_consumer', ordering_key: `device:${data.device_name ?? 'pixel-lab'}`,
+  actor: { type: 'operator', agent_id: 'holocene.operator' },
+  data: { platform: 'android', device_name: 'pixel-lab', model: 'SM-S948U', serial: SERIAL, requested_by: 'holocene', ...data },
+  ...extra,
+});
+
+function scratch({ verify, publishFails = () => false, enrollThrows = null } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'hub-enroll-consumer-'));
+  const env = { PATH: process.env.PATH, HOME: root, USER: 'tester', HUB_LOCK_DIR: join(root, 'locks'), HUB_EVENT_DIR: join(root, 'events'), HUB_ENROLL_STATE_DIR: join(root, 'state') };
+  let clock = T0 + 5000;
+  const now = () => clock;
+  const apiCtx = { env, policy, routes: ROUTES, now, hostId: 'test-host', devices: structuredClone(loadDevices({})), qaDevices: () => [], log: { out: () => {}, err: () => {} } };
+  const writes = [];
+  const fetchImpl = async (url, init = {}) => {
+    const target = new URL(url);
+    if (init.method === 'POST') writes.push(JSON.parse(init.body));
+    const answer = await api({ method: init.method, url: target.pathname + target.search, body: init.body === undefined ? undefined : JSON.parse(init.body) }, apiCtx);
+    return new Response(JSON.stringify(answer.body), { status: answer.status, headers: answer.headers });
+  };
+  const context = { env, policy, qaDevices: () => [], fetchImpl };
+  const verified = [];
+  const verifySeam = verify ?? (async identity => {
+    verified.push(identity);
+    return identity.serial === SERIAL
+      ? { verified: true, details: { serial: SERIAL, model: 'SM-S948U' }, errors: [] }
+      : { verified: false, details: {}, errors: [`serial mismatch: expected ${identity.serial}, detected ${SERIAL}`] };
+  });
+  const published = [];
+  let n = 0;
+  const publish = message => {
+    if (publishFails(message)) throw new Error('bb-emit --strict refused: NATS connection refused at /home/x/.local/bin/bb-emit');
+    n += 1;
+    const id = `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+    published.push({ ...structuredClone(message), id });
+    return { id };
+  };
+  const logs = [];
+  const journal = new Journal({ file: join(root, 'state/journal.json'), now, log: line => logs.push(line) });
+  const deps = {
+    journal, hostKey: 'linux', now, log: line => logs.push(line), publish,
+    enroll: request => { if (enrollThrows) throw enrollThrows(); return enrollDevice(request, context, { verify: verifySeam }); },
+    registryList: () => claims.registryList({ audience: 'local' }, context).resources,
+  };
+  return {
+    root, env, deps, published, writes, verified, logs, journal, context,
+    tick: ms => { clock += ms; },
+    replies: () => published.filter(message => message.type === TYPE),
+    facts: () => published.filter(message => message.type !== TYPE),
+    cleanup: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+test('MOBI-60: a new android device is verified, registered, announced, then confirmed, in that order, and acked', async () => {
+  const s = scratch();
+  try {
+    const answer = await handle(command({ display_name: 'Pixel lab bench', why: 'bench phone' }), s.deps);
+    assert.deepEqual(answer, { verdict: 'ack', why: 'confirmed' });
+    assert.deepEqual(s.published.map(message => [message.type, message.kind ?? 'event', message.data.state ?? '-']), [
+      [TYPE, 'reply', 'pending'], ['bloodbank.project.device.enrolled', 'event', '-'], [TYPE, 'reply', 'confirmed'],
+    ]);
+    for (const message of s.published) {
+      assert.equal(message.correlation, CORR, 'every answer carries the command correlation');
+      assert.equal(message.causation, CID, 'and is caused by the command');
+    }
+    const [pending, fact, confirmed] = s.published;
+    assert.deepEqual(Object.keys(pending.data).sort(), ['command_id', 'device_name', 'host', 'idempotency_key', 'state', 'timestamp']);
+    assert.equal(fact.data.device_name, 'pixel-lab');
+    assert.equal(fact.data.serial, SERIAL);
+    assert.match(fact.data.device_id, /^res-pixel-lab/);
+    assert.deepEqual({ ...confirmed.data, timestamp: 'x' }, {
+      command_id: CID, idempotency_key: KEY, device_name: 'pixel-lab', host: 'linux', state: 'confirmed',
+      device_id: fact.data.device_id, already_enrolled: false, event_ids: [fact.id], timestamp: 'x',
+    });
+    assert.equal(s.writes.length, 1);
+    assert.deepEqual(s.writes[0].actor, { holder: 'holocene', via: 'control-surface' });
+    assert.equal(s.writes[0].display_name, 'Pixel lab bench');
+    assert.equal(s.writes[0].why, 'bench phone');
+    const record = s.deps.registryList().find(entry => entry.name === 'pixel-lab');
+    assert.equal(record.identity.serial, SERIAL);
+    const entry = s.journal.get(CID);
+    assert.equal(entry.state, 'done');
+    assert.equal(entry.reply.published, true);
+    assert.equal(Object.hasOwn(entry, 'data'), false, 'the journal keeps no command data');
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60: a redelivered command is answered from the journal: nothing runs or publishes again', async () => {
+  const s = scratch();
+  try {
+    await handle(command(), s.deps);
+    const before = s.published.length;
+    s.tick(COMMAND_MAX_AGE_MS * 2);
+    assert.deepEqual(await handle(command(), s.deps), { verdict: 'ack', why: 'confirmed' });
+    assert.equal(s.published.length, before);
+    assert.equal(s.writes.length, 1);
+    assert.equal(s.verified.length, 1);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60: a reply the bus refused is naked and published on the next delivery; the fact already out is not sent twice', async () => {
+  let refuse = true;
+  const s = scratch({ publishFails: message => refuse && message.type === TYPE && message.data.state === 'confirmed' });
+  try {
+    const first = await handle(command(), s.deps);
+    assert.equal(first.verdict, 'nak');
+    assert.ok(first.delayMs > 0);
+    assert.doesNotMatch(first.why, /\/home/, 'no path reaches a log line');
+    assert.equal(s.facts().length, 1);
+    refuse = false;
+    assert.equal((await handle(command(), s.deps)).verdict, 'ack');
+    assert.equal(s.facts().length, 1, 'the fact is not republished');
+    assert.deepEqual(s.replies().map(reply => reply.data.state), ['pending', 'confirmed']);
+    assert.equal(s.writes.length, 1, 'the Registry is written once');
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60: a delivery that stopped mid-enrollment is reconciled: the device the Registry gained since is ours, with its fact', async () => {
+  const s = scratch();
+  try {
+    // The first delivery got as far as the Registry write, then the process died before its outcome was recorded.
+    s.journal.put(CID, { command_id: CID, fingerprint: fingerprint(command()), device_name: 'pixel-lab', correlation: CORR, received_at: new Date(T0 + 1000).toISOString(), state: 'working', pending: true, facts: [], reply: null });
+    await enrollDevice({ name: 'pixel-lab', identity: { model: 'SM-S948U', serial: SERIAL }, host: 'linux', holder: 'holocene', why: 'x', via: 'control-surface' }, s.context);
+    s.tick(COMMAND_MAX_AGE_MS * 2);
+    assert.equal((await handle(command(), s.deps)).verdict, 'ack', 'a started command is finished, never answered expired');
+    const confirmed = s.replies().at(-1).data;
+    assert.equal(confirmed.state, 'confirmed');
+    assert.equal(confirmed.already_enrolled, false);
+    assert.equal(s.facts().length, 1);
+    assert.equal(s.replies().filter(reply => reply.data.state === 'pending').length, 0, 'pending was already said');
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60: the same name and identity already enrolled is confirmed with already_enrolled and no fact', async () => {
+  const s = scratch();
+  try {
+    await enrollDevice({ name: 'pixel-lab', identity: { model: 'SM-S948U', serial: SERIAL }, host: 'linux', holder: 'tester', why: 'x', via: 'cli' }, s.context);
+    await handle(command(), s.deps);
+    const confirmed = s.replies().at(-1).data;
+    assert.equal(confirmed.already_enrolled, true);
+    assert.equal(Object.hasOwn(confirmed, 'event_ids'), false);
+    assert.equal(s.facts().length, 0);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60: a phone that reads back as another is failed identity_mismatch before anything is written, with no fact', async () => {
+  const s = scratch();
+  try {
+    await handle(command({ serial: 'OTHER999' }), s.deps);
+    const failed = s.replies().at(-1).data;
+    assert.equal(failed.state, 'failed');
+    assert.deepEqual(failed.error, { code: 'identity_mismatch', message: `serial mismatch: expected OTHER999, detected ${SERIAL}`, retryable: false });
+    assert.equal(s.writes.length, 0);
+    assert.equal(s.facts().length, 0);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60: a phone adb cannot read is device_unreachable and retryable; the error is one line with no path', async () => {
+  const s = scratch({ verify: async () => ({ verified: false, details: {}, errors: ['device verification failed: /usr/bin/adb: device \'QAENROLL001\' not found\nmore stderr'] }) });
+  try {
+    await handle(command(), s.deps);
+    const { error } = s.replies().at(-1).data;
+    assert.equal(error.code, 'device_unreachable');
+    assert.equal(error.retryable, true);
+    assert.equal(error.message, "device verification failed: <path>: device 'QAENROLL001' not found");
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60: iOS and another host are unavailable before any adb call or Registry read; nothing says pending', async () => {
+  for (const [data, code] of [[{ platform: 'ios', serial: undefined, udid: '00008110-001A2B3C4D5E' }, 'platform_unavailable'], [{ host: 'mac' }, 'host_unavailable']]) {
+    const s = scratch();
+    try {
+      s.deps.registryList = () => assert.fail('the Registry is not read');
+      await handle(command(JSON.parse(JSON.stringify(data))), s.deps);
+      assert.deepEqual(s.replies().map(reply => [reply.data.state, reply.data.error.code, reply.data.error.retryable]), [['unavailable', code, false]]);
+      assert.equal(s.verified.length, 0);
+      assert.equal(s.writes.length, 0);
+    } finally { s.cleanup(); }
+  }
+});
+
+test('MOBI-60: a command older than the staleness bound is failed expired (retryable) and not run', async () => {
+  const s = scratch();
+  try {
+    s.tick(COMMAND_MAX_AGE_MS + 1000);
+    await handle(command(), s.deps);
+    const { state, error } = s.replies().at(-1).data;
+    assert.equal(state, 'failed');
+    assert.equal(error.code, 'expired');
+    assert.equal(error.retryable, true);
+    assert.equal(s.verified.length, 0);
+    assert.equal(s.writes.length, 0);
+    assert.equal(COMMAND_MAX_AGE_MS, 900_000, 'the bound bloodbank streams.json declares');
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60: a pairing code (or any field outside the contract) is refused and never written down', async () => {
+  const s = scratch();
+  try {
+    await handle(command({ pairing_code: '482915' }), s.deps);
+    const { error } = s.replies().at(-1).data;
+    assert.equal(error.code, 'invalid_request');
+    assert.doesNotMatch(JSON.stringify(s.published), /482915/);
+    assert.doesNotMatch(readFileSync(join(s.root, 'state/journal.json'), 'utf8'), /482915|pairing/);
+    assert.doesNotMatch(s.logs.join('\n'), /482915/);
+    assert.equal(s.verified.length, 0);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60: a serial a live device already has is failed registry_collision with a collision fact naming that device', async () => {
+  const s = scratch();
+  try {
+    await enrollDevice({ name: 'old-pixel', identity: { model: 'SM-S948U', serial: SERIAL }, host: 'linux', holder: 'tester', why: 'x', via: 'cli' }, s.context);
+    await handle(command(), s.deps);
+    const [fact] = s.facts();
+    assert.equal(fact.type, 'bloodbank.project.device.collision');
+    assert.deepEqual(fact.data.collisions, [{ type: 'serial', value: SERIAL, existing_device_id: 'res-old-pixel', existing_device_name: 'old-pixel', severity: 'conflict' }]);
+    const failed = s.replies().at(-1).data;
+    assert.equal(failed.error.code, 'registry_collision');
+    assert.equal(failed.error.retryable, false);
+    assert.deepEqual(failed.event_ids, [fact.id]);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60: a Hub API that does not answer is registry_unavailable and retryable; one whose add landed anyway is confirmed', async () => {
+  const down = scratch({ enrollThrows: () => Object.assign(new Error('the Hub API is down'), { code: 'HUB_API_DOWN' }) });
+  try {
+    await handle(command(), down.deps);
+    assert.deepEqual(down.replies().at(-1).data.error, { code: 'registry_unavailable', message: 'the Registry did not answer (HUB_API_DOWN)', retryable: true });
+  } finally { down.cleanup(); }
+  const unknown = scratch();
+  try {
+    unknown.deps.enroll = async request => {
+      await enrollDevice(request, unknown.context, { verify: async () => ({ verified: true, details: {}, errors: [] }) });
+      throw Object.assign(new Error('the write may have applied'), { code: 'HUB_API_UNKNOWN' });
+    };
+    await handle(command(), unknown.deps);
+    const confirmed = unknown.replies().at(-1).data;
+    assert.equal(confirmed.state, 'confirmed');
+    assert.equal(confirmed.already_enrolled, false);
+    assert.equal(unknown.facts().length, 1);
+  } finally { unknown.cleanup(); }
+});
+
+test('MOBI-60: a message that cannot be answered is terminated; a reused command_id with other content changes nothing', async () => {
+  assert.match(poisonOf(null), /not a JSON object/);
+  assert.match(poisonOf({ ...command(), command_id: undefined }), /command_id/);
+  assert.match(poisonOf({ ...command(), type: 'bloodbank.project.device.enrolled' }), /is not a bloodbank\.project\.device\.enroll command/);
+  assert.match(poisonOf(command({ device_name: 'has space' })), /device_name/);
+  const s = scratch();
+  try {
+    assert.deepEqual(await handle({ ...command(), command_id: 'nope' }, s.deps), { verdict: 'term', why: 'command_id is not a uuid' });
+    await handle(command(), s.deps);
+    const before = s.published.length;
+    assert.deepEqual(await handle(command({ serial: 'OTHER999' }), s.deps), { verdict: 'ack', why: 'command_id reused with other content' });
+    assert.equal(s.published.length, before);
+    assert.ok(s.logs.some(line => line.startsWith(`HUB_ENROLL_CONFLICT ${CID}`)));
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60: the fingerprint ignores the envelope time and sees the data', () => {
+  assert.equal(fingerprint(command()), fingerprint({ ...command(), time: '2026-12-10T13:00:00Z' }));
+  assert.notEqual(fingerprint(command()), fingerprint(command({ why: 'other' })));
+  assert.equal(oneLine('first\nsecond'), 'first');
+  assert.equal(oneLine('at /home/x/y.mjs:3 (/tmp/z)'), 'at <path> (<path>)');
+});
+
+test('MOBI-60: the durable pulls only the enroll subject, one at a time, with explicit acks', () => {
+  assert.equal(DURABLE, 'mobile-deploy-hub-enroll');
+  assert.equal(CONSUMER_CONFIG.filter_subject, 'bloodbank.cmd.project.device.enroll');
+  assert.equal(CONSUMER_CONFIG.max_ack_pending, 1);
+});
+
+test('MOBI-60 journal: an unreadable file is moved aside and the journal starts empty; finished records age out', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hub-enroll-journal-'));
+  try {
+    const file = join(root, 'journal.json');
+    writeFileSync(file, '{not json');
+    const logs = [];
+    let clock = T0;
+    const journal = new Journal({ file, now: () => clock, log: line => logs.push(line) });
+    assert.equal(journal.get(CID), null);
+    assert.ok(readdirSync(root).some(name => name.startsWith('journal.json.corrupt-')));
+    assert.match(logs[0], /^HUB_ENROLL_JOURNAL_CORRUPT/);
+    journal.put('done-one', { state: 'done', reply: { published: true } });
+    journal.put('open-one', { state: 'working', reply: null });
+    clock += KEEP_MS + 1;
+    journal.put('fresh', { state: 'received', reply: null });
+    assert.equal(journal.get('done-one'), null);
+    assert.equal(journal.get('open-one').state, 'working', 'an unfinished record is never dropped');
+    const reread = new Journal({ file, now: () => clock });
+    assert.deepEqual(Object.keys(reread.entries()).sort(), ['fresh', 'open-one']);
+    assert.equal(existsSync(`${file}.part`), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// The contract itself: what the consumer publishes must pass Bloodbank's bb-emit --check (schema + stdlib contract). Skipped where no
+// bloodbank checkout is present (a CI runner without one).
+const BB_EMIT = process.env.HUB_TEST_BB_EMIT ?? join(process.env.HOME ?? '', 'code/33GOD/bloodbank/bin/bb-emit');
+test('MOBI-60 contract: every reply and fact the consumer builds passes bb-emit --check', { skip: !existsSync(BB_EMIT) && 'no bloodbank checkout' }, async () => {
+  const cases = [
+    ['confirmed new', s => handle(command(), s.deps)],
+    ['already', async s => { await enrollDevice({ name: 'pixel-lab', identity: { model: 'SM-S948U', serial: SERIAL }, host: 'linux', holder: 'tester', why: 'x', via: 'cli' }, s.context); await handle(command(), s.deps); }],
+    ['mismatch', s => handle(command({ serial: 'OTHER999' }), s.deps)],
+    ['collision', async s => { await enrollDevice({ name: 'old-pixel', identity: { model: 'SM-S948U', serial: SERIAL }, host: 'linux', holder: 'tester', why: 'x', via: 'cli' }, s.context); await handle(command(), s.deps); }],
+    ['ios', s => handle(command({ platform: 'ios', serial: undefined }), s.deps)],
+    ['expired', s => { s.tick(COMMAND_MAX_AGE_MS + 1000); return handle(command(), s.deps); }],
+    ['pairing code', s => handle(command({ pairing_code: '1' }), s.deps)],
+  ];
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME, HUB_BB_EMIT: BB_EMIT };
+  let checked = 0;
+  for (const [name, act] of cases) {
+    const s = scratch();
+    try {
+      await act(s);
+      for (const message of s.published) {
+        const detail = bbEmit({ type: message.type, kind: message.kind, data: message.data, correlation: message.correlation, causation: message.causation, printIds: true, check: true, env });
+        const ids = emittedIds(detail);
+        assert.ok(ids, `${name}: ${message.type} printed ids`);
+        assert.match(detail, /schema {6}yes/, `${name}: ${message.type} ${message.data.state ?? ''} was held to its JSON Schema`);
+        if (message.type === TYPE) assert.equal(ids.subject, 'bloodbank.rpy.project.device.enroll');
+        checked += 1;
+      }
+    } finally { s.cleanup(); }
+  }
+  assert.ok(checked >= 12, `checked ${checked}`);
+});

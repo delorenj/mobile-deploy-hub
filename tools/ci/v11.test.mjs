@@ -1018,10 +1018,10 @@ test('rollback: HEAD against v1.2.65 names the health candybar before hosts:inst
   assert.ok(line.indexOf('candybar pause mobile-deploy-hub-health on big-chungus') < line.indexOf('then run mise run hosts:install'));
 });
 
-test('rollback: the real units directory holds exactly the Host Agent LaunchAgent as a .plist (and the Hub API unit as a .service)', () => {
+test('rollback: the real units directory holds exactly the Host Agent LaunchAgent as a .plist (and the Hub API and enroll consumer units as .services)', () => {
   const names = readdirSync(join(repoRoot, 'tools/hosts/units')).join('\n');
   assert.deepEqual(unitsIn(names, '.plist'), ['sh.delo.mobile-deploy-hub.host-agent.plist']);
-  assert.deepEqual(unitsIn(names), ['mobile-deploy-hub-api.service']);
+  assert.deepEqual(unitsIn(names), ['mobile-deploy-hub-api.service', 'mobile-deploy-hub-enroll.service']);
 });
 
 test('remoteTag: a failed ls-remote throws (never "the tag is new"); a successful lookup of nothing is null', () => {

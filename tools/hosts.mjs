@@ -19,7 +19,7 @@
 //     swaps the tree a running service reads. The services switch only at the installer's own restart or bootout and bootstrap.
 // Writes to the bucket use the hub writer's keys from DeLoSecrets, as deliver does.
 import { spawnSync } from 'node:child_process';
-import { existsSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -164,6 +164,36 @@ export async function installHubApi({ ref, run = sh, fetchImpl = fetch, sleep = 
   const { body, last } = await readBack({ read, service: HUB_API_SERVICE, ref, windowMs: READBACK_MS, sleep, now, onWait: why => log(`HOSTS hub api: not ready yet (${why})`) });
   if (body) return `${ref} serves 127.0.0.1:${port}, contract ${body.contract} (${installed.out.split('\n').slice(-1)[0]})`;
   throw new Error(`/health on 127.0.0.1:${port} did not report ${HUB_API_SERVICE} ${ref} within ${READBACK_MS / 1000}s (last: ${last}); see journalctl --user -u ${HUB_API_UNIT}`);
+}
+
+export const ENROLL_UNIT = 'mobile-deploy-hub-enroll.service';
+export const ENROLL_READBACK_MS = 30_000;
+
+// The enroll consumer on this host (MOBI-60, tools/device/enroll-consumer.mjs): the units installer already rendered its unit with the Hub
+// API's, so this enables and restarts it, then reads the status file the consumer writes once its durable exists, until it names this
+// release and a start after the restart. A running process alone proves nothing about a subscription. Returns a one-line summary or throws.
+export async function installEnrollConsumer({ ref, run = sh, sleep = realSleep, now = Date.now, home = homedir(), readFile = readFileSync, log = () => {} } = {}) {
+  const restartedAt = now();
+  for (const verb of ['enable', 'restart']) {
+    const result = run('systemctl', ['--user', verb, ENROLL_UNIT], { timeout: 2 * 60_000 });
+    if (!result.ok) throw new Error(`systemctl --user ${verb} ${ENROLL_UNIT}: ${result.out.slice(-200)}`);
+  }
+  const file = join(home, '.local/state/mobile-deploy-hub/enroll/status.json');
+  const deadline = restartedAt + ENROLL_READBACK_MS;
+  let last = 'no status file';
+  for (;;) {
+    try {
+      const status = JSON.parse(String(readFile(file, 'utf8')));
+      if (status?.ref === ref && Date.parse(status.subscribed_at) >= restartedAt - 1000) return `${ref} pulls ${status.subject} on ${status.stream}/${status.durable} (since ${status.subscribed_at})`;
+      last = `status names ${status?.ref ?? 'no ref'}, subscribed ${status?.subscribed_at ?? 'never'}`;
+    } catch (error) {
+      last = whyOf(error);
+    }
+    if (now() >= deadline) break;
+    log(`HOSTS enroll consumer: not subscribed yet (${last})`);
+    await pause(READBACK_RETRY_MS, { sleep });
+  }
+  throw new Error(`the enroll consumer did not report a subscription for ${ref} within ${ENROLL_READBACK_MS / 1000}s (last: ${last}); see journalctl --user -u ${ENROLL_UNIT}`);
 }
 
 // The Host Agent on the Mac (Story 9.7): the units installer from the Mac's release copy, run there over ssh (it renders the LaunchAgent and
@@ -313,6 +343,7 @@ export async function hostsInstall({ allowDowngrade = process.argv.includes('--a
   }
   // Always runs, after the big-chungus catch-up step (which puts releases/<ref> in place): a missing release copy fails loudly here.
   await step('hub api on big-chungus', () => installHubApi({ ref, run, fetchImpl, sleep, now, home, port: policy.api.hub_api_port, log }));
+  await step('enroll consumer on big-chungus', () => installEnrollConsumer({ ref, run, sleep, now, home, log }));
   await step('install route on the tailnet', () => exposeInstallRoute({ installBase: policy.delivery.install_base, apiPort: policy.api.hub_api_port, run, fetchImpl, log }));
   if (existsSync(installer)) {
     await step('catch-up on the Mac', async () => {

@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as claims from './device/claims.mjs';
-import { hostKeyScript, hostsInstall } from './hosts.mjs';
+import { ENROLL_UNIT, hostKeyScript, hostsInstall } from './hosts.mjs';
 import { HOST_AGENT_SERVICE, HUB_API_CONTRACT, HUB_API_SERVICE } from './hub-client.mjs';
 import { loadPolicy } from './ci/lib/policy.mjs';
 import { hermetic, peerSsh } from './ci/test-fixtures.mjs';
@@ -206,6 +206,12 @@ function fakeHosts({ macOs = 'Darwin' } = {}) {
       const dir = join(linux.home, '.local/share/mobile-deploy-hub/releases', args[1], 'tools/hosts/units');
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, 'install.sh'), '');
+    }
+    // MOBI-60: the enroll consumer reports its subscription for the ref the fake git gives, as the real one does once its durable exists.
+    if (command === 'systemctl' && args[1] === 'restart' && args[2] === ENROLL_UNIT) {
+      const dir = join(linux.home, '.local/state/mobile-deploy-hub/enroll');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'status.json'), JSON.stringify({ ref: 'main-ok', durable: 'mobile-deploy-hub-enroll', stream: 'BLOODBANK_COMMANDS', subject: 'bloodbank.cmd.project.device.enroll', subscribed_at: new Date().toISOString() }));
     }
     // MOBI-59: `tailscale serve status` lists the install origin as the step requires.
     if (command === 'tailscale' && args[1] === 'status') { const { policy } = loadPolicy(); return { ok: true, out: `${policy.delivery.install_base} (tailnet only)\n|-- /install  proxy http://127.0.0.1:${policy.api.hub_api_port}/install` }; }

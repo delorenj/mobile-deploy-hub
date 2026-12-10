@@ -33,6 +33,7 @@ test('every refusal of the body carries its code, status and reason', () => {
   usage({ ...BODY, capabilities: { deploy_target: true } }, 'bad-capabilities');
   usage({ ...BODY, if_rev: 0.5 }, 'bad-if-rev');
   usage({ ...BODY, why: {} }, 'bad-why');
+  for (const display_name of ['', 'x'.repeat(81), 'line\nbreak', 7]) usage({ ...BODY, display_name }, 'bad-display-name');
   usage({ ...BODY, actor: { holder: 'x' } }, 'bad-actor');
   usage({ ...BODY, holder: undefined }, 'no-holder');
   failsWith(() => check({ ...BODY, name: 'Pixel' }), { code: 'HUB_REGISTRY_NAME', status: 400, reason: 'not-slug' });
@@ -241,4 +242,12 @@ test('planRetire: unknown is 404, seeded is HUB_REGISTRY_SEEDED retire, an alrea
   assert.equal(noop.record.retired_at, RETIRED_AT);
   assert.deepEqual(noop.resources, [seededRetired]);
   assert.equal(planRetire({ resources: [retired] }, 'res-pixel', {}).record.retired_at, RETIRED_AT, 'now is not read for a retired record');
+});
+
+test('MOBI-60: a register may carry a human label; absent, the label is the name', () => {
+  assert.equal(check({ ...BODY, display_name: 'Pixel lab bench' }).display_name, 'Pixel lab bench');
+  assert.equal(Object.hasOwn(check(BODY), 'display_name'), false);
+  const { record } = planRegister({ resources: [] }, check({ ...BODY, display_name: 'Pixel lab bench' }), { now: () => 0 });
+  assert.equal(record.display_name, 'Pixel lab bench');
+  assert.equal(record.name, 'pixel');
 });

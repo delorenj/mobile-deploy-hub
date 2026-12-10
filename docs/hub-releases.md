@@ -6,6 +6,12 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.85
+
+- Added (MOBI-60): Holocene can enroll an Android phone over Bloodbank. The hub consumes the command `bloodbank.project.device.enroll` (durable `mobile-deploy-hub-enroll` on `BLOODBANK_COMMANDS`, unit `mobile-deploy-hub-enroll.service` on big-chungus) and answers `pending`, then `confirmed` or `failed`, on `bloodbank.rpy.project.device.enroll`; iOS and another host are answered `unavailable`, a command older than 900 s `expired`. It shares `enrollDevice` with `hub-device enroll` (verify, then the Registry route, then the `enrolled` or `collision` fact). A journal makes redelivery safe. Pairing codes are not part of the contract (MOBI-82). See docs/mobi8-device-enrollment.md.
+- Added: Registry records keep an optional `display_name` (at most 80 characters).
+- `hosts:install` now also restarts the enroll consumer and reads back its `status.json` subscription for the release. Roll back: move `v1` back to v1.2.84 (the rollback line stops the new unit).
+
 ## v1.2.84
 
 - Fixed: the Android launch smoke and the catch-up gave each adb call 2 s, and `dumpsys` over wireless adb on the S26 took longer, which failed Tower's first real deploy on v1.2.83 after the build itself had passed. Each call now gets 8 s, with an overall cap of 60 s.

@@ -16,7 +16,7 @@ import { main as hostAgentMain } from '../host-agent/server.mjs';
 import { inHeavy, onPath, which } from '../ci/lib/heavy.mjs';
 import { bootCommand } from '../device/emulator.mjs';
 import { onPath as serverOnPath } from '../hub-api/server.mjs';
-import { HOST_AGENT_LABEL, HUB_API_UNIT, commitRecord, exposeInstallRoute, hostsInstall, installHubApi, recordCommitLocally, servicesAgree } from '../hosts.mjs';
+import { ENROLL_UNIT, HOST_AGENT_LABEL, HUB_API_UNIT, commitRecord, exposeInstallRoute, hostsInstall, installEnrollConsumer, installHubApi, recordCommitLocally, servicesAgree } from '../hosts.mjs';
 import { HOST_AGENT_SERVICE, HUB_API_CONTRACT, HUB_API_SERVICE } from '../hub-client.mjs';
 
 hermetic();
@@ -133,7 +133,11 @@ test('units install: renders the unit for the release with the real node/24.x pa
     assert.match(unit, new RegExp(`^ExecStart=${join(h.installs, '24.15.0')}/bin/node %h/\\.local/share/mobile-deploy-hub/releases/t1/tools/hub-api/server\\.mjs$`, 'm'));
     assert.match(unit, new RegExp(`^Environment=PATH=%h/\\.local/bin:${join(h.installs, '24.15.0')}/bin:`, 'm'));
     assert.equal(h.systemctl(), '--user daemon-reload\n', 'no enable, no start');
-    assert.deepEqual(readdirSync(join(h.home, '.config/systemd/user')), ['mobile-deploy-hub-api.service'], 'no .part left, nothing else written');
+    assert.deepEqual(readdirSync(join(h.home, '.config/systemd/user')).sort(), ['mobile-deploy-hub-api.service', 'mobile-deploy-hub-enroll.service'], 'no .part left, nothing else written');
+    const enroll = readFileSync(join(h.home, '.config/systemd/user/mobile-deploy-hub-enroll.service'), 'utf8');
+    assert.match(enroll, new RegExp(`^ExecStart=${join(h.installs, '24.15.0')}/bin/node %h/\\.local/share/mobile-deploy-hub/releases/t1/tools/device/enroll-consumer\\.mjs$`, 'm'));
+    assert.match(enroll, /^Environment=HUB_ENROLL_REF=t1$/m);
+    assert.doesNotMatch(enroll, /@[A-Z_]+@/);
     assert.ok(existsSync(join(h.release, 'install.sh')), 'it copied and deleted nothing');
   } finally { h.cleanup(); }
 });
@@ -336,7 +340,7 @@ test('units install renders every *.service in its directory (the Host Agent\'s 
     writeFileSync(join(h.release, 'mobile-deploy-hub-host-agent.service'), '[Service]\nExecStart=@NODE@/bin/node %h/.local/share/mobile-deploy-hub/releases/@REF@/tools/host-agent/server.mjs\n');
     const done = h.install(['t1']);
     assert.equal(done.status, 0, done.stdout + done.stderr);
-    assert.deepEqual(readdirSync(join(h.home, '.config/systemd/user')).sort(), ['mobile-deploy-hub-api.service', 'mobile-deploy-hub-host-agent.service']);
+    assert.deepEqual(readdirSync(join(h.home, '.config/systemd/user')).sort(), ['mobile-deploy-hub-api.service', 'mobile-deploy-hub-enroll.service', 'mobile-deploy-hub-host-agent.service']);
     assert.doesNotMatch(readFileSync(join(h.home, '.config/systemd/user/mobile-deploy-hub-host-agent.service'), 'utf8'), /@/);
   } finally { h.cleanup(); }
 });
@@ -455,6 +459,7 @@ function hostsRun({ release = false, healthRef = 'v1.2.3', macRelease = false, m
   }
   const calls = [];
   const log = [];
+  const c = clock();
   const run = (command, args, options = {}) => {
     calls.push([command, ...args]);
     if (command === 'git' && args[0] === 'describe') return { ok: true, out: 'v1.2.3' };
@@ -467,11 +472,16 @@ function hostsRun({ release = false, healthRef = 'v1.2.3', macRelease = false, m
       writeFileSync(join(dir, 'install.sh'), '#!/bin/sh\n');
     }
     if (command === 'rsync') return { ok: true, out: 'Total bytes sent: 10' };
+    if (command === 'systemctl' && args[1] === 'restart' && args[2] === ENROLL_UNIT) {
+      // The enroll consumer's own proof of a subscription (MOBI-60), as the real one writes it once its durable exists.
+      const dir = join(home, '.local/state/mobile-deploy-hub/enroll');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'status.json'), JSON.stringify({ ref: 'v1.2.3', durable: 'mobile-deploy-hub-enroll', stream: 'BLOODBANK_COMMANDS', subject: 'bloodbank.cmd.project.device.enroll', subscribed_at: new Date(c.now()).toISOString() }));
+    }
     if (command === 'tailscale' && args[1] === 'status') return { ok: true, out: serveStatus() };
     if (command === 'ssh' && /hosts\/units\/install\.sh/.test(args.at(-1))) return { ok: true, out: 'hosts agent: sh.delo.mobile-deploy-hub.host-agent bootstrapped into gui/501' };
     return { ok: true, out: 'ok' };
   };
-  const c = clock();
   const fetchImpl = async url => {
     if (String(url).endsWith('/health')) return jsonResponse(health(healthRef));
     if (String(url).endsWith('/minio/health/live')) return new Response('', { status: 200 });
@@ -534,13 +544,16 @@ test('hostsInstall: the catch-up installer, then the units installer, then enabl
       ['bash', join(release, 'tools/hosts/units/install.sh'), 'v1.2.3'],
       ['systemctl', '--user', 'enable', HUB_API_UNIT],
       ['systemctl', '--user', 'restart', HUB_API_UNIT],
+      ['systemctl', '--user', 'enable', ENROLL_UNIT],
+      ['systemctl', '--user', 'restart', ENROLL_UNIT],
     ]);
     assert.ok(h.log.some(line => /^HOSTS hub api on big-chungus: v1\.2\.3 serves 127\.0\.0\.1:8794/.test(line)), h.log.join('\n'));
+    assert.ok(h.log.some(line => /^HOSTS enroll consumer on big-chungus: v1\.2\.3 pulls bloodbank\.cmd\.project\.device\.enroll on BLOODBANK_COMMANDS\/mobile-deploy-hub-enroll/.test(line)), h.log.join('\n'));
     assert.equal(h.log.at(-1), 'HOSTS_OK v1.2.3');
     const catchUpAt = h.log.findIndex(line => line.startsWith('HOSTS catch-up on big-chungus'));
     assert.ok(catchUpAt >= 0 && h.log.findIndex(line => line.startsWith('HOSTS hub api on big-chungus')) > catchUpAt, 'the Hub API step comes after the catch-up step');
     assert.equal(h.calls.some(call => call.some(part => /mobile-deploy-hub-api|systemctl/.test(part)) && (call[0] === 'ssh' || call[0] === 'rsync')), false, 'nothing of the systemd unit goes to the Mac');
-    assert.equal(h.calls.filter(call => call[0] === 'systemctl').length, 2, 'systemctl runs only here');
+    assert.equal(h.calls.filter(call => call[0] === 'systemctl').length, 4, 'systemctl runs only here');
   } finally { h.cleanup(); }
 });
 
@@ -768,4 +781,43 @@ test('hostsInstall: the install route step runs after the Hub API step and befor
     assert.ok(order.every((at, index) => at >= 0 && (index === 0 || at > order[index - 1])), `${order} in ${h.log.join('\n')}`);
     assert.ok(h.calls.some(call => call[0] === 'tailscale' && call[1] === 'serve' && call.includes('--set-path')));
   } finally { h.cleanup(); }
+});
+
+test('installEnrollConsumer (MOBI-60): enable, restart, then the status file must name this release and a start after the restart', async () => {
+  const home = scratch('hub-enroll-');
+  try {
+    const c = clock();
+    const calls = [];
+    const file = join(home, '.local/state/mobile-deploy-hub/enroll/status.json');
+    const statuses = [
+      null,
+      { ref: 'v0.9.9', subject: 's', stream: 'S', durable: 'd', subscribed_at: new Date(c.now() + 1000).toISOString() },
+      { ref: 't1', subject: 'bloodbank.cmd.project.device.enroll', stream: 'BLOODBANK_COMMANDS', durable: 'mobile-deploy-hub-enroll', subscribed_at: new Date(c.now() - 60_000).toISOString() },
+      { ref: 't1', subject: 'bloodbank.cmd.project.device.enroll', stream: 'BLOODBANK_COMMANDS', durable: 'mobile-deploy-hub-enroll', subscribed_at: new Date(c.now() + 2000).toISOString() },
+    ];
+    const readFile = path => {
+      assert.equal(path, file);
+      const next = statuses.shift();
+      if (next === null) throw Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' });
+      return JSON.stringify(next);
+    };
+    const logs = [];
+    const summary = await installEnrollConsumer({ ref: 't1', run: (command, args) => { calls.push([command, ...args]); return { ok: true, out: '' }; }, sleep: c.sleep, now: c.now, home, readFile, log: line => logs.push(line) });
+    assert.deepEqual(calls, [['systemctl', '--user', 'enable', ENROLL_UNIT], ['systemctl', '--user', 'restart', ENROLL_UNIT]]);
+    assert.equal(statuses.length, 0, 'a stale ref and a subscription from before the restart are not proof');
+    assert.match(summary, /^t1 pulls bloodbank\.cmd\.project\.device\.enroll on BLOODBANK_COMMANDS\/mobile-deploy-hub-enroll/);
+    assert.equal(logs.length, 3);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('installEnrollConsumer: no subscription within the window fails with the last reason and the journal to read', async () => {
+  const c = clock();
+  await assert.rejects(
+    installEnrollConsumer({ ref: 't1', run: () => ({ ok: true, out: '' }), sleep: c.sleep, now: c.now, home: HOME, readFile: () => { throw Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' }); } }),
+    /the enroll consumer did not report a subscription for t1 within 30s \(last: ENOENT: no such file\); see journalctl --user -u mobile-deploy-hub-enroll\.service/,
+  );
+  await assert.rejects(
+    installEnrollConsumer({ ref: 't1', run: (command, args) => ({ ok: args[1] !== 'restart', out: 'Unit not found.' }), sleep: c.sleep, now: c.now, home: HOME }),
+    /systemctl --user restart mobile-deploy-hub-enroll\.service: Unit not found\./,
+  );
 });
