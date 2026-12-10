@@ -97,6 +97,20 @@ test('0.3.19 (41445863722): red after the bump with the TestFlight upload failed
   assert.equal(c.commit, '3832680b'.padEnd(40, '0'), 'ship reads the build commit from here to judge a frozen-tools rerun');
 });
 
+test('a spent code Play already holds owes a new deploy, not a rerun that meets the same maximum (MOBI-79)', () => {
+  const facts = {
+    runId: '41500000001', version: '0.3.20', androidCode: '25', iosBuild: '25', bumped: true, catchup: { android: 'live', ios: 'live' },
+    deliveries: [lane('android', 'installed', { version: '0.3.20', build: 25 }), lane('ios', 'installed', { version: '0.3.20', build: 25 })],
+    testflight: { status: 'assigned', reason: 'assigned' }, latest: latestFor('0.3.20', 25),
+  };
+  const blocked = judge({ ...facts, failure: { job: 'android', stage: 'deliver', reason: 'HUB_PLAY_CODE_BLOCKED io.example.app versionCode 25 is not above the Console maximum 26 (newer): another deploy of this app (or a manual upload) put a higher code on Play first.' } });
+  assert.equal(blocked.verdict, 'RED', 'the spent code was not delivered to Play: the run stays red');
+  assert.deepEqual(blocked.owed.map(o => [o.target, o.command]), [['run', 'mise run ship']]);
+  assert.match(blocked.owed[0].why, /HUB_PLAY_CODE_BLOCKED/);
+  const other = judge({ ...facts, failure: { job: 'android', stage: 'deliver', reason: 'Play POST /edits:500 boom' } });
+  assert.deepEqual(other.owed.map(o => o.command), ['gh run rerun 41500000001 --repo delorenj/tower-of-lost-things --failed'], 'any other spent failure still owes its rerun');
+});
+
 // ---------------------------------------------------------------------------------------------------- what makes pending durable
 
 test('pending counts only when latest.json names this version for the device and the catch-up there is live', () => {

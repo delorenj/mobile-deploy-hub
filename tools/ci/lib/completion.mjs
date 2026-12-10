@@ -141,7 +141,10 @@ export function completionOf({
   context.latestUrl = context.slug ? `${policy.delivery.s3.public}/${context.slug}/latest.json` : null;
   const owed = targets.filter(target => !satisfied(target, dryRun)).map(target => ({ target: target.target, status: target.status, why: target.why, command: owedCommand(target, context) }));
   // A red run that spent its version owes its rerun even when every target is otherwise fine (a deliver step failed).
-  if (runRed && bumped && owed.length === 0 && run?.id) owed.push({ target: 'run', status: 'failed', why: `${failure.job} failed at ${failure.stage}: ${failure.reason}`, command: `gh run rerun ${run.id} --repo ${repo} --failed` });
+  // MOBI-79: Play already holds this code or a higher one. A rerun meets the same maximum, so the debt is a new deploy.
+  const codeBlocked = runRed && /^HUB_PLAY_CODE_BLOCKED /.test(failure.reason ?? '');
+  if (runRed && bumped && owed.length === 0 && codeBlocked) owed.push({ target: 'run', status: 'failed', why: `${failure.job} failed at ${failure.stage}: ${failure.reason}`, command: 'mise run ship' });
+  else if (runRed && bumped && owed.length === 0 && run?.id) owed.push({ target: 'run', status: 'failed', why: `${failure.job} failed at ${failure.stage}: ${failure.reason}`, command: `gh run rerun ${run.id} --repo ${repo} --failed` });
   if (runRed && !bumped && owed.length === 0) owed.push({ target: 'run', status: 'failed', why: `${failure.job} failed at ${failure.stage} before the bump (nothing was spent): ${failure.reason}`, command: blocked ? (iosLane === 'skip-metered' ? 'mise run ship --metered allow' : 'mise run ship') : 'mise run ship' });
   const clean = targets.map(({ catchupFailed: _a, catchupOff: _b, unpublished: _c, unread: _d, ...rest }) => rest);
   const result = {

@@ -57,6 +57,26 @@ export function digestOf(bytes) {
 }
 
 // The name the exact AAB is retained under (a GitHub Release asset or a run-artifact file): app slug + semver + code.
+// MOBI-79: Play already holds this run's versionCode or a higher one. Plans of one app are serialized, but their uploads
+// are not ordered by code: run A plans 5, run B plans 6, and B can upload first. The upload is refused before anything is
+// sent (Play would refuse it, and a lower code must never go on a track behind a higher one), and the run stays red: its
+// code is spent. The error says which case it is, because a rerun of this run meets the same maximum and only a new
+// deploy spends a code Play takes. `relation` is `equal` or `newer`; `same_bundle` is true when Play's bundle under this
+// very code has the bytes this run built (an earlier attempt committed it). The maximum is package-wide (bundles and
+// APKs, every track), so it says nothing about which track holds the higher code or what it contains.
+export function codeBlocked({ pkg, track, planned, max, bundles = [], digest }) {
+  const relation = planned === max ? 'equal' : 'newer';
+  const sameBundle = relation === 'equal' && bundles.some(item => Number(item.versionCode) === planned && String(item.sha256 ?? '').toLowerCase() === digest.sha256);
+  // The public reason keeps 300 characters, so the advice comes before the explanation.
+  const head = `HUB_PLAY_CODE_BLOCKED ${pkg} versionCode ${planned} is not above the Console maximum ${max} (${relation})`;
+  const message = sameBundle
+    ? `${head}: Play already holds this exact bundle under it (an earlier attempt committed it); nothing more is owed to Play for this version, and nothing was uploaded`
+    : `${head}: nothing uploaded, version ${planned} stays spent; a rerun meets the same maximum, so deploy again (mise run ship) unless Play's build already carries this commit. ${relation === 'equal' ? 'Play holds a different bundle under the same code' : 'Another deploy of this app (or a manual upload) put a higher code on Play first'}; the edit is deleted`;
+  const error = new Error(message);
+  error.play = { state: 'blocked_by_existing_code', package: pkg, track, planned_code: planned, console_max: max, relation, same_bundle: sameBundle, uploaded: false };
+  return error;
+}
+
 export function bundleFileName(slug, version, code) {
   return `${slug}-${version}-${code}.aab`;
 }
@@ -78,8 +98,9 @@ export async function uploadBundle({ pkg, track = 'internal', aab, token, expect
   const edit = (await call('POST', `${api}/${pkg}/edits`, { body: '{}' })).id;
   log(`PLAY_EDIT ${edit}`);
   try {
-    const max = highestVersionCode(await call('GET', `${api}/${pkg}/edits/${edit}/bundles`), await call('GET', `${api}/${pkg}/edits/${edit}/apks`));
-    if (expectedCode !== undefined && expectedCode <= max) throw new Error(`versionCode ${expectedCode} is not above the Console maximum ${max}; bump version/code first`);
+    const bundles = await call('GET', `${api}/${pkg}/edits/${edit}/bundles`);
+    const max = highestVersionCode(bundles, await call('GET', `${api}/${pkg}/edits/${edit}/apks`));
+    if (expectedCode !== undefined && expectedCode <= max) throw codeBlocked({ pkg, track, planned: expectedCode, max, bundles: bundles?.bundles ?? [], digest });
     const uploaded = await call('POST', `${upload}/${pkg}/edits/${edit}/bundles?uploadType=media`, { body: bytes, contentType: 'application/octet-stream' });
     const code = Number(uploaded.versionCode);
     if (!Number.isSafeInteger(code) || code <= max) throw new Error(`uploaded versionCode ${uploaded.versionCode} is not above the Console maximum ${max}`);

@@ -415,6 +415,59 @@ test('play upload deletes its edit on any later failure', async () => {
   } finally { await f.cleanup(); }
 });
 
+test('a code Play already holds is a typed HUB_PLAY_CODE_BLOCKED: newer, equal with other bytes, equal with these bytes; nothing is uploaded (MOBI-79)', async () => {
+  const f = await fixture();
+  try {
+    await writeFile(join(f.root, 'app.aab'), 'aab');
+    const mine = createHash('sha256').update('aab').digest('hex');
+    const attempt = async (bundles, expectedCode) => {
+      const api = playApi({ bundles });
+      let error;
+      try { await uploadBundle({ pkg: 'io.example.app', track: 'internal', aab: join(f.root, 'app.aab'), token: 'tok', expectedCode, fetchImpl: api.fetchImpl, log() {} }); } catch (caught) { error = caught; }
+      assert.ok(error, 'refused');
+      assert.ok(api.calls.some(call => call.method === 'DELETE' && call.path.endsWith('/edits/E1')), 'edit deleted');
+      assert.ok(!api.calls.some(call => call.path.includes('/upload/') || call.method === 'PUT' || call.path.endsWith(':commit')), 'no upload, track write or commit');
+      return error;
+    };
+    // Run B (code 6) uploaded first; run A's 5 meets it.
+    const newer = await attempt([{ versionCode: 4 }, { versionCode: 6, sha256: 'b'.repeat(64) }], 5);
+    assert.match(newer.message, /^HUB_PLAY_CODE_BLOCKED io\.example\.app versionCode 5 is not above the Console maximum 6 \(newer\): nothing uploaded, version 5 stays spent; a rerun meets the same maximum, so deploy again \(mise run ship\)/);
+    assert.match(newer.message, /Another deploy of this app \(or a manual upload\) put a higher code on Play first; the edit is deleted$/);
+    assert.ok(newer.message.split('mise run ship')[0].replace('io.example.app', 'io.automaticai.holocene.longest').length < 260, 'the advice survives the 300-character public reason');
+    assert.deepEqual(newer.play, { state: 'blocked_by_existing_code', package: 'io.example.app', track: 'internal', planned_code: 5, console_max: 6, relation: 'newer', same_bundle: false, uploaded: false });
+    assert.equal(newer.refused, undefined, 'a spent code is never a pre-spend refusal: no place is given up for it');
+    const other = await attempt([{ versionCode: 5, sha256: 'c'.repeat(64) }], 5);
+    assert.deepEqual([other.play.relation, other.play.same_bundle], ['equal', false]);
+    assert.match(other.message, /\(equal\): nothing uploaded, version 5 stays spent; .* Play holds a different bundle under the same code/);
+    const same = await attempt([{ versionCode: 5, sha256: mine.toUpperCase() }], 5);
+    assert.deepEqual([same.play.relation, same.play.same_bundle], ['equal', true]);
+    assert.match(same.message, /\(equal\): Play already holds this exact bundle under it \(an earlier attempt committed it\); nothing more is owed to Play/);
+    assert.doesNotMatch(same.message, /mise run ship/);
+  } finally { await f.cleanup(); }
+});
+
+test('the play command writes a blocked code into its failure receipt, typed, for announce and the summary (MOBI-79)', async () => {
+  const manifest = JSON.parse(manifestText());
+  manifest.android.bundle = 'true';
+  manifest.android.bundle_artifact = 'artifacts/App.aab';
+  const f = await fixture(JSON.stringify(manifest));
+  try {
+    await mkdir(join(f.out, 'android'), { recursive: true });
+    const aab = makeBundle({ package: 'io.example.app', versionCode: 4 });
+    await writeFile(join(f.out, 'android/App.aab'), aab);
+    const stagedSha = createHash('sha256').update(aab).digest('hex');
+    await writeFile(join(f.out, 'android/hub-receipt-android.json'), JSON.stringify({ lane: 'android', play: { package: 'io.example.app', versionCode: 4, upload_sha256: null, sha256: stagedSha, bytes: aab.length } }));
+    const api = playApi({ bundles: [{ versionCode: 5 }] });
+    const real = f.configure('play', ['--dry-run', 'false', '--play', 'true', '--android-code', '4']);
+    await assert.rejects(play(real, { env: { ...f.env, PLAY_TOKEN: 'tok' }, fetchImpl: api.fetchImpl, log() {} }), /^Error: HUB_PLAY_CODE_BLOCKED io\.example\.app versionCode 4 is not above the Console maximum 5 \(newer\)/);
+    const receipt = JSON.parse(await readFile(join(f.out, 'android/hub-receipt-android-play.json'), 'utf8'));
+    assert.deepEqual([receipt.outcome, receipt.stage], ['failure', 'deliver']);
+    assert.match(receipt.reason, /^HUB_PLAY_CODE_BLOCKED /);
+    assert.deepEqual(receipt.play, { state: 'blocked_by_existing_code', package: 'io.example.app', track: 'internal', planned_code: 4, console_max: 5, relation: 'newer', same_bundle: false, uploaded: false });
+    assert.equal(receipt.refused, undefined);
+  } finally { await f.cleanup(); }
+});
+
 test('the play command reads its token from PLAY_TOKEN and uses the track default status', async () => {
   const manifest = JSON.parse(manifestText());
   manifest.android.bundle = 'true';

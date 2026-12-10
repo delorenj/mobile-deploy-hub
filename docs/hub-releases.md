@@ -4,6 +4,12 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.80
+
+- Fixed (MOBI-79): when two runs of one app overlapped and the newer code reached Play first, the older run's upload failed with a generic `versionCode N is not above the Console maximum M; bump version/code first`, and completion owed `gh run rerun --failed`, which meets the same maximum forever. The step now fails as a typed `HUB_PLAY_CODE_BLOCKED` (relation `newer` or `equal`, and whether Play's bundle under the same code is this run's exact bytes), still before any upload, track write or commit. The `android-play` failure receipt carries `play.state: blocked_by_existing_code`, and completion owes `mise run ship` (a new code) instead of the rerun. The run stays red: its code is spent and was not delivered to Play.
+- Not changed: Play uploads are still not ordered by code (a durable per-package queue needs crash-safe registration around the bump; see MOBI-79), and `completion.required.play` (MOBI-74) is untouched.
+- No caller change. Roll back: move `v1` back to v1.2.79.
+
 ## v1.2.79
 
 - Fixed (MOBI-70(b) re-review of v1.2.78): a 401/403/404 whose body stalled past the probe deadline was still marked a refusal, so plan and announce gave up the run's places on a timeout. A body read the deadline aborts is now a timeout (a failure that keeps the place).
