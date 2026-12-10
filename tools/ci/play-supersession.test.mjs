@@ -163,7 +163,9 @@ test('announce preserves supersession only with unchanged successful Android rec
     const save = r => writeFileSync(join(receipts, `hub-receipt-${r.lane}.json`), JSON.stringify(r));
     [{ lane: 'gate', outcome: 'success', gate: { completion: { required: { android: true, ios: false, testflight: false } } } }, { lane: 'plan', outcome: 'success', version: '0.3.20', android_code: 5, sha: 'b'.repeat(40), bump: { committed: true } }, android, playReceipt].forEach(save);
     const needs = { gate: { result: 'success' }, plan: { result: 'success' }, android: { result: 'success' }, 'deliver-android': { result: 'success' } };
-    const env = { ...process.env, GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: '42', GITHUB_RUN_ATTEMPT: '2', GITHUB_SHA: 'c'.repeat(40), HUB_LOCK_DIR: join(root, 'locks'), HUB_BB_EMIT: '/bin/true', HUB_NEEDS: JSON.stringify(needs), HUB_RECEIPTS: receipts };
+    // The stub drains stdin: /bin/true exits before the event is written, and the EPIPE failed this test under load.
+    const bbEmit = join(root, 'bb-emit'); writeFileSync(bbEmit, '#!/bin/sh\ncat >/dev/null\n', { mode: 0o755 });
+    const env = { ...process.env, GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: '42', GITHUB_RUN_ATTEMPT: '2', GITHUB_SHA: 'c'.repeat(40), HUB_LOCK_DIR: join(root, 'locks'), HUB_BB_EMIT: bbEmit, HUB_NEEDS: JSON.stringify(needs), HUB_RECEIPTS: receipts };
     const config = { ...parseConfig(['announce', '--out', out, '--dry-run', 'false', '--platform', 'android'], env), cwd: app };
     const run = async () => { await announce(config, { env, home: root, fetchImpl: async () => ({ status: 404, ok: false, text: async () => '' }), credentials: null, log() {}, lostMac: null, releaser: () => ({ status: 'none' }), runner: () => '' }); return JSON.parse(readFileSync(join(out, 'completion/completion.json'))); };
     let result = await run();
