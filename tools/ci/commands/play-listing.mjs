@@ -34,13 +34,18 @@ export async function playListing(config, { env = process.env, fetchImpl, log = 
     const want = { text: resolveText(spec.text, path => read(path).toString('utf8')), images: desiredImages(spec.images, read) };
     const apply = !config.dryRun;
     log(`HUB_PLAY_LISTING_START ${target.package} ${spec.locale} ${apply ? 'commit' : 'dry run'}: ${Object.keys(want.images).join(', ') || 'no images'}${want.text ? '; text' : ''}`);
-    const result = await withPlayEdit(target.package, () => syncListing({ pkg: target.package, locale: spec.locale, want, token: env.PLAY_TOKEN, apply, fetchImpl, log }), { env, log });
+    // A committed run is read back in a fresh edit: Play must now serve exactly the repo's bytes. That second edit
+    // opens under the same play-edit lock as the sync, so no upload of another run can open its edit in between and
+    // be invalidated by this one (MOBI-70(b) review).
+    const { result, live } = await withPlayEdit(target.package, async () => {
+      const result = await syncListing({ pkg: target.package, locale: spec.locale, want, token: env.PLAY_TOKEN, apply, fetchImpl, log });
+      if (!result.committed) return { result, live: null };
+      track.stage = 'verify';
+      return { result, live: await readLiveImages({ pkg: target.package, locale: spec.locale, types: Object.keys(want.images), token: env.PLAY_TOKEN, fetchImpl }) };
+    }, { env, log });
 
-    // A committed run is read back in a fresh edit: Play must now serve exactly the repo's bytes.
     let verified = null;
     if (result.committed) {
-      track.stage = 'verify';
-      const live = await readLiveImages({ pkg: target.package, locale: spec.locale, types: Object.keys(want.images), token: env.PLAY_TOKEN, fetchImpl });
       verified = Object.fromEntries(Object.entries(want.images).map(([type, files]) => [type, { want: files.map(f => f.sha256), live: live[type], matches: JSON.stringify(live[type]) === JSON.stringify(files.map(f => f.sha256)) }]));
       for (const [type, entry] of Object.entries(verified)) log(`HUB_PLAY_LISTING_VERIFIED ${type}: ${entry.matches ? 'live sha256 equals the repo' : `MISMATCH live ${entry.live.join(',')} repo ${entry.want.join(',')}`}`);
       const bad = Object.entries(verified).filter(([, entry]) => !entry.matches).map(([type]) => type);

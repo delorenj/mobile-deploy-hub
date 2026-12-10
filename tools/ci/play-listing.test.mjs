@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -336,6 +337,22 @@ test('the command diffs on a dry run, writes a receipt, and a real run commits a
   const lines3 = [];
   await playListing(real, { env: { PLAY_TOKEN: 't', GITHUB_REPOSITORY: 'delorenj/none' }, fetchImpl: play.fetchImpl, log: line => lines3.push(line) });
   assert.ok(lines3.some(line => line.includes('no difference; nothing written')));
+});
+
+test('a committed listing run opens every Play edit, the verification included, under the play-edit lock (MOBI-70(b) review)', async () => {
+  const { config } = await appFixture(listing);
+  const locks = await mkdtemp(join(tmpdir(), 'hub-play-listing-locks-'));
+  const held = join(locks, 'play-edit-io-example-app.lock');
+  const play = fakePlay({ text: { title: 'Example', shortDescription: 'Short', fullDescription: 'Long' }, images: { featureGraphic: [{ id: 'old', sha256: 'e'.repeat(64) }] } });
+  const opened = [];
+  const fetchImpl = async (url, init) => {
+    if (init.method === 'POST' && new URL(url).pathname.endsWith('/edits')) opened.push(existsSync(held));
+    return play.fetchImpl(url, init);
+  };
+  await playListing({ ...config, dryRun: false }, { env: { PLAY_TOKEN: 't', GITHUB_REPOSITORY: 'delorenj/none', HUB_LOCK_DIR: locks }, fetchImpl, log: quiet });
+  assert.equal(play.state.committed, true);
+  assert.deepEqual(opened, [true, true], 'the sync edit and the verification edit both open while play-edit-<package> is held');
+  assert.equal(existsSync(held), false, 'the lock is released afterwards');
 });
 
 test('the command fails closed: no listing file, a bad file, no switch', async () => {

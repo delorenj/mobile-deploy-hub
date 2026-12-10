@@ -16,6 +16,7 @@ import { checkApp } from '../../conformance.mjs';
 import { createAdb } from '../lib/adb.mjs';
 import { checkCaller, refusal } from '../lib/caller.mjs';
 import { loadDevices } from '../lib/devices.mjs';
+import { withoutCredentials } from '../lib/config.mjs';
 import { attempt, runBounded } from '../lib/exec.mjs';
 import { latestKey, parseLatest } from '../lib/latest.mjs';
 import { editionsOf, loadManifest } from '../lib/manifest.mjs';
@@ -35,9 +36,11 @@ export function callerReader(config, env) {
   return path => {
     const sha = env.GITHUB_WORKFLOW_SHA;
     if (sha && /^[0-9a-f]{40}$/.test(sha)) {
-      const head = attempt('git', ['rev-parse', 'HEAD'], { cwd: config.cwd, env });
+      // git needs no credential here; plan and play-listing call this with PLAY_TOKEN and the OIDC pair in env.
+      const quiet = withoutCredentials(env);
+      const head = attempt('git', ['rev-parse', 'HEAD'], { cwd: config.cwd, env: quiet });
       if (head.ok && head.stdout.trim() !== sha) {
-        const shown = attempt('git', ['show', `${sha}:${path}`], { cwd: config.cwd, env });
+        const shown = attempt('git', ['show', `${sha}:${path}`], { cwd: config.cwd, env: quiet });
         if (!shown.ok) throw Object.assign(new Error(`git show ${sha.slice(0, 8)}:${path} failed`), { code: 'ENOENT' });
         return shown.stdout;
       }

@@ -25,7 +25,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { isCredentialVariable } from './config.mjs';
+import { isCredentialVariable, withoutCredentials } from './config.mjs';
 import { attempt } from './exec.mjs';
 import { megabytes } from './pages.mjs';
 import { publicReason } from './receipt.mjs';
@@ -248,7 +248,7 @@ export function bloodbankTree({ env = process.env, home = homedir(), runner = at
   try { real = realpathSync(bin); } catch { return { root: null, commit: null, dirty: null }; }
   const root = basename(dirname(real)) === 'bin' ? dirname(dirname(real)) : dirname(real);
   // git runs in a checkout this run does not own: it gets no job credential (PLAY_TOKEN, the OIDC request pair, tokens).
-  const gitEnv = Object.fromEntries(Object.entries(env).filter(([name]) => !isCredentialVariable(name)));
+  const gitEnv = withoutCredentials(env);
   const head = runner('git', ['-C', root, 'rev-parse', 'HEAD'], { env: gitEnv, timeout: 15_000 });
   if (!head.ok) return { root, commit: null, dirty: null };
   const status = runner('git', ['-C', root, 'status', '--porcelain', '--', ...contractPaths], { env: gitEnv, timeout: 15_000 });

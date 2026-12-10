@@ -15,7 +15,7 @@ import { basename, join } from 'node:path';
 import { bbEmit, bloodbankTree, correlationFor, deploymentEvent, scopeOf } from '../lib/announce.mjs';
 import { testflightDelivery } from '../lib/completion.mjs';
 import { devProfile, identities, installedProfiles, signingProbe } from '../lib/apple.mjs';
-import { hookEnvironment } from '../lib/config.mjs';
+import { hookEnvironment, withoutCredentials } from '../lib/config.mjs';
 import { createDevicectl, createIpad } from '../lib/devicectl.mjs';
 import { loadDevices } from '../lib/devices.mjs';
 import { attempt, hook, hookOutput, run, runBounded } from '../lib/exec.mjs';
@@ -111,7 +111,7 @@ export async function preflightIos(config, { env = process.env, home = homedir()
 // only for this; the checkout must be the commit the gate checked.
 export async function storePreflight(config, { env, devices, notes, log = console.log, extra = {} }) {
   if (env.GITHUB_ACTIONS === 'true' && /^[0-9a-f]{40}$/.test(env.GITHUB_SHA ?? '')) {
-    const head = attempt('git', ['rev-parse', 'HEAD'], { cwd: config.cwd, env, timeout: 15_000 });
+    const head = attempt('git', ['rev-parse', 'HEAD'], { cwd: config.cwd, env: withoutCredentials(env), timeout: 15_000 });
     const at = head.ok ? head.stdout.trim() : '';
     if (at !== env.GITHUB_SHA) throw new Error(`the store preflight needs the dispatched commit ${short(env.GITHUB_SHA)} checked out; this Mac's workspace is at ${short(at) || 'no commit'}`);
   }

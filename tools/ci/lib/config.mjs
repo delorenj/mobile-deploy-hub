@@ -210,6 +210,8 @@ export const credentialVariables = Object.freeze([
   'ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_RUNTIME_TOKEN',
 ]);
 export const isCredentialVariable = name => credentialVariables.includes(name) || /^MC_HOST_/.test(name);
+// The environment a child that needs no credential gets (git reads, status probes): every credential variable dropped.
+export const withoutCredentials = env => Object.fromEntries(Object.entries(env ?? {}).filter(([name]) => !isCredentialVariable(name)));
 
 // Files the runner reads back after a step: an app hook gets throwaway copies, so it cannot set job outputs, add
 // environment variables or change PATH for the hub's own later steps.

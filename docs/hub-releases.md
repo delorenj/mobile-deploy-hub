@@ -4,6 +4,13 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.76
+
+- Fixed (MOBI-70(b) independent review): a committed Play listing sync read its result back in a second Play edit after the `play-edit-<package>` lock had been released, so an upload of another run could open its edit in between and be invalidated by the verification after its version was spent. The sync and the verification now share one hold of the lock; `play-listing.test.mjs` proves every edit of a committed listing run opens while the lock is held.
+- Fixed: the caller check (gate, plan, play-listing) and the store preflight ran git with the full job environment, which in plan and play-listing now includes `PLAY_TOKEN` and the OIDC request pair. Every git child under `tools/ci` now gets `withoutCredentials(env)` (`lib/config.mjs`), and a test fails on any git spawn that names the job's own environment or none.
+- Docs: a `--play` dry run's only Play calls are the access probe's (one edit opened, read and deleted uncommitted); the README no longer says it "never writes to Play".
+- No caller change. Roll back: move `v1` back to the previous release tag.
+
 ## v1.2.74
 
 - New: the Play access probe (MOBI-70(b)). Every `--play` run, dry or real, proves Play access in the plan job before anything is spent: the job mints the keyless token (it gains `id-token: write`), and plan opens a Play edit on the Play package, reads the highest versionCode from its bundles and APKs, and deletes the edit (never committed; `probeRequest` allows nothing else). A publisher never invited in Play Console stops the run with `HUB_PLAY_ACCESS_REFUSED <package> 403` and the exact Console fix; a 404 names a missing Play app; a planned versionCode at or below Play's is `HUB_PLAN_REFUSED`. Nothing is bumped, tagged or pushed. A pass logs `HUB_PLAY_ACCESS_OK` and the plan receipt carries `play_access`. Every step that opens a Play edit (probe, upload, readback, listing) now holds the host lock `play-edit-<package>`, because Google's one-open-edit-per-publisher rule would let a probe invalidate another run's upload. The plan's Bloodbank contract check runs git without job credentials. Why: Holocene Auto shipped 0.2.12 to 0.2.17 green while Play, the car's only path, stayed at code 13, and no dry run could have told. No caller change: callers already grant `id-token: write`.

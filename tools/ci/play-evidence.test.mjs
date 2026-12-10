@@ -525,3 +525,24 @@ test('a play receipt that names a retained bundle whose file no longer matches f
     assert.equal((await f.ghLog()).includes('release create'), false, 'no Release was made');
   } finally { await f.cleanup(); }
 });
+
+// MOBI-70(b) review: the plan and play-listing jobs now carry PLAY_TOKEN and the OIDC request pair, so no git child in a
+// job may inherit them. Every git spawn under tools/ci names a scrubbed env (withoutCredentials or a filtered copy),
+// never the job's own env, process.env or no env at all.
+test('no git child in a hub job inherits the job environment (Play and OIDC credentials stay out of git)', async () => {
+  const { readdirSync, readFileSync } = await import('node:fs');
+  const root = new URL('.', import.meta.url).pathname;
+  const files = readdirSync(root, { recursive: true }).filter(name => name.endsWith('.mjs') && !name.endsWith('.test.mjs') && !name.includes('node_modules'));
+  const offenders = [];
+  let seen = 0;
+  for (const name of files) {
+    readFileSync(join(root, name), 'utf8').split('\n').forEach((line, index) => {
+      if (!/\(\s*'git'\s*,/.test(line)) return;
+      seen += 1;
+      const value = /\benv\s*:\s*([A-Za-z_][\w.]*(?:\([^)]*\))?)/.exec(line)?.[1];
+      if (!value || value === 'env' || value === 'process.env') offenders.push(`${name}:${index + 1} ${line.trim().slice(0, 120)}`);
+    });
+  }
+  assert.ok(seen >= 10, `found only ${seen} git spawns; the scan is looking in the wrong place`);
+  assert.deepEqual(offenders, []);
+});
