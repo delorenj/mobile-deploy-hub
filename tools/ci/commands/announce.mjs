@@ -78,13 +78,22 @@ export { MAC_HUB_DEVICE };
 // at its absolute path, never `rm`; a Mac without the verb, or one that does not answer, is logged and left to the ceiling.
 // The plan of THIS attempt refused before anything was spent. A plan-out artifact of an earlier attempt can still be what announce
 // downloads (a rerun whose plan failed before it wrote a receipt uploads none), so the receipt must name this run and attempt.
-// MOBI-79: the android-play receipt's typed Play block, only when it is this attempt's. A blocked upload fails the android
-// job, so any rerun reruns it; when that rerun writes no receipt (it failed at checkout, say) the earlier attempt's
-// android-out is still the one announce downloads, and its Play block must not become this attempt's Play debt.
-export function playBlockOf({ receipt, env }) {
-  if (receipt?.play?.state !== 'blocked_by_existing_code') return null;
-  const current = String(receipt.run_id ?? '') === String(env?.GITHUB_RUN_ID ?? '') && String(receipt.run_attempt ?? '') === String(env?.GITHUB_RUN_ATTEMPT ?? '');
-  return current ? receipt.play : null;
+// A blocked receipt belongs only to its own attempt: a failed Android job is retried.
+// A successful supersession may be carried across an announce-only rerun if the successful
+// Android job's own receipt and Play receipt agree on run and attempt. A newer Android receipt,
+// or a failed/cancelled/skipped Android job, cannot validate an old Play artifact.
+export function playBlockOf({ receipt, env, needs, androidReceipt }) {
+  const state = receipt?.play?.state;
+  if (!['blocked_by_existing_code', 'superseded'].includes(state)) return null;
+  const run = String(env?.GITHUB_RUN_ID ?? '');
+  const currentAttempt = String(env?.GITHUB_RUN_ATTEMPT ?? '');
+  const receiptAttempt = String(receipt.run_attempt ?? '');
+  if (!run || !/^[1-9]\d*$/.test(currentAttempt) || !/^[1-9]\d*$/.test(receiptAttempt) || String(receipt.run_id ?? '') !== run) return null;
+  if (receiptAttempt === currentAttempt) return receipt.play;
+  if (state !== 'superseded' || receipt.outcome !== 'success' || needs?.android?.result !== 'success'
+      || Number(receiptAttempt) >= Number(currentAttempt) || !Number.isSafeInteger(Number(receiptAttempt)) || !Number.isSafeInteger(Number(currentAttempt))) return null;
+  return androidReceipt?.outcome === 'success' && String(androidReceipt.run_id ?? '') === run
+    && String(androidReceipt.run_attempt ?? '') === receiptAttempt ? receipt.play : null;
 }
 
 export function refusedPlan({ needs, receipt, env }) {
@@ -205,7 +214,7 @@ export async function announce(config, { env = process.env, home = homedir(), fe
     policy, repo: env.GITHUB_REPOSITORY ?? '', slug: project.slug, store: Boolean(manifest?.ios?.store), required: gateFacts.completion?.required ?? null,
     dryRun: config.dryRun, platform: config.platform, iosLane, catchup: gateFacts.catchup ?? {}, deliveries: event.data.deliveries, testflight: tf, latest, latestUnread,
     version, androidCode: androidCode ? String(androidCode) : null, iosBuild, failure, bumped: !config.dryRun && receipts.plan?.bump?.committed === true,
-    run: { id: run.id, attempt: run.attempt, url: run.url }, commit, play: playBlockOf({ receipt: receipts['android-play'], env }),
+    run: { id: run.id, attempt: run.attempt, url: run.url }, commit, play: playBlockOf({ receipt: receipts['android-play'], androidReceipt: receipts.android, needs, env }),
   });
   await writeCompletion(config.out, judge(event.failure), log);
 
