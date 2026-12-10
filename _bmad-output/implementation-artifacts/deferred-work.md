@@ -371,7 +371,7 @@ location: holocene/apps/api/src/mobile-deploy-hub.ts (write POST handler)
 source_spec: `spec-15-3-page-writes-are-an-allowlist-built-server-side.md`
 severity: medium
 reason: holocene apps/api/src/mobile-deploy-hub.ts forwards writes with the global undici fetch and AbortSignal.timeout(900_000) but no dispatcher, so undici's default Agent (headersTimeout 300 s) applies; the hub's emulator bound is the 360 s boot budget plus 30 s. Story 15.5's acceptance criteria own the fix (an undici Agent per call class with headersTimeout and bodyTimeout set, and the silent-upstream loopback test); this story's spec excludes dispatchers by that split.
-status: open
+status: done 2026-12-10
 
 ### DW-37: No Epic 16 acceptance criterion names the page's holder rendering as given or its repo link through Holocene's existing pjangler read, so the page could map holders or add a second project lookup.
 origin: spec-deferred 7cddc9b8040f
