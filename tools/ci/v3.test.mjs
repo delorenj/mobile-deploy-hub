@@ -1337,7 +1337,7 @@ test('a plan refused before the bump gives up the run\'s Reservation; a Play fai
   } finally { await f.cleanup(); }
 });
 
-test('a refused plan whose run reserved the Mac releases mac-ios itself over ssh; a run without an iPad lane never asks the Mac (MOBI-70(b) re-review)', async () => {
+test('a refused plan whose run may hold the Mac releases mac-ios itself over ssh, whatever this attempt\'s gate decided; a run without an iPad lane never asks the Mac (MOBI-70(b) re-review)', async () => {
   const base = v3Manifest({ ios: { bundle: 'io.example.app', device: 'true', device_artifact: 'App.xcarchive' } });
   const f = await gitFixture({ manifest: { ...base, android: { ...base.android, bundle: 'true', bundle_artifact: 'artifacts/App.aab' } } });
   try {
@@ -1353,9 +1353,13 @@ test('a refused plan whose run reserved the Mac releases mac-ios itself over ssh
     assert.equal(ssh[0][0], 'ssh');
     assert.match(ssh[0][2], /reservation release --run delorenj--example-app--777 --name mac-ios$/);
     assert.ok(logs.includes('HUB_RESERVATION_RELEASED mac-ios delorenj--example-app--777 (on the Mac)'), logs.join('\n'));
-    // The gate skipped the iPad lane (no preflight-ios, nothing reserved on the Mac): no ssh.
+    // This attempt's gate skipped the iPad lane, but an earlier attempt of the same run may have reserved mac-ios
+    // (Reservations are keyed by run, not attempt): the refusal still asks the Mac (fourth review).
+    await assert.rejects(quiet(() => plan(host.configure('plan', ['--play', 'true', '--ios-lane', 'skip-metered']), { env, home: f.root, fetchImpl: noLatest, playFetch: denied, macRunner, log() {} })), /HUB_PLAY_ACCESS_REFUSED/);
+    assert.equal(ssh.length, 2, 'a skipped iPad lane on this attempt still frees what an earlier attempt reserved');
+    // A run that can have no iPad lane at all (--platform android) never asks the Mac.
     const never = () => assert.fail('no ssh without an iPad lane');
-    await assert.rejects(quiet(() => plan(host.configure('plan', ['--play', 'true', '--ios-lane', 'skip-metered']), { env, home: f.root, fetchImpl: noLatest, playFetch: denied, macRunner: never })), /HUB_PLAY_ACCESS_REFUSED/);
+    await assert.rejects(quiet(() => plan(host.configure('plan', ['--play', 'true', '--platform', 'android']), { env, home: f.root, fetchImpl: noLatest, playFetch: denied, macRunner: never })), /HUB_PLAY_ACCESS_REFUSED/);
   } finally { await f.cleanup(); }
 });
 

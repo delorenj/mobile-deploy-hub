@@ -186,8 +186,8 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
     if (error?.refused && !spent && held) {
       log(`HUB_PLAN_REFUSED_RELEASE ${held}: refused (${error.refused}) before anything was spent; the run gives up its place`);
       releaseFor(held, { releaser, env, log, reason: 'refused' });
-      // preflight-ios ran (the gate said ios_lane=run) and reserved mac-ios: release it from here too, over ssh, so a refused run
-      // holds no place even when its receipt never reaches announce or only announce is rerun (MOBI-70(b) re-review).
+      // A run that can have an iPad lane may hold mac-ios (from this attempt's preflight-ios or an earlier one): release it from here
+      // too, over ssh, so a refused run holds no place even when its receipt never reaches announce or only announce is rerun.
       const key = runKey(env);
       if (macHost && key) releaseMacIos({ host: macHost, key, env, runner: macRunner, log });
     }
@@ -199,7 +199,10 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
     const devices = devicesForApp(loadDevices(env), app);
     const lock = androidLockOf(app);
     held = lock;
-    macHost = config.iosLane === 'run' ? devices.mac?.host ?? null : null;
+    // Any attempt of this run may have reserved mac-ios (Reservations are keyed by run, not attempt), and a rerun's gate can skip the
+    // iPad lane its first attempt ran. So a refusal asks the Mac whenever the run can have an iPad lane at all; an unreachable Mac
+    // is logged and left to the ceiling (fourth review).
+    macHost = manifest.ios && config.platform !== 'android' ? devices.mac?.host ?? null : null;
     const label = targetLabel(devices);
     const marker = targetMarker(devices);
     if (env.GITHUB_ACTIONS === 'true') {
