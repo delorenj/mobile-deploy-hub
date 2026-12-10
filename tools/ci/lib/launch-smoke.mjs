@@ -2,6 +2,7 @@
 // Never clear logcat: compare snapshots, and refuse proof if the crash ring rotated beyond the baseline.
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleepDefault } from 'node:timers/promises';
+import { DUMPS } from './adb.mjs';
 
 export const observationMs = 8000;
 export const smokeOperationMs = 8000;
@@ -101,13 +102,13 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
     if (!Number.isSafeInteger(selected) || selected < 0) throw fault('Android user unavailable');
     const active = readUser();
     if (selected !== active) throw Object.assign(fault(`Android user ${selected} is not foreground; will not switch user`), { deferred: true });
-    const activities = call(['shell', 'dumpsys', 'activity', 'activities']);
+    const activities = call(DUMPS.resumed);
     foreground = foregroundOf(activities);
     if (!foreground) {
       // A locked or sleeping phone has no resumed activity, and a launch would land behind the keyguard. That is the
       // phone's normal state, not a bad build: the install is already proven by readback, so the launch proof waits.
       const asleep = /\bisSleeping=true\b/.test(activities);
-      const locked = /\b(?:isKeyguardShowing|mDreamingLockscreen)=true\b/.test(call(['shell', 'dumpsys', 'window']));
+      const locked = /\b(?:isKeyguardShowing|mDreamingLockscreen)=true\b/.test(call(DUMPS.keyguard));
       if (asleep || locked) throw Object.assign(fault(`device is ${locked ? 'locked' : 'asleep'}; launch proof deferred`), { deferred: true });
     }
     if (!foreground || foreground.user !== selected || !componentPattern.test(foreground.component)) throw fault('prior foreground unavailable for selected user');
@@ -133,7 +134,7 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
     }
     if (startError) throw startError;
     if (!/^Status:\s*ok\s*$/mi.test(startResult) || /\b(?:Error|Exception|Permission Denial|SecurityException)\b/i.test(startResult)) throw fault(`launcher refused or did not report success: ${oneLine(startResult) || 'empty output'}`);
-    const focused = foregroundOf(call(['shell', 'dumpsys', 'activity', 'activities']));
+    const focused = foregroundOf(call(DUMPS.resumed));
     if (!focused || focused.user !== selected || focused.component !== resolved) {
       const lateStarts = activityStarts(newLogLines(eventBaseline, eventSnapshot()), { user: selected, uid, pkg, component: resolved });
       const lateLines = newLogLines(baseline, snapshot());
@@ -143,7 +144,7 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
       }
       throw fault('launched activity is not the foreground activity');
     }
-    const top = call(['shell', 'dumpsys', 'activity', 'top']);
+    const top = call(DUMPS.top);
     const escaped = resolved.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const launchedPid = new RegExp(`^\\s*ACTIVITY\\s+${escaped}\\s+.*\\bpid=(\\d+)\\b`, 'm').exec(top)?.[1];
     if (!launchedPid) throw fault('launched activity process identity unavailable');
@@ -190,7 +191,7 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
       try {
         const restored = adb.smokeCall(id, ['shell', 'am', 'start', '-W', '--user', String(foreground.user), '-n', foreground.component], smokeOperationMs);
         if (/\b(?:Error|Exception|Permission Denial|SecurityException)\b/i.test(restored)) throw new Error(oneLine(restored));
-        const seen = foregroundOf(adb.smokeCall(id, ['shell', 'dumpsys', 'activity', 'activities'], smokeOperationMs));
+        const seen = foregroundOf(adb.smokeCall(id, DUMPS.resumed, smokeOperationMs));
         if (!seen || seen.user !== foreground.user || seen.component !== foreground.component) throw new Error('foreground readback differs');
       } catch (error) {
         const reason = `foreground restoration failed: ${oneLine(error?.message ?? error)}`;

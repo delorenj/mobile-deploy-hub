@@ -37,6 +37,23 @@ export function parseBaseApk(output) {
 export const parseSha256 = output => /\b([0-9a-f]{64})\b/.exec(output)?.[1] ?? null;
 export const parseAndroidUser = output => /^\d+$/.test(output.trim()) ? Number(output.trim()) : NaN;
 
+// A dumpsys read filtered on the phone, so only the lines a parser needs cross the wire (MOBI-84): a whole `dumpsys activity activities`
+// or `dumpsys activity top` from a phone with many tasks does not finish within a smoke's 8 s budget over wireless adb. `dumpsys` still
+// runs in full on the phone, which is fast; grep's "no line matched" exit is not a failure, so an empty answer is the parser's to judge
+// (every parser here reads nothing as "not found" and fails closed). adb joins a shell command's words and the phone's sh runs them,
+// so the pipe and the quotes reach the phone as written.
+export const filteredDump = (service, pattern) => ['shell', `dumpsys ${service} | grep -E '${pattern}' || true`];
+export const DUMPS = Object.freeze({
+  // foregroundOf / parseResumedPackage, and the launch smoke's asleep test
+  resumed: filteredDump('activity activities', 'topResumedActivity|mResumedActivity|isSleeping='),
+  // the launch smoke's locked test
+  keyguard: filteredDump('window', 'isKeyguardShowing|mDreamingLockscreen'),
+  // the launched activity's process (`ACTIVITY <component> <hash> pid=<n>`), without the view hierarchy that follows it
+  top: filteredDump('activity top', '^[[:space:]]*ACTIVITY '),
+  // parseAwake
+  power: filteredDump('power', 'mWakefulness=|Display Power: state='),
+});
+
 // `dumpsys activity activities`: the package of the activity on top (topResumedActivity on Android 10+,
 // mResumedActivity before), or null.
 export function parseResumedPackage(output) {
@@ -166,7 +183,7 @@ export function createAdb({ env: given = process.env, home = homedir(), runner =
     // removes the package for every Android user, data included. Never a phone.
     uninstall: (id, pkg) => call(['-s', id, 'uninstall', pkg], 120_000),
     // Someone is playing: the app is the resumed activity and the screen is on (an install would close it mid-game).
-    inUse: (id, pkg) => parseResumedPackage(call(['-s', id, 'shell', 'dumpsys', 'activity', 'activities'], 60_000)) === pkg && parseAwake(call(['-s', id, 'shell', 'dumpsys', 'power'], 60_000)),
+    inUse: (id, pkg) => parseResumedPackage(call(['-s', id, ...DUMPS.resumed], 60_000)) === pkg && parseAwake(call(['-s', id, ...DUMPS.power], 60_000)),
   };
 }
 

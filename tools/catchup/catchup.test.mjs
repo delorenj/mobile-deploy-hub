@@ -123,7 +123,7 @@ const fakeAdb = state => `if [ "$ANDROID_ADB_SERVER_PORT" = "5060" ]; then
 else
   st="${state}"; log="${state}/calls.log"; ser=R5GL43A7PCH; model=SM-S948U; id=adb-R5GL43A7PCH-zz._adb-tls-connect._tcp
 fi
-echo "[$ANDROID_ADB_SERVER_PORT] $*" >> "$log"
+[ -n "$FAKE_ADB_INNER" ] || echo "[$ANDROID_ADB_SERVER_PORT] $*" >> "$log"
 [ "$1" = "-s" ] && shift 2
 case "$1" in
   start-server|connect) exit 0 ;;
@@ -144,6 +144,11 @@ case "$1" in
     p=\${2#/data/app/}; p=\${p%/base.apk}; cp "$st/apps/$p.apk" "$3"; exit $? ;;
   shell)
     shift
+    # one word with a device-side filter (MOBI-84): run the dump, then the phone's grep
+    case "$1" in *" | grep -E '"*"' || true")
+      line="$1"; pat=\${line#*" | grep -E '"}; pat=\${pat%"' || true"}; base=\${line%%" | grep -E '"*}
+      FAKE_ADB_INNER=1 "$0" shell $base | grep -E "$pat"; exit 0 ;;
+    esac
     case "$1 $2" in
       "getprop ro.serialno") echo $ser ;;
       "getprop ro.product.model") echo $model ;;
