@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadDevices } from '../ci/lib/devices.mjs';
-import { acquireLease, buildTicket, listWaiters, noteReachability, reserve } from '../ci/lib/lock.mjs';
+import { ACTOR_VIA, acquireLease, buildTicket, listWaiters, noteReachability, reserve } from '../ci/lib/lock.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
 import { EXIT_CODES, createLeaseWaits, withoutDeployIdentity } from '../device/claims.mjs';
@@ -717,6 +717,16 @@ test('the document pins the Holocene module and its mirrored routes', () => {
   for (const route of ['GET /health', 'GET /status', 'GET /stream', 'GET /discovery', 'GET /resources', 'GET /pools', 'GET /capacity', 'GET /utilisation', 'GET /history', 'GET /leases/{id}']) {
     assert.ok(routes.includes(route), `module section does not name ${route}`);
   }
+  const posts = [...section.matchAll(/`(POST \/[^`]+)`/g)].map(match => match[1]);
+  const expectedPosts = ['POST /leases', 'POST /leases/{id}/extend', 'POST /leases/{id}/release', 'POST /leases/{id}/force-release', 'POST /reservations/{run_key}/force-release', 'POST /requests/{id}/cancel', 'POST /registry/resources', 'POST /registry/resources/{id}', 'POST /registry/resources/{id}/retire'];
+  for (const route of posts) assert.ok(contract.routes.includes(route), `${route} is not in the Routes table`);
+  assert.deepEqual(posts.toSorted(), expectedPosts.toSorted());
+  assert.ok(ACTOR_VIA.includes('control-surface'));
+  assert.match(section, /`actor` `\{holder, via: "control-surface"\}`, with `holder` the signed-in person/);
+  assert.match(section, /No Hold body carries `host`/);
+  assert.match(section, /Reservation cancel names its lock by `name`/);
+  assert.match(section, /forwards `why` as given/);
+  assert.match(section, /Hub problems pass through unchanged/);
 });
 
 // Story 11.10 (AD-57, AD-58, AD-59, AD-64): every additive field Epic 11 ships has a dated note at the top of the document, and so has the Story 11.9
