@@ -324,3 +324,19 @@ source_spec: `spec-13-3-ship-the-probe-release.md`
 severity: low
 reason: `grep -i 'probe|capacity|signals|smoke' docs/features.md` finds nothing. The drift predates this story, because Epics 11 and 12 are missing too, and updating the map for three epics is more than this release's direct correction.
 status: open
+
+### DW-31: The relay reads a refused upstream's error body with no deadline or byte cap, so an upstream that sends error headers and then stalls or streams its body holds the viewer's request open.
+origin: spec-deferred 7e73ab9b7feb
+location: holocene apps/api/src/sse-relay.ts (createSseRelay, the !upstream.ok branch)
+source_spec: `spec-14-1-the-relay-is-extracted-and-candybar-is-unchanged.md`
+severity: medium
+reason: sse-relay.ts clears the 10 s connect timer once fetch resolves, then awaits upstream.text() on a non-2xx before rendering the error. The old inline Candybar relay at 45a5709 did the same (clearTimeout in finally, then upstream.text()), so the extraction carried it over rather than causing it. With the global fetch only undici's 300 s default bodyTimeout ends it. Fix: race the read against a deadline (abort the controller on expiry) and read a bounded prefix near the 120 characters kept. Reported by the blind and edge-case layers.
+status: open
+
+### DW-32: Holocene's CI on main is red from a check unrelated to this story, and Story 14.3 needs that CI green.
+origin: spec-deferred 38f28e0f7cd8
+location: holocene apps/api/src/fleet.ts; packages/delohq-contracts dialect-guard test
+source_spec: `spec-14-1-the-relay-is-extracted-and-candybar-is-unchanged.md`
+severity: medium
+reason: The CI runs on 0a11854, 40b927f and 4d64396 fail, as did 45a5709 and earlier main commits before this story. The failing test is @holocene/delohq-contracts dist-test/dialect-guard.test.js "no /hq file defines a local dialect beyond the shrink-only allowlist", which flags apps/api/src/fleet.ts (legacy-ok-dialect `{ ok, error|status }` literal). When turbo aborts that package, the still-running @holocene/api test files show as ✖ at about 1 s; they are cancelled, not failing. Locally the full @holocene/api suite passes (895 tests, 893 pass, 2 skipped, 0 fail). Fix fleet.ts to import its envelope from @holocene/delohq-contracts, or allowlist it with a reason.
+status: open
