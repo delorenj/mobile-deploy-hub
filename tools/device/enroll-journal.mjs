@@ -35,6 +35,9 @@ export class Journal {
     try {
       const parsed = JSON.parse(text);
       if (parsed?.version !== 1 || parsed.entries === null || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) throw new Error('not a version 1 journal');
+      const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+      const map = value => value === undefined || (record(value) && Object.values(value).every(record));
+      if (!Object.values(parsed.entries).every(entry => record(entry) && map(entry.replies) && map(entry.pending_replies) && (entry.facts === undefined || Array.isArray(entry.facts)))) throw new Error('a journal entry is not a record');
       this.#entries = parsed.entries;
     } catch {
       throw Object.assign(new Error('HUB_ENROLL_JOURNAL_CORRUPT: refusing to start without the prior outcomes'), { code: 'HUB_ENROLL_JOURNAL_CORRUPT' });

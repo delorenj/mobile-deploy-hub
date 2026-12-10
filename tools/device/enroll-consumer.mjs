@@ -184,6 +184,8 @@ async function run(envelope, deps, entry, save) {
     ...(data.display_name !== undefined ? { display_name: data.display_name } : {}),
   };
   const complete = (resource, already, verified) => {
+    // A record retired (or seed-missing) is no enrollment, whichever path found it (request-id recovery, a replayed add, the add itself).
+    if (resource && retirement(resource) !== null) return retiredOutcome();
     const sameIdentity = resource.name === request.name && resource.host === request.host
       && resource.identity?.serial === request.identity.serial && resource.identity?.model === request.identity.model;
     if (verified && !sameIdentity) {
@@ -313,9 +315,18 @@ export async function handle(envelope, deps) {
         if (!previousCommand.published) { reply(previousCommand.data); previousCommand.published = true; journal.put(key, entry); }
         return { verdict: 'ack', why: conflict ? 'command_id reused with other content' : 'invalid_request' };
       }
+      // A retry command that already has its terminal answer: say it again if the bus lost it, and never run the shared operation for
+      // it. (The first command's answer exists only once the operation is done; it falls through to publish any fact still owed.)
+      if (!same(entry.command_id)) {
+        if (!previousCommand.published) { reply(previousCommand.data); previousCommand.published = true; journal.put(key, entry); }
+        return { verdict: 'ack', why: previousCommand.data.state };
+      }
     }
     if (existed && malformed?.state === 'failed' && malformed.error.code === 'invalid_request' && entry.fingerprint === print && entry.outcome?.error?.code !== 'invalid_request') {
-      if (same(entry.command_id)) { log(`HUB_ENROLL_CONFLICT ${id}: invalid replay`); return { verdict: 'ack', why: 'command_id reused with other content' }; }
+      // A broken-time resend of the operation's own first command before that command has its answer: the original delivery is still
+      // in the stream and finishes the work. Wait for it (nak) rather than acking a duplicate over unfinished work; once it is answered,
+      // this resend meets that answer above and is acked.
+      if (same(entry.command_id)) { log(`HUB_ENROLL_WAIT ${id}: a resend with a broken time waits for the original`); return { verdict: 'nak', delayMs: RETRY_MS, why: 'waiting for the original delivery' }; }
       if (!entry.replies[id]) {
         entry.replies[id] = { fingerprint: print, data: { ...replyBase(envelope, deps.hostKey), ...malformed, timestamp: new Date(now()).toISOString() }, published: false };
         journal.put(key, entry);

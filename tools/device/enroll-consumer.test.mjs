@@ -464,6 +464,60 @@ test('MOBI-60 re-review: a legacy record whose pending publication failed is sti
   } finally { s.cleanup(); }
 });
 
+test('MOBI-60 re-review 3: a retired record the add itself answers (request-id replay) is never confirmed', async () => {
+  const s = scratch();
+  try {
+    const retired = { id: 'res-pixel-lab', name: 'pixel-lab', host: 'linux', identity: { model: 'SM-S948U', serial: SERIAL }, request_id: CID, retired_at: '2026-12-10T12:01:00Z' };
+    let reads = 0;
+    s.deps.registryList = () => { reads += 1; if (reads === 1) throw new Error('registry blip'); return [retired]; };
+    s.deps.enroll = async (_request, seams) => { await seams.beforeWrite({}, { verified: true }); return { outcome: 'enrolled', resource: retired, verification: { verified: true } }; };
+    assert.equal((await handle(command(), s.deps)).why, 'failed');
+    assert.equal(s.replies().at(-1).data.error.code, 'registry_refused');
+    assert.deepEqual(s.facts(), []);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 re-review 3: a retry command with its terminal answer never resumes the shared operation', async () => {
+  const s = scratch();
+  const B = 'b8f1f7d1-2244-4d22-8a01-1122334455bb';
+  try {
+    s.journal.put(`correlation:${CORR}`, { protocol: 2, command_id: CID, fingerprint: fingerprint(command()), device_name: 'pixel-lab', correlation: CORR, received_at: new Date(T0 + 1000).toISOString(), state: 'working', pending: true, awaiting_registry: true, verified_before_write: true, facts: [], reply: null,
+      pending_replies: { [CID]: { data: {}, published: true }, [B]: { data: {}, published: true } },
+      replies: { [B]: { fingerprint: fingerprint(command()), data: { command_id: B, state: 'failed', error: { code: 'invalid_request', message: 'x', retryable: false } }, published: true } } });
+    s.deps.registryWrite = () => assert.fail('a command already answered never writes');
+    s.deps.enroll = () => assert.fail('nor enrolls');
+    assert.deepEqual(await handle(command({}, { id: B, command_id: B }), s.deps), { verdict: 'ack', why: 'failed' });
+    assert.equal(s.replies().length, 0, 'its answer was already published');
+    assert.equal(s.journal.get(`correlation:${CORR}`).state, 'working', 'the operation is left to its own command');
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 re-review 3: a broken-time resend of an unfinished first command waits for the original, then is acked', async () => {
+  let down = true;
+  const s = scratch({ publishFails: message => down && message.data.state === 'pending' });
+  try {
+    assert.equal((await handle(command(), s.deps)).verdict, 'nak');
+    down = false;
+    assert.deepEqual((await handle(command({}, { time: 'bad' }), s.deps)), { verdict: 'nak', delayMs: 30_000, why: 'waiting for the original delivery' });
+    assert.equal(s.replies().length, 0);
+    assert.equal((await handle(command(), s.deps)).why, 'confirmed');
+    const count = s.replies().length;
+    assert.equal((await handle(command({}, { time: 'bad' }), s.deps)).verdict, 'ack');
+    assert.equal(s.replies().length, count, 'no second terminal answer');
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 re-review 3: a journal whose entries are not records is corrupt', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hub-enroll-journal-'));
+  try {
+    const file = join(root, 'journal.json');
+    for (const entries of [{ bad: null }, { bad: [] }, { bad: { replies: { x: null } } }, { bad: { pending_replies: 3 } }, { bad: { facts: {} } }]) {
+      writeFileSync(file, JSON.stringify({ version: 1, entries }));
+      assert.throws(() => new Journal({ file }), error => error.code === JOURNAL_CORRUPT, JSON.stringify(entries));
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('MOBI-60 re-review: a corrupt journal alerts once, stays fail-closed and exits for RestartPreventExitStatus', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hub-enroll-corrupt-'));
   try {
