@@ -7,6 +7,7 @@
   "apps": {
     "delorenj/tower-of-lost-things": {
       "slug": "tower-of-lost-things", "lanes": ["android", "ios"],
+      "auto_ship": { "enabled": true, "quiet_minutes": 20, "min_interval_minutes": 60 },
       "android": { "package": "io.lasertoast.tolt", "signer_sha256": "2d4954863dabb5da86d69ce4b60b3e400e73669b50a80658b0941440a7941a97" },
       "ios": { "bundle": "io.lasertoast.tolt" }
     },

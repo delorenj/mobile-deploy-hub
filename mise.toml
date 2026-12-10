@@ -86,6 +86,10 @@ run = ["node --version", "actionlint .github/workflows/*.yml", "node --test --te
 # ---- mobile-deploy-hub v1.1 (docs/design-hub-v1.1.md) ----
 # The usage specs own --dry-run and friends, so `mise run deploy:train --dry-run false` reaches the front door
 # instead of mise's own --dry-run.
+[tasks.autoship]
+description = "Reconcile opted-in apps with landed changes"
+run = 'node tools/autoship.mjs "$@"'
+
 [tasks."deploy"]
 description = "Deploy one app from here, with the front door the apps run: mise run deploy --repo delorenj/gruvato [--dry-run false]"
 usage = '''

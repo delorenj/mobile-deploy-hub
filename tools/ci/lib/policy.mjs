@@ -187,7 +187,14 @@ export function parsePolicy(source) {
     // v1.2: an app that shares its repository's tags with other things names its own tag prefix (a monorepo's
     // `navi-v1.2.3` beside the repository's `v2.0.0`), and an app whose main takes only reviewed pull requests keeps
     // its version in those tags alone (`version: "tag"`): the bump pushes the tag and commits nothing.
-    exact(`apps.${repo}`, app, ['slug', 'lanes', ...app.lanes], ['tag_prefix', 'version', 'testflight']);
+    exact(`apps.${repo}`, app, ['slug', 'lanes', ...app.lanes], ['tag_prefix', 'version', 'testflight', 'auto_ship']);
+    if ('auto_ship' in app) {
+      const name = `apps.${repo}.auto_ship`;
+      exact(name, app.auto_ship, ['enabled', 'quiet_minutes', 'min_interval_minutes']);
+      if (typeof app.auto_ship.enabled !== 'boolean') fail(`${name}.enabled must be true or false`);
+      positive(`${name}.quiet_minutes`, app.auto_ship.quiet_minutes);
+      positive(`${name}.min_interval_minutes`, app.auto_ship.min_interval_minutes);
+    }
     if ('testflight' in app) testflight(`apps.${repo}.testflight`, app.testflight, app);
     if ('tag_prefix' in app && !/^[a-z][a-z0-9-]*v$/.test(app.tag_prefix ?? '')) fail(`apps.${repo}.tag_prefix must be lowercase and end in "v" (v, navi-v)`);
     if ('version' in app && !['commit', 'tag'].includes(app.version)) fail(`apps.${repo}.version must be "commit" or "tag"`);

@@ -1,0 +1,13 @@
+# Register disabled until a release containing autoship is installed.
+[candybar]
+description = "Reconcile opted-in mobile apps after landed changes"
+tags = ["mobile-deploy-hub", "linux"]
+schedule = "*/15 * * * *"
+timezone = "America/New_York"
+enabled = false
+
+[candybar.runner]
+kind = "exec"
+argv = ["/home/delorenj/.local/share/mise/installs/node/24/bin/node", "/home/delorenj/.local/share/mobile-deploy-hub/current/tools/autoship.mjs"]
+workdir = "/home/delorenj/.local/share/mobile-deploy-hub/current"
+timeout_s = 600
