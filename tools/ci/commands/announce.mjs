@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { bbEmit, correlationFor, deploymentEvent } from '../lib/announce.mjs';
 import { completionOf, testflightDelivery, testflightOf } from '../lib/completion.mjs';
+import { clearPlayOrder } from '../lib/play-order.mjs';
 import { hookEnvironment } from '../lib/config.mjs';
 import { devicesForApp } from '../lib/android-target.mjs';
 import { loadDevices } from '../lib/devices.mjs';
@@ -113,6 +114,8 @@ export async function announce(config, { env = process.env, home = homedir(), fe
   const receipts = readReceipts(env.HUB_RECEIPTS || join(config.out, 'receipts'));
   const planRefused = refusedPlan({ needs, receipt: receipts.plan, env });
   try { releaseFinished({ env, needs, devices, planRefused, releaser, runner, log }); } catch (error) { log(`HUB_RESERVATION_RELEASE_FAILED ${firstLine(error?.message)}; the ceiling ends it`); }
+  // MOBI-79: the run is over, so no later upload of this app waits for its planned code any more (lib/play-order.mjs).
+  clearPlayOrder({ env, log });
   const preflight = preflightReceipt(needs);
   if (preflight && !receipts['preflight-ios']) receipts['preflight-ios'] = preflight;
 

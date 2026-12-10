@@ -31,6 +31,7 @@ import { checkCaller, refusal } from '../lib/caller.mjs';
 import { androidLockOf, devicesForApp, findAndroid, targetAdb, targetLabel, targetMarker } from '../lib/android-target.mjs';
 import { defaultGroups, groupsLabel, iosVersionOf, playTargetOf, tagOnlyOf, tagPrefixOf, testflightPolicyOf } from '../lib/policy.mjs';
 import { probeAccess, withPlayEdit } from '../lib/play.mjs';
+import { notePlayOrder } from '../lib/play-order.mjs';
 import { checkDisk, checkSecrets, firstLine, guarded, isoNow, peekS26, policyBanner, reachIpad, readMacLink, refuse, releaseFor, releaseMacIos, reserveFor, runOf, short, testflightHookEnv } from './common.mjs';
 import { callerReader, checkPins } from './gate.mjs';
 
@@ -367,6 +368,8 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
     });
     spent = true;
     const next = result.next;
+    // MOBI-79: a real --play run notes its planned code, so a later run of this app waits for this upload before its own.
+    if (result.committed && playAccess && scope.android && next.android_code) notePlayOrder({ pkg: playAccess.package, code: next.android_code, env, log });
     // The iOS marketing version and the beta groups of this deploy (policy testflight block): the lanes read them as
     // HUB_IOS_VERSION and HUB_TESTFLIGHT_GROUPS. Without a block: the deploy's version, Owner Testing.
     const iosVersion = iosVersionOf(app, next.version, config.iosVersion);

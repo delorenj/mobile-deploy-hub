@@ -28,6 +28,7 @@ import { editionApkName, editionLane, isPublicEdition } from '../lib/editions.mj
 import { editionsOf, loadManifest } from '../lib/manifest.mjs';
 import { editionPinOf, loadPolicy, tagOf } from '../lib/policy.mjs';
 import { bundleFileName, digestOf, playHookEnv, uploadBundle, withPlayEdit } from '../lib/play.mjs';
+import { clearPlayOrder, waitForLowerCodes } from '../lib/play-order.mjs';
 import { playTargetOf } from '../lib/policy.mjs';
 import { dropApk, s26OnLan } from '../lib/quickdrop.mjs';
 import { buildReceipt, setOutputs, sha256File, writeReceipt } from '../lib/receipt.mjs';
@@ -261,7 +262,7 @@ export async function android(config, { env = process.env, home = homedir(), log
 // The Play upload and the Release run as later steps of the android job. Each writes its own receipt (lane android-play,
 // android-release), so a failure there is reported at stage deliver while the android lane's receipt keeps the S26's
 // real delivery (installed or pending).
-export async function play(config, { env = process.env, fetchImpl, policyFile, log = console.log } = {}) {
+export async function play(config, { env = process.env, fetchImpl, policyFile, log = console.log, order = {} } = {}) {
   return guarded('android-play', join(config.out, 'android'), config, env, async track => {
     track.stage = 'deliver';
     if (config.dryRun) throw new Error('refusing to contact Play on a dry run');
@@ -293,17 +294,26 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     if (!stagedSha) throw new Error(`HUB_PLAY_BUNDLE_REFUSED missing-stage: the android lane's receipt under ${join(config.out, 'android')} names no staged bundle sha256 for ${basename(spec.bundle_artifact)}; refusing to upload bytes nobody staged and checked`);
     const here = await sha256File(aab);
     if (here !== stagedSha) throw new Error(`HUB_PLAY_BUNDLE_REFUSED changed: the android lane staged sha256=${stagedSha} for ${basename(spec.bundle_artifact)} but this step reads sha256=${here}; the bundle changed between jobs`);
-    // One open edit per publisher (withPlayEdit): a probe, readback or listing sync of this app waits for the upload.
-    const uploaded = await withPlayEdit(target.package, () => uploadBundle({
-      pkg: target.package,
-      track: config.track,
-      aab,
-      token: env.PLAY_TOKEN,
-      expectedCode: config.androidCode ? Number(config.androidCode) : undefined,
-      status: config.playStatusExplicit ? config.playStatus : undefined,
-      fetchImpl,
-      log,
-    }), { env, log });
+    // MOBI-79: a lower code of this app that another run planned earlier goes to Play first (bounded; lib/play-order.mjs). The
+    // wait holds no lock, and this run's own note is cleared however the upload ends, so a later run never waits on it.
+    let uploaded;
+    let ordered;
+    try {
+      ordered = await waitForLowerCodes({ pkg: target.package, code: config.androidCode, env, log, ...order });
+      // One open edit per publisher (withPlayEdit): a probe, readback or listing sync of this app waits for the upload.
+      uploaded = await withPlayEdit(target.package, () => uploadBundle({
+        pkg: target.package,
+        track: config.track,
+        aab,
+        token: env.PLAY_TOKEN,
+        expectedCode: config.androidCode ? Number(config.androidCode) : undefined,
+        status: config.playStatusExplicit ? config.playStatus : undefined,
+        fetchImpl,
+        log,
+      }), { env, log });
+    } finally {
+      clearPlayOrder({ pkg: target.package, env, log });
+    }
     // Retention of the exact uploaded bytes: the AAB is copied out under its release asset name with a sha256sum file
     // beside it; the release lane attaches both to the app's private Release, and the workflow's fallback keeps them as
     // a run artifact when there is no release lane (or the Release is not private).
@@ -322,7 +332,7 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     await setOutputs({ play_bundle: name }, env);
     await writeReceipt(join(config.out, 'android'), buildReceipt({
       lane: 'android-play', config, env, version: config.version, androidCode: config.androidCode,
-      play: { package: target.package, track: uploaded.track, status: uploaded.status, versionCode: uploaded.versionCode, edit: uploaded.edit, bundle: { name, bytes: digest.bytes, sha256: digest.sha256, sha1: uploaded.bundle.sha1, play_sha256: uploaded.bundle.play_sha256, play_sha1: uploaded.bundle.play_sha1 }, retained },
+      play: { package: target.package, track: uploaded.track, status: uploaded.status, versionCode: uploaded.versionCode, edit: uploaded.edit, order: { waited_ms: ordered.waited_ms, timed_out: ordered.timed_out, ahead: ordered.ahead.map(note => note.code) }, bundle: { name, bytes: digest.bytes, sha256: digest.sha256, sha1: uploaded.bundle.sha1, play_sha256: uploaded.bundle.play_sha256, play_sha1: uploaded.bundle.play_sha1 }, retained },
       artifacts: [{ name, sha256: digest.sha256 }],
       notes: [`Play ${target.package} ${config.track}: uploaded versionCode ${uploaded.versionCode} as ${uploaded.status}; the exact AAB (${digest.bytes} bytes) is retained as ${name} (sha256 matched Play's at upload)`],
     }), env);
