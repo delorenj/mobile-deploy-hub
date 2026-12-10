@@ -48,24 +48,29 @@ export const DUMPS = Object.freeze({
   resumed: filteredDump('activity activities', 'topResumedActivity|mResumedActivity|isSleeping='),
   // the launch smoke's locked test
   keyguard: filteredDump('window', 'isKeyguardShowing|mDreamingLockscreen'),
-  // the launched package's main process (`ProcessRecord{<hash> <pid>:<pkg>/u<user>a<n>}`), parseMainPid. MOBI-88: this replaced
-  // `dumpsys activity top`, which asks every task's resumed app to dump itself and took 5 to 10 s on the S26 whenever one of them was slow
-  // (a wedged VPN app held it), so a good build failed its launch smoke; and its first ACTIVITY line was that app, not the launched one.
-  // The package is checked against the smoke's package pattern before this runs. `dumpsys activity processes <pkg>` reads the activity
-  // manager's own process table and answers in about 0.1 s.
-  processes: pkg => filteredDump(`activity processes ${pkg}`, 'ProcessRecord[{]'),
+  // the launched activity's process, parseActivityProcess: each task's `* Hist #n: ActivityRecord{<hash> u<user> <component> t<task>}`
+  // and the `app=ProcessRecord{<hash> <pid>:<process>/<uid>}` line under it. MOBI-88: this replaced `dumpsys activity top`, which asks every
+  // task's resumed app to dump itself and took 5 to 10 s on the S26 whenever one of them was slow (a wedged VPN app held it), so a good
+  // build failed its launch smoke; and its first ACTIVITY line was that app, not the launched one. This is the activity manager's own
+  // record of which process hosts which activity, read in about 0.1 s.
+  launched: filteredDump('activity activities', '[*] Hist |^[[:space:]]*app=ProcessRecord[{]'),
   // parseAwake
   power: filteredDump('power', 'mWakefulness=|Display Power: state='),
 });
 
-// `dumpsys activity processes <pkg>`: the pid of the package's main process for an Android user (its process name is the package itself,
-// so `<pkg>:remote` and isolated sandboxes are not it), or null when there is none or more than one.
-export function parseMainPid(output, pkg, user) {
-  const escaped = String(pkg).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp(`ProcessRecord\\{\\S+\\s+(\\d+):${escaped}\\/u(\\d+)a\\d+\\}`, 'g');
-  const pids = new Set();
-  for (const match of String(output ?? '').matchAll(pattern)) if (Number(match[2]) === user) pids.add(match[1]);
-  return pids.size === 1 ? [...pids][0] : null;
+// The filtered `dumpsys activity activities` (DUMPS.launched): the pid and process name hosting an activity component for an Android user,
+// or null when it is not listed, has no process, or is listed in more than one process (fails closed). The process is read from the
+// record, so an activity declared in `<pkg>:ui` is reported as that process, and any uid form (u0a806, u10s1000) is accepted.
+export function parseActivityProcess(output, component, user) {
+  const found = new Map();
+  let inRecord = false;
+  for (const line of String(output ?? '').split(/\r?\n/)) {
+    const hist = /[*] Hist\b.*?ActivityRecord\{\S+\s+u(\d+)\s+(\S+)\s/.exec(line);
+    if (hist) { inRecord = Number(hist[1]) === user && hist[2] === component; continue; }
+    const app = /^\s*app=ProcessRecord\{\S+\s+(\d+):([^/\s]+)\/[^}\s]+\}/.exec(line);
+    if (app && inRecord) { found.set(`${app[1]}:${app[2]}`, { pid: app[1], process: app[2] }); inRecord = false; }
+  }
+  return found.size === 1 ? [...found.values()][0] : null;
 }
 
 // `dumpsys activity activities`: the package of the activity on top (topResumedActivity on Android 10+,
