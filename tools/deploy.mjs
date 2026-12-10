@@ -143,7 +143,7 @@ export async function dispatchRun({ gh, args, listRuns, after, sha, sleep, log, 
     let started = [];
     for (let tries = Math.max(1, Math.ceil(ms / Math.max(pollMs, 1))); tries > 0 && started.length === 0; tries -= 1) {
       await sleep(pollMs);
-      started = newRuns(listRuns(), { after, sha });
+      started = newRuns(await listRuns(), { after, sha });
     }
     return started;
   };
@@ -152,7 +152,7 @@ export async function dispatchRun({ gh, args, listRuns, after, sha, sleep, log, 
     let started = [];
     for (let tries = Math.max(1, Math.ceil(settleMs / Math.max(pollMs, 1))); tries > 0 && started.length === 0; tries -= 1) {
       await sleep(pollMs);
-      try { started = newRuns(listRuns(), { after, sha }).filter(run => !/\bREAL\b/.test(run.displayTitle ?? '')); } catch { /* next try */ }
+      try { started = newRuns(await listRuns(), { after, sha }).filter(run => !/\bREAL\b/.test(run.displayTitle ?? '')); } catch { /* next try */ }
     }
     return started;
   };

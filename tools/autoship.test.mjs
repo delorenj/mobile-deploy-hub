@@ -38,3 +38,13 @@ test('auto ship policy is strictly parsed', () => {
   delete app.auto_ship;
   assert.doesNotThrow(() => parsePolicy(JSON.stringify(source)));
 });
+
+test('dispatch polling accepts asynchronous run lists', async () => {
+  const { dispatchRun } = await import('./deploy.mjs');
+  let polls = 0, sent = 0;
+  const sha = 'a'.repeat(40);
+  const run = { event: 'workflow_dispatch', databaseId: 5, headSha: sha, displayTitle: 'REAL' };
+  const found = await dispatchRun({ gh: () => { sent++; }, args: [], listRuns: async () => ++polls === 1 ? [] : [run], after: 4, sha, sleep: async () => {}, log: () => {}, pollMs: 1, timeoutMs: 5 });
+  assert.deepEqual(found, [run]);
+  assert.equal(sent, 1);
+});

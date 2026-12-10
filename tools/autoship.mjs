@@ -65,7 +65,7 @@ export function inspectRemote(repo, app) {
     return { message: c.commit.message, date: c.commit.committer.date, files: detail.files.map(f => f.filename) };
   });
 }
-const fields = 'databaseId,headSha,status,conclusion,createdAt,url,displayTitle';
+const fields = 'databaseId,headSha,event,status,conclusion,createdAt,url,displayTitle';
 const listRuns = repo => JSON.parse(gh(['run', 'list', '--repo', repo, '--workflow', 'deploy.yml', '--limit', '100', '--json', fields]));
 async function dispatch(repo, app, runs) {
   const dir = join(homedir(), '.local', 'state', 'mobile-deploy-hub', 'autoship');
