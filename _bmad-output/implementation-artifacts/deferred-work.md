@@ -340,3 +340,11 @@ source_spec: `spec-14-1-the-relay-is-extracted-and-candybar-is-unchanged.md`
 severity: medium
 reason: The CI runs on 0a11854, 40b927f and 4d64396 fail, as did 45a5709 and earlier main commits before this story. The failing test is @holocene/delohq-contracts dist-test/dialect-guard.test.js "no /hq file defines a local dialect beyond the shrink-only allowlist", which flags apps/api/src/fleet.ts (legacy-ok-dialect `{ ok, error|status }` literal). When turbo aborts that package, the still-running @holocene/api test files show as ✖ at about 1 s; they are cancelled, not failing. Locally the full @holocene/api suite passes (895 tests, 893 pass, 2 skipped, 0 fail). Fix fleet.ts to import its envelope from @holocene/delohq-contracts, or allowlist it with a reason.
 status: open
+
+### DW-33: A Candybar reset heard while a snapshot read is in flight is dropped, so a snapshot generated before the reset becomes current and can miss changes made between it and the new stream's opening frame.
+origin: spec-deferred 3c8607cad443
+location: holocene apps/web/app/hub/live-sync.ts (createLiveSync, event(), the buffered reset branch)
+source_spec: `spec-14-2-the-shared-client-stream-moves-to-app-hub.md`
+severity: low
+reason: live-sync.ts event(): with no caller onReset, a buffered reset clears the buffer and is itself dropped, on the reasoning that the read in flight is the refetch. But that read may have been answered before the upstream lost the cursor; changes between the snapshot's generation and the new connection's opening reset frame are then in neither. Candybar's moved sync did exactly this (schedule-sync.ts at holocene 4d64396, `if (name === "reset") pending.length = 0`) and its unchanged test "a reset buffered during a read clears the buffer" pins it, so the move carried it over. Rare (needs a cursor loss during a snapshot read) and self-heals on the next absolute row event; fix is to queue one more read (`again = true`) on a buffered reset without onReset. Reported by the edge-case layer.
+status: open
