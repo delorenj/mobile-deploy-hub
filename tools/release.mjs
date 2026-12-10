@@ -23,12 +23,15 @@
 // The release lock (MOBI-83): one release at a time, from any checkout on any machine. The lock is a ref on origin,
 // `refs/hub/release-lock`, created with a lease that expects it to be absent, so the server takes exactly one of two
 // concurrent creators. It points at an empty-tree commit whose message names the release (version, host, pid, start, cwd).
-// A held lock refuses at once with one line naming the running release, before the gate and before any tag. A lock whose
-// pid is dead on this host, or one older than releaseLockStaleMs, is stale and taken over (said out loud); `--take-lock`
-// takes any lock. The lock is dropped when the release ends (done, red, unknown, a failed gate) and on SIGINT, SIGTERM and
-// SIGHUP, each time with a lease on our own commit, so a release never deletes a lock someone else took over.
+// A held lock refuses at once with one line naming the running release, before the gate and before any tag. Only a death
+// proven on this machine frees a lock by itself (same machine id and pid namespace, and its pid gone or reused); everything
+// else, age included, needs `--take-lock`. Each change to a shared ref (main and the tag, v1, a rollback) is fenced: the
+// release first checks the lock is still its own. The lock is dropped when the release ends (done, red, unknown, a failed
+// gate) and on SIGINT, SIGTERM and SIGHUP (after the gate's whole process group has stopped), each time with a lease on our
+// own commit, so a release never deletes a lock someone else took over; a lock it could not drop is said (RELEASE_LOCK_LEFT).
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -135,12 +138,13 @@ export function pauseCandybarsOf(head, previousCommit, run = git) {
 // `git tag` strips `#` lines from a message by default; whitespace cleanup keeps a notes heading.
 export const tagArgs = (tag, commit, message, { force = false } = {}) => ['tag', ...(force ? ['-f'] : []), '-a', '--cleanup=whitespace', tag, ...(commit ? [commit] : []), '-m', message];
 
-// A git runner in one directory: `{ ok, out, err }`; it throws on failure unless allowFail.
+// A git runner in one directory: `{ ok, out, err }`; it throws on failure unless allowFail. `timeout` (ms) bounds one call
+// (a hung credential helper or push hook must not hold a release, or its signal handler, forever).
 export function gitIn(cwd, env = process.env) {
-  return (args, { allowFail = false } = {}) => {
-    const result = spawnSync('git', args, { cwd, env, encoding: 'utf8' });
+  return (args, { allowFail = false, timeout = undefined } = {}) => {
+    const result = spawnSync('git', args, { cwd, env, encoding: 'utf8', timeout });
     if (!allowFail && (result.error || result.status !== 0)) throw new Error(`git ${args.slice(0, 3).join(' ')} failed: ${(result.stderr || result.error?.message || '').trim().slice(-400)}`);
-    return { ok: result.status === 0, out: (result.stdout ?? '').trim(), err: (result.stderr ?? '').trim() };
+    return { ok: result.status === 0, out: (result.stdout ?? '').trim(), err: (result.stderr || result.error?.message || '').trim() };
   };
 }
 const git = gitIn(hubRoot);
@@ -148,78 +152,125 @@ const git = gitIn(hubRoot);
 export const releaseLockRef = 'refs/hub/release-lock';
 // Where a fetched lock is kept locally, to read its message (never pushed).
 export const releaseLockSeenRef = 'refs/hub/release-lock-seen';
-// Past this age a lock is stale wherever it was taken: a release (gate plus seven dry runs) takes a few hours at most.
-export const releaseLockStaleMs = 12 * 60 * 60 * 1000;
+// Every network git call of the lock is bounded by this.
+export const releaseLockTimeoutMs = 60_000;
 const emptyTree = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
-export function lockMessage({ version, host, pid, startedAt, cwd }) {
-  return `mobile-deploy-hub release lock\n\nversion: ${version}\nhost: ${host}\npid: ${pid}\nstarted_at: ${startedAt}\ncwd: ${cwd}\n`;
+// The kernel's start time of a pid (field 22 of /proc/<pid>/stat), or null where there is no /proc (the Mac) or no such pid.
+// With the pid it names one process: a reused pid has a different start time.
+export function procStart(pid, read = readFileSync) {
+  try {
+    const stat = read(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
+  } catch { return null; }
 }
 
-// The fields of a lock commit's message; a field that is missing or malformed is null (an unreadable lock is still a held lock).
+// Which pid namespace a pid belongs to: this machine's id plus this process's pid namespace, or null where either is unknown.
+// A hostname is not enough (two machines or containers can share one), and without a known namespace no death is inferred.
+export function pidNamespace(read = readFileSync, readLink = readlinkSync) {
+  try {
+    const machine = read('/etc/machine-id', 'utf8').trim();
+    const ns = readLink('/proc/self/ns/pid');
+    return machine && ns ? `${machine}/${ns}` : null;
+  } catch { return null; }
+}
+
+export function lockMessage({ version, host, pid, pidStart = null, namespace = null, startedAt, cwd, nonce }) {
+  return `mobile-deploy-hub release lock\n\nversion: ${version}\nhost: ${host}\npid: ${pid}\npid_start: ${pidStart ?? '-'}\nnamespace: ${namespace ?? '-'}\nstarted_at: ${startedAt}\ncwd: ${cwd}\nnonce: ${nonce}\n`;
+}
+
+// The fields of a lock commit's message; a field that is missing, '-' or malformed is null (an unreadable lock is still a held lock).
 export function parseLockMessage(text) {
-  const field = name => String(text ?? '').match(new RegExp(`^${name}: (.+)$`, 'm'))?.[1]?.trim() ?? null;
+  const field = name => {
+    const value = String(text ?? '').match(new RegExp(`^${name}: (.+)$`, 'm'))?.[1]?.trim() ?? null;
+    return value === '-' ? null : value;
+  };
   const pid = Number(field('pid'));
   const started = field('started_at');
   return {
     version: field('version'),
     host: field('host'),
     pid: Number.isInteger(pid) && pid > 0 ? pid : null,
+    pidStart: field('pid_start'),
+    namespace: field('namespace'),
     startedAt: started && !Number.isNaN(Date.parse(started)) ? started : null,
     cwd: field('cwd'),
   };
 }
 
-export function pidAlive(pid) {
-  try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
+// Is the process the lock names still running? A pid that answers but started at another time is a reused pid: gone.
+export function pidAlive(pid, start = null) {
+  try { process.kill(pid, 0); } catch (error) { if (error.code !== 'EPERM') return false; }
+  return start === null || procStart(pid) === start;
 }
 
-// The lock on origin: null when there is none, else `{ sha, version, host, pid, startedAt, cwd }` (fields null when the
-// commit could not be read). A failed lookup throws: "could not ask" is never "no release is running".
-export function readReleaseLock(run = git) {
-  const found = run(['ls-remote', 'origin', releaseLockRef], { allowFail: true });
+// The sha of the lock on origin, or null when there is none. A failed lookup throws: "could not ask" is never "no release is running".
+export function lockHolder(run = git) {
+  const found = run(['ls-remote', 'origin', releaseLockRef], { allowFail: true, timeout: releaseLockTimeoutMs });
   if (!found.ok) throw new Error(`git ls-remote ${releaseLockRef} failed; cannot tell whether a release is running`);
-  const sha = found.out.split('\n').map(line => line.split(/\s+/)).find(([, ref]) => ref === releaseLockRef)?.[0] ?? null;
+  return found.out.split('\n').map(line => line.split(/\s+/)).find(([, ref]) => ref === releaseLockRef)?.[0] ?? null;
+}
+
+// The lock on origin: null when there is none, else its sha and the fields of its message (null when it could not be read).
+export function readReleaseLock(run = git) {
+  const sha = lockHolder(run);
   if (!sha) return null;
-  const fetched = run(['fetch', '-q', '--no-tags', 'origin', `+${releaseLockRef}:${releaseLockSeenRef}`], { allowFail: true });
+  const fetched = run(['fetch', '-q', '--no-tags', 'origin', `+${releaseLockRef}:${releaseLockSeenRef}`], { allowFail: true, timeout: releaseLockTimeoutMs });
   const body = fetched.ok ? run(['cat-file', 'commit', sha], { allowFail: true }) : { ok: false };
   const message = body.ok ? body.out.split(/\n\n/).slice(1).join('\n\n') : '';
   return { sha, ...parseLockMessage(message) };
 }
 
-// Why a held lock may be taken over, or null when it must be respected.
-export function staleReason(lock, { host = hostname(), now = Date.now(), isAlive = pidAlive, staleMs = releaseLockStaleMs } = {}) {
-  if (lock.host === host && lock.pid && !isAlive(lock.pid)) return `pid ${lock.pid} on ${host} is gone`;
-  const age = lock.startedAt ? now - Date.parse(lock.startedAt) : null;
-  if (age !== null && age > staleMs) return `it is ${Math.round(age / 3_600_000)} h old (stale after ${Math.round(staleMs / 3_600_000)} h)`;
-  return null;
+// Why a held lock may be taken over, or null when it must be respected. Only a death proven here counts: the lock was taken
+// in this machine's pid namespace and its process (pid and start time) is gone. Age never counts (a release can rightly run
+// for many hours: seven dry runs may each wait hours for a verdict), and neither does a dead-looking pid on another machine,
+// in another container or on a host that cannot say (the Mac): for those, --take-lock after checking by hand.
+export function staleReason(lock, { namespace = pidNamespace(), isAlive = pidAlive } = {}) {
+  if (!lock.namespace || !namespace || lock.namespace !== namespace || !lock.pid) return null;
+  return isAlive(lock.pid, lock.pidStart) ? null : `its process (pid ${lock.pid} on ${lock.host ?? 'this machine'}) is gone`;
 }
 
 export const describeLock = lock => `${lock.version ?? 'an unknown version'} (pid ${lock.pid ?? '?'} on ${lock.host ?? '?'}, since ${lock.startedAt ?? '?'}, in ${lock.cwd ?? '?'}; lock ${lock.sha.slice(0, 8)})`;
 
-// Take the release lock or throw naming the release that holds it. `expect` is the lease: '' (absent) or the sha we take over.
-export function acquireReleaseLock({ version, run = git, log = console.log, host = hostname(), pid = process.pid, now = Date.now(), cwd = hubRoot, isAlive = pidAlive, staleMs = releaseLockStaleMs, takeLock = false } = {}) {
-  const message = lockMessage({ version, host, pid, startedAt: new Date(now).toISOString(), cwd });
+// Take the release lock or throw naming the release that holds it. The lock commit carries a random nonce, so two releases
+// never make the same commit (pushing a ref to the value it already has succeeds whatever the lease says).
+export function acquireReleaseLock({ version, run = git, log = console.log, host = hostname(), pid = process.pid, pidStart = procStart(pid), namespace = pidNamespace(), now = Date.now(), cwd = hubRoot, isAlive = pidAlive, takeLock = false, nonce = randomUUID() } = {}) {
+  const message = lockMessage({ version, host, pid, pidStart, namespace, startedAt: new Date(now).toISOString(), cwd, nonce });
   const sha = run(['commit-tree', emptyTree, '-m', message]).out;
-  const push = expect => run(['push', '-q', `--force-with-lease=${releaseLockRef}:${expect}`, 'origin', `${sha}:${releaseLockRef}`], { allowFail: true });
+  const push = expect => run(['push', '-q', `--force-with-lease=${releaseLockRef}:${expect}`, 'origin', `${sha}:${releaseLockRef}`], { allowFail: true, timeout: releaseLockTimeoutMs });
+  const mine = () => { const holder = lockHolder(run); return holder === sha; };
   for (let attempt = 0; attempt < 3; attempt++) {
-    if (push('').ok) { log(`RELEASE_LOCK taken: ${releaseLockRef} -> ${sha.slice(0, 8)} (${version}, pid ${pid} on ${host})`); return { sha }; }
+    if (push('').ok && mine()) { log(`RELEASE_LOCK taken: ${releaseLockRef} -> ${sha.slice(0, 8)} (${version}, pid ${pid} on ${host})`); return { sha }; }
     const held = readReleaseLock(run);
     if (!held) continue; // dropped between our push and our read: try again
-    const stale = takeLock ? 'asked with --take-lock' : staleReason(held, { host, now, isAlive, staleMs });
-    if (!stale) throw new Error(`another hub release is running: ${describeLock(held)}. Wait for it to finish; if it is dead, run mise run release -- ${String(version).replace(/^v/, '')} --take-lock`);
-    if (push(held.sha).ok) { log(`RELEASE_LOCK taken over from ${describeLock(held)}: ${stale}`); return { sha }; }
+    if (held.sha === sha) { log(`RELEASE_LOCK taken: ${releaseLockRef} -> ${sha.slice(0, 8)} (${version}, pid ${pid} on ${host})`); return { sha }; }
+    const stale = takeLock ? 'asked with --take-lock' : staleReason(held, { namespace, isAlive });
+    if (!stale) throw new Error(`another hub release is running: ${describeLock(held)}. Wait for it to finish; only if you have checked that it is not running, run mise run release -- ${String(version).replace(/^v/, '')} --take-lock`);
+    if (push(held.sha).ok && mine()) { log(`RELEASE_LOCK taken over from ${describeLock(held)}: ${stale}`); return { sha }; }
     // Someone else changed it between our read and our push: read again.
   }
   throw new Error(`could not take ${releaseLockRef} after three tries; another release is contending for it`);
 }
 
-// Drop our lock: a lease on our own commit, so a lock someone took over is left alone. Never throws.
+// The fence: a release checks that the lock is still its own before each change to a shared ref (main and the tag, v1, a
+// rollback of v1), so a release whose lock was taken over (--take-lock) stops instead of moving v1 under the new owner.
+export function assertLockHeld(lock, what, run = git) {
+  if (!lock?.sha) return;
+  const holder = lockHolder(run);
+  if (holder !== lock.sha) throw new Error(`the release lock is no longer ours (${holder ? `now ${holder.slice(0, 8)}` : 'it is gone'}); this release stops before ${what}`);
+}
+
+// Drop our lock: a lease on our own commit, so a lock someone took over is left alone. Never throws; bounded in time.
+// Returns true when dropped or already not ours, false when it may still be held by us (origin unreachable, push refused).
 export function releaseReleaseLock(lock, { run = git, log = console.log } = {}) {
-  if (!lock?.sha) return false;
-  const dropped = run(['push', '-q', `--force-with-lease=${releaseLockRef}:${lock.sha}`, 'origin', `:${releaseLockRef}`], { allowFail: true });
-  log(dropped.ok ? `RELEASE_LOCK dropped ${lock.sha.slice(0, 8)}` : `RELEASE_LOCK not dropped (it is no longer ours, or origin is unreachable): ${(dropped.err ?? '').split('\n').pop()}`);
-  return dropped.ok;
+  if (!lock?.sha) return true;
+  const dropped = run(['push', '-q', `--force-with-lease=${releaseLockRef}:${lock.sha}`, 'origin', `:${releaseLockRef}`], { allowFail: true, timeout: releaseLockTimeoutMs });
+  if (dropped.ok) { log(`RELEASE_LOCK dropped ${lock.sha.slice(0, 8)}`); return true; }
+  let holder;
+  try { holder = lockHolder(run); } catch { holder = undefined; }
+  if (holder !== undefined && holder !== lock.sha) { log(`RELEASE_LOCK not ours any more (${holder ? `now ${holder.slice(0, 8)}` : 'gone'}); left alone`); return true; }
+  log(`RELEASE_LOCK_LEFT ${lock.sha.slice(0, 8)}: could not drop it (${(dropped.err ?? '').split('\n').pop() || 'no answer'}). Drop it by hand: git push origin --force-with-lease=${releaseLockRef}:${lock.sha} :${releaseLockRef}`);
+  return false;
 }
 
 export function flipInnerRefs(text, tag) {
@@ -250,15 +301,37 @@ let gateChild = null;
 export async function release(version, { log = console.log, dryRuns = true, takeLock = false } = {}) {
   if (!/^\d+\.\d+\.\d+$/.test(version ?? '')) throw new Error('usage: mise run release -- X.Y.Z [--take-lock] [--no-dry-runs]');
   heldReleaseLock = acquireReleaseLock({ version: `v${version}`, log, takeLock });
+  const lock = heldReleaseLock;
   try {
-    return await releaseLocked(version, { log, dryRuns });
+    return await releaseLocked(version, { log, dryRuns, lock });
   } finally {
-    releaseReleaseLock(heldReleaseLock, { log });
+    if (!releaseReleaseLock(lock, { log })) console.error(`::warning::the release lock ${lock.sha.slice(0, 8)} is still on origin; the next release will be refused until it is dropped (see RELEASE_LOCK_LEFT above)`);
     heldReleaseLock = null;
   }
 }
 
-async function releaseLocked(version, { log, dryRuns }) {
+// Run the gate in its own process group, so an interrupted release can stop all of it (mise and every test it started).
+function runGate() {
+  return new Promise(done => {
+    gateChild = spawn('mise', ['run', 'check'], { cwd: hubRoot, stdio: 'inherit', detached: true });
+    gateChild.on('error', () => { gateChild = null; done(1); }).on('close', status => { gateChild = null; done(status); });
+  });
+}
+
+// Stop the gate's whole process group and wait (up to graceMs) for it to go, then kill what is left.
+export async function stopGate(child = gateChild, graceMs = 15_000) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const gone = new Promise(done => child.once('close', done));
+  const group = signal => { try { process.kill(-child.pid, signal); } catch { /* already gone */ } };
+  group('SIGTERM');
+  const wait = ms => { let timer; return { done: new Promise(done => { timer = setTimeout(done, ms, 'timeout'); }), clear: () => clearTimeout(timer) }; };
+  const grace = wait(graceMs);
+  const first = await Promise.race([gone, grace.done]);
+  grace.clear();
+  if (first === 'timeout') { group('SIGKILL'); const last = wait(2_000); await Promise.race([gone, last.done]); last.clear(); }
+}
+
+async function releaseLocked(version, { log, dryRuns, lock }) {
   const tag = `v${version}`;
   const major = `v${version.split('.')[0]}`;
   if (git(['status', '--porcelain']).out !== '') throw new Error('the hub work tree is not clean; commit or stash first');
@@ -268,11 +341,8 @@ async function releaseLocked(version, { log, dryRuns }) {
   if (remoteTag(tag)) throw new Error(`${tag} already exists on origin; a release is never reused`);
 
   log('RELEASE_CHECK mise run check');
-  // Asynchronous, so a SIGTERM during the gate reaches the handler that drops the lock instead of waiting for the check.
-  const checkStatus = await new Promise(done => {
-    gateChild = spawn('mise', ['run', 'check'], { cwd: hubRoot, stdio: 'inherit' }).on('error', () => done(1)).on('close', status => done(status));
-  });
-  gateChild = null;
+  // Asynchronous and in its own process group, so a signal during the gate stops all of it before the lock is dropped.
+  const checkStatus = await runGate();
   if (checkStatus !== 0) throw new Error('mise run check is red');
   log('RELEASE_CHECK mise run conformance');
   const problems = conformance({ policy: loadPolicy().policy, log });
@@ -301,9 +371,11 @@ async function releaseLocked(version, { log, dryRuns }) {
   try { notes = existsSync(notesPath) ? releaseNotes(readFileSync(notesPath, 'utf8'), tag) : null; } catch (error) { log(`RELEASE_NOTES ${tag}: docs/hub-releases.md unreadable (${error.code ?? error.message}); tagging without notes`); }
   log(notes ? `RELEASE_NOTES ${tag}: ${notes.split('\n').length} lines from docs/hub-releases.md` : `RELEASE_NOTES ${tag}: none (no section in docs/hub-releases.md)`);
   git(tagArgs(tag, null, tagMessage(tag, 'Release dry runs pending.', notes, rollback)));
+  assertLockHeld(lock, `pushing main and ${tag}`);
   git(['push', '-q', '--atomic', 'origin', 'HEAD:refs/heads/main', `refs/tags/${tag}`]);
   log(`RELEASE_TAGGED ${tag} at ${commit.slice(0, 8)}`);
 
+  assertLockHeld(lock, `moving ${major}`);
   git(['tag', '-f', major, commit]);
   git(['push', '-q', '-f', 'origin', `refs/tags/${major}`]);
   log(`RELEASE_MOVED ${major} -> ${tag}${previous ? ` (was ${previous.commit.slice(0, 8)})` : ' (new)'}`);
@@ -333,6 +405,7 @@ async function releaseLocked(version, { log, dryRuns }) {
     throw new Error(`the release dry run of ${unknown.repo} has no verdict (${unknown.url ?? 'no run'}); ${major} stays on ${tag}, unproven, not rolled back. Finish by hand: ${finishByHand(unknown.id, ['--repo', unknown.repo])}`);
   }
   if (red) {
+    assertLockHeld(lock, `moving ${major} back (the dry run of ${red} is red)`);
     if (previous) {
       git(['tag', '-f', major, previous.commit]);
       git(['push', '-q', '-f', 'origin', `refs/tags/${major}`]);
@@ -354,15 +427,19 @@ async function releaseLocked(version, { log, dryRuns }) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [version, ...rest] = process.argv.slice(2);
-  // A killed release drops its lock on the way out (a SIGKILL cannot: the next release sees the dead pid and takes it over).
+  // After a signal the gate's red is only the interruption, already said: do not report it as a failed check.
+  let interrupted = null;
+  // A killed release stops its gate and drops its lock on the way out. A SIGKILL cannot: the next release on this machine sees
+  // the dead pid and takes the lock over; from anywhere else it is refused until someone checks and runs --take-lock.
   for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
-    process.once(signal, () => {
+    process.once(signal, async () => {
+      interrupted = signal;
       console.error(`::error::release interrupted by ${signal}`);
-      gateChild?.kill('SIGTERM');
+      await stopGate();
       releaseReleaseLock(heldReleaseLock);
       heldReleaseLock = null;
       process.exit(code);
     });
   }
-  release(version?.replace(/^v/, ''), { dryRuns: !rest.includes('--no-dry-runs'), takeLock: rest.includes('--take-lock') }).catch(error => { console.error(`::error::${error.message}`); process.exitCode = 1; });
+  release(version?.replace(/^v/, ''), { dryRuns: !rest.includes('--no-dry-runs'), takeLock: rest.includes('--take-lock') }).catch(error => { if (!interrupted) console.error(`::error::${error.message}`); process.exitCode = 1; });
 }
