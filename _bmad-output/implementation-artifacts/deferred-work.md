@@ -123,7 +123,7 @@ location: tools/device/claims.mjs:readWire
 source_spec: `spec-5-4-status-through-one-builder-with-reachability.md`
 severity: low
 reason: readWire matches with listed.find(...), first match wins; the v1a phonePresence had the same find-first semantics over `adb devices`, so this predates Story 5.4 (status now also derives reachability from it). Fix would prefer a `device` entry among the matches.
-status: open
+status: done 2026-12-10
 
 ### DW-6: An android_extra phone other than the S24 gets resource null, and so deploy_target null, on every status row, because resourceOf's seed map is the fixed {adb, s24, mac-ios}.
 origin: spec-deferred eb1821317a63
@@ -251,7 +251,7 @@ location: tools/ci/lib/events.mjs:15
 source_spec: `spec-11-3-a-timeout-event-names-the-holds-that-blocked-it.md`
 severity: low
 reason: `describe(owner)` (tools/ci/lib/lock.mjs:114) embeds the holder's full `why` in `blocked_by`. `blocked_by` is not in `TRUNCATABLE` (tools/ci/lib/events.mjs:15), and `checkWhy` in tools/device/claims.mjs sets no length limit. With a `why` over ~4 KiB, `fit` returns null even after `fitHolds` deletes `holds`, and `appendEvent` logs HUB_EVENT_LOG_FAILED E2BIG. The same thing happened before this story, because `blocked_by` was already uncut. The spec requires `blocked_by` to keep its value, so the fix (cut `blocked_by` in `fit`, or bound a Lease `why` at take time) is a separate decision. Story 11.4's pending fold would miss such a `delivery-pending` timeout.
-status: open
+status: done 2026-12-10
 
 ### DW-22: The live fold keeps an opener past pending_lookback_days, while a restart drops it, so a pending older than the lookback disappears at a restart without any closer.
 origin: spec-deferred c21344f2cd52
@@ -323,7 +323,7 @@ location: docs/features.md
 source_spec: `spec-13-3-ship-the-probe-release.md`
 severity: low
 reason: `grep -i 'probe|capacity|signals|smoke' docs/features.md` finds nothing. The drift predates this story, because Epics 11 and 12 are missing too, and updating the map for three epics is more than this release's direct correction.
-status: open
+status: done 2026-12-10
 
 ### DW-31: The relay reads a refused upstream's error body with no deadline or byte cap, so an upstream that sends error headers and then stalls or streams its body holds the viewer's request open.
 origin: spec-deferred 7e73ab9b7feb

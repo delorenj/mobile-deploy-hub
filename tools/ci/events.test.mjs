@@ -118,6 +118,23 @@ test('a line over 4 KiB loses free text until it fits and stays valid JSON', () 
   } finally { f.cleanup(); }
 });
 
+test('an oversized blocker description is cut without losing a delivery-pending timeout', () => {
+  const f = fixture();
+  try {
+    const blocked = `lease held of agent-a (${ '日本語"\\\n'.repeat(1500) }) until later`;
+    const event = { event: 'timeout', lock: 'adb', reason: 'delivery-pending', blocked_by: blocked, holds: [{ role: 'holder', why: 'large' }] };
+    assert.equal(appendEvent(event, f.seams), true);
+    const line = f.lines('2026-11.jsonl');
+    const written = JSON.parse(line);
+    assert.ok(Buffer.byteLength(line) <= EVENT_MAX_BYTES);
+    assert.equal(written.reason, 'delivery-pending');
+    assert.ok(written.blocked_by.startsWith('lease held of agent-a ('));
+    assert.ok(written.blocked_by.endsWith('…'));
+    assert.equal(event.blocked_by, blocked, 'the caller keeps the full description');
+    assert.deepEqual(f.logs, []);
+  } finally { f.cleanup(); }
+});
+
 test('20 processes appending at once leave no torn line', async () => {
   const f = fixture();
   try {

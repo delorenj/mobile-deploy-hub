@@ -12,7 +12,7 @@ import { hubRef } from './receipt.mjs';
 
 export const EVENT_FORMAT = 1;
 export const EVENT_MAX_BYTES = 4096;
-const TRUNCATABLE = ['why', 'reason'];
+const TRUNCATABLE = ['why', 'reason', 'blocked_by'];
 
 // HUB_EVENT_DIR, else $XDG_STATE_HOME/mobile-deploy-hub/events (an absolute path only, per the XDG spec), else
 // ~/.local/state/mobile-deploy-hub/events.
@@ -71,7 +71,7 @@ function fitHolds(out) {
 }
 
 // A line over 4 KiB first shrinks an array `holds` (fitHolds: the whys, then trailing entries counted into `holds_more`, then
-// both keys), then loses free text (the longest of `why` and `reason`, cut at a code point and ended with an ellipsis) until
+// both keys), then loses free text (the longest of `why`, `reason` and string `blocked_by`, cut at a code point and ended with an ellipsis) until
 // it fits. Null when even that does not fit, so the caller skips the write.
 function fit(record) {
   if (bytes(lineOf(record)) <= EVENT_MAX_BYTES) return record;
