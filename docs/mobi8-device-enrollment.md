@@ -4,7 +4,7 @@
 API's `POST /registry/resources`, the same call `registry add` makes), so no second store, queue or writer exists.
 
 ```
-hub-device enroll --name N --model M [--serial S] [--udid U] [--host H] [--verify] [--why <text>] [--holder WHO] [--json]
+hub-device enroll --name N --model M [--serial S] [--host H] [--verify] [--why <text>] [--holder WHO] [--json]
 ```
 
 ## What it does, in order
@@ -15,7 +15,7 @@ hub-device enroll --name N --model M [--serial S] [--udid U] [--host H] [--verif
 2. **Verifies** (only with `--verify`, which needs `--serial`): reads that one phone over adb with
    `adb -s <serial> shell getprop` (read-only: nothing is installed, cleared or killed) and compares the serial and, when given, the
    model. A mismatch, a silent phone or an adb failure is exit 1 with `HUB_DEVICE_UNVERIFIED <name>: <why>`; nothing is written.
-3. **Is idempotent**: the same name with the same serial or udid already enrolled prints
+3. **Is idempotent**: the same name with the same serial already enrolled prints
    `HUB_DEVICE_ENROLLED <name> <id> already-enrolled` and exits 0; nothing is written or announced. Any other clash is the Registry's own
    refusal, exit 2: `HUB_REGISTRY_DUPLICATE` (another live Resource has this serial or udid) or `HUB_REGISTRY_NAME` (the name is taken
    or reserved).
@@ -40,8 +40,8 @@ The output is `HUB_DEVICE_ENROLLED <name> <id>` and `HUB_DEVICE_REV <n>`, or wit
   `bloodbank.project.device.enrolled`, `.verified` and `.collision` types are registered there since Bloodbank `f751859` (schemas
   `device.*.json`, `assert_project_device_invariants`): `data` is exactly the event's `published` object, the bucket is
   `device:<device_name>` (bb-emit derives it), and `collision` is the one noun action the contract allows. The checkout is the
-  install, so a merged schema is live once the checkout is on that commit. Only `enrolled` is emitted by `enroll` today; `verified`
-  and `collision` have builders and schemas, ready for the callers that announce them. A dead bus still reports
+  install, so a merged schema is live once the checkout is on that commit. The CLI emits `enrolled`; the command consumer also emits
+  `verified` for a verified Registry resource and `collision` for a Registry clash. A dead bus still reports
   `HUB_DEVICE_ENROLL_EVENT_FAILED` and the enrollment stands.
 
 ## The Bloodbank command (MOBI-60)
@@ -68,22 +68,24 @@ installed release (`hosts:install` renders, restarts and reads it back). It pull
    900 s (`failed expired`, retryable; the bound Bloodbank's `streams.json` declares), iOS (`unavailable platform_unavailable`; MOBI-82
    owns the pairing journey) and another host (`unavailable host_unavailable`).
 2. Publishes **`pending`**, then runs `enrollDevice` with `verify` (the read-only adb identity check) and `via: control-surface`.
-3. Answers **`confirmed`** with `device_id` and `already_enrolled` (and the `enrolled` fact's id in `event_ids` for a new device), or
-   **`failed`** with `identity_mismatch`, `device_unreachable` (retryable), `registry_collision` (plus a `device.collision` fact
-   naming the live device that holds the serial), `registry_refused`, `registry_unavailable` (retryable) or `internal` (retryable).
-   Error messages are one line with paths replaced by `<path>`.
+3. Answers **`confirmed`** with `device_id`, `already_enrolled` and produced fact IDs, or **`failed`** with a typed error.
+   A successful verification of an enrolled resource produces `device.verified`, and a new record also produces `device.enrolled`.
+   A failed verification emits `device.verified` only if the requested name and serial already identify a live Registry resource;
+   pre-enrollment mismatch has no registered device fact. A Registry identity clash emits `device.collision`.
+   The requested standalone mismatch fact remains an acceptance/contract discrepancy: no such type is registered; collision means a Registry clash.
 
-Delivery is at least once, so the consumer keeps a journal (`~/.local/state/mobile-deploy-hub/enroll/journal.json`, written
-atomically, 0600; no command data in it) keyed by `command_id`. A redelivered command is answered from it without running again; a
-reply or fact the bus refused is retried on the next delivery (nak after 30 s, no delivery limit while the command remains in the seven-day
-stream; there is no independent startup replay after stream expiry) without republishing what already went out. Every publication is `bb-emit --ack` (JetStream PubAck, `Nats-Msg-Id` = the
-envelope id) with an id fixed before it is sent: a reply's per (command, state), a fact's `uuid5("<type>|fact|<command_id>")`. A
-publication repeated across a crash carries the same id, so JetStream drops it inside its duplicate window and a reader dedupes it
-after. The Registry add carries the `command_id` as its `request_id` (docs/hub-api-contract.md): a delivery that stopped after the add
-finds its record by that id before any adb call (the phone may be gone by then), and asking the add again answers the same record.
-A reused `command_id` with other content is logged `HUB_ENROLL_CONFLICT` and acked with no answer; a message that cannot be answered
-at all (no uuid `command_id`, wrong type) is terminated. The consumer writes `status.json` (ref, pid, subscription time) beside the
-journal once its durable exists; `hosts:install` reads it back and checks its pid is the unit's MainPID.
+Delivery is at least once. The private journal (0600, atomic, fail-closed on corruption) keys a logical operation by correlation, fingerprints
+its idempotency key and full command data, and records command-specific replies. A new command with the same correlation and same payload
+reuses the outcome; changed content receives `invalid_request`. Facts retain the first command as causation; each reply has its own command
+as causation. Reply and fact IDs are deterministic. Finished entries are kept at least eight days, without count-based eviction.
+
+Before the Registry POST the journal records that verification succeeded and the write may be sent. On ambiguity, the consumer naks; a
+negative read is not proof of failure. Redelivery reconciles by the first command's request ID or repeats the identical add through the
+Hub API without another device read. A later refusal cannot fence an earlier in-flight request, so the operation stays unresolved. Legacy
+in-flight entries without the verified-write marker also remain unresolved unless their Registry record is found. The journal does not
+store the command payload; reconstructing a retry requires a matching redelivery. Retry has no delivery-count limit, but the command stream
+expires after seven days and there is no independent startup replay. A message that cannot be answered is terminated. The consumer writes
+`status.json` (ref, pid, subscription time) beside the journal once its durable exists; `hosts:install` reads it back.
 
 ## Files
 

@@ -1,8 +1,7 @@
 // The enroll consumer's command journal (MOBI-60): one private JSON file under the hub's XDG state root, separate from the Registry (the
-// device inventory) and from the best-effort Event Log. It records what the consumer did with each command, keyed by command_id, so a
-// redelivered command is answered from the record instead of acting twice, and a terminal reply or fact that did not reach the bus is
-// published again after a restart. It holds identifiers, a fingerprint and outcomes only, never the command's data: a field the contract
-// refuses (a pairing code, say) is never written down.
+// device inventory) and from the best-effort Event Log. It records outcomes keyed by correlation (older entries use command_id), with
+// per-command replies, so a redelivery reuses the logical outcome and retries unpublished facts and replies. It holds identifiers, a
+// fingerprint and outcomes, not the command payload: fields the contract refuses are never written down.
 //
 // Writes are atomic (a sibling .part, fsync, rename) and serial (the consumer handles one command at a time). An unreadable
 // journal is a hard stop: starting empty could issue a second, contradictory terminal outcome.
@@ -59,7 +58,7 @@ export class Journal {
   // Retain every finished record through the stream retention window; never cap by count.
   #prune() {
     const cutoff = this.#now() - KEEP_MS;
-    const finished = ([, entry]) => entry.state === 'done' && entry.reply?.published === true;
+    const finished = ([, entry]) => entry.state === 'done' && (entry.reply?.published === true || Object.values(entry.replies ?? {}).some(reply => reply.published === true)) && Object.values(entry.replies ?? {}).every(reply => reply.published === true);
     for (const [id, entry] of Object.entries(this.#entries)) {
       if (finished([id, entry]) && Date.parse(entry.updated_at) < cutoff) delete this.#entries[id];
     }
