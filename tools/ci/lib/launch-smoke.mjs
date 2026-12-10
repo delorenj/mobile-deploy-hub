@@ -46,6 +46,21 @@ export function firstCrash(lines, pkg, uid, expectedPid = null) {
   return null;
 }
 
+// AOSP EventLogTags 30014: user, pid, uid, process, hosting type, component.
+// https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/core/java/com/android/server/am/EventLogTags.logtags
+// ProcessList emits this when ActivityManager starts the process for its hosting activity.
+export function activityStarts(lines, { user, uid, pkg, component }) {
+  const full = value => value.replace(/\/\./, `/${pkg}.`);
+  const found = [];
+  for (const line of lines) {
+    const match = /\bam_proc_start\s*:\s*\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([^,\]]+)\s*,\s*([^,\]]+)\s*,\s*([^,\]]+)\s*\]/.exec(line);
+    if (!match) continue;
+    const [, eventUser, pid, eventUid, process, type, name] = match;
+    if (Number(eventUser) === user && Number(eventUid) === uid && process.trim() === pkg && type.trim() === 'activity' && full(name.trim()) === full(component) && Number(pid) > 0) found.push(pid);
+  }
+  return [...new Set(found)];
+}
+
 export async function launchSmoke({ adb, id, pkg, user = null, now = () => performance.now(), sleep = sleepDefault }) {
   if (!pkgPattern.test(pkg ?? '')) throw fault('invalid package');
   let foreground = null;
@@ -77,19 +92,37 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
     if (!Number.isSafeInteger(uid) || uid < 10000 || Math.floor(uid / 100000) !== selected) throw fault('package UID unavailable for selected user');
     const snapshot = () => call(['logcat', '-b', 'crash', '-d', '-v', 'epoch', '-v', 'uid']);
     const baseline = snapshot();
+    const eventSnapshot = () => call(['logcat', '-b', 'events', '-d', '-v', 'epoch', 'am_proc_start:I', '*:S']);
+    const eventBaseline = eventSnapshot();
     launched = true;
     let startResult = '';
     let startError = null;
     try { startResult = call(['shell', 'am', 'start', '-W', '--user', String(selected), '-n', resolved]); } catch (error) { startError = error; }
+    const starts = activityStarts(newLogLines(eventBaseline, eventSnapshot()), { user: selected, uid, pkg, component: resolved });
+    const crashLines = newLogLines(baseline, snapshot());
+    if (starts.length > 1) throw fault('multiple launched process starts are ambiguous');
+    if (starts.length === 1) {
+      const crash = firstCrash(crashLines, pkg, uid, starts[0]);
+      if (crash) throw Object.assign(fault(crash.exception), { crashed: true, exception: crash.exception });
+    }
     if (startError) throw startError;
     if (!/^Status:\s*ok\s*$/mi.test(startResult) || /\b(?:Error|Exception|Permission Denial|SecurityException)\b/i.test(startResult)) throw fault(`launcher refused or did not report success: ${oneLine(startResult) || 'empty output'}`);
     const focused = foregroundOf(call(['shell', 'dumpsys', 'activity', 'activities']));
-    if (!focused || focused.user !== selected || focused.component !== resolved) throw fault('launched activity is not the foreground activity');
+    if (!focused || focused.user !== selected || focused.component !== resolved) {
+      const lateStarts = activityStarts(newLogLines(eventBaseline, eventSnapshot()), { user: selected, uid, pkg, component: resolved });
+      const lateLines = newLogLines(baseline, snapshot());
+      if (lateStarts.length === 1) {
+        const crash = firstCrash(lateLines, pkg, uid, lateStarts[0]);
+        if (crash) throw Object.assign(fault(crash.exception), { crashed: true, exception: crash.exception });
+      }
+      throw fault('launched activity is not the foreground activity');
+    }
     const top = call(['shell', 'dumpsys', 'activity', 'top']);
     const escaped = resolved.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const launchedPid = new RegExp(`^\\s*ACTIVITY\\s+${escaped}\\s+.*\\bpid=(\\d+)\\b`, 'm').exec(top)?.[1];
     if (!launchedPid) throw fault('launched activity process identity unavailable');
-    const initialCrash = firstCrash(newLogLines(baseline, snapshot()), pkg, uid, launchedPid);
+    if (starts.length === 1 && starts[0] !== launchedPid) throw fault('launched process exited or was replaced');
+    const initialCrash = firstCrash(crashLines, pkg, uid, launchedPid);
     if (initialCrash) throw Object.assign(fault(initialCrash.exception), { crashed: true, exception: initialCrash.exception });
     const end = now() + observationMs;
     let identity = null;

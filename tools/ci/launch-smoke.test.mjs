@@ -12,7 +12,7 @@ const fatal = [
   '1700000001.002 10123 42 42 E AndroidRuntime: java.lang.VerifyError: rejected class',
 ].join('\n');
 function fixture(options = {}) {
-  let clock = 0, logReads = 0, pids = 0, fgReads = 0, finalCrash = false;
+  let clock = 0, logReads = 0, eventReads = 0, pids = 0, fgReads = 0, finalCrash = false;
   const calls = [];
   const prior = options.prior ?? 'com.launcher/.Home';
   const foreground = component => `topResumedActivity=ActivityRecord{abcd u0 ${component} t1}`;
@@ -25,6 +25,7 @@ function fixture(options = {}) {
     if (cmd === 'shell dumpsys activity activities') { fgReads++; return foreground(fgReads === 1 ? prior : fgReads === 2 ? (options.noFocus ? prior : `${pkg}/.Main`) : (options.badRestore ? 'io.other/.Screen' : prior)); }
     if (cmd.includes('resolve-activity')) return options.noLauncher ? 'No activity found' : `${pkg}/.Main\n`;
     if (cmd.includes('list packages -U')) return `package:${pkg} uid:${uid}\n`;
+    if (cmd.startsWith('logcat -b events')) { eventReads++; return eventReads === 1 ? (options.eventBefore ?? '') : (options.eventAfter ?? options.eventBefore ?? ''); }
     if (cmd.startsWith('logcat ')) {
       logReads++;
       if (options.timeout && logReads === 2) { clock = 27000; throw new Error('adb timed out'); }
@@ -88,6 +89,29 @@ test('launch status and causal activity PID are required; final boundary crash i
   await assert.rejects(fixture({ topPid: '43' }).run(), /replaced/);
   await assert.rejects(fixture({ finalFatal: true }).run(), error => error.crashed && /VerifyError/.test(error.exception));
   assert.equal(firstCrash(fatal.split('\n'), pkg, uid, 43), null);
+});
+
+test('process-start evidence attributes an immediate fatal before any live activity or PID snapshot', async () => {
+  const event = '1700000001.000  1000  200  200 I am_proc_start: [0,42,10123,io.example.app,activity,io.example.app/.Main]';
+  const f = fixture({ eventAfter: event, log: fatal, noFocus: true, noTop: true, noPid: true, start: 'Status: timeout' });
+  await assert.rejects(f.run(), error => error.crashed && error.exception === 'java.lang.VerifyError: rejected class');
+  assert.equal(f.calls.some(call => call.args.join(' ').includes('dumpsys activity top')), false);
+  assert.equal(f.calls.some(call => call.args.join(' ').includes('pidof')), false);
+  assert.ok(f.calls.some(call => call.args.join(' ').includes('-n com.launcher/.Home')));
+});
+
+test('stale or unrelated process-start evidence cannot attribute a same-package crash', async () => {
+  const good = '1700000001.000  1000  200  200 I am_proc_start: [0,42,10123,io.example.app,activity,io.example.app/.Main]';
+  const variants = [
+    { eventBefore: good, eventAfter: good },
+    { eventAfter: good.replace(',activity,', ',service,') },
+    { eventAfter: good.replace('[0,42,10123', '[10,42,10123') },
+    { eventAfter: good.replace('/.Main]', '/.Other]') },
+    { eventAfter: good.replace('[0,42,10123', '[0,43,10123') },
+  ];
+  for (const entry of variants) {
+    await assert.rejects(fixture({ ...entry, log: fatal, noFocus: true }).run(), error => !error.crashed && /foreground/.test(error.message));
+  }
 });
 
 test('stale, unrelated package and unrelated user fatal lines never fail a healthy launch', async () => {
