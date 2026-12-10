@@ -734,6 +734,7 @@ test('the document pins the Holocene module and its mirrored routes', () => {
   assert.match(section, /Each module call class has its own bound, and the browser closing never aborts a forwarded write/, 'class bounds and browser disconnect');
   assert.match(section, /write that times out after it was sent answers 504 `MDH_UNKNOWN`, meaning it may have applied \(the `HUB_API_UNKNOWN` meaning\); a page client must resolve it from the board and never repeat it/, 'ambiguous writes');
   assert.match(section, /page mints a fresh `l-` or `e-` id before each submit and the module forwards it unchanged, so a repeat of the same id and holder can never take a second Lease/, 'fresh lease ids');
+  assert.ok(section.includes('The page never places a queued wait: its Lease body carries no `wait_ms`, and the module drops one if sent, so no Hold depends on a browser tab (AD-37).'), 'page leases never queue');
   assert.match(section, /holder is never mapped to an agent, pane or project/, 'holders are not mapped');
   assert.match(section, /module answers the signed-in holder and the holders `ownHolders` maps to it at its own identity read, `\/api\/modules\/mobile-deploy-hub\/identity`, as `\{holder, own\}` \(`holder` null and `own` empty without an identity\), never calling the hub/, 'module identity read');
 });
