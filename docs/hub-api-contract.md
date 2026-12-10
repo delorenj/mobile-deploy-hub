@@ -1032,6 +1032,8 @@ Base URL: `http://127.0.0.1:8795`, loopback only, no path prefix. The port is `a
 
 The Holocene module `mobile-deploy-hub` reads `MOBILE_DEPLOY_HUB_API_URL`, defaulting to `http://127.0.0.1:8794`. It mirrors `GET /health`, `GET /status`, `GET /stream`, `GET /discovery`, `GET /resources`, `GET /pools`, `GET /capacity`, `GET /utilisation`, `GET /history` and `GET /leases/{id}`.
 
+The page reads `capacity` and `utilisation` only when its panel opens, its window (1, 7, 14 or 30 days) changes or the operator refreshes, never on a stream frame, and renders the hub's figures as served (AD-54, AD-61).
+
 The module requires numeric `contract` 1 on both `/health` and `/status`; either read at another contract answers 502 `MDH_CONTRACT` for that read, and every write is refused. A 404 `HUB_NO_ROUTE` with reason `no-route` means the hub predates that route, while a 405 with reason `method` does not. In resource reachability, an absent `since` means the hub predates the field; a present `since: null` is a known field with no time.
 
 The contract is additive only: the module's allowlist projections ignore fields they do not know. `Status` and `StreamFrame` pass verbatim so the page can parse snapshots and stream frames alike. An old or unreachable `stale.mac` describes the Mac's view, never a down hub.
@@ -1040,6 +1042,6 @@ The module forwards `POST /leases`, `POST /leases/{id}/extend`, `POST /leases/{i
 
 An edit forwards `name`, `capabilities` and `identity`, so the hub's refusal of an identity edit reaches the page; `id`, `lock`, `kind` and `host` are dropped.
 
-Each module call class has its own bound, and the browser closing never aborts a forwarded write. A write that times out after it was sent answers 504 `MDH_UNKNOWN`, meaning it may have applied (the `HUB_API_UNKNOWN` meaning); a page client must resolve it from the board and never repeat it. The page mints a fresh `l-` or `e-` id before each submit and the module forwards it unchanged, so a repeat of the same id and holder can never take a second Lease.
+Each module call class has its own bound, and the browser closing never aborts a forwarded write. A write that times out after it was sent answers 504 `MDH_UNKNOWN`, meaning it may have applied (the `HUB_API_UNKNOWN` meaning); a page client must resolve it from the board and never repeat it. The page mints a fresh `l-` or `e-` id before each submit and the module forwards it unchanged, so a repeat of the same id and holder can never take a second Lease. The page never places a queued wait: its Lease body carries no `wait_ms`, and the module drops one if sent, so no Hold depends on a browser tab (AD-37).
 
 The actor's `holder` is the `X-Forwarded-User` header set by the edge's google-auth, recorded verbatim. A write without a usable header is refused 403 `MDH_NO_IDENTITY` and never forwarded; reads stay open. Which Leases the page offers to release rather than force-release is the module's `ownHolders` config, never a hub rule; the hub has no holder check. The module answers the signed-in holder and the holders `ownHolders` maps to it at its own identity read, `/api/modules/mobile-deploy-hub/identity`, as `{holder, own}` (`holder` null and `own` empty without an identity), never calling the hub. A holder is never mapped to an agent, pane or project.
