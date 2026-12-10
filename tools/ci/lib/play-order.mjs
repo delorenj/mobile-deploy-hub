@@ -5,22 +5,27 @@
 // (HUB_PLAY_CODE_BLOCKED). So a real --play plan notes its planned code here once its version is pushed, and the Play step
 // waits, before it opens an edit, while a lower code of the same Play package is still noted. Every upload clears its own note
 // when it ends (uploaded or not), and announce clears the run's notes at the end of every run, so a run that never reaches its
-// upload (a failed build, a cancelled run) holds nobody past its own end.
+// upload (a failed build, a cancelled run) holds nobody past its own end. A rerun (`gh run rerun --failed`) does not rerun the
+// plan, so the android lane notes the run's code again when it starts (review): while the rerun builds, later uploads wait.
 //
-// The wait is bounded (PLAY_ORDER_WAIT_MS, well inside the android job's 45 minutes), and a note expires on its own after
-// PLAY_ORDER_TTL_MS (the Reservation ceiling): a stuck or lost note delays a later upload, it never stops it. After the wait
-// the upload goes ahead and Play's own maximum still decides (a code at or below it is HUB_PLAY_CODE_BLOCKED, never a rollback).
-// A lower code only ever waits for lower codes, so no two uploads wait for each other.
+// The wait is bounded twice: PLAY_ORDER_WAIT_MS, and the android job's own deadline less PLAY_ORDER_RESERVE_MS for the upload
+// and the steps after it (playOrderDeadline; GitHub kills the job at timeout-minutes with no receipt, which would spend the
+// version for nothing). A note expires on its own after PLAY_ORDER_TTL_MS (the Reservation ceiling): a stuck or lost note
+// delays a later upload, it never stops it. After the wait the upload goes ahead and Play's own maximum still decides (a code
+// at or below it is HUB_PLAY_CODE_BLOCKED, never a rollback). A lower code only ever waits for lower codes, so no two uploads
+// wait for each other.
 //
 //   <lock dir>/play-order-<package slug>/<owner>--<repo>--<run>.json   {format, package, code, run_key, repo, run, noted_at, expires_at}
 //
 // The notes sit in the hub's one lock dir, beside play-edit-<package>: the Linux jobs (plan, android, announce) share it.
 import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { jobStart, jobTimeoutMs } from './deadline.mjs';
 import { lockDir, runKey, writeFileAtomic } from './lock.mjs';
 
 export const PLAY_ORDER_FORMAT = 1;
-export const PLAY_ORDER_WAIT_MS = 10 * 60_000;
+export const PLAY_ORDER_WAIT_MS = 25 * 60_000;
+export const PLAY_ORDER_RESERVE_MS = 10 * 60_000;
 export const PLAY_ORDER_POLL_MS = 15_000;
 export const PLAY_ORDER_TTL_MS = 180 * 60_000;
 const PREFIX = 'play-order-';
@@ -46,6 +51,15 @@ export function notePlayOrder({ pkg, code, env = process.env, now = Date.now, tt
   }
 }
 
+// The latest moment the Play step may still wait, in ms: the job's start plus HUB_JOB_TIMEOUT_MINUTES less the reserve the
+// upload and the later steps of the job need. null outside a job with a known timeout (the wait keeps PLAY_ORDER_WAIT_MS).
+export function playOrderDeadline({ env = process.env, start = jobStart, reserveMs = PLAY_ORDER_RESERVE_MS } = {}) {
+  const timeout = jobTimeoutMs(env);
+  if (timeout === null) return null;
+  const began = start();
+  return Number.isFinite(began) ? began + timeout - reserveMs : null;
+}
+
 // Every live note of `pkg`, lowest code first. Unreadable, foreign-package or expired notes are skipped (an expired one is
 // also removed, by whoever sees it first).
 export function playOrderNotes({ pkg, env = process.env, now = Date.now } = {}) {
@@ -65,9 +79,9 @@ export function playOrderNotes({ pkg, env = process.env, now = Date.now } = {}) 
   return notes.sort((a, b) => a.code - b.code || (a.run_key < b.run_key ? -1 : 1));
 }
 
-// Waits while another run's lower code of `pkg` is noted, at most `waitMs`. Returns { waited_ms, ahead, timed_out }: `ahead` is
+// Waits while another run's lower code of `pkg` is noted, at most `waitMs` and never past `deadline` (absolute ms, or null). Returns { waited_ms, ahead, timed_out }: `ahead` is
 // what was still noted when the wait ended (empty unless it timed out). Outside a run, or without a code, it does not wait.
-export async function waitForLowerCodes({ pkg, code, env = process.env, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), waitMs = PLAY_ORDER_WAIT_MS, pollMs = PLAY_ORDER_POLL_MS, log = console.log } = {}) {
+export async function waitForLowerCodes({ pkg, code, env = process.env, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), waitMs = PLAY_ORDER_WAIT_MS, deadline = null, pollMs = PLAY_ORDER_POLL_MS, log = console.log } = {}) {
   const key = runKey(env);
   const planned = Number(code);
   const start = now();
@@ -76,11 +90,14 @@ export async function waitForLowerCodes({ pkg, code, env = process.env, now = Da
   let ahead = lower();
   if (ahead.length === 0) return { waited_ms: 0, ahead: [], timed_out: false };
   const names = list => list.map(note => `${note.code} (${note.run_key})`).join(', ');
-  log(`HUB_PLAY_ORDER_WAIT ${pkg} versionCode=${planned}: lower codes of this app are still to upload: ${names(ahead)}; waiting up to ${Math.round(waitMs / 60_000)} min so Play gets them first`);
+  const until = Number.isFinite(deadline) ? Math.min(start + waitMs, deadline) : start + waitMs;
+  const budget = Math.max(0, until - start);
+  const why = until < start + waitMs ? ' (the job\'s deadline, less the upload\'s reserve)' : '';
+  log(`HUB_PLAY_ORDER_WAIT ${pkg} versionCode=${planned}: lower codes of this app are still to upload: ${names(ahead)}; waiting up to ${Math.round(budget / 60_000)} min${why} so Play gets them first`);
   while (ahead.length > 0) {
-    const left = start + waitMs - now();
+    const left = until - now();
     if (left <= 0) {
-      log(`HUB_PLAY_ORDER_TIMEOUT ${pkg} versionCode=${planned}: still ahead after ${Math.round(waitMs / 60_000)} min: ${names(ahead)}; uploading now (Play's maximum still decides)`);
+      log(`HUB_PLAY_ORDER_TIMEOUT ${pkg} versionCode=${planned}: still ahead after ${Math.round((now() - start) / 60_000)} min${why}: ${names(ahead)}; uploading now (Play's maximum still decides)`);
       return { waited_ms: now() - start, ahead, timed_out: true };
     }
     await sleep(Math.min(pollMs, left));

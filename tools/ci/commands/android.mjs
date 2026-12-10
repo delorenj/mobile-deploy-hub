@@ -28,7 +28,7 @@ import { editionApkName, editionLane, isPublicEdition } from '../lib/editions.mj
 import { editionsOf, loadManifest } from '../lib/manifest.mjs';
 import { editionPinOf, loadPolicy, tagOf } from '../lib/policy.mjs';
 import { bundleFileName, digestOf, playHookEnv, uploadBundle, withPlayEdit } from '../lib/play.mjs';
-import { clearPlayOrder, waitForLowerCodes } from '../lib/play-order.mjs';
+import { clearPlayOrder, notePlayOrder, playOrderDeadline, waitForLowerCodes } from '../lib/play-order.mjs';
 import { playTargetOf } from '../lib/policy.mjs';
 import { dropApk, s26OnLan } from '../lib/quickdrop.mjs';
 import { buildReceipt, setOutputs, sha256File, writeReceipt } from '../lib/receipt.mjs';
@@ -256,7 +256,22 @@ async function buildEdition(config, manifest, { name, spec }, { env, home, hooks
 export async function android(config, { env = process.env, home = homedir(), log = console.log, quickdropLink = null, policyFile, lockOptions = {} } = {}) {
   const { policy } = policyBanner(log, policyFile);
   const manifest = await loadManifest(config.cwd, config.manifest);
+  rearmPlayOrder({ config, manifest, policy, env, log });
   return guarded('android', join(config.out, 'android'), config, env, track => androidLane(config, manifest, { env, home, track, policy, log, quickdropLink, lockOptions }));
+}
+
+// MOBI-79 review: `gh run rerun --failed` reruns the android job but not the plan, and announce cleared the run's Play-order
+// note at the end of the failed attempt. So a real Play lane notes its planned code again as it starts, and later uploads of
+// the app wait for this rerun as they waited for the first attempt. Never throws: ordering is an optimization.
+export function rearmPlayOrder({ config, manifest, policy, env = process.env, log = console.log }) {
+  if (config.dryRun || !config.play || !config.androidCode || !manifest?.android?.bundle_artifact) return null;
+  try {
+    const target = playTargetOf(policy.apps[env.GITHUB_REPOSITORY ?? ''], manifest.android.package);
+    return notePlayOrder({ pkg: target.package, code: config.androidCode, env, log });
+  } catch (error) {
+    log(`::warning::HUB_PLAY_ORDER_NOTE_FAILED ${String(error?.message).split('\n')[0]}; this upload is not ordered`);
+    return null;
+  }
 }
 
 // The Play upload and the Release run as later steps of the android job. Each writes its own receipt (lane android-play,
@@ -299,7 +314,7 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     let uploaded;
     let ordered;
     try {
-      ordered = await waitForLowerCodes({ pkg: target.package, code: config.androidCode, env, log, ...order });
+      ordered = await waitForLowerCodes({ pkg: target.package, code: config.androidCode, env, log, deadline: playOrderDeadline({ env }), ...order });
       // One open edit per publisher (withPlayEdit): a probe, readback or listing sync of this app waits for the upload.
       uploaded = await withPlayEdit(target.package, () => uploadBundle({
         pkg: target.package,

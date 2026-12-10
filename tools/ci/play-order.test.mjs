@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { clearPlayOrder, notePlayOrder, playOrderDir, playOrderNotes, PLAY_ORDER_TTL_MS, PLAY_ORDER_WAIT_MS, waitForLowerCodes } from './lib/play-order.mjs';
+import { clearPlayOrder, notePlayOrder, playOrderDeadline, playOrderDir, playOrderNotes, PLAY_ORDER_RESERVE_MS, PLAY_ORDER_TTL_MS, PLAY_ORDER_WAIT_MS, waitForLowerCodes } from './lib/play-order.mjs';
+import { rearmPlayOrder } from './commands/android.mjs';
 
 const PKG = 'io.example.app';
 const scratch = () => {
@@ -46,7 +47,7 @@ test('an upload waits while another run\'s lower code of the same package is not
     const sleep = ms => { sleeps += 1; c.advance(ms); if (sleeps === 2) clearPlayOrder({ pkg: PKG, env: s.run(100), log() {} }); return Promise.resolve(); };
     const waited = await waitForLowerCodes({ pkg: PKG, code: '6', env: s.run(101), now: c.now, sleep, log: line => logs.push(line) });
     assert.deepEqual([waited.timed_out, waited.ahead, waited.waited_ms], [false, [], 30_000]);
-    assert.match(logs[0], /^HUB_PLAY_ORDER_WAIT io\.example\.app versionCode=6: lower codes of this app are still to upload: 5 \(delorenj--example-app--100\); waiting up to 10 min/);
+    assert.match(logs[0], /^HUB_PLAY_ORDER_WAIT io\.example\.app versionCode=6: lower codes of this app are still to upload: 5 \(delorenj--example-app--100\); waiting up to 25 min so Play gets them first$/);
     assert.match(logs.at(-1), /^HUB_PLAY_ORDER_CLEAR io\.example\.app versionCode=6/);
     // A lower code never waits for a higher one, and nothing waits for its own note.
     const never = () => assert.fail('no wait');
@@ -66,9 +67,9 @@ test('the wait is bounded: a lower code that never uploads delays the upload, ne
     notePlayOrder({ pkg: PKG, code: 5, env: s.run(100), now: c.now, log() {} });
     const logs = [];
     const waited = await waitForLowerCodes({ pkg: PKG, code: 6, env: s.run(101), now: c.now, sleep: c.sleep, log: line => logs.push(line) });
-    assert.equal(PLAY_ORDER_WAIT_MS, 10 * 60_000, 'well inside the android job\'s 45 minutes');
+    assert.equal(PLAY_ORDER_WAIT_MS, 25 * 60_000);
     assert.deepEqual([waited.timed_out, waited.ahead.map(note => note.code), waited.waited_ms], [true, [5], PLAY_ORDER_WAIT_MS]);
-    assert.match(logs.at(-1), /^HUB_PLAY_ORDER_TIMEOUT io\.example\.app versionCode=6: still ahead after 10 min: 5 \(delorenj--example-app--100\); uploading now \(Play's maximum still decides\)/);
+    assert.match(logs.at(-1), /^HUB_PLAY_ORDER_TIMEOUT io\.example\.app versionCode=6: still ahead after 25 min: 5 \(delorenj--example-app--100\); uploading now \(Play's maximum still decides\)/);
   } finally { s.done(); }
 });
 
@@ -104,5 +105,47 @@ test('clearing removes only this run\'s notes: of one package, or (announce) of 
     assert.ok(logs.every(line => line.startsWith('HUB_PLAY_ORDER_CLEARED ')));
     assert.equal(clearPlayOrder({ env: s.run(100), log() {} }), 0, 'nothing left: a no-op');
     assert.equal(clearPlayOrder({ env: { HUB_LOCK_DIR: s.dir }, log() {} }), 0, 'outside a run: a no-op');
+  } finally { s.done(); }
+});
+
+test('the wait never runs past the android job\'s deadline less the upload\'s reserve, so GitHub never kills the job mid-wait (MOBI-79 review)', async () => {
+  const s = scratch();
+  try {
+    const c = clock();
+    const began = c.now() - 30 * 60_000;
+    // A 45-minute job that started 30 minutes ago: 15 left, 10 reserved for the upload and the Release, so 5 to wait.
+    const deadline = playOrderDeadline({ env: { HUB_JOB_TIMEOUT_MINUTES: '45' }, start: () => began });
+    assert.equal(deadline, began + 45 * 60_000 - PLAY_ORDER_RESERVE_MS);
+    assert.equal(playOrderDeadline({ env: {}, start: () => began }), null, 'no known timeout: the wait keeps its own bound');
+    assert.equal(playOrderDeadline({ env: { HUB_JOB_TIMEOUT_MINUTES: 'soon' }, start: () => began }), null);
+    notePlayOrder({ pkg: PKG, code: 5, env: s.run(100), now: c.now, log() {} });
+    const logs = [];
+    const waited = await waitForLowerCodes({ pkg: PKG, code: 6, env: s.run(101), now: c.now, sleep: c.sleep, deadline, log: line => logs.push(line) });
+    assert.deepEqual([waited.timed_out, waited.waited_ms], [true, 5 * 60_000]);
+    assert.match(logs[0], /waiting up to 5 min \(the job's deadline, less the upload's reserve\) so Play gets them first$/);
+    assert.match(logs.at(-1), /^HUB_PLAY_ORDER_TIMEOUT io\.example\.app versionCode=6: still ahead after 5 min \(the job's deadline/);
+    // A job already past its deadline does not wait at all.
+    const late = await waitForLowerCodes({ pkg: PKG, code: 6, env: s.run(101), now: c.now, sleep: () => assert.fail('no wait'), deadline: c.now() - 1, log() {} });
+    assert.deepEqual([late.timed_out, late.waited_ms], [true, 0]);
+  } finally { s.done(); }
+});
+
+test('a rerun\'s android lane notes the run\'s code again (the plan does not rerun); a dry run, a run without Play or without a bundle does not (MOBI-79 review)', () => {
+  const s = scratch();
+  try {
+    const manifest = { android: { package: 'io.example.app', bundle_artifact: 'artifacts/App.aab' } };
+    const policy = { apps: { 'delorenj/example-app': { android: { package: 'io.example.app', store_package: 'io.example.store' } } } };
+    const env = s.run(100);
+    const real = { dryRun: false, play: true, androidCode: '5' };
+    for (const [why, config, m] of [['dry run', { ...real, dryRun: true }, manifest], ['no Play', { ...real, play: false }, manifest], ['no code', { ...real, androidCode: '' }, manifest], ['no bundle', real, { android: { package: 'io.example.app' } }]]) {
+      assert.equal(rearmPlayOrder({ config, manifest: m, policy, env, log() {} }), null, why);
+    }
+    assert.deepEqual(readdirSync(s.dir), []);
+    const logs = [];
+    const note = rearmPlayOrder({ config: real, manifest, policy, env, log: line => logs.push(line) });
+    assert.deepEqual([note.package, note.code, note.run_key], ['io.example.store', 5, 'delorenj--example-app--100'], 'the store package, as the Play step waits on it');
+    assert.equal(playOrderNotes({ pkg: 'io.example.store', env }).length, 1);
+    assert.equal(rearmPlayOrder({ config: real, manifest, policy: null, env, log: line => logs.push(line) }), null, 'a broken policy never fails the lane');
+    assert.match(logs.at(-1), /^::warning::HUB_PLAY_ORDER_NOTE_FAILED /);
   } finally { s.done(); }
 });
