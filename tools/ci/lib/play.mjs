@@ -162,15 +162,22 @@ export function accessAdvice(status, { pkg, account }) {
 
 // Opens an edit, reads the highest versionCode Play holds (bundles and APKs, as the upload does), deletes the edit
 // whatever happens. Never commits. Returns { edit, max, edit_deleted }.
-export async function probeAccess({ pkg, token, account = '', fetchImpl = fetch, log = console.log }) {
+export const PROBE_REQUEST_MS = 60_000;
+
+export async function probeAccess({ pkg, token, account = '', fetchImpl = fetch, log = console.log, requestMs = PROBE_REQUEST_MS }) {
   if (!token) throw probeDenied(`${pkg}: PLAY_TOKEN is empty; the keyless auth step before plan did not run or failed. Nothing was bumped`);
   if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(pkg)) throw probeDenied(`"${pkg}" is not a package name`);
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
   const call = async (method, url, { body } = {}) => {
     const allowed = probeRequest(method, url, pkg);
+    const unreachable = error => probeRefuse(`${pkg}: ${method} ${new URL(allowed).pathname} did not reach Play (${String(error?.message ?? error).slice(0, 200)}). Nothing was bumped`);
+    // MOBI-70(b) review: the probe holds play-edit-<package>, which the upload of another run (its version already spent)
+    // waits for. Every request, its body included, ends within requestMs, so a hung Play answer cannot hold the lock past
+    // about four requests' worth; a timeout is a failure that keeps the run's place, never a refusal.
+    const signal = AbortSignal.timeout(requestMs);
     let response;
-    try { response = await fetchImpl(allowed, { method, headers, body }); }
-    catch (error) { throw probeRefuse(`${pkg}: ${method} ${new URL(allowed).pathname} did not reach Play (${String(error?.message ?? error).slice(0, 200)}). Nothing was bumped`); }
+    try { response = await fetchImpl(allowed, { method, headers, body, signal }); }
+    catch (error) { throw unreachable(error); }
     if (!response.ok) {
       const text = (await response.text().catch(() => '')).slice(0, 300).replace(/\s+/g, ' ');
       const error = probeRefuse(`${pkg} ${response.status}: ${accessAdvice(response.status, { pkg, account })}. Nothing was bumped. (Play ${method} ${new URL(allowed).pathname}: ${text})`);
@@ -178,7 +185,8 @@ export async function probeAccess({ pkg, token, account = '', fetchImpl = fetch,
       if ([401, 403, 404].includes(response.status)) error.refused = 'play-access';
       throw error;
     }
-    return response.status === 204 ? null : response.json();
+    if (response.status === 204) return null;
+    try { return await response.json(); } catch (error) { throw unreachable(error); }
   };
   const edit = (await call('POST', `${api}/${pkg}/edits`, { body: '{}' })).id;
   let max = null;

@@ -1337,6 +1337,44 @@ test('a plan refused before the bump gives up the run\'s Reservation; a Play fai
   } finally { await f.cleanup(); }
 });
 
+test('a local real --play plan without PLAY_TOKEN refuses before anything is spent; a local dry one skips the probe (MOBI-70(b) review)', async () => {
+  const base = v3Manifest();
+  const f = await gitFixture({ manifest: { ...base, android: { ...base.android, bundle: 'true', bundle_artifact: 'artifacts/App.aab' } } });
+  try {
+    const host = await laneHost(f);
+    await host.installApk('io.example.app 0.2.1 4');
+    const env = { ...host.env, HUB_WIF_PROVIDER: 'projects/1/locations/global/workloadIdentityPools/github/providers/example-app', HUB_PLAY_SA: 'publish@example.iam.gserviceaccount.com' };
+    delete env.PLAY_TOKEN;
+    delete env.GITHUB_ACTIONS;
+    const playFetch = () => assert.fail('no Play call without a token');
+    reserve('adb', { env, log: () => {} });
+    const logs = [];
+    await assert.rejects(quiet(() => plan(host.configure('plan', ['--play', 'true', '--dry-run', 'false']), { env, home: f.root, fetchImpl: noLatest, playFetch, s3Factory: async () => host.s3, log: line => logs.push(line) })),
+      error => /^HUB_PLAY_ACCESS_REFUSED io\.example\.app: a real --play plan needs PLAY_TOKEN/.test(error.message) && error.refused === 'play-access');
+    assert.equal(f.remote(['tag', '--list']), '', 'no version tag');
+    assert.equal(f.remote(['log', '-1', '--format=%s', 'main']), 'init', 'main did not move');
+    assert.equal(host.adbCalls(), '', 'refused before the S26 wait');
+    assert.equal(listReservations('adb', { env }).length, 0, 'the refusal gives up the place');
+    const receipt = JSON.parse(readFileSync(join(host.out ?? f.out, 'plan/hub-receipt-plan.json'), 'utf8'));
+    assert.deepEqual([receipt.outcome, receipt.refused], ['failure', 'play-access'], 'announce reads the refusal from the receipt');
+    const dry = [];
+    await quiet(() => plan(host.configure('plan', ['--play', 'true']), { env, home: f.root, fetchImpl: noLatest, playFetch, log: line => dry.push(line) }));
+    assert.ok(dry.some(line => /^HUB_PLAY_ACCESS_SKIPPED io\.example\.app: a local dry plan/.test(line)), dry.join('\n'));
+  } finally { await f.cleanup(); }
+});
+
+test('every probe request, its body included, ends within requestMs: a hung Play answer is a failure that keeps the place, not a refusal (MOBI-70(b) review)', async () => {
+  const { probeAccess, PROBE_REQUEST_MS } = await import('./lib/play.mjs');
+  assert.equal(PROBE_REQUEST_MS, 60_000);
+  const hang = signal => new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  const started = Date.now();
+  await assert.rejects(probeAccess({ pkg: 'io.example.app', token: 't', requestMs: 50, fetchImpl: (url, init) => hang(init.signal), log() {} }),
+    error => /did not reach Play/.test(error.message) && error.refused === undefined);
+  await assert.rejects(probeAccess({ pkg: 'io.example.app', token: 't', requestMs: 50, fetchImpl: async (url, init) => ({ ok: true, status: 200, json: () => hang(init.signal) }), log() {} }),
+    error => /did not reach Play/.test(error.message) && error.refused === undefined);
+  assert.ok(Date.now() - started < 5_000, 'both ended on the deadline');
+});
+
 test('only a refusal before anything is spent is marked: the probe marks 401/403/404 and a missing token, never a 5xx, a 429 or a network error (MOBI-76)', async () => {
   const { probeAccess } = await import('./lib/play.mjs');
   const answer = status => async () => ({ ok: false, status, text: async () => '' });

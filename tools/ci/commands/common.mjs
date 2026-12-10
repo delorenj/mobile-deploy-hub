@@ -86,7 +86,7 @@ export async function guarded(lane, dir, config, env, fn) {
     return await fn(track);
   } catch (error) {
     try {
-      await writeReceipt(dir, buildReceipt({ lane, config, env, ...track.receipt, outcome: 'failure', stage: track.stage, reason: firstLine(error.message).replace(/^::error::/, '').slice(0, 500) }), env);
+      await writeReceipt(dir, buildReceipt({ lane, config, env, ...track.receipt, outcome: 'failure', stage: track.stage, reason: firstLine(error.message).replace(/^::error::/, '').slice(0, 500), ...(error?.refused ? { refused: String(error.refused) } : {}) }), env);
     } catch { /* the lane's own error is the one to report */ }
     throw error;
   }

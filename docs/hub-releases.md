@@ -4,6 +4,15 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.78
+
+- Fixed (MOBI-70(b) independent review, 2026-12-10): a local real `--play` plan without `PLAY_TOKEN` skipped the access probe and Play's maximum-versionCode check and could spend a version unproven. It now refuses (`HUB_PLAY_ACCESS_REFUSED ... a real --play plan needs PLAY_TOKEN`); a local dry plan still logs `HUB_PLAY_ACCESS_SKIPPED`.
+- Fixed: the probe's Play requests had no deadline while it held `play-edit-<package>`, so a hung Play answer could make another run's upload (its version already spent) time out waiting for the lock. Every probe request, body included, now ends within 60 s (`PROBE_REQUEST_MS`); a timeout is a failure that keeps the run's place, not a refusal.
+- Fixed: a plan refused before the bump released the Android place (v1.2.77) but left the `mac-ios` Reservation preflight-ios took. The plan receipt now carries `refused`, and announce releases `adb` and, when preflight-ios reserved it, `mac-ios` over ssh for such a run.
+- Docs: a dry run "spends nothing"; its only writes are the gate's S3 write probe (one `.probe/<run>` object put and deleted) and the Play access probe's uncommitted edit.
+- Follow-up filed: MOBI-79 (uploads of two concurrent deploys of one app can land out of version order; pre-existing).
+- No caller change. Roll back: move `v1` back to v1.2.77.
+
 ## v1.2.77
 
 - Fixed (MOBI-76): a plan that refused before the bump kept the run's Reservation of its Android target, so the next deploy of that target waited out the refused run's grace (10 minutes) for a run that could not go on. The Holocene dry run of v1.2.75 stalled 03:10 to 03:20Z behind the `--play` probe run that Play refused with 403. A refusal (an error marked `refused`: a policy or pin refusal, the Play probe's 401/403/404 or missing token, a planned code at or below the S26's, the build directory's or Play's, an iPad that runs a newer build, a lane or Play input that does not fit the manifest) now logs `HUB_PLAN_REFUSED_RELEASE <lock>` and releases the run's place, as plan already did for a run that skips the Android lane. A failure that is not a refusal (Play 5xx or 429, a network error, a lock timeout) keeps the place for `gh run rerun --failed`, and a rerun after a release plans as a newcomer. Tests in `v3.test.mjs` fail on v1.2.76.

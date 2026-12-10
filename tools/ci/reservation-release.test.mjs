@@ -229,6 +229,26 @@ test('announce releases a successful android lane locally and a successful ios l
   } finally { f.cleanup(); }
 });
 
+test('a plan that refused before anything was spent ends both places: adb here and mac-ios over ssh when preflight-ios reserved it (MOBI-70(b) review)', () => {
+  const f = fixture();
+  try {
+    take(f);
+    const ssh = [];
+    const runner = (command, args) => { ssh.push(args.at(-1)); return `HUB_DEVICE_RESERVATION_RELEASED mac-ios ${KEY}\n`; };
+    const refused = { plan: { result: 'failure' }, 'preflight-ios': { result: 'success' }, android: { result: 'skipped' }, ios: { result: 'skipped' } };
+    assert.deepEqual(releaseFinished({ env: f.env, needs: refused, devices, planRefused: true, runner, log: f.log }), [['adb', 'released'], ['mac-ios', 'released']]);
+    assert.deepEqual(listReservations('adb', { env: f.env }), []);
+    assert.deepEqual(ssh, [`${MAC_HUB_DEVICE} reservation release --run ${KEY} --name mac-ios`]);
+    // An android-only run never reserved mac-ios: no ssh. A plan that failed without a refusal keeps both places.
+    take(f);
+    const noSsh = () => assert.fail('no ssh when preflight-ios did not reserve the Mac');
+    assert.deepEqual(releaseFinished({ env: f.env, needs: { ...refused, 'preflight-ios': { result: 'skipped' } }, devices, planRefused: true, runner: noSsh, log: f.log }), [['adb', 'released']]);
+    take(f);
+    assert.deepEqual(releaseFinished({ env: f.env, needs: refused, devices, planRefused: false, runner: noSsh, log: f.log }), []);
+    assert.equal(listReservations('adb', { env: f.env }).length, 1);
+  } finally { f.cleanup(); }
+});
+
 test('announce releases nothing for a lane that failed, was cancelled or skipped, and nothing outside a run', () => {
   const f = fixture();
   try {

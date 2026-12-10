@@ -72,18 +72,20 @@ export const MAC_HUB_DEVICE = '~/.local/bin/hub-device';
 
 // A lane that ended well has no later job that takes its device, so its Reservation is released here as the backstop of the
 // lane's own release (Story 2.6, AD-7): android and ios `success` (a pending S26 or iPad is a successful job). A failed,
-// cancelled or skipped lane releases nothing: grace and the ceiling end it, and a rerun keeps its place. `adb` is released on
+// cancelled or skipped lane releases nothing: grace and the ceiling end it, and a rerun keeps its place. The one exception
+// (MOBI-76, MOBI-70(b) review): a plan that refused before anything was spent (its receipt carries `refused`) ends the run,
+// so both places go: `adb` (plan already released it; this is the backstop) and `mac-ios` when preflight-ios reserved it. `adb` is released on
 // this host through lock.mjs. `mac-ios` is on the Mac's disk, so it goes over `ssh hub-mac` running the installed hub-device
 // at its absolute path, never `rm`; a Mac without the verb, or one that does not answer, is logged and left to the ceiling.
-export function releaseFinished({ env, needs, devices, releaser = releaseReservation, runner = runBounded, log = console.log }) {
+export function releaseFinished({ env, needs, devices, planRefused = false, releaser = releaseReservation, runner = runBounded, log = console.log }) {
   const key = runKey(env);
   if (key === null) return [];
   const done = [];
-  if (needs?.android?.result === 'success') {
+  if (needs?.android?.result === 'success' || planRefused) {
     const lock = devices?.android?.resource ?? 'adb';
     done.push([lock, releaseFor(lock, { releaser, env, log })?.status ?? 'failed']);
   }
-  if (needs?.ios?.result === 'success') {
+  if (needs?.ios?.result === 'success' || (planRefused && needs?.['preflight-ios']?.result === 'success')) {
     const host = devices?.mac?.host;
     let status;
     try {
@@ -110,7 +112,8 @@ export async function announce(config, { env = process.env, home = homedir(), fe
   const devices = devicesForApp(loadDevices(env), app);
   const needs = parseNeeds(env.HUB_NEEDS);
   const receipts = readReceipts(env.HUB_RECEIPTS || join(config.out, 'receipts'));
-  try { releaseFinished({ env, needs, devices, releaser, runner, log }); } catch (error) { log(`HUB_RESERVATION_RELEASE_FAILED ${firstLine(error?.message)}; the ceiling ends it`); }
+  const planRefused = needs?.plan?.result === 'failure' && Boolean(receipts.plan?.refused);
+  try { releaseFinished({ env, needs, devices, planRefused, releaser, runner, log }); } catch (error) { log(`HUB_RESERVATION_RELEASE_FAILED ${firstLine(error?.message)}; the ceiling ends it`); }
   const preflight = preflightReceipt(needs);
   if (preflight && !receipts['preflight-ios']) receipts['preflight-ios'] = preflight;
 
