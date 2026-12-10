@@ -169,7 +169,7 @@ development_status:
   epic-14: backlog
   14-1-the-relay-is-extracted-and-candybar-is-unchanged: done
   14-2-the-shared-client-stream-moves-to-app-hub: done
-  14-3-push-the-relay: backlog
+  14-3-push-the-relay: done
   epic-14-retrospective: optional
 
   epic-15: backlog
