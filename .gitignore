@@ -15,3 +15,6 @@ _bmad/render/
 
 # Krebs PM runtime state (decisions log, driver locks)
 /runtime/
+
+# Agent handback receipts and snapshots (runtime evidence, not source)
+.handback/
