@@ -179,7 +179,10 @@ export async function probeAccess({ pkg, token, account = '', fetchImpl = fetch,
     try { response = await fetchImpl(allowed, { method, headers, body, signal }); }
     catch (error) { throw unreachable(error); }
     if (!response.ok) {
-      const text = (await response.text().catch(() => '')).slice(0, 300).replace(/\s+/g, ' ');
+      // A body that stalls past the deadline is a timeout, never a refusal, whatever status came first (MOBI-70(b) re-review).
+      let text = '';
+      try { text = String(await response.text()); } catch (error) { if (signal.aborted) throw unreachable(error); }
+      text = text.slice(0, 300).replace(/\s+/g, ' ');
       const error = probeRefuse(`${pkg} ${response.status}: ${accessAdvice(response.status, { pkg, account })}. Nothing was bumped. (Play ${method} ${new URL(allowed).pathname}: ${text})`);
       error.status = response.status;
       if ([401, 403, 404].includes(response.status)) error.refused = 'play-access';

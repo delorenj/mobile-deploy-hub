@@ -4,6 +4,14 @@ One section per hub release, headed `## vX.Y.Z`. `mise run release -- X.Y.Z` (`t
 
 A section is plain text read in a terminal: everything after its heading up to the next `## ` heading. Use `###` for sub-headings and `-` lists; do not start a section line with `## `.
 
+## v1.2.79
+
+- Fixed (MOBI-70(b) re-review of v1.2.78): a 401/403/404 whose body stalled past the probe deadline was still marked a refusal, so plan and announce gave up the run's places on a timeout. A body read the deadline aborts is now a timeout (a failure that keeps the place).
+- Fixed: announce counted a plan refusal from any downloaded plan receipt. A rerun whose plan failed before writing a receipt could find the earlier attempt's refusal and release a place the rerun still needed. `refusedPlan` (`commands/announce.mjs`) now requires the receipt's `run_id` and `run_attempt` to be this job's.
+- Tests: the probe deadline is now proven for a stalled error body and a stalled DELETE after a read, and `refusedPlan` for a stale attempt.
+- Docs: the dry-run sentence says what a dry run never does instead of listing every write.
+- No caller change. Roll back: move `v1` back to v1.2.78.
+
 ## v1.2.78
 
 - Fixed (MOBI-70(b) independent review, 2026-12-10): a local real `--play` plan without `PLAY_TOKEN` skipped the access probe and Play's maximum-versionCode check and could spend a version unproven. It now refuses (`HUB_PLAY_ACCESS_REFUSED ... a real --play plan needs PLAY_TOKEN`); a local dry plan still logs `HUB_PLAY_ACCESS_SKIPPED`.

@@ -77,6 +77,13 @@ export const MAC_HUB_DEVICE = '~/.local/bin/hub-device';
 // so both places go: `adb` (plan already released it; this is the backstop) and `mac-ios` when preflight-ios reserved it. `adb` is released on
 // this host through lock.mjs. `mac-ios` is on the Mac's disk, so it goes over `ssh hub-mac` running the installed hub-device
 // at its absolute path, never `rm`; a Mac without the verb, or one that does not answer, is logged and left to the ceiling.
+// The plan of THIS attempt refused before anything was spent. A plan-out artifact of an earlier attempt can still be what announce
+// downloads (a rerun whose plan failed before it wrote a receipt uploads none), so the receipt must name this run and attempt.
+export function refusedPlan({ needs, receipt, env }) {
+  return needs?.plan?.result === 'failure' && Boolean(receipt?.refused)
+    && String(receipt.run_id ?? '') === String(env?.GITHUB_RUN_ID ?? '') && String(receipt.run_attempt ?? '') === String(env?.GITHUB_RUN_ATTEMPT ?? '');
+}
+
 export function releaseFinished({ env, needs, devices, planRefused = false, releaser = releaseReservation, runner = runBounded, log = console.log }) {
   const key = runKey(env);
   if (key === null) return [];
@@ -112,7 +119,7 @@ export async function announce(config, { env = process.env, home = homedir(), fe
   const devices = devicesForApp(loadDevices(env), app);
   const needs = parseNeeds(env.HUB_NEEDS);
   const receipts = readReceipts(env.HUB_RECEIPTS || join(config.out, 'receipts'));
-  const planRefused = needs?.plan?.result === 'failure' && Boolean(receipts.plan?.refused);
+  const planRefused = refusedPlan({ needs, receipt: receipts.plan, env });
   try { releaseFinished({ env, needs, devices, planRefused, releaser, runner, log }); } catch (error) { log(`HUB_RESERVATION_RELEASE_FAILED ${firstLine(error?.message)}; the ceiling ends it`); }
   const preflight = preflightReceipt(needs);
   if (preflight && !receipts['preflight-ios']) receipts['preflight-ios'] = preflight;

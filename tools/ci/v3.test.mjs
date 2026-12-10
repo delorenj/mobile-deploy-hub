@@ -1372,7 +1372,15 @@ test('every probe request, its body included, ends within requestMs: a hung Play
     error => /did not reach Play/.test(error.message) && error.refused === undefined);
   await assert.rejects(probeAccess({ pkg: 'io.example.app', token: 't', requestMs: 50, fetchImpl: async (url, init) => ({ ok: true, status: 200, json: () => hang(init.signal) }), log() {} }),
     error => /did not reach Play/.test(error.message) && error.refused === undefined);
-  assert.ok(Date.now() - started < 5_000, 'both ended on the deadline');
+  // A 403 whose body stalls is a timeout, not a refusal (re-review): the place stays.
+  await assert.rejects(probeAccess({ pkg: 'io.example.app', token: 't', requestMs: 50, fetchImpl: async (url, init) => ({ ok: false, status: 403, text: () => hang(init.signal) }), log() {} }),
+    error => /did not reach Play/.test(error.message) && error.refused === undefined);
+  // A DELETE that stalls after the read ends on the deadline too, and the lock holder goes on (an unmarked failure).
+  const reply = value => ({ ok: true, status: 200, json: async () => value });
+  const stalledDelete = async (url, init) => init.method === 'DELETE' ? hang(init.signal) : init.method === 'POST' ? reply({ id: 'E1' }) : reply(url.endsWith('/bundles') ? { bundles: [{ versionCode: 4 }] } : {});
+  await assert.rejects(probeAccess({ pkg: 'io.example.app', token: 't', requestMs: 50, fetchImpl: stalledDelete, log() {} }),
+    error => /edit E1 was read but could not be deleted/.test(error.message) && error.refused === undefined);
+  assert.ok(Date.now() - started < 5_000, 'every stall ended on the deadline');
 });
 
 test('only a refusal before anything is spent is marked: the probe marks 401/403/404 and a missing token, never a 5xx, a 429 or a network error (MOBI-76)', async () => {

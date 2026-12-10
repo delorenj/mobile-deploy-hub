@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acquireLease, listReservations, queueView, releaseReservation, reserve, withLock } from './lib/lock.mjs';
 import { readEvents } from './lib/events.mjs';
-import { MAC_HUB_DEVICE, releaseFinished } from './commands/announce.mjs';
+import { MAC_HUB_DEVICE, refusedPlan, releaseFinished } from './commands/announce.mjs';
 import { releaseFor } from './commands/common.mjs';
 import { main } from '../device/hub-device.mjs';
 import { hermetic } from './test-fixtures.mjs';
@@ -247,6 +247,17 @@ test('a plan that refused before anything was spent ends both places: adb here a
     assert.deepEqual(releaseFinished({ env: f.env, needs: refused, devices, planRefused: false, runner: noSsh, log: f.log }), []);
     assert.equal(listReservations('adb', { env: f.env }).length, 1);
   } finally { f.cleanup(); }
+});
+
+test('only this attempt\'s plan receipt counts as a refusal: an earlier attempt\'s plan-out never releases a rerun\'s place (MOBI-70(b) re-review)', () => {
+  const env = { GITHUB_RUN_ID: '5', GITHUB_RUN_ATTEMPT: '2' };
+  const failed = { plan: { result: 'failure' } };
+  assert.equal(refusedPlan({ needs: failed, receipt: { refused: 'play-access', run_id: '5', run_attempt: '2' }, env }), true);
+  assert.equal(refusedPlan({ needs: failed, receipt: { refused: 'play-access', run_id: '5', run_attempt: '1' }, env }), false, 'attempt 1\'s refusal');
+  assert.equal(refusedPlan({ needs: failed, receipt: { refused: 'play-access', run_id: '4', run_attempt: '2' }, env }), false, 'another run');
+  assert.equal(refusedPlan({ needs: failed, receipt: { run_id: '5', run_attempt: '2' }, env }), false, 'a failure that is not a refusal');
+  assert.equal(refusedPlan({ needs: { plan: { result: 'success' } }, receipt: { refused: 'x', run_id: '5', run_attempt: '2' }, env }), false);
+  assert.equal(refusedPlan({ needs: failed, receipt: undefined, env }), false, 'no receipt');
 });
 
 test('announce releases nothing for a lane that failed, was cancelled or skipped, and nothing outside a run', () => {
