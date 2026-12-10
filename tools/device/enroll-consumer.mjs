@@ -178,10 +178,20 @@ async function run(envelope, deps, entry, save) {
     why: data.why ?? `enrolled over Bloodbank for ${data.requested_by}`, via: 'control-surface', verify: true, request_id: requestId,
     ...(data.display_name !== undefined ? { display_name: data.display_name } : {}),
   };
-  const complete = (resource, already, verified) => ({
-    outcome: { state: 'confirmed', device_id: resource.id, already_enrolled: already },
-    facts: [...(already ? [] : [enrolledFact(resource, now)]), ...(verified ? [verifiedFact(resource, true, now)] : [])],
-  });
+  const complete = (resource, already, verified) => {
+    const sameIdentity = resource.name === request.name && resource.host === request.host
+      && resource.identity?.serial === request.identity.serial && resource.identity?.model === request.identity.model;
+    if (verified && !sameIdentity) {
+      // A prior write may still have landed: do not report a contradictory failure for it.
+      if (!already) return null;
+      const local = resource.host === request.host && resource.identity?.serial === request.identity.serial;
+      return { outcome: failed('identity_mismatch', 'the verified device differs from the Registry identity or host', false), facts: local ? [verifiedFact(resource, false, now)] : [] };
+    }
+    return {
+      outcome: { state: 'confirmed', device_id: resource.id, already_enrolled: already },
+      facts: [...(already ? [] : [enrolledFact(resource, now)]), ...(verified ? [verifiedFact(resource, true, now)] : [])],
+    };
+  };
   const mine = requested(requestId, deps);
   if (mine) return complete(mine, false, entry.verified_before_write === true);
   if (entry.legacy_uncertain) return null;
@@ -251,7 +261,8 @@ export async function handle(envelope, deps) {
   }
   const id = envelope.command_id;
   const print = fingerprint(envelope);
-  const correlationKey = `correlation:${envelope.correlationid.toLowerCase()}`;
+  const invalidTime = typeof envelope.time !== 'string' || !RFC3339.test(envelope.time) || !Number.isFinite(Date.parse(envelope.time));
+  const correlationKey = invalidTime ? `invalid:${id.toLowerCase()}` : `correlation:${envelope.correlationid.toLowerCase()}`;
   // Preserve previously installed command-keyed journal outcomes during migration.
   const entries = journal.entries();
   const prior = Object.values(entries).find(stored => stored.command_id?.toLowerCase() === id.toLowerCase() || Object.hasOwn(stored.replies ?? {}, id) || Object.hasOwn(stored.pending_replies ?? {}, id));
@@ -259,8 +270,8 @@ export async function handle(envelope, deps) {
     log(`HUB_ENROLL_CONFLICT ${id}: command_id reused across correlations`);
     return { verdict: 'ack', why: 'command_id reused with another correlation' };
   }
-  const legacy = Object.entries(entries).find(([storedKey, stored]) => !storedKey.startsWith('correlation:') && stored.correlation?.toLowerCase() === envelope.correlationid.toLowerCase());
-  const key = journal.get(correlationKey) ? correlationKey : (legacy?.[0] ?? correlationKey);
+  const legacy = Object.entries(entries).find(([storedKey, stored]) => !storedKey.startsWith('correlation:') && !storedKey.startsWith('invalid:') && stored.correlation?.toLowerCase() === envelope.correlationid.toLowerCase());
+  const key = journal.get(correlationKey) ? correlationKey : (invalidTime ? correlationKey : (legacy?.[0] ?? correlationKey));
   let entry = journal.get(key);
   const existed = entry !== null;
   const reply = data => deps.publish({ type: TYPE, kind: 'reply', data, correlation: envelope.correlationid, causation: id });

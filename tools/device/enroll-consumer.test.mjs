@@ -322,7 +322,7 @@ test('MOBI-60: a second command resumes an ambiguous operation with first reques
     });
     assert.equal((await handle(command(), s.deps)).verdict, 'nak');
     const invalid = command({}, { id: other, command_id: other, time: 'invalid' });
-    assert.equal((await handle(invalid, s.deps)).why, 'invalid_request');
+    assert.equal((await handle(invalid, s.deps)).why, 'failed');
     assert.equal(s.replies().at(-1).data.error.code, 'invalid_request');
     assert.equal(s.writes.length, 0);
     const third = 'c8f1f7d1-2244-4d22-8a01-112233445566';
@@ -349,6 +349,38 @@ test('MOBI-60: failure verifying an existing resource emits a correlated verifie
     assert.equal(fact.correlation, CORR);
     assert.equal(fact.causation, CID);
     assert.doesNotMatch(JSON.stringify(s.published), /private diagnostics/);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 review: invalid first time is isolated across journal restart and a corrected command enrolls', async () => {
+  let fail = true;
+  const s = scratch({ publishFails: message => fail && message.data.state === 'failed' });
+  const other = 'b8f1f7d1-2244-4d22-8a01-112233445566';
+  try {
+    assert.equal((await handle(command({}, { time: 'bad' }), s.deps)).verdict, 'nak');
+    assert.equal(s.writes.length, 0);
+    s.deps.journal = new Journal({ file: join(s.root, 'state/journal.json'), now: s.deps.now });
+    fail = false;
+    assert.equal((await handle(command({}, { time: 'bad' }), s.deps)).why, 'failed');
+    assert.equal((await handle(command({}, { id: other, command_id: other }), s.deps)).why, 'confirmed');
+    assert.deepEqual(s.replies().filter(m => m.data.state !== 'pending').map(m => m.data.state), ['failed', 'confirmed']);
+    assert.equal(s.writes.length, 1);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-60 review: an existing stale model does not earn a success fact or a Registry mutation', async () => {
+  const s = scratch({ verify: async identity => ({ verified: true, details: { model: identity.model, serial: identity.serial }, errors: [] }) });
+  try {
+    await enrollDevice({ name: 'pixel-lab', identity: { model: 'OldModel', serial: SERIAL }, host: 'linux', holder: 'tester', why: 'x', via: 'cli' }, s.context);
+    const before = structuredClone(s.deps.registryList().find(r => r.name === 'pixel-lab'));
+    const count = s.writes.length;
+    assert.equal((await handle(command({ model: 'NewModel' }), s.deps)).why, 'failed');
+    assert.equal(s.replies().at(-1).data.error.code, 'identity_mismatch');
+    assert.deepEqual(s.deps.registryList().find(r => r.name === 'pixel-lab'), before);
+    assert.equal(s.writes.length, count);
+    assert.deepEqual(s.facts().map(f => [f.type, f.data.result]), [['bloodbank.project.device.verified', 'failure']]);
+    assert.equal(s.facts()[0].correlation, CORR);
+    assert.equal(s.facts()[0].causation, CID);
   } finally { s.cleanup(); }
 });
 
