@@ -199,15 +199,16 @@ test('the ios lane builds and checks the store IPA through the hook; a hook that
 import { parseStoreReview, parseStoreState, reviewStates, testflightStep } from './commands/ios.mjs';
 
 // The ios lane's TestFlight step with the app's hooks faked: `state` answers ios.store.state, `fail` names a hook to fail.
-function storeRig({ state = null, fail = null, dryRun = false } = {}) {
+function storeRig({ state = null, fail = null, dryRun = false, attempt = 1, assignFailures = 0 } = {}) {
   const spec = parseManifest(macOnly(m => { if (state !== null) m.ios.store.state = 'node tools/testflight.mjs state'; })).ios;
   const calls = [];
   const logs = [];
-  const runHook = name => { calls.push(name); if (name === fail) throw new Error(`hook ${name} failed (exit 1)`); };
+  const waits = [];
+  const runHook = name => { calls.push(name); if (name === fail || (name === 'ios.store.assign' && assignFailures-- > 0)) throw new Error(`hook ${name} failed (exit 1)`); };
   const runOutput = name => { calls.push(name); if (name === fail) throw new Error(`hook ${name} failed (exit 1)`); return typeof state === 'function' ? state() : `${JSON.stringify(state)}\n`; };
   const store = { status: 'checked', version: '1.2.3', build: '55', uploaded: null, state: null, reason: null };
-  const step = () => testflightStep({ spec, config: { dryRun, cwd: '/tmp' }, store, hooks: {}, log: line => logs.push(line), runHook, runOutput });
-  return { step, calls, logs, store };
+  const step = () => testflightStep({ spec, config: { dryRun, cwd: '/tmp' }, store, hooks: {}, env: { GITHUB_RUN_ATTEMPT: String(attempt) }, sleep: ms => waits.push(ms), log: line => logs.push(line), runHook, runOutput });
+  return { step, calls, logs, store, waits };
 }
 
 test('a build App Store Connect already has is not uploaded again: upload is skipped, assign still runs', () => {
@@ -226,6 +227,38 @@ test('a build App Store Connect does not have is uploaded, then assigned; an app
   const plain = storeRig();
   plain.step();
   assert.deepEqual(plain.calls, ['ios.store.upload', 'ios.store.assign']);
+});
+
+test('a partially successful assignment hook is never repeated by the hub', () => {
+  const spec = parseManifest(macOnly()).ios;
+  const store = { status: 'checked', version: '1.2.3', build: '55' };
+  const writes = [];
+  const runHook = name => {
+    if (name === 'ios.store.assign') {
+      writes.push('group assignment', 'tester invitation');
+      throw new Error('external review failed');
+    }
+  };
+  assert.throws(() => testflightStep({ spec, config: { cwd: '/tmp', dryRun: false }, store, hooks: {}, env: { GITHUB_RUN_ATTEMPT: '1' }, runHook }), /external review failed/);
+  assert.deepEqual(writes, ['group assignment', 'tester invitation']);
+  assert.equal(store.status, 'failed');
+  assert.equal(store.uploaded, 'run');
+});
+
+test('a rerun without a state hook warns by name and still runs the app hooks (the upload hook stays the guard)', () => {
+  const rig = storeRig({ attempt: 2 });
+  rig.step();
+  assert.ok(rig.logs.some(line => /HUB_TESTFLIGHT_NO_STATE_HOOK/.test(line)));
+  assert.deepEqual(rig.calls, ['ios.store.upload', 'ios.store.assign']);
+  const first = storeRig({ attempt: 1 });
+  first.step();
+  assert.ok(!first.logs.some(line => /HUB_TESTFLIGHT_NO_STATE_HOOK/.test(line)));
+  const dry = storeRig({ attempt: 2, dryRun: true });
+  dry.step();
+  assert.deepEqual(dry.calls, []);
+  const known = storeRig({ attempt: 2, state: { present: true, version: '1.2.3', build: '55' } });
+  known.step();
+  assert.deepEqual(known.calls, ['ios.store.state', 'ios.store.assign']);
 });
 
 test('a dry run asks App Store Connect (proving the hook) and never uploads or assigns', () => {

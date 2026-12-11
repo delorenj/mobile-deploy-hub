@@ -188,11 +188,17 @@ export function uploadHookEnvironment(config, env, hooks) {
 // The TestFlight step of the ios lane: ios.store.state (when the app declares it), then, on a real run, upload unless
 // App Store Connect already has the build, then assign. `store` is the receipt's TestFlight record, updated in place so
 // a failure receipt carries how far it got. Returns the receipt's one-line note.
-export function testflightStep({ spec, config, store, storeIpa = null, hooks, uploadHooks = hooks, log = console.log, runHook = storeHooks.run, runOutput = storeHooks.output }) {
+export function testflightStep({ spec, config, store, storeIpa = null, hooks, uploadHooks = hooks, env = process.env, log = console.log, runHook = storeHooks.run, runOutput = storeHooks.output }) {
   const to = groupsLabel(Array.isArray(store.groups) && store.groups.length > 0 ? store.groups : defaultGroups);
   const built = storeIpa ? `the App Store IPA ${storeIpa.version} (${storeIpa.build}) is built and checked; ` : '';
   try {
     let known = null;
+    if (!config.dryRun && !spec.store.state && Number(env.GITHUB_RUN_ATTEMPT) > 1) {
+      // A warning, not a refusal: most reruns follow a failure before upload (disk, handoff, an unreachable iPad), and
+      // refusing them would end autoship's one recovery for every app without the hook. The app's upload hook stays the
+      // guard against a second upload; the hook lets a rerun after a good upload skip it and just assign.
+      log('::warning::HUB_TESTFLIGHT_NO_STATE_HOOK this rerun cannot tell whether an earlier attempt already uploaded the build; the app should declare ios.store.state (README, "Hooks") so a rerun after a good upload skips straight to assign');
+    }
     if (spec.store.state) {
       known = parseStoreState(runOutput('ios.store.state', spec.store.state, { cwd: config.cwd, env: hooks }), { version: store.version, build: store.build });
       store.state = known.state;
@@ -459,7 +465,7 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
       const storeArchive = !config.dryRun && spec.store.archive && readFileSync(join(out, 'hub-receipt-ios-export.json'), 'utf8');
       const storeArtifact = storeIpa ? { sha256: storeIpa.sha256 } : (storeArchive ? JSON.parse(storeArchive).artifacts?.find(item => item.name === spec.store.archive) : null);
       if (!config.dryRun && storeArtifact) config.recoveryEvidence = { path: join(out, 'testflight-upload.json'), bundle: spec.store.bundle ?? spec.bundle, sha256: storeArtifact.sha256 };
-      testflight = testflightStep({ spec, config, store: track.receipt.store, storeIpa, hooks, uploadHooks, log });
+      testflight = testflightStep({ spec, config, store: track.receipt.store, storeIpa, hooks, uploadHooks, env, log });
       notes.push(`TestFlight: ${testflight}`);
       if (storeIpa) log(`HUB_TESTFLIGHT ${config.dryRun ? 'DRY RUN' : 'UPLOADED'} ${storeIpa.bundle} ${storeIpa.version} (${storeIpa.build}) sha256=${short(storeIpa.sha256)}`);
     }
