@@ -4,17 +4,19 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { BUNDLE, UDID, alive, context, fail, guarded, identity, lifetime, plainFile, processes, sameIdentity, stop } from './ipad-safety.mjs';
 import { loadBackup, verifyBackup } from './ipad-tower-save.mjs';
+import { brokerRequest, newInstance, startBroker } from './ipad-wda-broker.mjs';
 
 import { isEntry } from '../ci/lib/entry.mjs';
 function readRunner(ctx, dir) {
   const record = JSON.parse(plainFile(join(dir, 'runner.json')));
-  if (record.format !== 1 || JSON.stringify(record.lease) !== JSON.stringify(ctx.fence.take)
-    || !alive(record.supervisor) || !alive(record.child)) fail('runner is stale or belongs to a different Lease/process lifetime');
+  if (record.format !== 2 || JSON.stringify(record.lease) !== JSON.stringify(ctx.fence.take)
+    || !(ctx.processAlive ?? alive)(record.supervisor) || !(ctx.processAlive ?? alive)(record.child) || record.socket !== join(dir, 'wda.sock')
+    || !/^[0-9a-f]{64}$/.test(record.instance?.key ?? '') || !/^\d+$/.test(record.instance?.monotonic ?? '')) fail('runner is stale or belongs to a different Lease/process lifetime');
   const url = new URL(record.url);
   if (url.protocol !== 'http:' || url.port !== '8100' || url.username || url.password || url.pathname !== '/' || url.search || url.hash) fail('invalid runner URL');
   return record;
 }
-function runnerFence(ctx, dir) {
+export function runnerFence(ctx, dir) {
   let original;
   return { check: () => {
     ctx.fence.check();
@@ -24,19 +26,13 @@ function runnerFence(ctx, dir) {
     return current;
   } };
 }
-export async function wda(ctx, runner, path, body, signal, onReply = () => {}) {
+export async function wda(ctx, runner, path, body, signal) {
   signal.throwIfAborted(); ctx.fence.check();
-  const response = await ctx.request(`${runner.url.replace(/\/$/, '')}${path}`, {
-    method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json' },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]), redirect: 'error',
-  });
+  const response = await (ctx.brokerRequest ?? brokerRequest)(runner, path, body === undefined ? 'GET' : 'POST', body, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
   if (!response.ok) fail(`WDA HTTP ${response.status}: ${path}`);
   const doc = await response.json();
   if (!doc || !Object.hasOwn(doc, 'value') || (doc.status !== undefined && doc.status !== 0) || doc.value?.error) fail(`WDA failed ${path}: ${doc?.value?.error ?? 'invalid response'}`);
-  // Record successful creation before any post-response fence can refuse it.
-  // This local receipt preserves recovery evidence, never extends authority.
-  onReply(doc);
+  // Successful session creation is journaled by the supervisor before reply.
   signal.throwIfAborted(); ctx.fence.check();
   return doc;
 }
@@ -66,7 +62,7 @@ const point = value => { const n = Number(value); if (!/^[0-9]+$/.test(value) ||
 export async function wdaMain(args, options = {}) {
   const [action, stateDir, ...rest] = args;
   if (!['runner', 'launch', 'shot', 'tap', 'drag', 'end'].includes(action) || !stateDir) fail('usage: ipad-wda.mjs runner|launch|shot|tap|drag|end PRIVATE_STATE_DIR ... (see docs/ipad-touch-wda.md)');
-  let ctx = context(options);
+  let ctx = { ...context(options), ...(options.brokerRequest ? { brokerRequest: options.brokerRequest } : {}), ...(options.processAlive ? { processAlive: options.processAlive } : {}) };
   const dir = resolve(stateDir);
   if (action === 'runner') {
     const [backupPath, project, derived, ...extra] = rest;
@@ -80,6 +76,28 @@ export async function wdaMain(args, options = {}) {
       const supervisor = { pid: process.pid, start: lifetime(process.pid) };
       if (!supervisor.start) fail('cannot fence supervisor process lifetime');
       const log = join(dir, 'runner.log');
+      const instance = newInstance();
+      const socket = join(dir, 'wda.sock');
+      let record;
+      let creationStarted = false;
+      const broker = await startBroker({ socketPath: socket, instance, signal, request: ctx.request,
+        validateRequest: msg => {
+          if (msg.path === '/session' && msg.method === 'POST') {
+            if (creationStarted || Object.keys(JSON.parse(plainFile(join(dir, 'session.json')))).length) fail('session creation slot already used');
+            creationStarted = true;
+          }
+        },
+        fence: { check: () => { ctx.fence.check(); if (!record || JSON.stringify(readRunner(ctx, dir)) !== JSON.stringify(record)) fail('runner changed during operation'); } },
+        getRunner: () => record,
+        onCreated: (reply, runner) => {
+          const id = reply.sessionId ?? reply.value?.sessionId;
+          if (typeof id !== 'string' || !/^[A-Za-z0-9-]{1,128}$/.test(id)) fail('WDA did not create a valid session');
+          const sessionPath = join(dir, 'session.json');
+          const prior = JSON.parse(plainFile(sessionPath));
+          if (Object.keys(prior).length) fail('session slot is not reserved for creation');
+          writeFileSync(sessionPath, `${JSON.stringify({ id, cleanup_only: true, lease: runner.lease, supervisor: runner.supervisor, child: runner.child, instance: runner.instance, created_at: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 });
+        },
+      });
       let logTail = '';
       let published = false;
       try {
@@ -92,7 +110,8 @@ export async function wdaMain(args, options = {}) {
             if (!published && match) {
               const start = lifetime(child.pid);
               if (!start) fail('cannot fence runner process lifetime');
-              writeFileSync(join(dir, 'runner.json'), `${JSON.stringify({ format: 1, lease: ctx.fence.take, supervisor, child: { pid: child.pid, start }, url: match[1], backup: resolve(backupPath), digest: backup.digest })}\n`, { flag: 'wx', mode: 0o600 });
+              record = { format: 2, lease: ctx.fence.take, supervisor, child: { pid: child.pid, start }, instance, socket, url: match[1], backup: resolve(backupPath), digest: backup.digest };
+              writeFileSync(join(dir, 'runner.json'), `${JSON.stringify(record)}\n`, { flag: 'wx', mode: 0o600 });
               readRunner(ctx, dir);
               published = true;
               console.log(`RUNNER READY: ${dir} (keep this supervisor in foreground; Ctrl-C stops its exact process group)`);
@@ -101,6 +120,8 @@ export async function wdaMain(args, options = {}) {
         });
         fail('WDA runner exited; session no longer usable');
       } finally {
+        broker.close();
+        rmSync(socket, { force: true });
         // Keep the private identity receipt; without its live runner it grants no authority.
         rmSync(join(dir, 'runner.json'), { force: true });
       }
@@ -121,30 +142,27 @@ export async function wdaMain(args, options = {}) {
       sameIdentity(backup.journal.identity, await identity(ctx, signal));
       await stop(ctx, backup.journal.identity, signal);
       await verifyBackup(ctx, backup, signal);
-      let cleanup;
-      await wda(ctx, runner, '/session', { capabilities: { alwaysMatch: { bundleId: BUNDLE, shouldWaitForQuiescence: false } } }, signal, reply => {
-        const id = reply.sessionId ?? reply.value?.sessionId;
-        if (typeof id !== 'string' || !/^[A-Za-z0-9-]{1,128}$/.test(id)) fail('WDA did not create a valid session');
-        // This receipt grants DELETE only until all fresh-session checks succeed.
-        cleanup = { id, cleanup_only: true, lease: runner.lease, supervisor: runner.supervisor, child: runner.child, created_at: new Date().toISOString() };
-        writeFileSync(sessionPath, `${JSON.stringify(cleanup, null, 2)}\n`, { mode: 0o600 });
-      });
+      await wda(ctx, runner, '/session', { capabilities: { alwaysMatch: { bundleId: BUNDLE, shouldWaitForQuiescence: false } } }, signal);
+      const cleanup = JSON.parse(plainFile(sessionPath));
+      if (!cleanup.cleanup_only || !/^[A-Za-z0-9-]{1,128}$/.test(cleanup.id ?? '')) fail('missing cleanup receipt');
       const rows = await processes(ctx, backup.journal.identity, signal);
       if (rows.length !== 1) fail('fresh launch has no unique installed target process');
       const session = { ...cleanup, cleanup_only: false, identity: backup.journal.identity, pid: rows[0].processIdentifier };
       await foreground(ctx, runner, session, signal);
       await screenshot(ctx, runner, session, resolve(out), signal);
       writeFileSync(sessionPath, `${JSON.stringify(session, null, 2)}\n`, { mode: 0o600 });
-      console.log(`FRESH INSTALLED IDENTITY: ${JSON.stringify(session)}`);
+      const { instance: _privateInstance, ...displaySession } = session;
+      console.log(`FRESH INSTALLED IDENTITY: ${JSON.stringify(displaySession)}`);
       return;
     }
     const session = JSON.parse(plainFile(sessionPath));
     if (session.ended === true || JSON.stringify(session.lease) !== JSON.stringify(runner.lease) || JSON.stringify(session.supervisor) !== JSON.stringify(runner.supervisor)
-      || JSON.stringify(session.child) !== JSON.stringify(runner.child) || !/^[A-Za-z0-9-]{1,128}$/.test(session.id)) fail('session is stale or not owned by this runner');
+      || JSON.stringify(session.child) !== JSON.stringify(runner.child) || JSON.stringify(session.instance) !== JSON.stringify(runner.instance) || !/^[A-Za-z0-9-]{1,128}$/.test(session.id)) fail('session is stale or not owned by this runner');
     if (action === 'end') {
       if (rest.length) fail('end STATE');
-      const response = await ctx.request(`${runner.url.replace(/\/$/, '')}/session/${session.id}`, { method: 'DELETE', signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]), redirect: 'error' });
+      const response = await (ctx.brokerRequest ?? brokerRequest)(runner, `/session/${session.id}`, 'DELETE', undefined, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
       const doc = await response.json();
+      signal.throwIfAborted(); ctx.fence.check();
       if (!response.ok || !Object.hasOwn(doc, 'value') || doc.value?.error || (doc.status !== undefined && doc.status !== 0)) fail('WDA session deletion failed');
       writeFileSync(sessionPath, `${JSON.stringify({ ...session, ended: true })}\n`, { mode: 0o600 });
       return;

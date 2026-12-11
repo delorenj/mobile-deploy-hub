@@ -1,11 +1,12 @@
 // Safety boundaries shared only by the physical-iPad save and WDA helpers.
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { lstatSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { liveLease, localHost, lockDir, processStart, sameHost } from '../ci/lib/lock.mjs';
 import { sleep } from '../ci/lib/pause.mjs';
+import { macObservation } from './ipad-process-identity.mjs';
 
 export const UDID = '00008112-000138390CFB401E';
 export const BUNDLE = 'io.lasertoast.tolt';
@@ -13,21 +14,24 @@ export const FILES = Object.freeze(['progress.json', 'discovery-identity.json', 
 export const fail = message => { throw new Error(message); };
 export const json = path => JSON.parse(readFileSync(path, 'utf8'));
 export const plainFile = path => { if (!lstatSync(path).isFile()) fail(`not a regular file: ${path}`); return readFileSync(path); };
-export const lifetime = pid => Number.isSafeInteger(pid) && pid > 0 ? processStart(pid) : null;
-// A zombie still has its original start time until reaped. Refuse unknown states
-// as well as dead ones; a matching PID/start alone cannot authorize device input.
-export function alive(record) {
+export const lifetime = (pid, { platform = process.platform, observe = macObservation } = {}) => {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (platform === 'darwin') { const p = observe(pid); return p && [1, 2, 3, 4].includes(p.status) ? p.start : null; }
+  return processStart(pid);
+};
+// On macOS status and microsecond start come from one proc_pidinfo snapshot.
+// SRUN/SIDL/SSLEEP/SSTOP are live; SZOMB and unknown states fail closed.
+export function alive(record, { platform = process.platform, observe = macObservation } = {}) {
   if (!Number.isSafeInteger(record?.pid) || record.pid <= 0 || typeof record.start !== 'string') return false;
+  if (platform === 'darwin') {
+    const p = observe(record.pid);
+    return !!p && [1, 2, 3, 4].includes(p.status) && p.start === record.start && /^mac:[1-9][0-9]*:(?:0|[1-9][0-9]{0,5})$/.test(record.start);
+  }
   try {
     const stat = readFileSync(`/proc/${record.pid}/stat`, 'utf8');
     const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
     return /^[RSDI]$/.test(fields[0]) && fields[19] === record.start;
-  } catch { if (process.platform === 'linux') return false; }
-  // One ps inquiry binds state and start to the same observation on macOS.
-  // processStart alone reports the old start for an unreaped zombie.
-  const result = spawnSync('ps', ['-o', 'stat=', '-o', 'lstart=', '-p', String(record.pid)], { encoding: 'utf8', timeout: 5000, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } });
-  const match = result.stdout?.trim().match(/^([^\s]+)\s+(.+)$/);
-  return !result.error && result.status === 0 && !!match && /^[RSDIU]/.test(match[1]) && `ps:${match[2]}` === record.start;
+  } catch { return false; }
 }
 
 export function leaseFence({ env = process.env, platform = process.platform, now = Date.now } = {}) {
