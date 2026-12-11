@@ -10,7 +10,7 @@ const repo = 'example/app', sha = 'a'.repeat(40), commitSha = sha;
 const app = { slug: 'app', auto_ship: { enabled: true, quiet_minutes: 20, min_interval_minutes: 60 } };
 const date = '2026-12-10T10:00:00Z';
 const entry = (message = 'feat: code') => ({ sha: commitSha, commit: { message, committer: { date } } });
-const comparison = () => ({ status: 'ahead', total_commits: 1, head_commit: { sha }, commits: [entry()] });
+const comparison = () => ({ status: 'ahead', total_commits: 1, base_commit: { sha: 'b'.repeat(40) }, merge_base_commit: { sha: 'b'.repeat(40) }, commits: [entry()] });
 
 // The subprocess is a fixture, not a GitHub client. It applies the exact requested --jq before emitting stdout.
 function fixture(responses, fn) {
@@ -19,7 +19,7 @@ function fixture(responses, fn) {
   try {
     writeFileSync(join(dir, 'responses.json'), JSON.stringify(responses));
     const executable = join(dir, 'gh');
-    writeFileSync(executable, `#!${process.execPath}\nconst fs = require('node:fs');\nconst { spawnSync } = require('node:child_process');\nconst args = process.argv.slice(2);\nconst data = JSON.parse(fs.readFileSync(process.env.AUTOSHIP_FIXTURE, 'utf8'));\nconst value = data[args[1]];\nif (value === undefined) { console.error('unexpected endpoint ' + args[1]); process.exit(2); }\nconst input = JSON.stringify(value);\nif (args[2] === '--jq') { const p = spawnSync('/usr/bin/jq', ['-c', args[3]], { input, encoding: 'utf8', maxBuffer: 20_000_000 }); if (p.status !== 0) { console.error(p.stderr); process.exit(2); } process.stdout.write(p.stdout); } else process.stdout.write(input);\n`);
+    writeFileSync(executable, `#!${process.execPath}\nconst fs = require('node:fs');\nconst { spawnSync } = require('node:child_process');\nconst args = process.argv.slice(2);\nconst data = JSON.parse(fs.readFileSync(process.env.AUTOSHIP_FIXTURE, 'utf8'));\nconst value = data[args[1]];\nif (value === undefined) { console.error('unexpected endpoint ' + args[1]); process.exit(2); }\nconst input = JSON.stringify(value.body ?? value);\nconst i = args.indexOf('--jq');\nif (args.includes('--include')) process.stdout.write(value.headers ?? 'HTTP/2.0 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n');\nif (i >= 0) { const p = spawnSync('/usr/bin/jq', ['-c', args[i+1]], { input, encoding: 'utf8', maxBuffer: 20_000_000 }); if (p.status !== 0) { console.error(p.stderr); process.exit(2); } process.stdout.write(p.stdout); } else process.stdout.write(input);\n`);
     chmodSync(executable, 0o700);
     process.env.PATH = `${dir}:${prior}`;
     process.env.AUTOSHIP_FIXTURE = join(dir, 'responses.json');
@@ -32,7 +32,13 @@ function fixture(responses, fn) {
 }
 function responses({ history = comparison(), pages = [[{ filename: 'src/a.js', status: 'modified' }]] } = {}) {
   const data = { [`repos/${repo}/tags?per_page=100`]: [{ name: 'v1.0.0' }], [`repos/${repo}/compare/v1.0.0...${sha}?per_page=100`]: history };
-  pages.forEach((files, i) => { data[`repos/${repo}/commits/${commitSha}?per_page=100&page=${i + 1}`] = { sha: commitSha, files }; });
+  const expanded = pages.map(files => Array.isArray(files) ? files.map(file => ({ additions: 0, deletions: 0, changes: 0, ...file })) : files);
+  const additions = expanded.flat().reduce((n, file) => n + (file?.additions ?? 0), 0);
+  const deletions = expanded.flat().reduce((n, file) => n + (file?.deletions ?? 0), 0);
+  expanded.forEach((files, i) => {
+    const next = i + 1 < pages.length ? `Link: <https://api.github.com/repos/${repo}/commits/${commitSha}?per_page=100&page=${i + 2}>; rel="next"\r\n` : '';
+    data[`repos/${repo}/commits/${commitSha}?per_page=100&page=${i + 1}`] = { headers: `HTTP/2.0 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n${next}\r\n`, body: { sha: commitSha, stats: { additions, deletions, total: additions + deletions }, files } };
+  });
   return data;
 }
 
@@ -72,6 +78,46 @@ test('missing or malformed history and file evidence fails closed', () => {
     responses({ pages: [Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${i}.md`, status: 'modified' }))] }),
   ];
   for (const data of cases) fixture(data, () => assert.throws(() => inspectRemote(repo, app, sha)));
+});
+
+test('HTTP continuation, stable stats and per-file totals prove file evidence', () => {
+  const key = `repos/${repo}/commits/${commitSha}?per_page=100&page=1`;
+  const missingHeaders = responses();
+  missingHeaders[key].headers = '';
+  const contradictoryEmpty = responses({ pages: [[]] });
+  contradictoryEmpty[key].body.stats = { additions: 123, deletions: 0, total: 123 };
+  const shortMissingSource = responses({ pages: [[{ filename: 'docs/a.md', status: 'modified', additions: 1, changes: 1 }]] });
+  shortMissingSource[key].body.stats = { additions: 2, deletions: 0, total: 2 };
+  const shortWithNext = responses({ pages: [[{ filename: 'docs/a.md', status: 'modified' }], [{ filename: 'src/a.js', status: 'modified' }]] });
+  const changedStats = structuredClone(shortWithNext);
+  changedStats[`repos/${repo}/commits/${commitSha}?per_page=100&page=2`].body.stats = { additions: 1, deletions: 0, total: 1 };
+  const badNext = structuredClone(shortWithNext);
+  badNext[key].headers = badNext[key].headers.replace('page=2', 'page=3');
+  for (const data of [missingHeaders, contradictoryEmpty, shortMissingSource, changedStats, badNext]) fixture(data, () => assert.throws(() => inspectRemote(repo, app, sha)));
+  fixture(shortWithNext, () => assert.deepEqual(inspectRemote(repo, app, sha)[0].files, ['docs/a.md', 'src/a.js']));
+  fixture(responses({ pages: [[]] }), () => assert.deepEqual(inspectRemote(repo, app, sha)[0].files, []));
+  fixture(responses({ pages: [[{ filename: 'assets/a.bin', status: 'added' }]] }), () => assert.deepEqual(inspectRemote(repo, app, sha)[0].files, ['assets/a.bin']));
+});
+
+test('identical comparisons prove requested identity and invalid dates fail closed', () => {
+  const same = { status: 'identical', total_commits: 0, commits: [], base_commit: { sha }, merge_base_commit: { sha } };
+  fixture(responses({ history: same }), () => assert.deepEqual(inspectRemote(repo, app, sha), []));
+  for (const history of [
+    { ...same, base_commit: { sha: 'b'.repeat(40) }, merge_base_commit: { sha: 'b'.repeat(40) } },
+    { ...same, merge_base_commit: null },
+    { ...comparison(), merge_base_commit: { sha } },
+    { ...comparison(), commits: [{ ...entry(), commit: { ...entry().commit, committer: { date: '2026-02-30T10:00:00Z' } } }] },
+    { ...comparison(), commits: [{ ...entry(), commit: { ...entry().commit, committer: { date: 123 } } }] },
+  ]) fixture(responses({ history }), () => assert.throws(() => inspectRemote(repo, app, sha)));
+  const leap = { ...comparison(), commits: [{ ...entry(), commit: { ...entry().commit, committer: { date: '2024-02-29T10:00:00Z' } } }] };
+  fixture(responses({ history: leap }), () => assert.equal(inspectRemote(repo, app, sha)[0].date, '2024-02-29T10:00:00Z'));
+});
+
+test('large message bodies are dropped, oversized first lines refuse rather than buffer or qualify', () => {
+  const body = `feat: code\n${'x'.repeat(3_000_000)}`;
+  const oversized = 'x'.repeat(3_000_000);
+  fixture(responses({ history: { ...comparison(), commits: [entry(body)] } }), () => assert.equal(inspectRemote(repo, app, sha)[0].message, 'feat: code'));
+  fixture(responses({ history: { ...comparison(), commits: [entry(oversized)] } }), () => assert.throws(() => inspectRemote(repo, app, sha), /oversized/));
 });
 
 test('actual inspection drives docs, release, source and duplicate decisions without real dispatch', async () => {
