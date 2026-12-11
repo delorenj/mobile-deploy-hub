@@ -6,7 +6,7 @@ import { inspectApple } from '../lib/store-review.mjs';
 // No production submission command exists; the state-machine module is a fixture-backed checkpoint.
 export async function storeInspect(config, { env = process.env, reader, log = console.log } = {}) {
   const { policy } = loadPolicy();
-  if (!config.dryRun || config.play || config.testflight || config.platform === 'android') throw new Error('HUB_STORE_REVIEW_REFUSED inspect requires dry run, iOS, and no deploy lanes');
+  if (!config.dryRun || config.play || config.playListing || config.playReadback || config.testflight || config.platform === 'android') throw new Error('HUB_STORE_REVIEW_REFUSED inspect requires dry run, iOS, and no deploy lanes');
   const { app } = checkRun({ policy, config, env, read: callerReader(config, env) });
   if (!app.ios) throw new Error('HUB_STORE_REVIEW_REFUSED app has no iOS policy');
   const bundle = app.ios.store_bundle ?? app.ios.bundle;
