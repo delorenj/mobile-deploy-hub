@@ -170,6 +170,39 @@ async function gateFixture({ manifest = towerManifest(), caller = template, repo
   return { root, app, env, configure, s3, logs, deps, outputs, cleanup: () => rm(root, { recursive: true, force: true }) };
 }
 
+test('Play track reaches the gate through the workflow and composite action before plan can run', () => {
+  const workflow = readFileSync(join(repoRoot, '.github/workflows/mobile-deploy.yml'), 'utf8');
+  const gateJob = workflow.split('\n  gate:\n')[1].split('\n  preflight-ios:\n')[0];
+  const planJob = workflow.split('\n  plan:\n')[1].split('\n  android:\n')[0];
+  const action = readFileSync(join(repoRoot, 'actions/hub/action.yml'), 'utf8');
+  assert.match(gateJob, /command: gate[\s\S]*?play: \$\{\{ inputs\.play \}\}[\s\S]*?track: \$\{\{ inputs\.track \}\}/);
+  assert.match(planJob, /needs: \[gate, preflight-ios\]/);
+  assert.match(planJob, /needs\.gate\.result == 'success'/);
+  assert.match(planJob, /track: \$\{\{ inputs\.track \}\}/);
+  assert.match(action, /HUB_TRACK: \$\{\{ inputs\.track \}\}/);
+});
+
+test('Play tracks are enforced by the real gate before probes or a bump, with explicit production opt-in', async () => {
+  const f = await gateFixture();
+  try {
+    for (const dry of ['true', 'false']) {
+      let reads = 0;
+      await assert.rejects(gate(f.configure(['--play', 'true', '--track', 'production', '--dry-run', dry]), f.deps({ fetchImpl: async () => { reads++; throw new Error('unexpected network'); } })), /HUB_GATE_REFUSED play track: .*production.*policy allows internal.*Nothing was spent/);
+      assert.equal(reads, 0);
+      assert.deepEqual(f.s3.writes, []);
+      assert.equal(existsSync(join(f.root, 'locks/adb.reservations')), false);
+    }
+    await gate(f.configure(['--play', 'true']), f.deps());
+    const custom = JSON.parse(readFileSync(policyFile, 'utf8'));
+    custom.apps[f.env.GITHUB_REPOSITORY].android.play_tracks = ['internal', 'production'];
+    const policyPath = join(f.root, 'policy.json');
+    await writeFile(policyPath, JSON.stringify(custom));
+    await gate(f.configure(['--play', 'true', '--track', 'production']), f.deps({ policyFile: policyPath }));
+    await assert.rejects(gate(f.configure(['--play', 'true', '--track', 'beta']), f.deps({ policyFile: policyPath })), /HUB_GATE_REFUSED play track: .*beta.*internal, production/);
+    await gate(f.configure(['--play', 'false', '--track', 'production']), f.deps());
+  } finally { await f.cleanup(); }
+});
+
 test('the gate passes a well-formed run and reads the state of things: metered Mac, away S26, S3 probe put and removed', async () => {
   const f = await gateFixture();
   try {

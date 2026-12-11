@@ -144,6 +144,10 @@ function androidStore(where, android) {
   if (android.store_upload_sha256 === android.signer_sha256) fail(`${where}.store_upload_sha256 is the device signer: the Play upload key is a different key from the sideload one`);
 }
 
+// Play track policy defaults to internal for an app without an explicit allowlist.
+export const defaultPlayTracks = Object.freeze(['internal']);
+export const playTracksOf = app => app?.android?.play_tracks ?? defaultPlayTracks;
+
 // Where the Play upload goes and what its bundle is held to: the policy's store package and upload certificate, else the
 // device package (nothing pinned about the signer). `app` may be null for a repository the policy does not list (a local
 // run); the manifest's own package then stands in.
@@ -202,7 +206,11 @@ export function parsePolicy(source) {
     if (slugs.has(app.slug)) fail(`apps: slug ${app.slug} is used twice`);
     slugs.add(app.slug);
     if (app.lanes.includes('android')) {
-      exact(`apps.${repo}.android`, app.android, ['package', 'signer_sha256'], ['editions', 'public', 'store_package', 'store_upload_sha256', 'target']);
+      exact(`apps.${repo}.android`, app.android, ['package', 'signer_sha256'], ['editions', 'public', 'store_package', 'store_upload_sha256', 'target', 'play_tracks']);
+      if ('play_tracks' in app.android) {
+        const tracks = app.android.play_tracks;
+        if (!Array.isArray(tracks) || tracks.length === 0 || tracks.some(track => typeof track !== 'string' || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(track)) || new Set(tracks).size !== tracks.length) fail(`apps.${repo}.android.play_tracks must list unique Play track names (letters, digits, underscore or hyphen)`);
+      }
       if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(app.android.package ?? '')) fail(`apps.${repo}.android.package must be an Android package name`);
       if (!/^[0-9a-f]{64}$/.test(app.android.signer_sha256 ?? '')) fail(`apps.${repo}.android.signer_sha256 must be the lowercase sha256 of the signing certificate`);
       if ('editions' in app.android) androidEditions(`apps.${repo}.android.editions`, app.android);

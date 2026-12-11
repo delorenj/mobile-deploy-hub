@@ -144,6 +144,7 @@ jobs:
           bump: ${{ inputs.bump }}
           testflight: ${{ inputs.testflight }}
           play: ${{ inputs.play }}
+          track: ${{ inputs.track }}
           channel: ${{ inputs.android_channel }}
           build: ${{ inputs.build }}
           dry_run: ${{ inputs.dry_run }}
