@@ -30,7 +30,7 @@
 // gate) and on SIGINT, SIGTERM and SIGHUP (after the gate's whole process group has stopped), each time with a lease on our
 // own commit, so a release never deletes a lock someone else took over; a lock it could not drop is said (RELEASE_LOCK_LEFT).
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, existsSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, existsSync, readFileSync, readlinkSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -140,8 +140,8 @@ export const tagArgs = (tag, commit, message, { force = false } = {}) => ['tag',
 // A git runner in one directory: `{ ok, out, err }`; it throws on failure unless allowFail. `timeout` (ms) bounds one call
 // (a hung credential helper or push hook must not hold a release, or its signal handler, forever).
 export function gitIn(cwd, env = process.env) {
-  return (args, { allowFail = false, timeout = undefined } = {}) => {
-    const result = spawnSync('git', args, { cwd, env, encoding: 'utf8', timeout });
+  return (args, { allowFail = false, timeout = undefined, config = [] } = {}) => {
+    const result = spawnSync('git', [...config.flatMap(item => ['-c', item]), ...args], { cwd, env, encoding: 'utf8', timeout });
     if (!allowFail && (result.error || result.status !== 0)) throw new Error(`git ${args.slice(0, 3).join(' ')} failed: ${(result.stderr || result.error?.message || '').trim().slice(-400)}`);
     return { ok: result.status === 0, out: (result.stdout ?? '').trim(), err: (result.stderr || result.error?.message || '').trim() };
   };
@@ -356,18 +356,18 @@ export async function release(version, { log = console.log, dryRuns = true, take
   if (!/^\d+\.\d+\.\d+$/.test(version ?? '')) throw new Error('usage: mise run release -- X.Y.Z [--take-lock] [--no-dry-runs]');
   heldReleaseLock = acquireReleaseLock({ version: `v${version}`, log, takeLock });
   const lock = heldReleaseLock;
-  try {
-    return await releaseLocked(version, { log, dryRuns, lock });
-  } finally {
+  try { return await releaseLocked(version, { log, dryRuns, lock }); }
+  finally {
     if (!releaseReleaseLock(lock, { log })) console.error(`::warning::the release lock ${lock.sha.slice(0, 8)} is still on origin; the next release will be refused until it is dropped (see RELEASE_LOCK_LEFT above)`);
     heldReleaseLock = null;
   }
 }
 
-// Run the gate in its own process group, so an interrupted release can stop all of it (mise and every test it started).
-function runGate(command = 'mise', args = ['run', 'check']) {
+// Run candidate code in a fresh process group. The parent owns the remote lock and stops
+// the whole group on interruption, so the child never assumes or releases lock ownership.
+function runGate(command = 'mise', args = ['run', 'check'], { detached = true } = {}) {
   return new Promise(done => {
-    gateChild = spawn(command, args, { cwd: hubRoot, stdio: 'inherit', detached: true });
+    gateChild = spawn(command, args, { cwd: hubRoot, stdio: 'inherit', detached });
     gateChild.on('error', () => { gateChild = null; done(1); }).on('close', status => { gateChild = null; done(status); });
   });
 }
@@ -385,10 +385,47 @@ export async function stopGate(child = gateChild, graceMs = 15_000) {
   if (first === 'timeout') { group('SIGKILL'); const last = wait(2_000); await Promise.race([gone, last.done]); last.clear(); }
 }
 
+// Git invokes pre-push after receiving the remote advertisement and before sending updates.
+// Its stdin is the actual proposed update set; an already-identical tag is omitted. A chained
+// guard refuses unless both exact changes are present, then invokes the configured original hook.
+// Git's receive-pack atomic transaction checks the advertised old OIDs again under server locks.
+export function pairedAtomicPush({ tag, commit, base, run = git, root = hubRoot }) {
+  const effective = run(['rev-parse', '--git-path', 'hooks/pre-push']).out;
+  const hook = resolve(root, effective);
+  const dir = mkdtempSync(join(tmpdir(), 'hub-paired-push-'));
+  const guard = join(dir, 'pre-push');
+  const body = `#!/usr/bin/env node\n` + `
+const fs = require('node:fs');
+const cp = require('node:child_process');
+const input = fs.readFileSync(0, 'utf8');
+const tag = ${JSON.stringify(`refs/tags/${tag}`)};
+const base = ${JSON.stringify(base)};
+const commit = ${JSON.stringify(commit)};
+const expectedTag = ${JSON.stringify(run(['rev-parse', `refs/tags/${tag}`]).out)};
+const rows = input.trim().split('\\n').filter(Boolean).map(s => s.split(/\\s+/));
+const main = rows.filter(r => r[2] === 'refs/heads/main');
+const tags = rows.filter(r => r[2] === tag);
+const zero = x => /^0+$/.test(x ?? '');
+if (rows.length !== 2 || main.length !== 1 || tags.length !== 1 || main[0][1] !== commit || main[0][3] !== base || tags[0][1] !== expectedTag || !zero(tags[0][3])) {
+  console.error('RELEASE_PAIR_REFUSED push did not propose both the checked main update and absent tag creation; inspect origin and retry');
+  process.exit(1);
+}
+const hook = ${JSON.stringify(hook)};
+try { fs.accessSync(hook, fs.constants.X_OK); } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') process.exit(0); console.error('RELEASE_PAIR_REFUSED cannot execute configured pre-push hook:', e.message); process.exit(1); }
+const result = cp.spawnSync(hook, process.argv.slice(2), { input, stdio: ['pipe', 'inherit', 'inherit'], env: process.env });
+if (result.error) console.error('RELEASE_PAIR_REFUSED configured pre-push hook failed:', result.error.message);
+process.exit(result.status === 0 ? 0 : 1);
+`;
+  writeFileSync(guard, body); chmodSync(guard, 0o700);
+  try {
+    return run(['push', '-q', '--atomic', `--force-with-lease=refs/heads/main:${base}`, `--force-with-lease=refs/tags/${tag}:`, 'origin', `${commit}:refs/heads/main`, `refs/tags/${tag}:refs/tags/${tag}`], { allowFail: true, config: [`core.hooksPath=${dir}`] });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
 // Prepare, validate and publish a candidate. Each retry re-runs every gate against the new exact HEAD.
 // A failed atomic push is retried only after proving that main advanced and the tag is still absent;
 // any ambiguous publication, tag conflict, rewind or unrelated rejection requires operator inspection.
-export async function publishReleaseCandidate({ tag, lock, run = git, root = hubRoot, log = console.log, check, maxAttempts = 3 }) {
+export async function publishReleaseCandidate({ tag, lock, run = git, root = hubRoot, log = console.log, check, maxAttempts = 3, resume = null, afterMerge = () => {} }) {
   const head = () => run(['rev-parse', 'HEAD']).out;
   const clean = () => run(['status', '--porcelain']).out === '';
   const fetchMain = () => run(['fetch', '-q', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main']);
@@ -396,10 +433,11 @@ export async function publishReleaseCandidate({ tag, lock, run = git, root = hub
   const ancestor = (a, b) => run(['merge-base', '--is-ancestor', a, b], { allowFail: true }).ok;
   const workflow = resolve(root, '.github/workflows/mobile-deploy.yml');
   const notesFile = resolve(root, 'docs/hub-releases.md');
-  let base = remoteMain();
-  if (head() !== base || !clean()) throw new Error('release candidate requires a clean main equal to origin/main; inspect and reconcile the checkout');
+  let base = resume?.base ?? remoteMain();
+  const start = resume?.attempt ?? 1;
+  if (!Number.isInteger(start) || start < 1 || start > maxAttempts || !clean() || (resume ? !ancestor(base, head()) : head() !== base)) throw new Error('release candidate requires a clean main descended from the expected origin/main; inspect and reconcile the checkout');
   if (remoteTag(tag, run) || run(['show-ref', '--verify', '--quiet', `refs/tags/${tag}`], { allowFail: true }).ok) throw new Error(`${tag} already exists locally or on origin; choose a new version and inspect the existing tag`);
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  for (let attempt = start; attempt <= maxAttempts; attempt++) {
     const text = readFileSync(workflow, 'utf8');
     const flipped = flipInnerRefs(text, tag);
     if (flipped !== text) {
@@ -429,7 +467,7 @@ export async function publishReleaseCandidate({ tag, lock, run = git, root = hub
       assertLockHeld(lock, `pushing main and ${tag}`, run);
       // The lease requires precisely the checked base, including against a remote rewind. Since base is
       // proven an ancestor of commit above, this guarded update cannot overwrite remote history.
-      const pushed = run(['push', '-q', '--atomic', `--force-with-lease=refs/heads/main:${base}`, `--force-with-lease=refs/tags/${tag}:`, 'origin', `${commit}:refs/heads/main`, `refs/tags/${tag}:refs/tags/${tag}`], { allowFail: true });
+      const pushed = pairedAtomicPush({ tag, commit, base, run, root });
       if (pushed.ok) { log(`RELEASE_TAGGED ${tag} at ${commit.slice(0, 8)}`); return { commit, previous, notes, rollback }; }
       // A lost response may mean success. Do not delete or retry a tag that appeared remotely.
       if (remoteTag(tag, run)) throw new Error(`atomic push failed or its outcome is unknown and ${tag} exists on origin; inspect main and the tag before any recovery: ${pushed.err}`);
@@ -444,9 +482,66 @@ export async function publishReleaseCandidate({ tag, lock, run = git, root = hub
     const merged = run(['-c', 'core.editor=true', 'merge', '--no-edit', current], { allowFail: true });
     if (!merged.ok) throw new Error(`cannot merge origin/main into the release candidate: ${merged.err}. Resolve the conflict manually or run git merge --abort, then reconcile and rerun; no tag was published`);
     base = current;
+    await afterMerge({ base, attempt: attempt + 1, commit: head() });
   }
   throw new Error('release attempts exhausted');
 }
+
+const candidateProtocol = 'mobile-deploy-hub-release-candidate-v1';
+function assertCandidate(commit, lock) {
+  assertLockHeld(lock, 'candidate continuation');
+  if (git(['rev-parse', 'HEAD']).out !== commit || git(['status', '--porcelain']).out !== '') throw new Error('candidate changed before continuation; inspect the checkout and remote refs');
+}
+
+// Invoked in a fresh process whose entire module graph was loaded from the candidate tree.
+// Nested checks remain in its process group so the lock-owning parent can stop them together.
+export async function candidateCheck({ commit, lock, dryRuns, nested = false }) {
+  assertCandidate(commit, lock);
+  if (!dryRuns && strictCompletion(loadPolicy().policy)) throw new Error('strict completion requires release dry runs; rerun without --no-dry-runs');
+  for (const [name, command, args] of [
+    ['mise run check', 'mise', ['run', 'check']],
+    ['mise run conformance', 'mise', ['run', 'conformance']],
+    ['bucket-policy --pending-ok', process.execPath, ['tools/bucket-policy.mjs', 'check', '--pending-ok']],
+  ]) {
+    console.log(`RELEASE_CHECK ${name}`);
+    if (await runGate(command, args, { detached: !nested }) !== 0) throw new Error(`${name} is red; fix the candidate and rerun the release`);
+  }
+  assertCandidate(commit, lock);
+}
+
+// A fresh candidate process may hand the next attempt back without publishing. The
+// owner keeps the same remote lock and bounds each handoff by the shared attempt count.
+class CandidateRetry extends Error {
+  constructor(state) { super('candidate needs a fresh process'); this.state = state; }
+}
+
+export async function candidateAttempt({ version, lock, dryRuns, resume = null }) {
+  if (!lock?.sha) throw new Error('candidate attempt needs its release lock');
+  assertLockHeld(lock, 'candidate attempt');
+  try {
+    const result = await publishReleaseCandidate({ tag: `v${version}`, lock, log: console.log, resume,
+      check: commit => candidateCheck({ commit, lock, dryRuns, nested: true }),
+      afterMerge: state => { throw new CandidateRetry(state); },
+    });
+    await candidateContinue({ version, lock, dryRuns, ...result });
+    return { kind: 'done', commit: result.commit };
+  } catch (error) {
+    if (error instanceof CandidateRetry) return { kind: 'retry', ...error.state };
+    throw error;
+  }
+}
+
+async function candidateProcess(payload) {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-candidate-result-'));
+  const output = join(dir, 'result.json');
+  const program = `import { writeFileSync } from 'node:fs'; const m = await import('./tools/release.mjs'); if (m.candidateProtocolVersion !== ${JSON.stringify(candidateProtocol)}) throw new Error('candidate release continuation protocol is missing or incompatible; inspect candidate and rerun'); const p = JSON.parse(process.argv[1]); const result = await m.candidateAttempt(p); writeFileSync(process.argv[2], JSON.stringify(result), { mode: 0o600, flag: 'wx' });`;
+  try {
+    const status = await runGate(process.execPath, ['--input-type=module', '-e', program, JSON.stringify(payload), output]);
+    if (status !== 0) throw new Error('candidate attempt failed; inspect the output and local/remote refs before retrying');
+    return JSON.parse(readFileSync(output, 'utf8'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+export const candidateProtocolVersion = candidateProtocol;
 
 async function releaseLocked(version, { log, dryRuns, lock }) {
   const tag = `v${version}`;
@@ -457,20 +552,34 @@ async function releaseLocked(version, { log, dryRuns, lock }) {
   git(['fetch', '-q', 'origin', 'main', '--tags']);
   if (git(['rev-parse', 'HEAD']).out !== git(['rev-parse', 'origin/main']).out) throw new Error('main is not origin/main; pull or push first');
 
-  const { commit, previous, notes, rollback } = await publishReleaseCandidate({ tag, lock, log, check: async () => {
-    // New subprocesses execute the candidate's own code and policy, not modules cached before the merge.
-    for (const [name, command, args] of [
-      ['mise run check', 'mise', ['run', 'check']],
-      ['mise run conformance', 'mise', ['run', 'conformance']],
-      ['bucket-policy --pending-ok', process.execPath, ['tools/bucket-policy.mjs', 'check', '--pending-ok']],
-    ]) {
-      log(`RELEASE_CHECK ${name}`);
-      if (await runGate(command, args) !== 0) throw new Error(`${name} is red; fix the candidate and rerun the release`);
-    }
-    if (!dryRuns && strictCompletion(loadPolicy().policy)) throw new Error('strict completion requires release dry runs; rerun without --no-dry-runs');
-  } });
-  const releasePolicy = loadPolicy().policy;
+  let resume = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    assertLockHeld(lock, 'candidate attempt');
+    if (resume) assertCandidate(resume.commit, lock);
+    const result = await candidateProcess({ version, lock, dryRuns, resume });
+    if (result?.kind === 'done' && /^[0-9a-f]{40,64}$/.test(result.commit ?? '')) return { tag, commit: result.commit };
+    if (result?.kind !== 'retry' || result.attempt !== attempt + 1 || attempt === 3 || !/^[0-9a-f]{40,64}$/.test(result.commit ?? '') || !/^[0-9a-f]{40,64}$/.test(result.base ?? '')) throw new Error('invalid or exhausted candidate handoff; inspect local and remote refs before retrying');
+    assertCandidate(result.commit, lock);
+    if (!git(['merge-base', '--is-ancestor', result.base, result.commit], { allowFail: true }).ok) throw new Error('candidate handoff does not contain its base; inspect refs before retrying');
+    resume = result;
+    log(`RELEASE_RESTART loading candidate ${result.commit.slice(0, 8)} for attempt ${result.attempt}/3`);
+  }
+  throw new Error('release attempts exhausted');
+}
 
+// This continuation is loaded from the exact checked candidate, including deploy, manifest,
+// policy and proof dependencies. Verify publication and lock again before touching v1.
+export async function candidateContinue({ version, commit, lock, dryRuns, previous, notes, rollback }) {
+  const tag = `v${version}`;
+  const major = `v${version.split('.')[0]}`;
+  const log = console.log;
+  assertCandidate(commit, lock);
+  const published = remoteTag(tag);
+  if (!published || published.commit !== commit) throw new Error(`${tag} is missing or does not name the checked candidate; inspect origin before recovery`);
+  const releasePolicy = loadPolicy().policy;
+  if (!dryRuns && strictCompletion(releasePolicy)) throw new Error('strict completion requires release dry runs; inspect the published tag and finish the release manually');
+  const currentMajor = remoteTag(major);
+  if ((currentMajor?.object ?? null) !== (previous?.object ?? null)) throw new Error(`${major} changed after publication; inspect origin before continuing`);
   assertLockHeld(lock, `moving ${major}`);
   git(['tag', '-f', major, commit]);
   git(['push', '-q', '-f', 'origin', `refs/tags/${major}`]);

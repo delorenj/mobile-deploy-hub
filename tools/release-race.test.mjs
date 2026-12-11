@@ -1,10 +1,11 @@
 // MOBI-87: real local Git servers exercise atomic candidate publication and intervening writes.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync, readFileSync, cpSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { gitIn, publishReleaseCandidate } from './release.mjs';
 
 const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@example.invalid', GIT_TERMINAL_PROMPT: '0' };
@@ -43,6 +44,61 @@ function fixture(t, pin = 'v1.2.0') {
   };
   return { root, a, b, sh, remote, run, ref, base, advance, candidate, verify };
 }
+
+// Exercise the actual release CLI with a private origin and isolated success-only external gates.
+function cliFixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'mobi87-cli-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const a = join(root, 'a'); const b = join(root, 'b'); const bin = join(root, 'bin');
+  mkdirSync(a); mkdirSync(bin);
+  const src = resolve(fileURLToPath(new URL('..', import.meta.url)));
+  for (const dir of ['tools', '.github', '.candybars', 'docs']) cpSync(join(src, dir), join(a, dir), { recursive: true });
+  writeFileSync(join(a, 'tools/bucket-policy.mjs'), 'process.exit(0);\n');
+  const sh = (cwd, ...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  sh(root, 'init', '-q', '--bare', 'origin.git'); sh(a, 'init', '-q', '-b', 'main');
+  sh(a, 'add', '.'); sh(a, 'commit', '-qm', 'base'); sh(a, 'remote', 'add', 'origin', join(root, 'origin.git')); sh(a, 'push', '-qu', 'origin', 'main');
+  sh(root, 'clone', '-q', '-b', 'main', join(root, 'origin.git'), 'b');
+  const before = sh(join(root, 'origin.git'), 'rev-parse', 'refs/heads/main');
+  const fake = join(bin, 'mise');
+  writeFileSync(fake, `#!/bin/sh\nif [ "$*" = 'run check' ] && [ ! -f '${root}/advanced' ]; then\n  touch '${root}/advanced'\n  git -C '${b}' add . && git -C '${b}' commit -qm advance && git -C '${b}' push -q origin HEAD:main || exit 1\nfi\n`); chmodSync(fake, 0o755);
+  const release = () => spawnSync(process.execPath, ['tools/release.mjs', '9.8.7', '--no-dry-runs'], { cwd: a, env: { ...env, PATH: `${bin}:${process.env.PATH}` }, encoding: 'utf8', timeout: 30000 });
+  const remote = (...args) => sh(join(root, 'origin.git'), ...args);
+  return { root, a, b, sh, before, release, remote };
+}
+
+test('CLI rechecks the candidate own strict-completion implementation after main advances', t => {
+  const f = cliFixture(t); const policy = join(f.b, 'tools/ci/lib/policy.mjs');
+  const source = readFileSync(policy, 'utf8');
+  const original = "export const strictCompletion = policy => policy.completion.required.devices === 'lanes';";
+  assert.ok(source.includes(original)); writeFileSync(policy, source.replace(original, 'export const strictCompletion = policy => true;'));
+  const result = f.release();
+  assert.notEqual(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout + result.stderr, /strict completion requires release dry runs/);
+  assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/tags/v9.8.7'), '');
+  assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/tags/v9'), '');
+  assert.notEqual(f.remote('rev-parse', 'refs/heads/main'), f.before);
+});
+
+test('CLI resumes with the candidate release module and deploy/manifest dependencies, under the original lock', t => {
+  const f = cliFixture(t);
+  const append = (path, text) => writeFileSync(path, readFileSync(path, 'utf8') + text);
+  append(join(f.b, 'tools/deploy.mjs'), '\nexport const candidateDeployMarker = "deploy-from-candidate";\n');
+  append(join(f.b, 'tools/ci/lib/manifest.mjs'), '\nexport const candidateManifestMarker = "manifest-from-candidate";\n');
+  const release = join(f.b, 'tools/release.mjs');
+  append(release, `\nimport { candidateDeployMarker } from './deploy.mjs';\nimport { candidateManifestMarker } from './ci/lib/manifest.mjs';\n`);
+  let releaseText = readFileSync(release, 'utf8');
+  const continuation = 'export async function candidateContinue({ version, commit, lock, dryRuns, previous, notes, rollback }) {';
+  assert.ok(releaseText.includes(continuation));
+  releaseText = releaseText.replace(continuation, `${continuation}\nconsole.log('CANDIDATE_POST_PUBLICATION', candidateDeployMarker, candidateManifestMarker);`);
+  writeFileSync(release, releaseText);
+  const result = f.release();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const output = result.stdout + result.stderr;
+  assert.match(output, /CANDIDATE_POST_PUBLICATION deploy-from-candidate manifest-from-candidate/);
+  assert.match(output, /RELEASE_MOVED v9 -> v9\.8\.7/);
+  assert.equal(f.remote('rev-parse', 'refs/heads/main'), f.remote('rev-parse', 'refs/tags/v9.8.7^{commit}'));
+  assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/hub/release-lock'), '');
+});
 
 test('unchanged main publishes the checked commit and tag atomically', async t => {
   const f = fixture(t); const checked = [];
@@ -108,6 +164,46 @@ test('a conflicting tag created immediately before atomic push is not overwritte
   };
   await assert.rejects(f.candidate({ run }), /outcome is unknown.*exists on origin/);
   assert.equal(f.ref('refs/heads/main'), f.base); assert.equal(f.ref(`refs/tags/${tag}`), object);
+});
+
+test('an identical tag injected before push cannot produce a main-only transaction', async t => {
+  const f = fixture(t); const ledger = join(f.root, 'received');
+  const hook = join(f.root, 'origin.git/hooks/pre-receive');
+  writeFileSync(hook, `#!/bin/sh\nprintf 'BEGIN\\n' >> '${ledger}'\nwhile read old new ref; do printf '%s %s %s\\n' "$old" "$new" "$ref" >> '${ledger}'; done\n`); chmodSync(hook, 0o755);
+  let injected = false;
+  const run = (args, options) => {
+    if (!injected && args[0] === 'push' && args.includes('--atomic')) {
+      injected = true; f.sh(f.a, 'push', '-q', 'origin', `refs/tags/${tag}:refs/tags/${tag}`);
+    }
+    return f.run(args, options);
+  };
+  await assert.rejects(f.candidate({ run }), /outcome is unknown.*exists on origin/);
+  assert.equal(f.ref('refs/heads/main'), f.base);
+  const records = readFileSync(ledger, 'utf8').trim().split('\n');
+  assert.equal(records.filter(line => line === 'BEGIN').length, 1);
+  assert.equal(records.length, 2); assert.match(records[1], /refs\/tags\/v1\.2\.99$/);
+});
+
+test('tag appearing after push advertisement is rejected by server atomic compare-and-swap', async t => {
+  const f = fixture(t); const ledger = join(f.root, 'received');
+  const recv = join(f.root, 'origin.git/hooks/pre-receive');
+  writeFileSync(recv, `#!/bin/sh\nprintf 'BEGIN\\n' >> '${ledger}'\nwhile read old new ref; do printf '%s %s %s\\n' "$old" "$new" "$ref" >> '${ledger}'; done\n`); chmodSync(recv, 0o755);
+  const hooks = join(f.root, 'hooks'); mkdirSync(hooks); const hook = join(hooks, 'pre-push');
+  writeFileSync(hook, `#!/bin/sh\ngit -c core.hooksPath=/dev/null push -q origin refs/tags/${tag}:refs/tags/${tag}\n`); chmodSync(hook, 0o755);
+  f.sh(f.a, 'config', 'core.hooksPath', hooks);
+  await assert.rejects(f.candidate(), /outcome is unknown.*exists on origin/);
+  assert.equal(f.ref('refs/heads/main'), f.base);
+  const records = readFileSync(ledger, 'utf8').trim().split('\n');
+  assert.equal(records.filter(line => line === 'BEGIN').length, 2);
+  assert.equal(records.filter(line => line.endsWith('refs/heads/main')).length, 1);
+});
+
+test('the effective pre-push hook is chained and may reject the paired update', async t => {
+  const f = fixture(t); const hook = join(f.root, 'guard'); mkdirSync(hook);
+  writeFileSync(join(hook, 'pre-push'), '#!/bin/sh\nexit 1\n'); chmodSync(join(hook, 'pre-push'), 0o755);
+  f.sh(f.a, 'config', 'core.hooksPath', hook);
+  await assert.rejects(f.candidate(), /atomic publication rejected or unsupported/);
+  assert.equal(f.ref('refs/heads/main'), f.base); assert.equal(f.ref(`refs/tags/${tag}`), '');
 });
 
 test('checks that dirty the candidate stop before any publication', async t => {
