@@ -3,9 +3,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { defaultGroups, iosVersionOf, loadPolicy, maxReruns, parsePolicy, policyFile, queueJobs, requiredTargets, testflightPolicyOf } from './lib/policy.mjs';
+import { defaultGroups, iosVersionOf, loadPolicy, maxReruns, parsePolicy, playTracksOf, policyFile, queueJobs, requiredTargets, testflightPolicyOf } from './lib/policy.mjs';
 
 const source = readFileSync(policyFile, 'utf8');
+
+test('Play track policy defaults to internal and validates explicit per-app allowlists strictly', () => {
+  const base = JSON.parse(source);
+  for (const [repo, app] of Object.entries(base.apps)) {
+    if (app.android) assert.deepEqual(app.android.play_tracks, ['internal'], repo);
+  }
+  const repo = 'delorenj/tower-of-lost-things';
+  const copy = structuredClone(base);
+  delete copy.apps[repo].android.play_tracks;
+  assert.deepEqual(playTracksOf(parsePolicy(JSON.stringify(copy)).apps[repo]), ['internal']);
+  copy.apps[repo].android.play_tracks = ['internal', 'production', 'closed-test_1'];
+  assert.deepEqual(playTracksOf(parsePolicy(JSON.stringify(copy)).apps[repo]), ['internal', 'production', 'closed-test_1']);
+  for (const bad of [null, 'production', [], [''], ['production', 'production'], ['bad/name'], [' production'], [3], ['a'.repeat(65)]]) {
+    copy.apps[repo].android.play_tracks = bad;
+    assert.throws(() => parsePolicy(JSON.stringify(copy)), /android\.play_tracks/, JSON.stringify(bad));
+  }
+});
 
 test('loadPolicy parses the repo policy: TestFlight owed by every store app, an offline Mac skips the iOS lane and Android still ships', () => {
   const { policy, sha256, short } = loadPolicy();

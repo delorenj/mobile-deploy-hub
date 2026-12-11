@@ -8,39 +8,39 @@
     "delorenj/tower-of-lost-things": {
       "slug": "tower-of-lost-things", "lanes": ["android", "ios"],
       "auto_ship": { "enabled": true, "quiet_minutes": 20, "min_interval_minutes": 60 },
-      "android": { "package": "io.lasertoast.tolt", "signer_sha256": "2d4954863dabb5da86d69ce4b60b3e400e73669b50a80658b0941440a7941a97" },
+      "android": { "play_tracks": ["internal"], "package": "io.lasertoast.tolt", "signer_sha256": "2d4954863dabb5da86d69ce4b60b3e400e73669b50a80658b0941440a7941a97" },
       "ios": { "bundle": "io.lasertoast.tolt" }
     },
     "delorenj/green-in-between": {
       "slug": "green-in-between", "lanes": ["android", "ios"],
-      "android": { "package": "io.lasertoast.greeninbetween.spike", "signer_sha256": "d9d0253a4ce5bfb8a18d01efddc042e8828c3f73b04da41b4c3358e125c5222a", "public": true, "store_package": "io.lasertoast.gib", "store_upload_sha256": "6a1cda1cfa3eb35b950dc0fd6bc73030bd105823af3aafd9222797c4e307bae1" },
+      "android": { "play_tracks": ["internal"], "package": "io.lasertoast.greeninbetween.spike", "signer_sha256": "d9d0253a4ce5bfb8a18d01efddc042e8828c3f73b04da41b4c3358e125c5222a", "public": true, "store_package": "io.lasertoast.gib", "store_upload_sha256": "6a1cda1cfa3eb35b950dc0fd6bc73030bd105823af3aafd9222797c4e307bae1" },
       "ios": { "bundle": "io.lasertoast.greeninbetween.spike", "store_bundle": "io.lasertoast.greeninbetween" }
     },
     "delorenj/gruvato": {
       "slug": "gruvato", "lanes": ["android", "ios"],
-      "android": { "package": "sh.delo.gruvato", "signer_sha256": "30ab84a95061f8479f603c5e8357905dfa811b950634f31b2c26dde90f5f098d" },
+      "android": { "play_tracks": ["internal"], "package": "sh.delo.gruvato", "signer_sha256": "30ab84a95061f8479f603c5e8357905dfa811b950634f31b2c26dde90f5f098d" },
       "ios": { "bundle": "sh.delo.gruvato" }
     },
     "AutomaticAI-io/navi": {
       "slug": "navi", "lanes": ["android", "ios"], "tag_prefix": "navi-v", "version": "tag",
       "testflight": { "groups": ["Owner Testing", "Client Review"], "train": "minor" },
-      "android": { "package": "io.automaticai.ipm.navi", "signer_sha256": "d09a011f872cc3e25f5b6c46e66a5e07c68c1240566bc0d4b66bf41e0fff3a3c", "public": true, "store_package": "io.automaticai.navi", "store_upload_sha256": "d360401a98e178f7b78db20917fae63414bf57e2a1d2a991c4cb2eb5c772433f" },
+      "android": { "play_tracks": ["internal"], "package": "io.automaticai.ipm.navi", "signer_sha256": "d09a011f872cc3e25f5b6c46e66a5e07c68c1240566bc0d4b66bf41e0fff3a3c", "public": true, "store_package": "io.automaticai.navi", "store_upload_sha256": "d360401a98e178f7b78db20917fae63414bf57e2a1d2a991c4cb2eb5c772433f" },
       "ios": { "bundle": "io.automaticai.ipm.navi" }
     },
     "delorenj/earshot": {
       "slug": "earshot", "lanes": ["android"],
       "android": {
-        "package": "sh.delo.earshot", "signer_sha256": "edcb667da42bd67c7de3d31cb22c38e223d81c159d0987d186cda24e951d6eac",
+        "play_tracks": ["internal"], "package": "sh.delo.earshot", "signer_sha256": "edcb667da42bd67c7de3d31cb22c38e223d81c159d0987d186cda24e951d6eac",
         "editions": { "beta": { "package": "io.automaticai.earshot", "signer_sha256": "edcb667da42bd67c7de3d31cb22c38e223d81c159d0987d186cda24e951d6eac", "public": true } }
       }
     },
     "delorenj/shortwave": {
       "slug": "shortwave", "lanes": ["android"],
-      "android": { "package": "sh.delo.shortwave", "signer_sha256": "0c6ee7934add5f9d98d2c9365c9f1ff3b255f4feb822db9aea2de6f2760b1e9f" }
+      "android": { "play_tracks": ["internal"], "package": "sh.delo.shortwave", "signer_sha256": "0c6ee7934add5f9d98d2c9365c9f1ff3b255f4feb822db9aea2de6f2760b1e9f" }
     },
     "delorenj/holocene": {
       "slug": "holocene-auto", "lanes": ["android"], "tag_prefix": "auto-v",
-      "android": { "package": "io.automaticai.holocene", "signer_sha256": "90d276cb82ddb16e72386c5d07c32de35396dc12723c61d9b9e5329703bfca17", "target": "res-holocene-auto" }
+      "android": { "play_tracks": ["internal"], "package": "io.automaticai.holocene", "signer_sha256": "90d276cb82ddb16e72386c5d07c32de35396dc12723c61d9b9e5329703bfca17", "target": "res-holocene-auto" }
     }
   },
   "shared_bundle_allowlist": {
