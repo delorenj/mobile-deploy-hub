@@ -5,7 +5,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { launchSmoke, newLogLines, firstCrash, foregroundOf, observationMs } from './lib/launch-smoke.mjs';
-import { DUMPS, parseActivityProcess, parseMainPid, parseAwake, parseResumedPackage } from './lib/adb.mjs';
+import { DUMPS, parseActivityProcess, parseMainPid, parseAwake, parseResumedPackage, phoneWord } from './lib/adb.mjs';
 import { hermetic } from './test-fixtures.mjs';
 hermetic();
 
@@ -57,15 +57,29 @@ test('healthy process observes full window and restores launcher or another app 
     const f = fixture({ prior });
     assert.equal((await f.run()).status, 'passed');
     assert.equal(f.elapsed(), observationMs);
-    assert.ok(f.calls.some(c => c.args.join(' ').includes(`--user 0 -n ${prior}`)));
+    assert.ok(f.calls.some(c => c.args.join(' ').includes(`--user 0 -n '${prior}'`)));
     assert.ok(f.calls.every(c => c.id === 'emulator-5554' && c.timeout <= 8000));
   }
+});
+
+// adb joins the words and the phone's sh parses the line: an unquoted inner-class component lost `$HomeActivity` and the restore
+// named `.app.honeycomb.Shell`, which does not exist (GIB run 48704271797). Both `am start -n` words reach the phone whole.
+test('a component with $ in it is launched and restored whole through the phone sh', async () => {
+  const prior = 'com.google.android.youtube/.app.honeycomb.Shell$HomeActivity';
+  const f = fixture({ prior });
+  assert.equal((await f.run()).status, 'passed');
+  const starts = f.calls.filter(c => c.args.includes('start'));
+  assert.equal(starts.length, 2);
+  const phone = args => spawnSync('/bin/sh', ['-c', `printf '%s\\n' ${args.slice(1).join(' ')}`], { encoding: 'utf8' }).stdout.trim().split('\n');
+  assert.equal(phone(starts[0].args).at(-1), `${pkg}/.Main`);
+  assert.equal(phone(starts[1].args).at(-1), prior);
+  for (const odd of ["it's/.A$B", 'a/.B`c`', 'x/.Y"z']) assert.deepEqual(phone(['shell', phoneWord(odd)]), [odd]);
 });
 
 test('crash before pid read is attributed and restored', async () => {
   const f = fixture({ log: fatal, noPid: true });
   await assert.rejects(f.run(), e => e.crashed && /VerifyError/.test(e.exception));
-  assert.ok(f.calls.some(c => c.args.join(' ').includes('-n com.launcher/.Home')));
+  assert.ok(f.calls.some(c => c.args.join(' ').includes("-n 'com.launcher/.Home'")));
 });
 
 test('delayed fatal is detected; timeout restores the previous foreground', async () => {
@@ -74,7 +88,7 @@ test('delayed fatal is detected; timeout restores the previous foreground', asyn
   assert.ok(delayed.elapsed() > 0);
   const timed = fixture({ timeout: true });
   await assert.rejects(timed.run(), /timed out/);
-  assert.ok(timed.calls.some(call => call.args.join(' ').includes('-n com.launcher/.Home')));
+  assert.ok(timed.calls.some(call => call.args.join(' ').includes("-n 'com.launcher/.Home'")));
 });
 
 test('new matching fatal excludes stale, wrong uid and other process', () => {
@@ -123,7 +137,7 @@ test('process-start evidence attributes an immediate fatal before any live activ
   await assert.rejects(f.run(), error => error.crashed && error.exception === 'java.lang.VerifyError: rejected class');
   assert.equal(f.calls.some(call => call.args.join(' ').includes('dumpsys activity top')), false);
   assert.equal(f.calls.some(call => call.args.join(' ').includes('pidof')), false);
-  assert.ok(f.calls.some(call => call.args.join(' ').includes('-n com.launcher/.Home')));
+  assert.ok(f.calls.some(call => call.args.join(' ').includes("-n 'com.launcher/.Home'")));
 });
 
 test('stale or unrelated process-start evidence cannot attribute a same-package crash', async () => {

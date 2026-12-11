@@ -2,7 +2,7 @@
 // Never clear logcat: compare snapshots, and refuse proof if the crash ring rotated beyond the baseline.
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleepDefault } from 'node:timers/promises';
-import { DUMPS, parseActivityProcess, parseMainPid } from './adb.mjs';
+import { DUMPS, parseActivityProcess, parseMainPid, phoneWord } from './adb.mjs';
 
 export const observationMs = 8000;
 export const smokeOperationMs = 8000;
@@ -124,7 +124,7 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
     launched = true;
     let startResult = '';
     let startError = null;
-    try { startResult = call(['shell', 'am', 'start', '-W', '--user', String(selected), '-n', resolved]); } catch (error) { startError = error; }
+    try { startResult = call(['shell', 'am', 'start', '-W', '--user', String(selected), '-n', phoneWord(resolved)]); } catch (error) { startError = error; }
     const starts = activityStarts(newLogLines(eventBaseline, eventSnapshot()), { user: selected, uid, pkg, component: resolved });
     const crashLines = newLogLines(baseline, snapshot());
     if (starts.length > 1) throw fault('multiple launched process starts are ambiguous');
@@ -192,7 +192,7 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
   } finally {
     if (launched && foreground) {
       try {
-        const restored = adb.smokeCall(id, ['shell', 'am', 'start', '-W', '--user', String(foreground.user), '-n', foreground.component], smokeOperationMs);
+        const restored = adb.smokeCall(id, ['shell', 'am', 'start', '-W', '--user', String(foreground.user), '-n', phoneWord(foreground.component)], smokeOperationMs);
         if (/\b(?:Error|Exception|Permission Denial|SecurityException)\b/i.test(restored)) throw new Error(oneLine(restored));
         const seen = foregroundOf(adb.smokeCall(id, DUMPS.resumed, smokeOperationMs));
         if (!seen || seen.user !== foreground.user || seen.component !== foreground.component) throw new Error('foreground readback differs');
