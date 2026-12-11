@@ -106,6 +106,17 @@ test('unchanged main publishes the checked commit and tag atomically', async t =
   assert.deepEqual(checked, [result.commit]); f.verify(result.commit);
 });
 
+test('successful publication reaches pre-receive as one branch-and-tag transaction', async t => {
+  const f = fixture(t); const ledger = join(f.root, 'received');
+  const hook = join(f.root, 'origin.git/hooks/pre-receive');
+  writeFileSync(hook, `#!/bin/sh\nprintf 'BEGIN\\n' >> '${ledger}'\nwhile read old new ref; do printf '%s %s %s\\n' "$old" "$new" "$ref" >> '${ledger}'; done\n`); chmodSync(hook, 0o755);
+  const result = await f.candidate(); f.verify(result.commit);
+  const records = readFileSync(ledger, 'utf8').trim().split('\n');
+  assert.equal(records.length, 3); assert.equal(records[0], 'BEGIN');
+  assert.equal(records.filter(line => line.endsWith('refs/heads/main')).length, 1);
+  assert.equal(records.filter(line => line.endsWith(`refs/tags/${tag}`)).length, 1);
+});
+
 test('already-pinned workflow still performs a paired main update', async t => {
   const f = fixture(t, tag); const checked = [];
   const result = await f.candidate({ check: async sha => checked.push(sha) });

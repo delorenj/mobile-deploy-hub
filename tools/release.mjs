@@ -534,7 +534,7 @@ export async function candidateAttempt({ version, lock, dryRuns, resume = null }
 async function candidateProcess(payload) {
   const dir = mkdtempSync(join(tmpdir(), 'hub-candidate-result-'));
   const output = join(dir, 'result.json');
-  const program = `import { writeFileSync } from 'node:fs'; const m = await import('./tools/release.mjs'); if (m.candidateProtocolVersion !== ${JSON.stringify(candidateProtocol)}) throw new Error('candidate release continuation protocol is missing or incompatible; inspect candidate and rerun'); const p = JSON.parse(process.argv[1]); const result = await m.candidateAttempt(p); writeFileSync(process.argv[2], JSON.stringify(result), { mode: 0o600, flag: 'wx' });`;
+  const program = `import { writeFileSync } from 'node:fs'; const m = await import('./tools/release.mjs'); if (m.candidateProtocolVersion !== ${JSON.stringify(candidateProtocol)}) throw new Error('candidate release continuation protocol is missing or incompatible; inspect candidate and rerun'); const [, payload, resultPath] = process.argv; const result = await m.candidateAttempt(JSON.parse(payload)); writeFileSync(resultPath, JSON.stringify(result), { mode: 0o600, flag: 'wx' });`;
   try {
     const status = await runGate(process.execPath, ['--input-type=module', '-e', program, JSON.stringify(payload), output]);
     if (status !== 0) throw new Error('candidate attempt failed; inspect the output and local/remote refs before retrying');
