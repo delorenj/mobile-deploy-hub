@@ -10,7 +10,7 @@ import { publishPages, pruneVersions } from './lib/s3.mjs';
 import { assertPublicText, isAnonymous } from './lib/access.mjs';
 import { notesKey, notesText, plannedNotes } from './lib/release-notes.mjs';
 import { loadPolicy } from './lib/policy.mjs';
-import { hermetic, sampleLatest } from './test-fixtures.mjs';
+import { hermetic, sampleLatest, fakeReleaseGh } from './test-fixtures.mjs';
 
 hermetic();
 const { policy } = loadPolicy();
@@ -42,7 +42,7 @@ function fixture(t, { objects = new Map(), version = '0.2.2', commit = sha } = {
   const run = () => deliver(config, { env, home, fetchImpl, s3Factory: async () => s3, log: () => {} });
   function prepareRelease() {
     const bin = join(home, 'bin'); mkdirSync(bin);
-    writeFileSync(join(bin, 'gh'), '#!/usr/bin/env node\nimport {appendFileSync} from "node:fs";const a=process.argv.slice(2);appendFileSync(process.env.GH_CAPTURE,JSON.stringify(a)+"\\n");if(a[0]==="api"){console.log("true");process.exit(0)}if(a[0]==="release"&&a[1]==="view")process.exit(1);if(a[0]==="release"&&a[1]==="create"&&process.env.GH_FAIL==="1")process.exit(1);\n');
+    writeFileSync(join(bin, 'gh'), fakeReleaseGh(home));
     chmodSync(join(bin, 'gh'), 0o755);
     Object.assign(env, { PATH: `${bin}:${env.PATH}`, GH_TOKEN: 'fixture-only', GH_CAPTURE: join(home, 'gh.jsonl') });
     mkdirSync(join(out, 'android')); writeFileSync(join(out, 'android/App.apk'), 'fixture APK'); writeFileSync(join(out, 'android/hub-receipt-android.json'), '{}');

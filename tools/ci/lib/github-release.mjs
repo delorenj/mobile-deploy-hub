@@ -31,7 +31,7 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
       }
       if (missing(result.text)) return null;
       if (!transient(result.text) || attempt === 3) throw new Error(`HUB_RELEASE_VIEW_FAILED ${tag}: ${result.text}${attempt === 3 && transient(result.text) ? ' (retry exhausted)' : ''}`);
-      await sleep  (500 * 2 ** attempt);
+      await sleep(500 * 2 ** attempt);
     }
   };
   const check = state => {

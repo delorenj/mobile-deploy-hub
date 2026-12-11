@@ -28,10 +28,15 @@ test('recovery joins prior commit to exact bytes; conflicting evidence fails clo
     const args = { config: f.config, env: f.env, manifest: f.manifest, target: f.target };
     const recovered = await recoverPlay(args); await mkdir(join(f.root, 'android')); await stageRecoveredPlay(recovered, join(f.root, 'android'), 'App.aab');
     assert.deepEqual(await readFile(join(f.root, 'android/App.aab')), f.bytes);
-    for (const [field, value] of [['run_id', '99'], ['run_attempt', '2'], ['outcome', 'failure'], ['repo', 'other/app']]) {
+    for (const [field, value] of [['run_id', '99'], ['run_attempt', '2'], ['outcome', 'failure'], ['repo', 'other/app'], ['dispatch_sha', 'different'], ['version', '0.3.1'], ['android_code', '5']]) {
       const old = f.receipt[field]; f.receipt[field] = value; await f.save(); await assert.rejects(recoverPlay(args), /HUB_PLAY_RECOVERY_REFUSED/); f.receipt[field] = old;
     }
-    await f.save(); await writeFile(join(f.dir, f.name), 'other'); await assert.rejects(recoverPlay(args), /digest or size mismatch/);
+    for (const [field, value] of [['package', 'other.app'], ['track', 'beta'], ['versionCode', 5], ['edit', '']]) {
+      const old = f.receipt.play[field]; f.receipt.play[field] = value; await f.save(); await assert.rejects(recoverPlay(args), /HUB_PLAY_RECOVERY_REFUSED/); f.receipt.play[field] = old;
+    }
+    await f.save();
+    await rm(join(f.dir, f.name)); await assert.rejects(recoverPlay(args), /bundle or digest is missing/);
+    await writeFile(join(f.dir, f.name), 'other'); await assert.rejects(recoverPlay(args), /digest or size mismatch/);
   } finally { await f.cleanup(); }
 });
 
@@ -53,7 +58,7 @@ test('multiple attempts select latest consistent proof, historical layout joins,
     await rm(join(f.root, 'recovery-42-3/play-bundle', f.name));
     await assert.rejects(recoverPlay(args), /bundle or digest is missing/);
     await rm(join(f.root, 'recovery-42-3'), { recursive: true });
-    await assert.rejects(recoverPlay(args), /no prior evidence/);
+    assert.equal(await recoverPlay(args), null);
   } finally { await f.cleanup(); }
 });
 
@@ -72,6 +77,36 @@ test('Release reconciles uncertain create and upload and refuses conflicting byt
     await writeFile(path, 'different');
     await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'abc', title: 'x', notes: '', assets: [path], invoke, sleep: async () => {} }), /HUB_RELEASE_ASSET_CONFLICT/);
     assert.equal(writes, 2);
+  } finally { await f.cleanup(); }
+});
+
+test('write retries are bounded for 5xx; nontransient and uncertain failures reconcile without duplicate writes', async () => {
+  const f = await fixture();
+  try {
+    const assetPath = join(f.root, 'asset'); await writeFile(assetPath, 'bytes');
+    const digest = `sha256:${digestOf(Buffer.from('bytes')).sha256}`;
+    for (const phase of ['create', 'upload']) {
+      for (const status of [503, 403]) {
+        let exists = phase === 'upload', writes = 0, sleeps = [];
+        const invoke = args => {
+          if (args[0] === 'api') return exists ? { status: 0, stdout: JSON.stringify({ tag_name: 'v1', assets: [] }) } : { status: 1, stderr: 'HTTP 404' };
+          writes++;
+          return { status: 1, stderr: `HTTP ${status}` };
+        };
+        await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'abc', title: '', notes: '', assets: [assetPath], invoke, sleep: async ms => sleeps.push(ms) }), status === 503 ? /retry exhausted/ : /HTTP 403/);
+        assert.equal(writes, status === 503 ? 4 : 1, `${phase} ${status}`);
+        assert.deepEqual(sleeps, status === 503 ? [500, 1000, 2000] : []);
+      }
+    }
+    let exists = false, stored = false, writes = 0;
+    const invoke = args => {
+      if (args[0] === 'api') return exists ? { status: 0, stdout: JSON.stringify({ tag_name: 'v1', assets: stored ? [{ name: 'asset', digest }] : [] }) } : { status: 1, stderr: 'HTTP 404' };
+      writes++;
+      if (args[1] === 'create') exists = true; else stored = true;
+      return { status: null, error: new Error('ETIMEDOUT') };
+    };
+    await reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'abc', title: '', notes: '', assets: [assetPath], invoke, sleep: async () => {} });
+    assert.equal(writes, 2, 'timed-out writes reconciled, never replayed');
   } finally { await f.cleanup(); }
 });
 

@@ -351,10 +351,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: play-recovery-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/hub-out/android/hub-receipt-android-play.json
-            ${{ runner.temp }}/hub-out/android/${{ steps.play.outputs.play_bundle }}
-            ${{ runner.temp }}/hub-out/android/${{ steps.play.outputs.play_bundle }}.sha256
+          path: ${{ runner.temp }}/hub-out/android/
           if-no-files-found: error
           retention-days: 30
       - uses: actions/download-artifact@v4

@@ -23,7 +23,7 @@ import { checkPins } from './commands/gate.mjs';
 import { deliver } from './commands/deliver.mjs';
 import { android, plan, release } from './hub.mjs';
 import { latestProblems, settingsFrom } from '../catchup/catchup.mjs';
-import { hermetic, sampleLatest } from './test-fixtures.mjs';
+import { hermetic, sampleLatest, fakeReleaseGh } from './test-fixtures.mjs';
 import { immediateFatalSmoke } from './launch-smoke-fixture.mjs';
 
 hermetic(); // offline and outside any workflow job, on every host (test-fixtures.mjs)
@@ -238,7 +238,7 @@ async function appHost({ manifest = twoEditions() } = {}) {
   const sdk = await buildTools(root);
   await script(join(bin, 'adb'), fakeAdb(state));
   await script(join(bin, 'bb-emit'), `cat > /dev/null\necho "bb-emit $*" >> "${root}/bb-emit.log"`);
-  await script(join(bin, 'gh'), `echo "gh $*" >> "${root}/gh.log"\n[ "$1 $2" = "release view" ] && exit 1\n[ "$1" = "api" ] && echo "\${GH_PRIVATE:-true}"\nexit 0`);
+  await writeFile(join(bin, 'gh'), fakeReleaseGh(root)); await chmod(join(bin, 'gh'), 0o755);
   const output = join(root, 'github-output.txt');
   await writeFile(output, '');
   const remote = args => git(root, ['--git-dir', origin, ...args], baseEnv).trim();
@@ -331,8 +331,12 @@ test('a real run installs only the device edition on the S26 and in Quickdrop; t
     assert.doesNotMatch(h.adbCalls(), /io\.example\.beta/, 'the S26 is never even asked about the beta package');
     assert.deepEqual(readdirSync(join(h.root, 'quickdrop/builds')), ['example-app-0.2.2-5.apk'], 'Quickdrop holds the device edition only');
     await quiet(() => release(h.configure('release', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: { ...h.env, GH_TOKEN: 'token' }, fetchImpl: notFound, s3Factory: async () => h.s3 }));
-    const created = readFileSync(join(h.root, 'gh.log'), 'utf8').split('\n').find(line => line.startsWith('gh release create'));
-    assert.match(created, /android\/App\.apk .*hub-receipt-android\.json .*editions\/beta\/example-app-beta-0\.2\.2-5\.apk .*hub-receipt-android-edition-beta\.json/);
+    const calls = readFileSync(join(h.root, 'gh.log'), 'utf8');
+    assert.match(calls, /release upload v0\.2\.2 [^\n]*android\/App\.apk/);
+    assert.match(calls, /release upload v0\.2\.2 [^\n]*hub-receipt-android\.json/);
+    assert.match(calls, /release upload v0\.2\.2 [^\n]*editions\/beta\/example-app-beta-0\.2\.2-5\.apk/);
+    assert.match(calls, /release upload v0\.2\.2 [^\n]*hub-receipt-android-edition-beta\.json/);
+    assert.doesNotMatch(calls, /--clobber/);
   } finally { await h.cleanup(); }
 });
 

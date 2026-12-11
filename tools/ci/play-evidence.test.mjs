@@ -147,15 +147,15 @@ test('a recovered committed Play bundle reaches the private Release unchanged wi
     const aab = await readFile(join(f.out, 'android/App.aab'));
     const sha = createHash('sha256').update(aab).digest('hex');
     await writeFile(join(f.out, 'android/App.apk'), 'apk');
-    await writeFile(join(f.out, 'android/hub-receipt-android.json'), JSON.stringify({ lane: 'android', outcome: 'success', play: { sha256: sha } }));
+    await writeFile(join(f.out, 'android/hub-receipt-android.json'), JSON.stringify({ lane: 'android', outcome: 'success', dry_run: false, repo: f.env.GITHUB_REPOSITORY, run_id: '42', run_attempt: '1', sha: 'a'.repeat(40), version: '0.3.0', android_code: '4', artifacts: [{ name: 'App.apk', sha256: createHash('sha256').update('apk').digest('hex') }], play: { sha256: sha } }));
     const api = playApi();
-    const config = f.configure('play', ['--dry-run', 'false', '--play', 'true']);
+    const config = f.configure('play', ['--dry-run', 'false', '--play', 'true', '--build-sha', 'a'.repeat(40)]);
     const env = { ...f.env, GITHUB_SHA: 'a'.repeat(40), GITHUB_RUN_ATTEMPT: '1', PLAY_TOKEN: 'tok', GH_TOKEN: 'token' };
     await play(config, { env, fetchImpl: api.fetchImpl });
     const receipt = await readJson(join(f.out, 'android/hub-receipt-android-play.json'));
     const name = receipt.play.bundle.name;
     const dir = join(f.out, 'recovery-42-2/play-recovery-1'); await mkdir(dir, { recursive: true });
-    for (const file of ['hub-receipt-android-play.json', name, `${name}.sha256`]) await writeFile(join(dir, file), await readFile(join(f.out, 'android', file)));
+    for (const file of ['hub-receipt-android-play.json', 'hub-receipt-android.json', 'App.apk', name, `${name}.sha256`]) await writeFile(join(dir, file), await readFile(join(f.out, 'android', file)));
     const calls = api.calls.length;
     const rerun = { ...env, GITHUB_RUN_ATTEMPT: '2' };
     await play(config, { env: rerun, fetchImpl: api.fetchImpl });
@@ -163,10 +163,24 @@ test('a recovered committed Play bundle reaches the private Release unchanged wi
     await mkdir(join(f.out, 'receipts'), { recursive: true });
     await writeFile(join(f.out, 'receipts/hub-receipt-plan.json'), JSON.stringify({ lane: 'plan', version: '0.3.0', sha: env.GITHUB_SHA }));
     const noLatest = async () => ({ ok: false, status: 404, json: async () => ({}), text: async () => '' });
-    const result = await release(f.configure('release', ['--dry-run', 'false']), { env: rerun, fetchImpl: noLatest, s3Factory: async () => ({ putText() {} }) });
+    const result = await release(f.configure('release', ['--dry-run', 'false', '--build-sha', 'a'.repeat(40)]), { env: rerun, fetchImpl: noLatest, s3Factory: async () => ({ putText() {} }) });
     assert.equal(result.play_bundle.sha256, sha);
     const state = await readJson(join(f.root, 'gh-state.json'));
     assert.equal(state.assets.find(asset => asset.name === name).digest, `sha256:${sha}`);
+  } finally { await f.cleanup(); }
+});
+
+test('missing recovery evidence never bypasses the real Play code block on a rerun', async () => {
+  const f = await fixture();
+  try {
+    const aab = await readFile(join(f.out, 'android/App.aab'));
+    const sha = createHash('sha256').update(aab).digest('hex');
+    await writeFile(join(f.out, 'android/hub-receipt-android.json'), JSON.stringify({ lane: 'android', play: { sha256: sha } }));
+    const api = playApi({ bundles: [{ versionCode: 4, sha256: sha }] });
+    const config = f.configure('play', ['--dry-run', 'false', '--play', 'true']);
+    await assert.rejects(play(config, { env: { ...f.env, GITHUB_RUN_ATTEMPT: '2', PLAY_TOKEN: 'tok' }, fetchImpl: api.fetchImpl }), /HUB_PLAY_CODE_BLOCKED/);
+    assert.ok(!api.calls.some(call => call.method === 'POST' && call.path.endsWith('/bundles')));
+    assert.ok(!api.calls.some(call => call.url.endsWith(':commit')));
   } finally { await f.cleanup(); }
 });
 

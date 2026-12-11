@@ -11,7 +11,7 @@ import { appPage, editionPage } from './lib/pages.mjs';
 import * as notesModule from './lib/release-notes.mjs';
 const { notesKey, plannedNotes } = notesModule;
 import { loadPolicy } from './lib/policy.mjs';
-import { sampleLatest, hermetic } from './test-fixtures.mjs';
+import { sampleLatest, hermetic, fakeReleaseGh } from './test-fixtures.mjs';
 
 hermetic();
 const { policy } = loadPolicy();
@@ -155,7 +155,7 @@ test('real Release refuses missing plan before gh and recovered plan supplies ma
   const bin = join(f.root, 'bin');
   mkdirSync(bin);
   const gh = join(bin, 'gh');
-  writeFileSync(gh, '#!/usr/bin/env node\nimport { appendFileSync } from "node:fs";\nconst a=process.argv.slice(2);appendFileSync(process.env.GH_CAPTURE,JSON.stringify(a)+"\\n");if(a[0]==="api"){console.log("true");process.exit(0)}if(a[0]==="release"&&a[1]==="view")process.exit(1);\n');
+  writeFileSync(gh, fakeReleaseGh(f.root));
   chmodSync(gh, 0o755);
   mkdirSync(join(f.out, 'android'), { recursive: true });
   writeFileSync(join(f.out, 'android/App.apk'), 'fixture APK bytes');

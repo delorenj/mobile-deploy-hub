@@ -8,6 +8,22 @@ import { deflateRawSync } from 'node:zlib';
 import { relay } from '../hub-client.mjs';
 import { apkKey, installUrl, ipaKey, publicUrl } from './lib/latest.mjs';
 
+// Stateful offline gh Release fixture: REST responses use GitHub's tag_name/assets/digest shape.
+export function fakeReleaseGh(root) {
+  return `#!/usr/bin/env node
+const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+const root = ${JSON.stringify(root)}, args = process.argv.slice(2), statePath = path.join(root, 'gh-release-state.json');
+fs.appendFileSync(path.join(root, 'gh.log'), 'gh ' + args.join(' ') + '\\n');
+if (process.env.GH_CAPTURE) fs.appendFileSync(process.env.GH_CAPTURE, JSON.stringify(args) + '\\n');
+if (args[0] === 'api' && args.includes('.private')) { console.log(process.env.GH_PRIVATE || 'true'); process.exit(0); }
+let state = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath)) : null;
+if (args[0] === 'api') { if (!state) { console.error('HTTP 404'); process.exit(1); } console.log(JSON.stringify(state)); process.exit(0); }
+if (args[0] === 'release' && args[1] === 'create') { if (process.env.GH_FAIL === '1') { console.error('HTTP 403'); process.exit(1); } state = { tag_name: args[2], assets: [] }; }
+if (args[0] === 'release' && args[1] === 'upload') { const file = args[3], name = path.basename(file); if (process.env.GH_FAIL_UPLOAD === name) { console.error('HTTP 403'); process.exit(1); } if (state.assets.some(x => x.name === name)) { console.error('HTTP 422'); process.exit(1); } state.assets.push({ name, digest: 'sha256:' + crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') }); }
+fs.writeFileSync(statePath, JSON.stringify(state));
+`;
+}
+
 export const base = 'https://s3.delo.sh/builds';
 export const run = { repo: 'delorenj/tower-of-lost-things', id: '37940000000', attempt: 1, url: 'https://github.com/delorenj/tower-of-lost-things/actions/runs/37940000000' };
 export const correlation = '6f1c2b44-0d1e-5a7b-9c3d-2e4f5a6b7c8d';

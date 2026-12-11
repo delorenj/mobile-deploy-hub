@@ -653,8 +653,9 @@ test('the reusable workflow is hardened: no hosted runners, no shell interpolati
   assert.match(workflow, /ios_lane: \$\{\{ steps\.hub\.outputs\.ios_lane \}\}\n\s+steps:\n\s+# Full history/, 'the plan has the last word on the iPad lane');
   // Every upload can be redone by "Re-run failed jobs", and receipts upload even when the lane failed.
   const uploads = workflow.split('uses: actions/upload-artifact@v4').slice(1).map(block => block.split(/\n {6}- |\n\n/)[0]);
-  assert.deepEqual(uploads.map(block => /name: (\S+)/.exec(block)[1]), ['gate-out', 'plan-out', 'play-bundle', 'android-out', 'ios-receipt', 'ios-out', 'deliver-android-out', 'deliver-ios-out', 'completion-out', 'play-readback', 'play-listing']);
-  for (const block of uploads) assert.match(block, /^\s+overwrite: true$/m, block);
+  assert.deepEqual(uploads.map(block => /name: (\S+)/.exec(block)[1]), ['gate-out', 'plan-out', 'play-recovery-${{', 'play-bundle', 'android-out', 'ios-receipt', 'ios-out', 'deliver-android-out', 'deliver-ios-out', 'completion-out', 'play-readback', 'play-listing']);
+  for (const block of uploads) if (!/name: play-recovery-/.test(block)) assert.match(block, /^\s+overwrite: true$/m, block);
+  assert.match(workflow, /name: play-recovery-\$\{\{ github\.run_attempt \}\}/);
   // The build itself never takes artifact quota: staging, the build directory and the Release hold it.
   assert.match(workflow, /name: android-out\n\s+path: \$\{\{ runner\.temp \}\}\/hub-out\/android\/\*\.json\n/);
   assert.doesNotMatch(workflow, /xcode-project|\.tgz/, 'the Xcode handoff never goes through artifacts');

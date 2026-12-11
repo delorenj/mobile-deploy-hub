@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -812,7 +812,7 @@ async function laneHost(f) {
   await script(join(bin, 'adb'), fakeAdb(state));
   await script(join(bin, 'bb-emit'), `cat > "${f.root}/event-$$.json"\necho "bb-emit $*" >> "${f.root}/bb-emit.log"`);
   // The app repo is private, like every real one (the release lane asks before it attaches the device APK, MOBI-17).
-  await script(join(bin, 'gh'), `echo "gh $*" >> "${f.root}/gh.log"\n[ "$1 $2" = "release view" ] && exit "\${FAKE_RELEASE_EXISTS:-1}"\ncase "$*" in "api "*" --jq .private") echo "\${GH_PRIVATE:-true}";; esac\nexit 0`);
+  await writeFile(join(bin, 'gh'), fakeReleaseGh(f.root)); await chmod(join(bin, 'gh'), 0o755);
   const output = join(f.root, 'github-output.txt');
   await writeFile(output, '');
   const env = {
@@ -1011,14 +1011,75 @@ test('Re-run failed jobs finishes a deploy: same build verified without reinstal
     assert.equal(rebuilt.delivery.verified, true);
     assert.match(host.adbCalls(), /install -r /);
     assert.equal(readFileSync(join(host.state, 'installed.apk'), 'utf8'), 'io.example.app 0.2.2 5 attempt-2');
-    // The Release an earlier attempt published gets this attempt's assets.
-    await quiet(() => release(host.configure('release', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: { ...host.env, GH_TOKEN: 'token', FAKE_RELEASE_EXISTS: '0' }, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
-    assert.match(host.calls('gh.log'), /gh release upload v0\.2\.2 .* --clobber/);
+    // A new Release attaches each asset without overwriting an existing one.
+    await quiet(() => release(host.configure('release', ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha]), { env: { ...host.env, GH_TOKEN: 'token' }, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
+    assert.match(host.calls('gh.log'), /gh release upload v0\.2\.2 /);
+    assert.doesNotMatch(host.calls('gh.log'), /--clobber/);
     // A phone ahead of the plan is never downgraded.
     await host.installApk('io.example.app 0.2.9 9');
     reserve('adb', { env: host.env, log: () => {} });
     await assert.rejects(quiet(() => android(real, { env: host.env, home: f.root, smoke: async () => {} })), /versionCode 9, above the planned 5/);
     assert.equal(listReservations('adb', { env: host.env }).length, 1, 'a failed lane never releases: grace and the ceiling end it, and a rerun keeps its place');
+  } finally { await f.cleanup(); }
+});
+
+test('same-run recovery reuses committed AAB and original partial Release assets across real Android and Play commands', async () => {
+  const base = v3Manifest();
+  base.android.bundle = 'mkdir -p artifacts && cp "$BUNDLE_SOURCE" artifacts/App.aab && printf x >> "$BUNDLE_CALLS"';
+  base.android.bundle_artifact = 'artifacts/App.aab';
+  const f = await gitFixture({ manifest: base });
+  try {
+    const host = await laneHost(f);
+    const planned = await quiet(() => plan(host.configure('plan', ['--dry-run', 'false']), { env: host.env, home: f.root, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
+    git(f.app, ['checkout', '-q', planned.build_sha], f.env);
+    const bytes = makeBundle({ package: 'io.example.app', versionCode: 5 });
+    const sha = createHash('sha256').update(bytes).digest('hex');
+    const bundle = join(f.root, 'bundle.aab'), calls = join(f.root, 'bundle-calls');
+    await writeFile(bundle, bytes);
+    const env = { ...host.env, BUNDLE_SOURCE: bundle, BUNDLE_CALLS: calls, PLAY_TOKEN: 'fake', GH_TOKEN: 'fake' };
+    const args = ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha];
+    const androidConfig = host.configure('android', [...args, '--play', 'true']);
+    const playConfig = host.configure('play', [...args, '--play', 'true']);
+    const releaseConfig = host.configure('release', args);
+    const apiCalls = [];
+    const api = async (url, init) => {
+      const path = new URL(url).pathname;
+      apiCalls.push(`${init.method} ${path}`);
+      const reply = data => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => data, text: async () => JSON.stringify(data) });
+      if (path.endsWith('/edits') && init.method === 'POST') return reply({ id: 'E1' });
+      if (path.endsWith('/bundles') && init.method === 'GET') return reply({ bundles: [] });
+      if (path.endsWith('/apks')) return reply({ apks: [] });
+      if (path.endsWith('/bundles') && init.method === 'POST') return reply({ versionCode: 5, sha256: createHash('sha256').update(init.body).digest('hex'), sha1: createHash('sha1').update(init.body).digest('hex') });
+      return reply({});
+    };
+    await quiet(() => android(androidConfig, { env, home: f.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false, reason: 'fixture' }) }));
+    await quiet(() => play(playConfig, { env, fetchImpl: api }));
+    assert.equal(readFileSync(calls, 'utf8'), 'x');
+    const playReceipt = readJson(join(f.out, 'android/hub-receipt-android-play.json'));
+    const name = playReceipt.play.bundle.name;
+    const priorApk = readFileSync(join(f.out, 'android/App.apk'));
+    const priorReceipt = readFileSync(join(f.out, 'android/hub-receipt-android.json'));
+    const recovery = join(f.out, 'recovery-777-2/play-recovery-1');
+    await cp(join(f.out, 'android'), recovery, { recursive: true });
+    await mkdir(join(f.out, 'receipts'), { recursive: true });
+    await cp(join(f.out, 'plan/hub-receipt-plan.json'), join(f.out, 'receipts/hub-receipt-plan.json'));
+    await assert.rejects(quiet(() => release(releaseConfig, { env: { ...env, GH_FAIL_UPLOAD: 'hub-receipt-android.json' }, fetchImpl: noLatest, s3Factory: async () => host.s3 })), /HUB_RELEASE_UPLOAD_FAILED/);
+    const before = apiCalls.length;
+    const rerun = { ...env, GITHUB_RUN_ATTEMPT: '2', APK_SALT: 'different-rebuild' };
+    await quiet(() => android(androidConfig, { env: rerun, home: f.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false, reason: 'fixture' }) }));
+    assert.equal(readFileSync(calls, 'utf8'), 'x', 'no second bundle hook');
+    assert.notDeepEqual(readFileSync(join(f.out, 'android/App.apk')), priorApk, 'device APK was rebuilt');
+    assert.notDeepEqual(readFileSync(join(f.out, 'android/hub-receipt-android.json')), priorReceipt, 'attempt receipt changed');
+    await quiet(() => play(playConfig, { env: rerun, fetchImpl: api }));
+    assert.equal(apiCalls.length, before, 'no second Play request');
+    const result = await quiet(() => release(releaseConfig, { env: rerun, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
+    assert.equal(result.play_bundle.sha256, sha);
+    const state = readJson(join(f.root, 'gh-release-state.json'));
+    assert.equal(state.assets.find(x => x.name === name).digest, `sha256:${sha}`);
+    assert.equal(state.assets.find(x => x.name === 'App.apk').digest, `sha256:${createHash('sha256').update(priorApk).digest('hex')}`);
+    assert.equal(state.assets.find(x => x.name === 'hub-receipt-android.json').digest, `sha256:${createHash('sha256').update(priorReceipt).digest('hex')}`);
+    assert.equal(state.assets.length, 4);
+    assert.doesNotMatch(host.calls('gh.log'), /--clobber/);
   } finally { await f.cleanup(); }
 });
 
@@ -1477,7 +1538,7 @@ test('only a refusal before anything is spent is marked: the probe marks 401/403
 // ---------------------------------------------------------------------------------------------------- v1.1 downgrade guards
 
 import { apkKey as keyOfApk, publicUrl as urlOf } from './lib/latest.mjs';
-import { hermetic, makeBundle, sampleLatest } from './test-fixtures.mjs';
+import { hermetic, makeBundle, sampleLatest, fakeReleaseGh } from './test-fixtures.mjs';
 
 function publishedFor(slug, version, code) {
   const doc = sampleLatest({ slug, version });

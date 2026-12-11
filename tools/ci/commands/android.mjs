@@ -23,7 +23,7 @@ import { loadDevices } from '../lib/devices.mjs';
 import { launchSmoke } from '../lib/launch-smoke.mjs';
 import { hook, run } from '../lib/exec.mjs';
 import { reconcileRelease } from '../lib/github-release.mjs';
-import { recoverPlay, stageRecoveredPlay } from '../lib/play-recovery.mjs';
+import { recoverPlay, stageRecoveredPlay, retainedReleaseAssets } from '../lib/play-recovery.mjs';
 import { exportGodot } from '../lib/godot.mjs';
 import { apkName, busyReason } from '../lib/latest.mjs';
 import { holdsOf, releaseReservation, withLock } from '../lib/lock.mjs';
@@ -447,7 +447,7 @@ async function releaseLane(config, { env, fetchImpl, s3Factory }) {
   // the device edition (lib/access.mjs), so a public repo never hands out what the bucket keeps private.
   const privateRepo = repoIsPrivate(repo, env);
   const deviceOpen = deviceRidesRelease({ privateRepo, access: accessFor(loadPolicy().policy, manifest.project.slug) });
-  const assets = deviceOpen ? [basename(spec.artifact), ...(spec.receipt ? [basename(spec.receipt)] : []), 'hub-receipt-android.json'].map(name => join(out, name)) : [];
+  let assets = deviceOpen ? [basename(spec.artifact), ...(spec.receipt ? [basename(spec.receipt)] : []), 'hub-receipt-android.json'].map(name => join(out, name)) : [];
   if (!deviceOpen) console.log(`HUB_RELEASE_DEVICE_HELD ${repo} is not a private repository and the policy keeps the device edition private, so its APK and receipts stay off the Release`);
   // GRUV-184 (level up: every hub app): the exact AAB the play step uploaded rides the Release only when the Release
   // is private — a public repository must not publish a store-signed bundle. The play receipt carries the name and the
@@ -494,6 +494,16 @@ async function releaseLane(config, { env, fetchImpl, s3Factory }) {
     }
     assets.push(join(out, 'editions', name, editionApkName(manifest.project.slug, name, config.version, config.androidCode)), join(out, `hub-receipt-${editionLane(name)}.json`));
   }
+  if (playReceipt?.outcome === 'success' && String(playReceipt.run_attempt ?? '') !== String(env.GITHUB_RUN_ATTEMPT ?? '') && playReceipt.play?.bundle) {
+    const target = playTargetOf(loadPolicy().policy.apps[repo], spec.package);
+    const track = playReceipt.play.track;
+    const recovery = await recoverPlay({ config: { ...config, play: true, track }, env, manifest, target });
+    if (!recovery || recovery.digest.sha256 !== playReceipt.play.bundle.sha256) throw new Error('HUB_RELEASE_RECOVERY_REFUSED missing or unrelated retained Play evidence');
+    const bundleNames = new Set([playReceipt.play.bundle.name, `${playReceipt.play.bundle.name}.sha256`]);
+    const deviceAssets = assets.filter(asset => !bundleNames.has(basename(asset)));
+    const retained = await retainedReleaseAssets(recovery, config, env, deviceAssets, spec.receipt ? basename(spec.receipt) : null);
+    assets = [...retained, ...assets.filter(asset => bundleNames.has(basename(asset)))];
+  }
   const names = assets.map(asset => basename(asset));
   const clash = names.find((name, index) => names.indexOf(name) !== index);
   if (clash) throw new Error(`two Release assets are both named ${clash}; rename the app's artifact or receipt`);
@@ -501,7 +511,8 @@ async function releaseLane(config, { env, fetchImpl, s3Factory }) {
   const tag = tagOf(loadPolicy().policy.apps[repo], config.version);
   // The commit the APK was built from: the bump commit, never the commit before it.
   const sha = config.buildSha || env.GITHUB_SHA || 'HEAD';
-  const digest = await sha256File(join(out, basename(spec.artifact)));
+  const releaseApk = assets.find(asset => basename(asset) === basename(spec.artifact));
+  const digest = await sha256File(releaseApk ?? join(out, basename(spec.artifact)));
   const buildLine = deviceOpen ? `\n\nBuild: ${basename(spec.artifact)} sha256 ${digest}.` : '\n\nThe Android artifact is not attached to this public Release.';
   const planReceipt = readPlanReceipt(config, env);
   const policy = loadPolicy().policy;
