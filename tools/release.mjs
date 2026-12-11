@@ -31,7 +31,7 @@
 // gate) and on SIGINT, SIGTERM and SIGHUP (after the gate's whole process group has stopped), each time with a lease on our
 // own commit, so a release never deletes a lock someone else took over; a lock it could not drop is said (RELEASE_LOCK_LEFT).
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, existsSync, readFileSync, readlinkSync, rmSync, writeFileSync, chmodSync, openSync, fsyncSync, closeSync } from 'node:fs';
+import { mkdtempSync, existsSync, readFileSync, readlinkSync, rmSync, writeFileSync, chmodSync, openSync, fsyncSync, closeSync, ftruncateSync, fstatSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -146,19 +146,36 @@ function markPublicationIntent() {
   assertCandidateOwner();
   if (readFileSync(publicationIntent, 'utf8').includes('uncertain\n')) throw new Error('a previous shared ref update has an unknown outcome; inspect the server before recovery');
   const fd = openSync(publicationIntent, 'a');
-  try { writeFileSync(fd, 'shared ref update may be in flight\n'); fsyncSync(fd); } finally { closeSync(fd); }
+  let before;
+  try { before = fstatSync(fd).size; writeFileSync(fd, 'shared ref update may be in flight\n'); fsyncSync(fd); } finally { closeSync(fd); }
   assertCandidateOwner();
+  return before;
+}
+function terminalAtomicRejection(result, refs) {
+  // Only the exact complete two-ref atomic-failure report proves that receive-pack
+  // finished without updating either ref. Missing, mixed or malformed output is unknown.
+  if (result.error || result.signal || result.status !== 1 || !refs || refs.length !== 2) return false;
+  const lines = String(result.stdout ?? '').trim().split('\n');
+  if (!lines[0]?.startsWith('To ') || lines.at(-1) !== 'Done' || lines.length !== 4) return false;
+  const rows = lines.slice(1, -1).map(line => line.match(/^!\t[^\t]*:(refs\/(?:heads|tags)\/[^\t]+)\t\[remote rejected\] \(atomic transaction failed\)$/)?.[1]);
+  return rows.every(Boolean) && new Set(rows).size === 2 && refs.every(ref => rows.includes(ref));
 }
 export function gitIn(cwd, env = process.env) {
-  return (args, { allowFail = false, timeout = undefined, config = [] } = {}) => {
-    if (args[0] === 'push') markPublicationIntent();
+  return (args, { allowFail = false, timeout = undefined, config = [], preSendRefusal = null, atomicRefs = null } = {}) => {
+    const intentBefore = args[0] === 'push' ? markPublicationIntent() : undefined;
     const result = spawnSync('git', [...config.flatMap(item => ['-c', item]), ...args], { cwd, env, encoding: 'utf8', timeout });
-    if (args[0] === 'push' && publicationIntent && (result.error || result.status !== 0)) {
+    const refusedBeforeSend = args[0] === 'push' && preSendRefusal && !result.error && result.status === 1 && existsSync(preSendRefusal);
+    const terminal = args[0] === 'push' && terminalAtomicRejection(result, atomicRefs);
+    if (publicationIntent && (refusedBeforeSend || terminal)) {
+      assertCandidateOwner();
+      const fd = openSync(publicationIntent, 'r+');
+      try { ftruncateSync(fd, intentBefore); fsyncSync(fd); } finally { closeSync(fd); }
+    } else if (args[0] === 'push' && publicationIntent && (result.error || result.status !== 0)) {
       const fd = openSync(publicationIntent, 'a');
       try { writeFileSync(fd, 'uncertain\n'); fsyncSync(fd); } finally { closeSync(fd); }
     }
     if (!allowFail && (result.error || result.status !== 0)) throw new Error(`git ${args.slice(0, 3).join(' ')} failed: ${(result.stderr || result.error?.message || '').trim().slice(-400)}`);
-    return { ok: result.status === 0, out: (result.stdout ?? '').trim(), err: (result.stderr || result.error?.message || '').trim() };
+    return { ok: result.status === 0, out: (result.stdout ?? '').trim(), err: (result.stderr || result.error?.message || '').trim(), ...(atomicRefs ? { terminalFailure: Boolean(refusedBeforeSend || terminal) } : {}) };
   };
 }
 const git = gitIn(hubRoot);
@@ -454,6 +471,8 @@ export async function stopGate(child = gateChild, graceMs = 1000) {
 }
 
 // Git invokes pre-push after receiving the remote advertisement and before sending updates.
+// A private receipt written only by this guard's own mismatch refusal proves no update was sent;
+// a completed two-ref atomic rejection is the other narrow proof that permits another attempt.
 // Its stdin is the actual proposed update set; an already-identical tag is omitted. A chained
 // guard refuses unless both exact changes are present, then invokes the configured original hook.
 // Git's receive-pack atomic transaction checks the advertised old OIDs again under server locks.
@@ -462,9 +481,17 @@ export function pairedAtomicPush({ tag, commit, base, run = git, root = hubRoot 
   const hook = resolve(root, effective);
   const dir = mkdtempSync(join(tmpdir(), 'hub-paired-push-'));
   const guard = join(dir, 'pre-push');
+  const receipt = join(dir, 'refused');
+  const hooked = join(dir, 'invoked');
   const body = `#!/usr/bin/env node\n` + `
 const fs = require('node:fs');
 const cp = require('node:child_process');
+const guardSentinel = ${JSON.stringify(hooked)};
+if (fs.existsSync(guardSentinel)) {
+  console.error('RELEASE_PAIR_REFUSED paired push guard was invoked more than once');
+  process.exit(1);
+}
+fs.writeFileSync(guardSentinel, 'invoked', { flag: 'wx', mode: 0o600 });
 const input = fs.readFileSync(0, 'utf8');
 const tag = ${JSON.stringify(`refs/tags/${tag}`)};
 const base = ${JSON.stringify(base)};
@@ -475,6 +502,7 @@ const main = rows.filter(r => r[2] === 'refs/heads/main');
 const tags = rows.filter(r => r[2] === tag);
 const zero = x => /^0+$/.test(x ?? '');
 if (rows.length !== 2 || main.length !== 1 || tags.length !== 1 || main[0][1] !== commit || main[0][3] !== base || tags[0][1] !== expectedTag || !zero(tags[0][3])) {
+  fs.writeFileSync(${JSON.stringify(receipt)}, 'guard refused before send', { flag: 'wx', mode: 0o600 });
   console.error('RELEASE_PAIR_REFUSED push did not propose both the checked main update and absent tag creation; inspect origin and retry');
   process.exit(1);
 }
@@ -492,7 +520,8 @@ process.exit(result.status === 0 ? 0 : 1);
 `;
   writeFileSync(guard, body); chmodSync(guard, 0o700);
   try {
-    return run(['push', '-q', '--atomic', `--force-with-lease=refs/heads/main:${base}`, `--force-with-lease=refs/tags/${tag}:`, 'origin', `${commit}:refs/heads/main`, `refs/tags/${tag}:refs/tags/${tag}`], { allowFail: true, config: [`core.hooksPath=${dir}`] });
+    const paired = run(['push', '--porcelain', '--atomic', `--force-with-lease=refs/heads/main:${base}`, `--force-with-lease=refs/tags/${tag}:`, 'origin', `${commit}:refs/heads/main`, `refs/tags/${tag}:refs/tags/${tag}`], { allowFail: true, config: [`core.hooksPath=${dir}`], preSendRefusal: receipt, atomicRefs: ['refs/heads/main', `refs/tags/${tag}`] });
+    return { ...paired, hookRan: existsSync(hooked) };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -542,9 +571,11 @@ export async function publishReleaseCandidate({ tag, lock, run = git, root = hub
       // The lease requires precisely the checked base, including against a remote rewind. Since base is
       // proven an ancestor of commit above, this guarded update cannot overwrite remote history.
       const pushed = pairedAtomicPush({ tag, commit, base, run, root });
+      if (pushed.ok && !pushed.hookRan) throw new Error('paired push returned success without executing its guard; inspect main and tag before recovery');
       if (pushed.ok) { log(`RELEASE_TAGGED ${tag} at ${commit.slice(0, 8)}`); return { commit, previous, notes, rollback }; }
       // A lost response may mean success. Do not delete or retry a tag that appeared remotely.
       if (remoteTag(tag, run)) throw new Error(`atomic push failed or its outcome is unknown and ${tag} exists on origin; inspect main and the tag before any recovery: ${pushed.err}`);
+      if (!pushed.terminalFailure) throw new Error(`atomic publication outcome is unknown; inspect main and ${tag} and wait for any remote transaction before recovery: ${pushed.err}`);
       run(['tag', '-d', tag]);
       fetchMain();
       current = remoteMain();

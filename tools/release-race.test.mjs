@@ -177,6 +177,46 @@ for (const mode of ['signal', 'transport']) test(`remote in-flight ${mode} retai
   assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/hub/release-lock'), before);
 });
 
+for (const races of [1, 3]) test(`CLI handles ${races} push-time main advance${races === 1 ? '' : 's'} with full candidate reload`, t => {
+  const f = cliFixture(t); const bin = join(f.root, 'bin');
+  writeFileSync(join(bin, 'mise'), `#!/bin/sh\nif [ "$*" = 'run check' ]; then git rev-parse HEAD >> '${f.root}/checked'; fi\n`); chmodSync(join(bin, 'mise'), 0o755);
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const wrapper = join(bin, 'git');
+  writeFileSync(wrapper, `#!/bin/sh\ncase " $* " in *' push '*' --atomic '*)\n n=0; [ ! -e '${f.root}/races' ] || n=$(cat '${f.root}/races');\n if [ "$n" -lt ${races} ]; then n=$((n+1)); printf '%s' "$n" > '${f.root}/races';\n '${realGit}' -C '${f.b}' fetch -q origin main && '${realGit}' -C '${f.b}' merge -q --ff-only origin/main || exit 1;\n printf '%s\\n' "$n" > '${f.b}/raced-file'; '${realGit}' -C '${f.b}' add raced-file && '${realGit}' -C '${f.b}' commit -qm race && '${realGit}' -C '${f.b}' push -q origin HEAD:main || exit 1;\n fi;; esac\nexec '${realGit}' "$@"\n`); chmodSync(wrapper, 0o755);
+  const result = f.release(); const output = result.stdout + result.stderr;
+  const checked = readFileSync(join(f.root, 'checked'), 'utf8').trim().split('\n');
+  assert.equal(checked.length, races === 1 ? 2 : 3, output);
+  if (races === 1) {
+    assert.equal(result.status, 0, output);
+    assert.equal(f.remote('rev-parse', 'refs/heads/main'), checked[1]);
+    assert.equal(f.remote('rev-parse', 'refs/tags/v9.8.7^{commit}'), checked[1]);
+  } else {
+    assert.notEqual(result.status, 0, output); assert.match(output, /all 3 release attempts.*rerun/);
+    assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/tags/v9.8.7'), '');
+  }
+  assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/hub/release-lock'), '', output);
+});
+
+for (const races of [1, 3]) test(`CLI handles ${races} server-side push-time advance${races === 1 ? '' : 's'}`, t => {
+  const f = cliFixture(t); const bin = join(f.root, 'bin'); const hooks = join(f.root, 'hooks'); mkdirSync(hooks);
+  writeFileSync(join(bin, 'mise'), `#!/bin/sh\nif [ "$*" = 'run check' ]; then git rev-parse HEAD >> '${f.root}/checked'; fi\n`); chmodSync(join(bin, 'mise'), 0o755);
+  const hook = join(hooks, 'pre-push');
+  writeFileSync(hook, `#!/bin/sh\ninput=$(cat)\ncase "$input" in *refs/heads/main*) ;; *) exit 0;; esac\nn=0; [ ! -e '${f.root}/races' ] || n=$(cat '${f.root}/races');\nif [ "$n" -lt ${races} ]; then n=$((n+1)); printf '%s' "$n" > '${f.root}/races';\n git -C '${f.b}' fetch -q origin main && git -C '${f.b}' merge -q --ff-only origin/main || exit 1;\n printf '%s\\n' "$n" > '${f.b}/raced-file'; git -C '${f.b}' add raced-file && git -C '${f.b}' commit -qm race && git -C '${f.b}' -c core.hooksPath=/dev/null push -q origin HEAD:main || exit 1;\nfi\n`); chmodSync(hook, 0o755);
+  f.sh(f.a, 'config', 'core.hooksPath', hooks);
+  const result = f.release(); const output = result.stdout + result.stderr;
+  const checked = readFileSync(join(f.root, 'checked'), 'utf8').trim().split('\n');
+  assert.equal(checked.length, races === 1 ? 2 : 3, output);
+  if (races === 1) {
+    assert.equal(result.status, 0, output);
+    assert.equal(f.remote('rev-parse', 'refs/heads/main'), checked[1]);
+    assert.equal(f.remote('rev-parse', 'refs/tags/v9.8.7^{commit}'), checked[1]);
+  } else {
+    assert.notEqual(result.status, 0, output); assert.match(output, /all 3 release attempts.*rerun/);
+    assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/tags/v9.8.7'), '');
+  }
+  assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/hub/release-lock'), '', output);
+});
+
 test('unchanged main publishes the checked commit and tag atomically', async t => {
   const f = fixture(t); const checked = [];
   const result = await f.candidate({ check: async sha => checked.push(sha) });
@@ -290,7 +330,7 @@ test('the effective pre-push hook is chained and may reject the paired update', 
   const f = fixture(t); const hook = join(f.root, 'guard'); mkdirSync(hook);
   writeFileSync(join(hook, 'pre-push'), '#!/bin/sh\nexit 1\n'); chmodSync(join(hook, 'pre-push'), 0o755);
   f.sh(f.a, 'config', 'core.hooksPath', hook);
-  await assert.rejects(f.candidate(), /atomic publication rejected or unsupported/);
+  await assert.rejects(f.candidate(), /atomic publication (?:rejected or unsupported|outcome is unknown)/);
   assert.equal(f.ref('refs/heads/main'), f.base); assert.equal(f.ref(`refs/tags/${tag}`), '');
 });
 
@@ -312,7 +352,7 @@ for (const mode of ['unsupported', 'rejected']) test(`atomic ${mode} publishes n
   const f = fixture(t);
   if (mode === 'unsupported') f.remote('config', 'receive.advertiseAtomic', 'false');
   else { const hook = join(f.root, 'origin.git/hooks/pre-receive'); writeFileSync(hook, '#!/bin/sh\nexit 1\n'); chmodSync(hook, 0o755); }
-  await assert.rejects(f.candidate(), /atomic publication rejected or unsupported/);
+  await assert.rejects(f.candidate(), /atomic publication (?:rejected or unsupported|outcome is unknown)/);
   assert.equal(f.ref('refs/heads/main'), f.base); assert.equal(f.ref(`refs/tags/${tag}`), '');
 });
 
