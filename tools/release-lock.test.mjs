@@ -49,6 +49,16 @@ test('stale only when death is proven in this pid namespace; age, another host o
   assert.deepEqual(seen, [[77, '5']], 'the start time goes with the pid, so a reused pid reads as gone');
 });
 
+test('supervised custody is never automatically reclaimed on supervisor death', t => {
+  const f = fixture(t);
+  const lock = acquireReleaseLock({ version: 'v1.2.87', run: f.a, log: quiet, host: 'host', pid: 1001, namespace: here, supervised: true });
+  assert.equal(readReleaseLock(f.b).supervised, true);
+  assert.throws(() => acquireReleaseLock({ version: 'v1.2.88', run: f.b, log: quiet, namespace: here, isAlive: () => false }), /another hub release is running/);
+  assert.equal(f.remoteRef(), lock.sha);
+  const next = acquireReleaseLock({ version: 'v1.2.88', run: f.b, log: quiet, namespace: here, takeLock: true });
+  assert.notEqual(next.sha, lock.sha);
+});
+
 test('this process: a start time and a namespace on Linux; a reused pid (other start time) is not alive', () => {
   if (process.platform !== 'linux') return;
   const start = procStart(process.pid);

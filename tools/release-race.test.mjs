@@ -1,8 +1,8 @@
 // MOBI-87: real local Git servers exercise atomic candidate publication and intervening writes.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync, readFileSync, cpSync } from 'node:fs';
+import { execFileSync, spawnSync, spawn } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync, readFileSync, cpSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -98,6 +98,43 @@ test('CLI resumes with the candidate release module and deploy/manifest dependen
   assert.match(output, /RELEASE_MOVED v9 -> v9\.8\.7/);
   assert.equal(f.remote('rev-parse', 'refs/heads/main'), f.remote('rev-parse', 'refs/tags/v9.8.7^{commit}'));
   assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/hub/release-lock'), '');
+});
+
+test('dead supervisor cannot publish after a blocked synchronous git call, and custody stays held', async t => {
+  const f = cliFixture(t); const bin = join(f.root, 'bin');
+  writeFileSync(join(bin, 'mise'), '#!/bin/sh\nexit 0\n'); chmodSync(join(bin, 'mise'), 0o755);
+  const git = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\nif [ "$1" = ls-remote ] && [ "$3" = refs/hub/release-lock ]; then\n n=0; [ ! -f '${f.root}/count' ] || n=$(cat '${f.root}/count'); n=$((n+1)); printf '%s' "$n" > '${f.root}/count';\n if [ "$n" -eq 5 ]; then touch '${f.root}/blocked'; while [ ! -f '${f.root}/resume' ]; do sleep 0.05; done; fi\nfi\nexec '${git}' "$@"\n`); chmodSync(join(bin, 'git'), 0o755);
+  const child = spawn(process.execPath, ['tools/release.mjs', '9.8.7', '--no-dry-runs'], { cwd: f.a, env: { ...env, PATH: `${bin}:${process.env.PATH}` }, stdio: 'ignore' });
+  const exited = new Promise(done => child.once('exit', (code, signal) => done({ code, signal })));
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  for (let i = 0; i < 300 && !existsSync(join(f.root, 'blocked')); i++) await new Promise(done => setTimeout(done, 20));
+  assert.ok(existsSync(join(f.root, 'blocked')), 'candidate reached synchronous lock lookup');
+  child.kill('SIGKILL'); assert.equal((await exited).signal, 'SIGKILL');
+  writeFileSync(join(f.root, 'resume'), '');
+  await new Promise(done => setTimeout(done, 800));
+  assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/tags/v9.8.7'), '');
+  assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/tags/v9'), '');
+  assert.notEqual(f.remote('for-each-ref', '--format=%(objectname)', 'refs/hub/release-lock'), '');
+  const again = f.release();
+  assert.notEqual(again.status, 0); assert.match(again.stdout + again.stderr, /another hub release is running/);
+});
+
+test('SIGTERM keeps custody until a TERM-resistant nested gate is killed', async t => {
+  const f = cliFixture(t); const fake = join(f.root, 'bin/mise');
+  writeFileSync(fake, `#!/bin/sh\ntrap '' TERM\ntouch '${f.root}/started'\nsleep 3\ntouch '${f.root}/late'\n`); chmodSync(fake, 0o755);
+  const child = spawn(process.execPath, ['tools/release.mjs', '9.8.7', '--no-dry-runs'], { cwd: f.a, env: { ...env, PATH: `${f.root}/bin:${process.env.PATH}` }, stdio: 'ignore' });
+  const exited = new Promise(done => child.once('exit', (code, signal) => done({ code, signal })));
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  for (let i = 0; i < 300 && !existsSync(join(f.root, 'started')); i++) await new Promise(done => setTimeout(done, 20));
+  assert.ok(existsSync(join(f.root, 'started'))); child.kill('SIGTERM');
+  await new Promise(done => setTimeout(done, 200));
+  assert.notEqual(f.remote('for-each-ref', '--format=%(objectname)', 'refs/hub/release-lock'), '', 'lock held during cleanup');
+  assert.equal((await exited).code, 143);
+  assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/hub/release-lock'), '');
+  await new Promise(done => setTimeout(done, 2400));
+  assert.equal(existsSync(join(f.root, 'late')), false);
+  assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/tags/v9.8.7'), '');
 });
 
 test('unchanged main publishes the checked commit and tag atomically', async t => {
