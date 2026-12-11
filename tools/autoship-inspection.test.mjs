@@ -16,6 +16,12 @@ const comparison = () => ({ status: 'ahead', total_commits: 1, base_commit: { sh
 function fixture(responses, fn) {
   const dir = mkdtempSync(join(tmpdir(), 'autoship-gh-'));
   const prior = process.env.PATH, previous = process.env.AUTOSHIP_FIXTURE;
+  let deferred = false;
+  const cleanup = () => {
+    process.env.PATH = prior;
+    if (previous === undefined) delete process.env.AUTOSHIP_FIXTURE; else process.env.AUTOSHIP_FIXTURE = previous;
+    rmSync(dir, { recursive: true, force: true });
+  };
   try {
     writeFileSync(join(dir, 'responses.json'), JSON.stringify(responses));
     const executable = join(dir, 'gh');
@@ -23,11 +29,11 @@ function fixture(responses, fn) {
     chmodSync(executable, 0o700);
     process.env.PATH = `${dir}:${prior}`;
     process.env.AUTOSHIP_FIXTURE = join(dir, 'responses.json');
-    return fn();
+    const result = fn();
+    if (result && typeof result.then === 'function') { deferred = true; return Promise.resolve(result).finally(cleanup); }
+    return result;
   } finally {
-    process.env.PATH = prior;
-    if (previous === undefined) delete process.env.AUTOSHIP_FIXTURE; else process.env.AUTOSHIP_FIXTURE = previous;
-    rmSync(dir, { recursive: true, force: true });
+    if (!deferred) cleanup();
   }
 }
 function responses({ history = comparison(), pages = [[{ filename: 'src/a.js', status: 'modified' }]] } = {}) {
@@ -78,12 +84,61 @@ test('canonical pagination binds repository identity and never follows the link 
   ]) {
     const bad = structuredClone(data);
     bad[key].headers = bad[key].headers.replace(...replacement);
-    fixture(bad, () => assert.throws(() => inspectRemote(repo, app, sha), /inconsistent next page/));
+    fixture(bad, () => assert.throws(() => inspectRemote(repo, app, sha), /inconsistent pagination/));
   }
   for (const id of [null, 0, '2325298', 2325299]) {
     const bad = structuredClone(data);
     bad[`repos/${repo}`] = { id };
-    fixture(bad, () => assert.throws(() => inspectRemote(repo, app, sha), /repository identity|inconsistent next page/));
+    fixture(bad, () => assert.throws(() => inspectRemote(repo, app, sha), /repository identity|inconsistent pagination/));
+  }
+});
+
+test('contradictory pagination cannot hide zero-line source evidence', async () => {
+  const data = responses({ history: { ...comparison(), commits: [entry('docs: change')] }, pages: [
+    [{ filename: 'docs/a.md', status: 'modified', additions: 1, changes: 1 }],
+    [{ filename: 'src/hidden.js', status: 'added' }],
+  ] });
+  const key = `repos/${repo}/commits/${commitSha}?per_page=100&page=1`;
+  data[key].headers = data[key].headers.replace('rel="next"', 'rel="last"');
+  fixture(data, () => assert.throws(() => inspectRemote(repo, app, sha), /pagination/));
+  let ships = 0;
+  await fixture(data, async () => {
+    const deps = { listRuns: async () => [], mainSha: async () => sha, inspect: async () => inspectRemote(repo, app, sha), receipts: { read: () => ({}), write: () => {} }, lock: (_, f) => f(), ship: async () => { ships++; }, now: () => Date.parse('2026-12-10T12:00:00Z'), log: () => {} };
+    await assert.rejects(reconcile(repo, app, deps), /pagination/);
+  });
+  assert.equal(ships, 0);
+});
+
+test('all pagination relations have validated identities and consistent extents', () => {
+  const key = n => `repos/${repo}/commits/${commitSha}?per_page=100&page=${n}`;
+  const link = (page, rel, id = 2325298) => `<https://api.github.com/repositories/${id}/commits/${commitSha}?per_page=100&page=${page}>; rel="${rel}"`;
+  const headers = (...items) => `HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n${items.length ? `Link: ${items.join(', ')}\r\n` : ''}\r\n`;
+  const pages = [1, 2, 3].map(n => [{ filename: `docs/${n}.md`, status: 'modified' }]);
+  const good = responses({ pages });
+  good[key(1)].headers = headers(link(2, 'next'), link(3, 'last'));
+  good[key(2)].headers = headers(link(1, 'prev'), link(1, 'first'), link(3, 'next'), link(3, 'last'));
+  good[key(3)].headers = headers(link(2, 'prev'), link(1, 'first'));
+  fixture(good, () => assert.equal(inspectRemote(repo, app, sha)[0].files.length, 3));
+  const cases = [
+    [1, [link(2, 'last')]],
+    [1, [link(2, 'next'), link(1, 'last')]],
+    [1, [link(2, 'next'), link(2, 'prev')]],
+    [1, [link(2, 'next'), link(1, 'first')]],
+    [1, [link(2, 'next'), link(3, 'last', 999)]],
+    [1, [link(2, 'next'), link(2, 'next')]],
+    [1, [link(2, 'next'), link(3, 'unknown')]],
+    [1, [link(2, 'next'), 'not-a-link']],
+    [2, [link(1, 'prev'), link(1, 'first')]],
+    [2, [link(1, 'prev'), link(3, 'next'), link(4, 'last')]],
+    [2, [link(2, 'prev'), link(3, 'next'), link(3, 'last')]],
+    [3, [link(1, 'prev'), link(1, 'first')]],
+    [3, [link(2, 'prev'), link(2, 'first')]],
+    [3, [link(2, 'prev'), link(4, 'last')]],
+  ];
+  for (const [page, relations] of cases) {
+    const bad = structuredClone(good);
+    bad[key(page)].headers = headers(...relations);
+    fixture(bad, () => assert.throws(() => inspectRemote(repo, app, sha), /pagination/));
   }
 });
 
