@@ -31,12 +31,12 @@ function fixture(responses, fn) {
   }
 }
 function responses({ history = comparison(), pages = [[{ filename: 'src/a.js', status: 'modified' }]] } = {}) {
-  const data = { [`repos/${repo}/tags?per_page=100`]: [{ name: 'v1.0.0' }], [`repos/${repo}/compare/v1.0.0...${sha}?per_page=100`]: history };
+  const data = { [`repos/${repo}`]: { id: 2325298 }, [`repos/${repo}/tags?per_page=100`]: [{ name: 'v1.0.0' }], [`repos/${repo}/compare/v1.0.0...${sha}?per_page=100`]: history };
   const expanded = pages.map(files => Array.isArray(files) ? files.map(file => ({ additions: 0, deletions: 0, changes: 0, ...file })) : files);
   const additions = expanded.flat().reduce((n, file) => n + (file?.additions ?? 0), 0);
   const deletions = expanded.flat().reduce((n, file) => n + (file?.deletions ?? 0), 0);
   expanded.forEach((files, i) => {
-    const next = i + 1 < pages.length ? `Link: <https://api.github.com/repos/${repo}/commits/${commitSha}?per_page=100&page=${i + 2}>; rel="next"\r\n` : '';
+    const next = i + 1 < pages.length ? `Link: <https://api.github.com/repositories/2325298/commits/${commitSha}?per_page=100&page=${i + 2}>; rel="next"\r\n` : '';
     data[`repos/${repo}/commits/${commitSha}?per_page=100&page=${i + 1}`] = { headers: `HTTP/2.0 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n${next}\r\n`, body: { sha: commitSha, stats: { additions, deletions, total: additions + deletions }, files } };
   });
   return data;
@@ -66,6 +66,35 @@ test('inspector checks complete history and every paginated file, including rena
   });
 });
 
+test('canonical pagination binds repository identity and never follows the link URL', () => {
+  const pages = [[{ filename: 'docs/a.md', status: 'modified' }], [{ filename: 'src/a.js', status: 'modified' }]];
+  const key = `repos/${repo}/commits/${commitSha}?per_page=100&page=1`;
+  const data = responses({ pages });
+  fixture(data, () => assert.deepEqual(inspectRemote(repo, app, sha)[0].files, ['docs/a.md', 'src/a.js']));
+  for (const replacement of [
+    ['2325298', '2325299'], ['api.github.com', 'evil.example'],
+    [commitSha, 'b'.repeat(40)], ['page=2', 'page=3'],
+    ['https://api.github.com', 'https://user@api.github.com'], ['page=2', 'page=2#fragment'],
+  ]) {
+    const bad = structuredClone(data);
+    bad[key].headers = bad[key].headers.replace(...replacement);
+    fixture(bad, () => assert.throws(() => inspectRemote(repo, app, sha), /inconsistent next page/));
+  }
+  for (const id of [null, 0, '2325298', 2325299]) {
+    const bad = structuredClone(data);
+    bad[`repos/${repo}`] = { id };
+    fixture(bad, () => assert.throws(() => inspectRemote(repo, app, sha), /repository identity|inconsistent next page/));
+  }
+});
+
+test('full terminal pages below cap are accepted; 3000-file cap remains ambiguous', () => {
+  const files = n => Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${n * 100 + i}.md`, status: 'modified' }));
+  for (const pages of [[files(0)], [files(0), files(1)]]) {
+    fixture(responses({ pages }), () => assert.equal(inspectRemote(repo, app, sha)[0].files.length, pages.length * 100));
+  }
+  fixture(responses({ pages: Array.from({ length: 30 }, (_, n) => files(n)) }), () => assert.throws(() => inspectRemote(repo, app, sha), /unproven complete file list/));
+});
+
 test('missing or malformed history and file evidence fails closed', () => {
   const cases = [
     responses({ history: { ...comparison(), commits: null } }),
@@ -75,7 +104,6 @@ test('missing or malformed history and file evidence fails closed', () => {
     responses({ pages: [null] }),
     responses({ pages: [[{ status: 'modified' }]] }),
     responses({ pages: [[{ filename: 'docs/a.md', status: 'renamed' }]] }),
-    responses({ pages: [Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${i}.md`, status: 'modified' }))] }),
   ];
   for (const data of cases) fixture(data, () => assert.throws(() => inspectRemote(repo, app, sha)));
 });

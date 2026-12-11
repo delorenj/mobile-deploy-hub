@@ -220,7 +220,7 @@ export function inspectRemote(repo, app, sha, gh = realGh) {
     if (!shaPattern.test(commit?.sha ?? '') || seen.has(commit.sha) || typeof message?.first !== 'string' || !Number.isSafeInteger(message.length) || message.length < 1 || message.length > 1024 || [...message.first].length !== message.length || !githubDate(commit.commit?.committer?.date)) throw new Error(`${repo}: malformed or oversized commit history`);
     seen.add(commit.sha);
     const files = [], names = new Set(), totals = { additions: 0, deletions: 0 };
-    let stats;
+    let stats, repoId;
     // GitHub paginates commit files, up to 3,000. A continuation beyond page 30 is refused.
     for (let page = 1; page <= 30; page++) {
       const path = `repos/${repo}/commits/${commit.sha}?per_page=100&page=${page}`;
@@ -237,13 +237,19 @@ export function inspectRemote(repo, app, sha, gh = realGh) {
         totals.deletions += file.deletions;
       }
       if (!next) {
-        if (detail.files.length === 100 || totals.additions !== stats.additions || totals.deletions !== stats.deletions) throw new Error(`${repo}: unproven complete file list for ${commit.sha}`);
+        if ((page === 30 && detail.files.length === 100) || totals.additions !== stats.additions || totals.deletions !== stats.deletions) throw new Error(`${repo}: unproven complete file list for ${commit.sha}`);
         return { message: message.first, date: commit.commit.committer.date, files };
       }
       const expected = new URL(`https://api.github.com/repos/${repo}/commits/${commit.sha}?per_page=100&page=${page + 1}`);
       let actual;
       try { actual = new URL(next); } catch { throw new Error(`${repo}: malformed next page`); }
-      if (actual.origin !== expected.origin || actual.pathname !== expected.pathname || actual.searchParams.size !== 2 || actual.searchParams.get('per_page') !== '100' || actual.searchParams.get('page') !== String(page + 1)) throw new Error(`${repo}: inconsistent next page`);
+      const canonical = /^\/repositories\/([1-9]\d*)\/commits\/([0-9a-f]{40})$/.exec(actual.pathname);
+      if (canonical && repoId === undefined) {
+        repoId = apiJson(`repos/${repo}`, '{id}', gh)?.id;
+        if (!Number.isSafeInteger(repoId) || repoId <= 0) throw new Error(`${repo}: invalid repository identity`);
+      }
+      const samePath = actual.pathname === expected.pathname || (canonical && canonical[1] === String(repoId) && canonical[2] === commit.sha);
+      if (actual.origin !== expected.origin || actual.username || actual.password || actual.hash || !samePath || actual.searchParams.size !== 2 || actual.searchParams.get('per_page') !== '100' || actual.searchParams.get('page') !== String(page + 1)) throw new Error(`${repo}: inconsistent next page`);
     }
     throw new Error(`${repo}: file list exceeds proof limit for ${commit.sha}`);
   });
