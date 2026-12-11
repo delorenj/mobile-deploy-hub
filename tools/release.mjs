@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // mise run release -- X.Y.Z (design v1.1, D1): ships a hub release and moves the floating tag the callers pin.
-//   1. the work tree is clean and equal to origin/main, `mise run check` passes, and every app conforms;
-//   2. the workflow's inner actions/hub@ refs flip to vX.Y.Z in one commit, which is tagged vX.Y.Z and pushed;
+//   1. the work tree is clean and equal to origin/main; prepare the version pin commit, then check that exact candidate;
+//   2. if main advances, incorporate it and recheck; atomically publish the checked commit and vX.Y.Z;
 //   3. v1 is force-moved to that tag (GitHub Free has no tag protection);
 //   4. one strict dry run with --dry-handoff true per app, in Jarad's order (Tower, Green In Between, Gruvato): this is
 //      the iPad proof the old front-door ledger kept, now once per hub version and from any machine;
@@ -36,14 +36,11 @@ import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deploy, finishByHand, parseArguments, realGh, realGit, unknownStatus } from './deploy.mjs';
-import { check as checkBucketPolicy } from './bucket-policy.mjs';
-import { conformance } from './conformance.mjs';
 import { loadPolicy, requiredTargets, strictCompletion } from './ci/lib/policy.mjs';
 import { parseManifest } from './ci/lib/manifest.mjs';
 
 import { isEntry } from './ci/lib/entry.mjs';
 const hubRoot = fileURLToPath(new URL('..', import.meta.url));
-const workflowPath = resolve(hubRoot, '.github/workflows/mobile-deploy.yml');
 export const notesPath = resolve(hubRoot, 'docs/hub-releases.md');
 const coAuthor = 'Co-Authored-By: Claude Code <noreply@anthropic.com>';
 
@@ -368,9 +365,9 @@ export async function release(version, { log = console.log, dryRuns = true, take
 }
 
 // Run the gate in its own process group, so an interrupted release can stop all of it (mise and every test it started).
-function runGate() {
+function runGate(command = 'mise', args = ['run', 'check']) {
   return new Promise(done => {
-    gateChild = spawn('mise', ['run', 'check'], { cwd: hubRoot, stdio: 'inherit', detached: true });
+    gateChild = spawn(command, args, { cwd: hubRoot, stdio: 'inherit', detached: true });
     gateChild.on('error', () => { gateChild = null; done(1); }).on('close', status => { gateChild = null; done(status); });
   });
 }
@@ -388,51 +385,91 @@ export async function stopGate(child = gateChild, graceMs = 15_000) {
   if (first === 'timeout') { group('SIGKILL'); const last = wait(2_000); await Promise.race([gone, last.done]); last.clear(); }
 }
 
+// Prepare, validate and publish a candidate. Each retry re-runs every gate against the new exact HEAD.
+// A failed atomic push is retried only after proving that main advanced and the tag is still absent;
+// any ambiguous publication, tag conflict, rewind or unrelated rejection requires operator inspection.
+export async function publishReleaseCandidate({ tag, lock, run = git, root = hubRoot, log = console.log, check, maxAttempts = 3 }) {
+  const head = () => run(['rev-parse', 'HEAD']).out;
+  const clean = () => run(['status', '--porcelain']).out === '';
+  const fetchMain = () => run(['fetch', '-q', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main']);
+  const remoteMain = () => run(['rev-parse', 'refs/remotes/origin/main']).out;
+  const ancestor = (a, b) => run(['merge-base', '--is-ancestor', a, b], { allowFail: true }).ok;
+  const workflow = resolve(root, '.github/workflows/mobile-deploy.yml');
+  const notesFile = resolve(root, 'docs/hub-releases.md');
+  let base = remoteMain();
+  if (head() !== base || !clean()) throw new Error('release candidate requires a clean main equal to origin/main; inspect and reconcile the checkout');
+  if (remoteTag(tag, run) || run(['show-ref', '--verify', '--quiet', `refs/tags/${tag}`], { allowFail: true }).ok) throw new Error(`${tag} already exists locally or on origin; choose a new version and inspect the existing tag`);
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const text = readFileSync(workflow, 'utf8');
+    const flipped = flipInnerRefs(text, tag);
+    if (flipped !== text) {
+      writeFileSync(workflow, flipped);
+      run(['commit', '-q', '-m', `feat(hub): ${tag}: the workflow's inner actions/hub refs pin ${tag}`, '-m', coAuthor, '--', '.github/workflows/mobile-deploy.yml']);
+    }
+    if (head() === base) run(['commit', '-q', '--allow-empty', '-m', `feat(hub): prepare ${tag}`]);
+    const commit = head();
+    if (!clean() || !ancestor(base, commit)) throw new Error('candidate is dirty or not descended from origin/main; inspect the checkout before retrying');
+    log(`RELEASE_CANDIDATE ${attempt}/${maxAttempts} ${commit}`);
+    await check(commit);
+    if (head() !== commit || !clean()) throw new Error('release checks changed HEAD or the work tree; inspect changes and rerun the release');
+    fetchMain();
+    let current = remoteMain();
+    if (remoteTag(tag, run)) throw new Error(`${tag} appeared on origin; inspect it and choose a new version`);
+    if (current === base) {
+      const major = `v${tag.slice(1).split('.')[0]}`;
+      const previous = remoteTag(major, run);
+      const previousTag = previous ? pinTag(run(['tag', '--list', 'v*', '--points-at', previous.commit], { allowFail: true }).out.split('\n').filter(Boolean)) : null;
+      const rollback = rollbackFor({ major, previous, previousTag, run });
+      log(`RELEASE_ROLLBACK ${rollback}`);
+      let notes = null;
+      try { notes = existsSync(notesFile) ? releaseNotes(readFileSync(notesFile, 'utf8'), tag) : null; } catch (error) { log(`RELEASE_NOTES ${tag}: unreadable (${error.code ?? error.message}); tagging without notes`); }
+      log(notes ? `RELEASE_NOTES ${tag}: ${notes.split('\n').length} lines from docs/hub-releases.md` : `RELEASE_NOTES ${tag}: none (no section in docs/hub-releases.md)`);
+      if (head() !== commit || !clean()) throw new Error('candidate changed before publication; inspect the checkout and rerun');
+      run(tagArgs(tag, commit, tagMessage(tag, 'Release dry runs pending.', notes, rollback)));
+      assertLockHeld(lock, `pushing main and ${tag}`, run);
+      // The lease requires precisely the checked base, including against a remote rewind. Since base is
+      // proven an ancestor of commit above, this guarded update cannot overwrite remote history.
+      const pushed = run(['push', '-q', '--atomic', `--force-with-lease=refs/heads/main:${base}`, `--force-with-lease=refs/tags/${tag}:`, 'origin', `${commit}:refs/heads/main`, `refs/tags/${tag}:refs/tags/${tag}`], { allowFail: true });
+      if (pushed.ok) { log(`RELEASE_TAGGED ${tag} at ${commit.slice(0, 8)}`); return { commit, previous, notes, rollback }; }
+      // A lost response may mean success. Do not delete or retry a tag that appeared remotely.
+      if (remoteTag(tag, run)) throw new Error(`atomic push failed or its outcome is unknown and ${tag} exists on origin; inspect main and the tag before any recovery: ${pushed.err}`);
+      run(['tag', '-d', tag]);
+      fetchMain();
+      current = remoteMain();
+      if (current === base) throw new Error(`atomic publication rejected or unsupported; neither ref was intentionally retried. Inspect origin and server support before rerunning: ${pushed.err}`);
+    }
+    if (!ancestor(base, current)) throw new Error('origin/main was rewritten or diverged; inspect history and reconcile manually, without force-pushing');
+    if (attempt === maxAttempts) throw new Error(`origin/main advanced during all ${maxAttempts} release attempts; no new release tag was published. Reconcile the local candidate with origin/main and rerun when contention settles`);
+    log(`RELEASE_RETRY origin/main advanced ${base.slice(0, 8)} -> ${current.slice(0, 8)}; incorporate and repeat all checks`);
+    const merged = run(['-c', 'core.editor=true', 'merge', '--no-edit', current], { allowFail: true });
+    if (!merged.ok) throw new Error(`cannot merge origin/main into the release candidate: ${merged.err}. Resolve the conflict manually or run git merge --abort, then reconcile and rerun; no tag was published`);
+    base = current;
+  }
+  throw new Error('release attempts exhausted');
+}
+
 async function releaseLocked(version, { log, dryRuns, lock }) {
   const tag = `v${version}`;
   const major = `v${version.split('.')[0]}`;
-  const releasePolicy = loadPolicy().policy;
-  if (!dryRuns && strictCompletion(releasePolicy)) throw new Error('strict completion requires release dry runs');
+  if (!dryRuns && strictCompletion(loadPolicy().policy)) throw new Error('strict completion requires release dry runs');
   if (git(['status', '--porcelain']).out !== '') throw new Error('the hub work tree is not clean; commit or stash first');
   if (git(['rev-parse', '--abbrev-ref', 'HEAD']).out !== 'main') throw new Error('release from main');
   git(['fetch', '-q', 'origin', 'main', '--tags']);
   if (git(['rev-parse', 'HEAD']).out !== git(['rev-parse', 'origin/main']).out) throw new Error('main is not origin/main; pull or push first');
-  if (remoteTag(tag)) throw new Error(`${tag} already exists on origin; a release is never reused`);
 
-  log('RELEASE_CHECK mise run check');
-  // Asynchronous and in its own process group, so a signal during the gate stops all of it before the lock is dropped.
-  const checkStatus = await runGate();
-  if (checkStatus !== 0) throw new Error('mise run check is red');
-  log('RELEASE_CHECK mise run conformance');
-  const problems = conformance({ policy: loadPolicy().policy, log });
-  if (problems.length > 0) throw new Error(`${problems.length} conformance problems`);
-  // MOBI-17 (docs/private-device-builds.md, "Applying it"): the live bucket must not be more closed than policy.json says
-  // (no listing, every public key readable). It may still be more open: a change that makes something private is applied
-  // after this release and hosts:install, so the hub that reads it with keys ships first, and a red dry run that moves
-  // v1 back meets the bucket the old code reads. The strict check (mise run bucket-policy) follows the apply.
-  log('RELEASE_CHECK mise run bucket-policy -- --pending-ok');
-  const access = await checkBucketPolicy({ policy: loadPolicy().policy, log, pendingOk: true });
-  if (access.length > 0) throw new Error(`${access.length} bucket policy problems (a public key closed, listing open, or the committed file stale; apply what opens before the release)`);
-
-  const text = readFileSync(workflowPath, 'utf8');
-  const flipped = flipInnerRefs(text, tag);
-  if (flipped !== text) {
-    writeFileSync(workflowPath, flipped);
-    git(['commit', '-q', '-m', `feat(hub): ${tag}: the workflow's inner actions/hub refs pin ${tag}`, '-m', coAuthor, '--', '.github/workflows/mobile-deploy.yml']);
-  }
-  const commit = git(['rev-parse', 'HEAD']).out;
-  // Where the major tag stands before this release touches anything: the rollback target (read before the first tag).
-  const previous = remoteTag(major);
-  const previousTag = previous ? pinTag(git(['tag', '--list', 'v*', '--points-at', previous.commit], { allowFail: true }).out.split('\n').filter(Boolean)) : null;
-  const rollback = rollbackFor({ major, previous, previousTag });
-  log(`RELEASE_ROLLBACK ${rollback}`);
-  let notes = null;
-  try { notes = existsSync(notesPath) ? releaseNotes(readFileSync(notesPath, 'utf8'), tag) : null; } catch (error) { log(`RELEASE_NOTES ${tag}: docs/hub-releases.md unreadable (${error.code ?? error.message}); tagging without notes`); }
-  log(notes ? `RELEASE_NOTES ${tag}: ${notes.split('\n').length} lines from docs/hub-releases.md` : `RELEASE_NOTES ${tag}: none (no section in docs/hub-releases.md)`);
-  git(tagArgs(tag, null, tagMessage(tag, 'Release dry runs pending.', notes, rollback)));
-  assertLockHeld(lock, `pushing main and ${tag}`);
-  git(['push', '-q', '--atomic', 'origin', 'HEAD:refs/heads/main', `refs/tags/${tag}`]);
-  log(`RELEASE_TAGGED ${tag} at ${commit.slice(0, 8)}`);
+  const { commit, previous, notes, rollback } = await publishReleaseCandidate({ tag, lock, log, check: async () => {
+    // New subprocesses execute the candidate's own code and policy, not modules cached before the merge.
+    for (const [name, command, args] of [
+      ['mise run check', 'mise', ['run', 'check']],
+      ['mise run conformance', 'mise', ['run', 'conformance']],
+      ['bucket-policy --pending-ok', process.execPath, ['tools/bucket-policy.mjs', 'check', '--pending-ok']],
+    ]) {
+      log(`RELEASE_CHECK ${name}`);
+      if (await runGate(command, args) !== 0) throw new Error(`${name} is red; fix the candidate and rerun the release`);
+    }
+    if (!dryRuns && strictCompletion(loadPolicy().policy)) throw new Error('strict completion requires release dry runs; rerun without --no-dry-runs');
+  } });
+  const releasePolicy = loadPolicy().policy;
 
   assertLockHeld(lock, `moving ${major}`);
   git(['tag', '-f', major, commit]);
