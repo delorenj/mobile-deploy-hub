@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { levels } from './version.mjs';
 import { defaultPlayStatus } from './play.mjs';
 
-export const commands = Object.freeze(['gate', 'preflight-ios', 'plan', 'android', 'play', 'release', 'ios-export', 'ios', 'deliver', 'announce', 'play-readback', 'play-listing']);
+export const commands = Object.freeze(['gate', 'preflight-ios', 'plan', 'android', 'play', 'release', 'ios-export', 'ios', 'deliver', 'announce', 'play-readback', 'play-listing', 'store-inspect']);
 export const platforms = Object.freeze(['both', 'android', 'ios']);
 export const channels = Object.freeze(['sideload', 'play']);
 export const playStatuses = Object.freeze(['draft', 'completed', 'inProgress', 'halted']);

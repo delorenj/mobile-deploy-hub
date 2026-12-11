@@ -303,6 +303,7 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
   return guarded('android-play', join(config.out, 'android'), config, env, async track => {
     track.stage = 'deliver';
     if (config.dryRun) throw new Error('refusing to contact Play on a dry run');
+    if (config.track === 'production') throw new Error('HUB_PLAY_PRODUCTION_UNKNOWN production permission and eligibility are unverified; no Play edit was made');
     const { policy } = policyBanner(log, policyFile);
     const manifest = await loadManifest(config.cwd, config.manifest);
     if (!config.play) throw new Error('the play command needs --play true');
