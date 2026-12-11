@@ -2,7 +2,7 @@
 // Never clear logcat: compare snapshots, and refuse proof if the crash ring rotated beyond the baseline.
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleepDefault } from 'node:timers/promises';
-import { DUMPS, parseActivityProcess } from './adb.mjs';
+import { DUMPS, parseActivityProcess, parseMainPid } from './adb.mjs';
 
 export const observationMs = 8000;
 export const smokeOperationMs = 8000;
@@ -144,12 +144,13 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
       }
       throw fault('launched activity is not the foreground activity');
     }
-    // The launched activity's own process, from the activity manager's record of it (MOBI-88: not `dumpsys activity top`, which stalls on
-    // any slow app). The observation below watches the package's main process (pidof), so an activity hosted anywhere else cannot be proven.
+    // Join ActivityManager's package main PID to the launched activity's own host and the later pidof observation.
+    const launchedPid = parseMainPid(call(DUMPS.processes(pkg)), pkg, selected);
+    if (!launchedPid) throw fault('package main process PID unavailable or ambiguous');
     const host = parseActivityProcess(call(DUMPS.launched), resolved, selected);
     if (!host) throw fault('launched activity process identity unavailable');
     if (host.process !== pkg) throw fault(`launched activity runs in process ${host.process}, not the package's main process; launch proof unavailable`);
-    const launchedPid = host.pid;
+    if (host.pid !== launchedPid) throw fault('launched process exited or was replaced');
     if (starts.length === 1 && starts[0] !== launchedPid) throw fault('launched process exited or was replaced');
     const initialCrash = firstCrash(crashLines, pkg, uid, launchedPid);
     if (initialCrash) throw fatalFault(initialCrash);

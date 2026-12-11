@@ -54,6 +54,11 @@ export const DUMPS = Object.freeze({
   // build failed its launch smoke; and its first ACTIVITY line was that app, not the launched one. This is the activity manager's own
   // record of which process hosts which activity, read in about 0.1 s.
   launched: filteredDump('activity activities', '[*] Hist |^[[:space:]]*app=ProcessRecord[{]'),
+  // Read the package's main process from ActivityManager, not another app's activity dump.
+  processes: pkg => {
+    if (!/^[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)+$/.test(pkg ?? '')) throw new Error('invalid Android package');
+    return filteredDump(`activity processes ${pkg}`, 'ProcessRecord[{]');
+  },
   // parseAwake
   power: filteredDump('power', 'mWakefulness=|Display Power: state='),
 });
@@ -71,6 +76,16 @@ export function parseActivityProcess(output, component, user) {
     if (app && inRecord) { found.set(`${app[1]}:${app[2]}`, { pid: app[1], process: app[2] }); inRecord = false; }
   }
   return found.size === 1 ? [...found.values()][0] : null;
+}
+
+// ActivityManager may print the same process in several sections; only one positive main PID for the selected user is usable.
+export function parseMainPid(output, pkg, user) {
+  const pids = new Set();
+  for (const match of String(output ?? '').matchAll(/ProcessRecord\{\S+\s+(\d+):([^/\s]+)\/u(\d+)[a-z]\d+\}/g)) {
+    const pid = Number(match[1]);
+    if (match[2] === pkg && Number(match[3]) === user && Number.isSafeInteger(pid) && pid > 0) pids.add(match[1]);
+  }
+  return pids.size === 1 ? [...pids][0] : null;
 }
 
 // `dumpsys activity activities`: the package of the activity on top (topResumedActivity on Android 10+,
