@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync, spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync, readFileSync, cpSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync, readFileSync, cpSync, existsSync, openSync, closeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -135,6 +135,46 @@ test('SIGTERM keeps custody until a TERM-resistant nested gate is killed', async
   await new Promise(done => setTimeout(done, 2400));
   assert.equal(existsSync(join(f.root, 'late')), false);
   assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/tags/v9.8.7'), '');
+});
+
+for (const mode of ['signal', 'transport']) test(`remote in-flight ${mode} retains custody against a successor`, async t => {
+  const f = cliFixture(t); const bin = join(f.root, 'bin'); const remote = join(f.root, 'origin.git');
+  const pause = ms => new Promise(done => setTimeout(done, ms));
+  writeFileSync(join(bin, 'mise'), '#!/bin/sh\nexit 0\n'); chmodSync(join(bin, 'mise'), 0o755);
+  const ssh = join(bin, 'ssh');
+  writeFileSync(ssh, '#!/bin/sh\nfor x do last="$x"; done\nexec setsid sh -c "$last"\n'); chmodSync(ssh, 0o755);
+  const hook = join(remote, 'hooks/pre-receive');
+  writeFileSync(hook, `#!/bin/sh\ninput=$(cat)\ncase "$input" in *refs/heads/main*) touch '${f.root}/server-blocked'; while [ ! -f '${f.root}/server-allow' ]; do sleep .05; done;; esac\nexit 0\n`); chmodSync(hook, 0o755);
+  if (mode === 'transport') {
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\n'${realGit}' "$@"\nrc=$?\ncase " $* " in *' push '*' --atomic '*) exit 1;; esac\nexit "$rc"\n`); chmodSync(join(bin, 'git'), 0o755);
+  }
+  const runEnv = { ...env, PATH: `${bin}:${process.env.PATH}`, GIT_SSH_COMMAND: ssh, GIT_SSH_VARIANT: 'simple' };
+  f.sh(f.a, 'remote', 'set-url', 'origin', `ssh://fixture${remote}`);
+  const fd = openSync(join(f.root, 'release-output'), 'w');
+  const child = spawn(process.execPath, ['tools/release.mjs', '9.8.7', '--no-dry-runs'], { cwd: f.a, env: runEnv, stdio: ['ignore', fd, fd] });
+  const exited = new Promise(done => child.once('exit', (code, signal) => done({ code, signal })));
+  t.after(() => { if (existsSync(f.root)) writeFileSync(join(f.root, 'server-allow'), ''); try { child.kill('SIGKILL'); } catch {} closeSync(fd); });
+  for (let i = 0; i < 400 && !existsSync(join(f.root, 'server-blocked')); i++) await pause(25);
+  assert.ok(existsSync(join(f.root, 'server-blocked')), readFileSync(join(f.root, 'release-output'), 'utf8'));
+  const before = f.remote('for-each-ref', '--format=%(objectname)', 'refs/hub/release-lock'); assert.ok(before);
+  if (mode === 'signal') child.kill('SIGTERM');
+  else writeFileSync(join(f.root, 'server-allow'), '');
+  let timer;
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('release did not exit')), 12000); });
+  let outcome;
+  try { outcome = await Promise.race([exited, timeout]); } finally { clearTimeout(timer); }
+  if (mode === 'signal') assert.equal(outcome.code, 143); else assert.notEqual(outcome.code, 0);
+  assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/hub/release-lock'), before);
+  const next = join(f.root, 'next'); f.sh(f.root, 'clone', '-q', '-b', 'main', remote, next);
+  f.sh(next, 'remote', 'set-url', 'origin', `ssh://fixture${remote}`);
+  const successor = spawnSync(process.execPath, ['tools/release.mjs', '9.8.8', '--no-dry-runs'], { cwd: next, env: runEnv, encoding: 'utf8', timeout: 15000 });
+  assert.notEqual(successor.status, 0); assert.match(successor.stdout + successor.stderr, /another hub release is running/);
+  writeFileSync(join(f.root, 'server-allow'), '');
+  for (let i = 0; i < 200 && !f.remote('for-each-ref', '--format=%(objectname)', 'refs/tags/v9.8.7'); i++) await pause(25);
+  if (mode === 'signal') assert.ok(f.remote('for-each-ref', '--format=%(objectname)', 'refs/tags/v9.8.7'), 'independent server completed late transaction');
+  else assert.ok(f.remote('for-each-ref', '--format=%(objectname)', 'refs/tags/v9.8.7'), 'server accepted before client reported failure');
+  assert.equal(f.remote('for-each-ref', '--format=%(objectname)', 'refs/hub/release-lock'), before);
 });
 
 test('unchanged main publishes the checked commit and tag atomically', async t => {

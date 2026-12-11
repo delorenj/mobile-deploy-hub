@@ -31,7 +31,7 @@
 // gate) and on SIGINT, SIGTERM and SIGHUP (after the gate's whole process group has stopped), each time with a lease on our
 // own commit, so a release never deletes a lock someone else took over; a lock it could not drop is said (RELEASE_LOCK_LEFT).
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, existsSync, readFileSync, readlinkSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
+import { mkdtempSync, existsSync, readFileSync, readlinkSync, rmSync, writeFileSync, chmodSync, openSync, fsyncSync, closeSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -140,9 +140,23 @@ export const tagArgs = (tag, commit, message, { force = false } = {}) => ['tag',
 
 // A git runner in one directory: `{ ok, out, err }`; it throws on failure unless allowFail. `timeout` (ms) bounds one call
 // (a hung credential helper or push hook must not hold a release, or its signal handler, forever).
+let publicationIntent = null;
+function markPublicationIntent() {
+  if (!publicationIntent) return;
+  assertCandidateOwner();
+  if (readFileSync(publicationIntent, 'utf8').includes('uncertain\n')) throw new Error('a previous shared ref update has an unknown outcome; inspect the server before recovery');
+  const fd = openSync(publicationIntent, 'a');
+  try { writeFileSync(fd, 'shared ref update may be in flight\n'); fsyncSync(fd); } finally { closeSync(fd); }
+  assertCandidateOwner();
+}
 export function gitIn(cwd, env = process.env) {
   return (args, { allowFail = false, timeout = undefined, config = [] } = {}) => {
+    if (args[0] === 'push') markPublicationIntent();
     const result = spawnSync('git', [...config.flatMap(item => ['-c', item]), ...args], { cwd, env, encoding: 'utf8', timeout });
+    if (args[0] === 'push' && publicationIntent && (result.error || result.status !== 0)) {
+      const fd = openSync(publicationIntent, 'a');
+      try { writeFileSync(fd, 'uncertain\n'); fsyncSync(fd); } finally { closeSync(fd); }
+    }
     if (!allowFail && (result.error || result.status !== 0)) throw new Error(`git ${args.slice(0, 3).join(' ')} failed: ${(result.stderr || result.error?.message || '').trim().slice(-400)}`);
     return { ok: result.status === 0, out: (result.stdout ?? '').trim(), err: (result.stderr || result.error?.message || '').trim() };
   };
@@ -254,9 +268,10 @@ export function acquireReleaseLock({ version, run = git, log = console.log, host
 // The fence: a release checks that the lock is still its own before each change to a shared ref (main and the tag, v1, a
 // rollback of v1), so a release whose lock was taken over (--take-lock) stops instead of moving v1 under the new owner.
 let candidateOwner = null;
-export function setCandidateOwner(pid) {
-  if (!Number.isInteger(pid) || pid < 2 || process.ppid !== pid || !process.connected) throw new Error('candidate has no live release supervisor');
+export function setCandidateOwner(pid, intent) {
+  if (!Number.isInteger(pid) || pid < 2 || process.ppid !== pid || !process.connected || typeof intent !== 'string' || !intent) throw new Error('candidate has no live release supervisor or publication intent');
   candidateOwner = pid;
+  publicationIntent = intent;
 }
 function assertCandidateOwner() {
   if (candidateOwner !== null && (process.ppid !== candidateOwner || !process.connected)) throw new Error('release supervisor is gone; inspect the lock and refs before recovery');
@@ -364,6 +379,13 @@ let gateChild = null;
 let gateStopping = null;
 let cleanupFailed = false;
 let interruptedRelease = false;
+// Sticky until the entire candidate continuation reports success. A failed push can
+// have reached the server despite a local error; do not infer completion from refs.
+let releaseIntent = null;
+function publicationMayBeInFlight() {
+  if (!releaseIntent) return false;
+  try { return readFileSync(releaseIntent, 'utf8') !== ''; } catch { return true; }
+}
 
 export async function release(version, { log = console.log, dryRuns = true, takeLock = false } = {}) {
   if (!/^\d+\.\d+\.\d+$/.test(version ?? '')) throw new Error('usage: mise run release -- X.Y.Z [--take-lock] [--no-dry-runs]');
@@ -373,7 +395,7 @@ export async function release(version, { log = console.log, dryRuns = true, take
   finally {
     if (gateStopping) await gateStopping.catch(() => { cleanupFailed = true; });
     if (interruptedRelease) return;
-    if (cleanupFailed) console.error(`RELEASE_LOCK_LEFT ${lock.sha.slice(0, 8)}: gate quiescence could not be established; inspect processes and refs before --take-lock`);
+    if (cleanupFailed || publicationMayBeInFlight()) console.error(`RELEASE_LOCK_LEFT ${lock.sha.slice(0, 8)}: gate or remote update may still be active; inspect processes and refs before --take-lock`);
     else if (!releaseReleaseLock(lock, { log })) console.error(`::warning::the release lock ${lock.sha.slice(0, 8)} is still on origin; the next release will be refused until it is dropped (see RELEASE_LOCK_LEFT above)`);
     heldReleaseLock = null;
   }
@@ -539,7 +561,7 @@ export async function publishReleaseCandidate({ tag, lock, run = git, root = hub
   throw new Error('release attempts exhausted');
 }
 
-const candidateProtocol = 'mobile-deploy-hub-release-candidate-v1';
+const candidateProtocol = 'mobile-deploy-hub-release-candidate-v2';
 function assertCandidate(commit, lock) {
   assertLockHeld(lock, 'candidate continuation');
   if (git(['rev-parse', 'HEAD']).out !== commit || git(['status', '--porcelain']).out !== '') throw new Error('candidate changed before continuation; inspect the checkout and remote refs');
@@ -586,9 +608,9 @@ export async function candidateAttempt({ version, lock, dryRuns, resume = null }
 async function candidateProcess(payload) {
   const dir = mkdtempSync(join(tmpdir(), 'hub-candidate-result-'));
   const output = join(dir, 'result.json');
-  const program = `import { writeFileSync } from 'node:fs'; const m = await import('./tools/release.mjs'); if (m.candidateProtocolVersion !== ${JSON.stringify(candidateProtocol)}) throw new Error('candidate release continuation protocol is missing or incompatible; inspect candidate and rerun'); const [, payload, resultPath, owner] = process.argv; m.setCandidateOwner(Number(owner)); const lost = () => { try { process.kill(-process.pid, 'SIGTERM'); } catch {} }; process.on('disconnect', lost); const result = await m.candidateAttempt(JSON.parse(payload)); writeFileSync(resultPath, JSON.stringify(result), { mode: 0o600, flag: 'wx' }); process.removeListener('disconnect', lost); process.disconnect();`;
+  const program = `import { writeFileSync } from 'node:fs'; const m = await import('./tools/release.mjs'); if (m.candidateProtocolVersion !== ${JSON.stringify(candidateProtocol)}) throw new Error('candidate release continuation protocol is missing or incompatible; inspect candidate and rerun'); const [, payload, resultPath, owner, intent] = process.argv; m.setCandidateOwner(Number(owner), intent); const lost = () => { try { process.kill(-process.pid, 'SIGTERM'); } catch {} }; process.on('disconnect', lost); const result = await m.candidateAttempt(JSON.parse(payload)); writeFileSync(resultPath, JSON.stringify(result), { mode: 0o600, flag: 'wx' }); process.removeListener('disconnect', lost); process.disconnect();`;
   try {
-    const status = await runGate(process.execPath, ['--input-type=module', '-e', program, JSON.stringify(payload), output, String(process.pid)], { ipc: true });
+    const status = await runGate(process.execPath, ['--input-type=module', '-e', program, JSON.stringify(payload), output, String(process.pid), releaseIntent], { ipc: true });
     if (interruptedRelease || cleanupFailed) throw new Error('release stopped before candidate handoff; inspect lock and refs');
     if (status !== 0) throw new Error('candidate attempt failed; inspect the output and local/remote refs before retrying');
     return JSON.parse(readFileSync(output, 'utf8'));
@@ -604,13 +626,19 @@ async function releaseLocked(version, { log, dryRuns, lock }) {
   if (git(['rev-parse', '--abbrev-ref', 'HEAD']).out !== 'main') throw new Error('release from main');
   git(['fetch', '-q', 'origin', 'main', '--tags']);
   if (git(['rev-parse', 'HEAD']).out !== git(['rev-parse', 'origin/main']).out) throw new Error('main is not origin/main; pull or push first');
-
+  const intentDir = mkdtempSync(join(tmpdir(), 'hub-release-intent-'));
+  releaseIntent = join(intentDir, 'publication');
+  writeFileSync(releaseIntent, '', { mode: 0o600, flag: 'wx' });
+  try {
   let resume = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
     assertLockHeld(lock, 'candidate attempt');
     if (resume) assertCandidate(resume.commit, lock);
     const result = await candidateProcess({ version, lock, dryRuns, resume });
-    if (result?.kind === 'done' && /^[0-9a-f]{40,64}$/.test(result.commit ?? '')) return { tag, commit: result.commit };
+    if (result?.kind === 'done' && /^[0-9a-f]{40,64}$/.test(result.commit ?? '')) {
+      if (!readFileSync(releaseIntent, 'utf8').includes('uncertain\n')) writeFileSync(releaseIntent, '');
+      return { tag, commit: result.commit };
+    }
     if (result?.kind !== 'retry' || result.attempt !== attempt + 1 || attempt === 3 || !/^[0-9a-f]{40,64}$/.test(result.commit ?? '') || !/^[0-9a-f]{40,64}$/.test(result.base ?? '')) throw new Error('invalid or exhausted candidate handoff; inspect local and remote refs before retrying');
     assertCandidate(result.commit, lock);
     if (!git(['merge-base', '--is-ancestor', result.base, result.commit], { allowFail: true }).ok) throw new Error('candidate handoff does not contain its base; inspect refs before retrying');
@@ -618,6 +646,10 @@ async function releaseLocked(version, { log, dryRuns, lock }) {
     log(`RELEASE_RESTART loading candidate ${result.commit.slice(0, 8)} for attempt ${result.attempt}/3`);
   }
   throw new Error('release attempts exhausted');
+  } finally {
+    // Preserve a positive/missing intent through release()'s lock decision.
+    if (!publicationMayBeInFlight()) { rmSync(intentDir, { recursive: true, force: true }); releaseIntent = null; }
+  }
 }
 
 // This continuation is loaded from the exact checked candidate, including deploy, manifest,
@@ -698,7 +730,7 @@ if (isEntry(import.meta.url)) {
       console.error(`::error::release interrupted by ${signal}`);
       gateStopping ??= stopGate();
       try { await gateStopping; } catch (error) { cleanupFailed = true; console.error(`RELEASE_GATE_CLEANUP ${error.message}`); }
-      if (cleanupFailed) console.error('RELEASE_LOCK_LEFT: gate quiescence could not be established; inspect processes and refs before --take-lock');
+      if (cleanupFailed || publicationMayBeInFlight()) console.error('RELEASE_LOCK_LEFT: gate or remote update may still be active; inspect processes and refs before --take-lock');
       else releaseReleaseLock(heldReleaseLock);
       heldReleaseLock = null;
       process.exit(code);
