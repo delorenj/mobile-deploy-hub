@@ -42,6 +42,11 @@ export const parseAndroidUser = output => /^\d+$/.test(output.trim()) ? Number(o
 // runs in full on the phone, which is fast; grep's "no line matched" exit is not a failure, so an empty answer is the parser's to judge
 // (every parser here reads nothing as "not found" and fails closed). adb joins a shell command's words and the phone's sh runs them,
 // so the pipe and the quotes reach the phone as written.
+// One word for the phone's sh. adb joins a shell command's words and the phone's sh parses the line, so a component such as YouTube's
+// `com.google.android.youtube/.app.honeycomb.Shell$HomeActivity` loses `$HomeActivity` unquoted and `am start` names a class that does not
+// exist (GIB run 48704271797 failed its foreground restoration that way). Single quotes keep every character; a quote inside is closed,
+// escaped and reopened.
+export const phoneWord = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 export const filteredDump = (service, pattern) => ['shell', `dumpsys ${service} | grep -E '${pattern}' || true`];
 export const DUMPS = Object.freeze({
   // foregroundOf / parseResumedPackage, and the launch smoke's asleep test

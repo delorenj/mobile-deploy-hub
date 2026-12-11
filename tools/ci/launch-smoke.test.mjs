@@ -4,8 +4,8 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { launchSmoke, newLogLines, firstCrash, foregroundOf, observationMs } from './lib/launch-smoke.mjs';
-import { DUMPS, parseActivityProcess, parseMainPid, parseAwake, parseResumedPackage } from './lib/adb.mjs';
+import { launchSmoke, newLogLines, firstCrash, foregroundOf, foregroundTaskOf, observationMs, restoreForeground } from './lib/launch-smoke.mjs';
+import { DUMPS, parseActivityProcess, parseMainPid, parseAwake, parseResumedPackage, phoneWord } from './lib/adb.mjs';
 import { hermetic } from './test-fixtures.mjs';
 hermetic();
 
@@ -57,15 +57,90 @@ test('healthy process observes full window and restores launcher or another app 
     const f = fixture({ prior });
     assert.equal((await f.run()).status, 'passed');
     assert.equal(f.elapsed(), observationMs);
-    assert.ok(f.calls.some(c => c.args.join(' ').includes(`--user 0 -n ${prior}`)));
+    assert.ok(f.calls.some(c => c.args.join(' ').includes(`--user 0 -n '${prior}'`)));
     assert.ok(f.calls.every(c => c.id === 'emulator-5554' && c.timeout <= 8000));
   }
+});
+
+// adb joins the words and the phone's sh parses the line: an unquoted inner-class component lost `$HomeActivity` and the restore
+// named `.app.honeycomb.Shell`, which does not exist (GIB run 48704271797). Both `am start -n` words reach the phone whole.
+test('a component with $ in it is launched and restored whole through the phone sh', async () => {
+  const prior = 'com.google.android.youtube/.app.honeycomb.Shell$HomeActivity';
+  const f = fixture({ prior });
+  assert.equal((await f.run()).status, 'passed');
+  const starts = f.calls.filter(c => c.args.includes('start'));
+  assert.equal(starts.length, 2);
+  const phone = args => spawnSync('/bin/sh', ['-c', `printf '%s\\n' ${args.slice(1).join(' ')}`], { encoding: 'utf8' }).stdout.trim().split('\n');
+  assert.equal(phone(starts[0].args).at(-1), `${pkg}/.Main`);
+  assert.equal(phone(starts[1].args).at(-1), prior);
+  for (const odd of ["it's/.A$B", 'a/.B`c`', 'x/.Y"z']) assert.deepEqual(phone(['shell', phoneWord(odd)]), [odd]);
+});
+
+// The shell cannot start an activity its app does not export: Amazon's MainActivity answered SecurityException and failed a good build
+// (GIB run 48704271797 attempt 2). The prior app comes forward the way its icon brings it, and that counts only when its own task is
+// back on top; it never counts when the prior app is the app under smoke, and the cleanup stays inside its deadline.
+function restorePhone({ exact = 'Status: ok', launcher = 'com.amazon.mShop.android.shopping/com.amazon.mShop.splashscreen.StartupActivity', top = null, task = 11244, priorTask = 11244, pkg = 'io.example.app', prior = 'com.amazon.mShop.android.shopping/com.amazon.mShop.navigation.MainActivity', slow = 0, deadline = Infinity, launched = 'Status: ok' } = {}) {
+  const foreground = { user: 0, component: prior };
+  const calls = [];
+  let clock = 0;
+  let onTop = 'io.example.app/.Main t500';
+  const adb = { smokeCall(_id, args, timeout) {
+    const cmd = args.join(' ');
+    calls.push({ cmd, timeout });
+    clock += slow;
+    if (cmd.includes('resolve-activity')) return launcher === null ? 'No activity found' : `priority=0 preferredOrder=0\n${launcher}\n`;
+    if (cmd.includes(`-n '${prior}'`)) { if (exact === 'Status: ok') onTop = `${prior} t${priorTask}`; return exact; }
+    if (launcher && cmd.includes(`-n '${launcher}'`)) { onTop = `${top ?? prior} t${task}`; return launched; }
+    if (cmd === DUMPS.resumed.join(' ')) return `topResumedActivity=ActivityRecord{ab u0 ${onTop}}`;
+    throw new Error(`unexpected ${cmd}`);
+  } };
+  return { calls, run: () => restoreForeground(adb, 'emulator-5554', foreground, { pkg, priorTask, now: () => clock, deadline }) };
+}
+const security = "Starting: Intent { cmp=com.amazon.mShop.android.shopping/com.amazon.mShop.navigation.MainActivity } Exception occurred while executing 'start': java.lang.SecurityException";
+
+test('restore puts the exact prior screen back when the shell may start it', () => {
+  const f = restorePhone();
+  assert.equal(f.run(), 'exact');
+  assert.ok(!f.calls.some(c => c.cmd.includes('resolve-activity')));
+});
+
+test('a non-exported prior activity comes back as its own task through the icon intent; anything less still fails', () => {
+  const f = restorePhone({ exact: security });
+  assert.equal(f.run(), 'launcher');
+  assert.ok(f.calls.some(c => c.cmd.includes("-a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10000000 -n 'com.amazon.mShop.android.shopping/com.amazon.mShop.splashscreen.StartupActivity'")));
+  assert.equal(restorePhone({ exact: security, top: 'com.amazon.mShop.android.shopping/.Other' }).run(), 'launcher', 'the prior task on top, on whatever screen it keeps');
+  assert.equal(restorePhone({ exact: security, launched: 'Warning: Activity not started, its current task has been brought to the front\nStatus: ok' }).run(), 'launcher', 'Android brought the running task forward and started nothing');
+  assert.throws(() => restorePhone({ exact: security, task: 11300 }).run(), /SecurityException.*launcher fallback: prior task is not back on top/, 'a fresh task is not the user\'s task');
+  assert.throws(() => restorePhone({ exact: security, priorTask: null }).run(), /launcher fallback: prior task unknown/);
+  assert.throws(() => restorePhone({ exact: security, launcher: null }).run(), /launcher fallback: prior app has no launcher/);
+  assert.throws(() => restorePhone({ exact: security, launcher: 'io.other/.Main' }).run(), /launcher fallback: prior app has no launcher/);
+  assert.throws(() => restorePhone({ exact: security, top: 'io.example.app/.Main' }).run(), /launcher fallback: prior task is not back on top/);
+  const self = restorePhone({ exact: security, prior: 'io.example.app/io.example.app.Secret', pkg: 'io.example.app' });
+  assert.throws(() => self.run(), /launcher fallback: prior app is the app under smoke/);
+  assert.ok(!self.calls.some(c => c.cmd.includes('resolve-activity')));
+});
+
+test('the task id comes from the same resumed record as the component, or there is none', () => {
+  assert.equal(foregroundTaskOf('  topResumedActivity=ActivityRecord{ab u0 io.a/.Main t72}'), 72);
+  assert.equal(foregroundTaskOf('    mResumedActivity: ActivityRecord{ab u0 io.a/.Main t72 f}}'), 72);
+  const mixed = '    mResumedActivity: ActivityRecord{ab u0 io.a/.Main t-1}\n  topResumedActivity=ActivityRecord{cd u0 io.b/.Other t72}';
+  assert.deepEqual(foregroundOf(mixed), { user: 0, component: 'io.a/.Main' });
+  assert.equal(foregroundTaskOf(mixed), null);
+  assert.equal(foregroundTaskOf('    mResumedActivity: ActivityRecord{ab u0 io.a/.Main}\n  topResumedActivity=ActivityRecord{cd u0 io.b/.Other t72}'), null);
+  assert.equal(foregroundTaskOf(''), null);
+});
+
+test('the restore never outlives its deadline', () => {
+  const f = restorePhone({ exact: security, slow: 7000, deadline: 16000 });
+  assert.throws(() => f.run(), /restoration deadline exceeded/);
+  assert.ok(f.calls.every(c => c.timeout <= 8000));
+  assert.ok(f.calls.length <= 3);
 });
 
 test('crash before pid read is attributed and restored', async () => {
   const f = fixture({ log: fatal, noPid: true });
   await assert.rejects(f.run(), e => e.crashed && /VerifyError/.test(e.exception));
-  assert.ok(f.calls.some(c => c.args.join(' ').includes('-n com.launcher/.Home')));
+  assert.ok(f.calls.some(c => c.args.join(' ').includes("-n 'com.launcher/.Home'")));
 });
 
 test('delayed fatal is detected; timeout restores the previous foreground', async () => {
@@ -74,7 +149,7 @@ test('delayed fatal is detected; timeout restores the previous foreground', asyn
   assert.ok(delayed.elapsed() > 0);
   const timed = fixture({ timeout: true });
   await assert.rejects(timed.run(), /timed out/);
-  assert.ok(timed.calls.some(call => call.args.join(' ').includes('-n com.launcher/.Home')));
+  assert.ok(timed.calls.some(call => call.args.join(' ').includes("-n 'com.launcher/.Home'")));
 });
 
 test('new matching fatal excludes stale, wrong uid and other process', () => {
@@ -123,7 +198,7 @@ test('process-start evidence attributes an immediate fatal before any live activ
   await assert.rejects(f.run(), error => error.crashed && error.exception === 'java.lang.VerifyError: rejected class');
   assert.equal(f.calls.some(call => call.args.join(' ').includes('dumpsys activity top')), false);
   assert.equal(f.calls.some(call => call.args.join(' ').includes('pidof')), false);
-  assert.ok(f.calls.some(call => call.args.join(' ').includes('-n com.launcher/.Home')));
+  assert.ok(f.calls.some(call => call.args.join(' ').includes("-n 'com.launcher/.Home'")));
 });
 
 test('stale or unrelated process-start evidence cannot attribute a same-package crash', async () => {

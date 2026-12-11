@@ -15,6 +15,7 @@ import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join, basename } from 'node:path';
 
 import { isEntry } from '../ci/lib/entry.mjs';
+import { phoneWord } from '../ci/lib/adb.mjs';
 export const OBTAINIUM = { pkg: 'dev.imranr.obtainium', repo: 'ImranR98/Obtainium', signer: 'b353601f6a1d5fd6603ae2f50be80cf301367b86b6ab8b1f66243da96cd57362' };
 
 // ---- pure helpers (unit-tested) ------------------------------------------------------------------------------------
@@ -84,7 +85,7 @@ function main() {
   const dump = () => { for (let i = 0; i < 4; i++) { const r = sh('uiautomator dump /sdcard/oc.xml'); if (!/ERROR/.test(r)) return parseNodes(sh('cat /sdcard/oc.xml')); } return []; };
   const tap = n => adb('shell', 'input', 'tap', String(n.cx), String(n.cy));
   const find = (nodes, re) => nodes.find(n => re.test(n.label));
-  const fire = uri => adb('shell', `am start -a android.intent.action.VIEW -d '${uri}' ${OBTAINIUM.pkg}`);
+  const fire = uri => adb('shell', `am start -a android.intent.action.VIEW -d ${phoneWord(uri)} ${OBTAINIUM.pkg}`);
   const waitFor = async (re, secs = 30, then) => { const end = Date.now() + secs * 1000; while (Date.now() < end) { const nodes = dump(); const n = find(nodes, re); if (n) { if (then) then(n, nodes); return n; } await sleep(1.5); } return null; };
 
   return (async () => {
