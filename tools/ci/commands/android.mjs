@@ -22,6 +22,8 @@ import { hookEnvironment } from '../lib/config.mjs';
 import { loadDevices } from '../lib/devices.mjs';
 import { launchSmoke } from '../lib/launch-smoke.mjs';
 import { hook, run } from '../lib/exec.mjs';
+import { reconcileRelease } from '../lib/github-release.mjs';
+import { recoverPlay, stageRecoveredPlay } from '../lib/play-recovery.mjs';
 import { exportGodot } from '../lib/godot.mjs';
 import { apkName, busyReason } from '../lib/latest.mjs';
 import { holdsOf, releaseReservation, withLock } from '../lib/lock.mjs';
@@ -81,11 +83,17 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
     // The hook builds and signs with what the hub tells it; the hub then reads the copy it will upload.
     const target = playTargetOf(policy.apps[env.GITHUB_REPOSITORY ?? ''], spec.package);
     log(`HUB_PLAY_TARGET ${target.package}${target.split ? ` (store package; the device app is ${spec.package})` : ' (the device package)'}`);
-    hook('android.bundle', spec.bundle, { cwd: config.cwd, env: playHookEnv(hooks, target, spec.bundle_signing) });
-    const aab = join(config.cwd, spec.bundle_artifact);
-    if (!exists(aab)) throw new Error(`the bundle hook did not produce ${spec.bundle_artifact}`);
+    const recovered = await recoverPlay({ config, env, manifest, target });
     const stagedAab = join(out, basename(spec.bundle_artifact));
-    await copyFile(aab, stagedAab);
+    if (recovered) {
+      await stageRecoveredPlay(recovered, out, spec.bundle_artifact);
+      log(`HUB_PLAY_RECOVERY_STAGED ${recovered.receipt.play.bundle.name}: prior committed bytes retained, no bundle rebuild`);
+    } else {
+      hook('android.bundle', spec.bundle, { cwd: config.cwd, env: playHookEnv(hooks, target, spec.bundle_signing) });
+      const aab = join(config.cwd, spec.bundle_artifact);
+      if (!exists(aab)) throw new Error(`the bundle hook did not produce ${spec.bundle_artifact}`);
+      await copyFile(aab, stagedAab);
+    }
     const aabSha256 = await sha256File(stagedAab);
     const { size: aabBytes } = statSync(stagedAab);
     if (target.split) {
@@ -311,6 +319,17 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     // Edits, bundle upload and track all name the store package; the policy, never the manifest, says which it is.
     const target = playTargetOf(policy.apps[env.GITHUB_REPOSITORY ?? ''], spec.package);
     const aab = join(config.out, 'android', basename(spec.bundle_artifact));
+    const recovered = await recoverPlay({ config, env, manifest, target });
+    if (recovered) {
+      if (await sha256File(aab) !== recovered.digest.sha256) throw new Error('HUB_PLAY_RECOVERY_REFUSED staged bundle differs from retained committed bytes');
+      const name = recovered.receipt.play.bundle.name;
+      await copyFile(recovered.file, join(config.out, 'android', name));
+      await writeFile(join(config.out, 'android', `${name}.sha256`), `${recovered.digest.sha256}  ${name}\n`);
+      await writeReceipt(join(config.out, 'android'), recovered.receipt, env);
+      await setOutputs({ play_bundle: name, play_recovered: 'true' }, env);
+      log(`HUB_PLAY_RECOVERED ${target.package} track=${config.track} versionCode=${config.androidCode}: prior successful commit; no upload`);
+      return { state: 'recovered', uploaded: false, ...recovered.receipt.play };
+    }
     // The android job verified this file; it is read again here because the artifact travels between jobs and the next
     // call is the one that spends the version on Play. For an app with no store split the package and versionCode are
     // still read out of the bundle.
@@ -504,18 +523,8 @@ async function releaseLane(config, { env, fetchImpl, s3Factory }) {
   // MOBI-17: the Release text is read by anyone who can see the repo's Releases; a private page's URL would only answer 403.
   const pageLine = accessFor(policy, manifest.project.slug).pageOpen ? `\nBuild page: https://s3.delo.sh/builds/${manifest.project.slug}/index.html` : '';
   const notes = `${canonical ? `${notesText(canonical)}${buildLine}` : `No author-written release notes were supplied for this build.\nCommit ${sha}; run ${env.GITHUB_RUN_ID ?? 'local'}.`}${playBundleNote}${pageLine}`;
-  const existing = spawnSync('gh', ['release', 'view', tag, '--repo', repo], { env, stdio: 'ignore' });
-  if (existing.status === 0) {
-    // The plan never reuses a version, so the Release of this tag came from an earlier attempt of this deploy
-    // ("Re-run failed jobs"). Its assets are replaced by this attempt's.
-    if (assets.length > 0) run('gh', ['release', 'upload', tag, ...assets, '--repo', repo, '--clobber'], { env, cwd: config.cwd });
-    run('gh', ['release', 'edit', tag, '--repo', repo, '--notes', notes], { env, cwd: config.cwd });
-    console.log(`HUB_RELEASE_UPDATED ${tag} ${repo}: an earlier attempt published it; assets replaced by this attempt's`);
-    await setOutputs({ play_bundle_release: playBundle ? 'true' : '' }, env);
-    return { tag, repo, assets, updated: true, play_bundle: playBundle, play_bundle_held: playBundleHeld };
-  }
-  run('gh', releaseArguments({ tag, repo, sha, title: `Android ${config.version}`, notes, assets, verifyTag: true }), { env, cwd: config.cwd });
-  console.log(`HUB_RELEASED ${tag} ${repo}`);
+  const { updated } = await reconcileRelease({ tag, repo, sha, title: `Android ${config.version}`, notes, assets, env, cwd: config.cwd });
+  console.log(`${updated ? 'HUB_RELEASE_UPDATED' : 'HUB_RELEASED'} ${tag} ${repo}: remote assets verified`);
   await setOutputs({ play_bundle_release: playBundle ? 'true' : '' }, env);
-  return { tag, repo, assets, play_bundle: playBundle, play_bundle_held: playBundleHeld };
+  return { tag, repo, assets, updated, play_bundle: playBundle, play_bundle_held: playBundleHeld };
 }

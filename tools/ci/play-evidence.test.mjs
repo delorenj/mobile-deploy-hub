@@ -107,6 +107,28 @@ test('the upload is checked byte for byte: Play stores the same sha256/sha1 the 
   } finally { await f.cleanup(); }
 });
 
+test('the real play command recovers a prior committed bundle without a second upload', async () => {
+  const f = await fixture();
+  try {
+    const aab = await readFile(join(f.out, 'android/App.aab'));
+    const sha = createHash('sha256').update(aab).digest('hex');
+    await writeFile(join(f.out, 'android/hub-receipt-android.json'), JSON.stringify({ lane: 'android', play: { sha256: sha } }));
+    const config = f.configure('play', ['--dry-run', 'false', '--play', 'true']);
+    const api = playApi();
+    const firstEnv = { ...f.env, GITHUB_RUN_ATTEMPT: '1', PLAY_TOKEN: 'tok' };
+    await play(config, { env: firstEnv, fetchImpl: api.fetchImpl });
+    const prior = JSON.parse(await readFile(join(f.out, 'android/hub-receipt-android-play.json')));
+    const dir = join(f.out, 'recovery/play-recovery-1'); await mkdir(dir, { recursive: true });
+    const name = prior.play.bundle.name;
+    for (const file of ['hub-receipt-android-play.json', name, `${name}.sha256`]) await writeFile(join(dir, file), await readFile(join(f.out, 'android', file)));
+    const before = api.calls.length;
+    const result = await play(config, { env: { ...firstEnv, GITHUB_RUN_ATTEMPT: '2' }, fetchImpl: api.fetchImpl });
+    assert.equal(result.state, 'recovered');
+    assert.equal(api.calls.length, before, 'no second Play request');
+    assert.deepEqual(await readFile(join(f.out, 'android', name)), aab);
+  } finally { await f.cleanup(); }
+});
+
 test('a byte mismatch fails before any track write or commit, and the edit is deleted', async () => {
   const f = await fixture();
   try {

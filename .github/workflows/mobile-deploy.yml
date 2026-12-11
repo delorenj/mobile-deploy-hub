@@ -292,12 +292,19 @@ jobs:
       HUB_JOB_TIMEOUT_MINUTES: '45'
     permissions:
       contents: write
+      actions: read
       id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.plan.outputs.build_sha }}
           persist-credentials: false
+      - name: Restore earlier Play commit evidence
+        if: ${{ github.run_attempt > 1 && !inputs.dry_run && needs.plan.outputs.play_lane == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: play-recovery-*
+          path: ${{ runner.temp }}/hub-out/recovery
       - name: Build, check, stage, Quickdrop, install on the S26 (or pending)
         uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.95
         with:
@@ -306,6 +313,7 @@ jobs:
           platform: ${{ inputs.platform }}
           bump: ${{ inputs.bump }}
           play: ${{ inputs.play }}
+          track: ${{ inputs.track }}
           dry_run: ${{ inputs.dry_run }}
           version: ${{ needs.plan.outputs.version }}
           android_code: ${{ needs.plan.outputs.android_code }}
@@ -337,6 +345,17 @@ jobs:
           version: ${{ needs.plan.outputs.version }}
           android_code: ${{ needs.plan.outputs.android_code }}
           play_token: ${{ steps.auth.outputs.access_token }}
+      - name: Retain committed Play evidence before Release
+        if: ${{ !inputs.dry_run && steps.play.outputs.play_bundle != '' && steps.play.outputs.play_recovered != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: play-recovery-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/hub-out/android/hub-receipt-android-play.json
+            ${{ runner.temp }}/hub-out/android/${{ steps.play.outputs.play_bundle }}
+            ${{ runner.temp }}/hub-out/android/${{ steps.play.outputs.play_bundle }}.sha256
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:

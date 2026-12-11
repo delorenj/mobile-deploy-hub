@@ -1,0 +1,66 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, writeFile, rm, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { hermetic, makeBundle } from './test-fixtures.mjs';
+import { digestOf } from './lib/play.mjs';
+import { recoverPlay, stageRecoveredPlay } from './lib/play-recovery.mjs';
+import { reconcileRelease } from './lib/github-release.mjs';
+hermetic();
+
+async function fixture() {
+  const root = await mkdtemp(join(tmpdir(), 'mobi89-'));
+  const config = { out: root, dryRun: false, play: true, version: '0.3.0', androidCode: '4', track: 'internal' };
+  const env = { GITHUB_RUN_ID: '42', GITHUB_RUN_ATTEMPT: '2', GITHUB_REPOSITORY: 'owner/app', GITHUB_SHA: 'abc' };
+  const manifest = { project: { slug: 'example' } }, target = { package: 'io.example.app' };
+  const name = 'example-0.3.0-4.aab', bytes = makeBundle({ package: target.package, versionCode: 4 }), digest = digestOf(bytes);
+  const receipt = { lane: 'android-play', outcome: 'success', dry_run: false, repo: env.GITHUB_REPOSITORY, run_id: '42', run_attempt: '1', dispatch_sha: 'abc', version: config.version, android_code: '4', play: { package: target.package, track: 'internal', versionCode: 4, edit: 'edit', bundle: { name, bytes: digest.bytes, sha256: digest.sha256, play_sha256: digest.sha256 } } };
+  const dir = join(root, 'recovery/play-recovery-1'); await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, name), bytes); await writeFile(join(dir, `${name}.sha256`), `${digest.sha256}  ${name}\n`);
+  const save = () => writeFile(join(dir, 'hub-receipt-android-play.json'), JSON.stringify(receipt)); await save();
+  return { root, config, env, manifest, target, receipt, name, bytes, dir, save, cleanup: () => rm(root, { recursive: true, force: true }) };
+}
+
+test('recovery joins prior commit to exact bytes; conflicting evidence fails closed', async () => {
+  const f = await fixture();
+  try {
+    const args = { config: f.config, env: f.env, manifest: f.manifest, target: f.target };
+    const recovered = await recoverPlay(args); await mkdir(join(f.root, 'android')); await stageRecoveredPlay(recovered, join(f.root, 'android'), 'App.aab');
+    assert.deepEqual(await readFile(join(f.root, 'android/App.aab')), f.bytes);
+    for (const [field, value] of [['run_id', '99'], ['run_attempt', '2'], ['outcome', 'failure'], ['repo', 'other/app']]) {
+      const old = f.receipt[field]; f.receipt[field] = value; await f.save(); await assert.rejects(recoverPlay(args), /HUB_PLAY_RECOVERY_REFUSED/); f.receipt[field] = old;
+    }
+    await f.save(); await writeFile(join(f.dir, f.name), 'other'); await assert.rejects(recoverPlay(args), /digest or size mismatch/);
+  } finally { await f.cleanup(); }
+});
+
+test('Release reconciles uncertain create and upload and refuses conflicting bytes', async () => {
+  const f = await fixture();
+  try {
+    const path = join(f.root, 'asset'); await writeFile(path, 'one'); const digest = `sha256:${digestOf(Buffer.from('one')).sha256}`;
+    let exists = false, asset = false, writes = 0;
+    const invoke = args => {
+      if (args[1] === 'view') return exists ? { status: 0, stdout: JSON.stringify({ tagName: 'v1', assets: asset ? [{ name: 'asset', digest }] : [] }) } : { status: 1, stderr: 'HTTP 404' };
+      writes++; if (args[1] === 'create') exists = true; else asset = true;
+      return { status: 1, stderr: 'HTTP 502' };
+    };
+    await reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'abc', title: 'x', notes: '', assets: [path], invoke, sleep: async () => {} });
+    assert.equal(writes, 2);
+    await writeFile(path, 'different');
+    await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'abc', title: 'x', notes: '', assets: [path], invoke, sleep: async () => {} }), /HUB_RELEASE_ASSET_CONFLICT/);
+    assert.equal(writes, 2);
+  } finally { await f.cleanup(); }
+});
+
+test('Release retries bounded 5xx and does not retry 403', async () => {
+  const f = await fixture();
+  try {
+    for (const [status, count] of [[503, 4], [403, 1]]) {
+      let calls = 0;
+      const invoke = () => { calls++; return { status: 1, stderr: `HTTP ${status}` }; };
+      await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'abc', title: 'x', notes: '', assets: [], invoke, sleep: async () => {} }), /HUB_RELEASE_VIEW_FAILED/);
+      assert.equal(calls, count);
+    }
+  } finally { await f.cleanup(); }
+});
