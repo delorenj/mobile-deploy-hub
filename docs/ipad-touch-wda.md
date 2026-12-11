@@ -28,12 +28,19 @@ entrypoints with the same new arguments as the `.mjs` files.
 The supervisor is the sole WDA HTTP sender for **all** requests, including
 session deletion. A private per-runner Unix socket uses mutual HMAC challenges
 bound to a random 256-bit instance key and high-resolution monotonic startup
-value stored in private runner/session receipts; macOS `ps lstart` is only an
-additional zombie/liveness check, never sufficient authority on its own. A
-reused PID or stale socket cannot answer for the original instance. This is an
-application-level instance identity, not a claim that `ps` gained microsecond
-resolution. Node 24 supplies the socket and crypto primitives; no native helper
-or extra package is required. Protect the private state directory and receipts;
+value stored in private runner/session receipts. In addition, each iPad supervisor
+and child identity is read from macOS `proc_pidinfo(PROC_PIDTBSDINFO)` as PID,
+process state and kernel start seconds plus microseconds in the same observation.
+The watchdog, client and supervisor all require the matching live identity; no
+`ps lstart` fallback authorizes iPad work. Reused PIDs, zombies, malformed or
+unavailable observations refuse. The shared lock library's identity format is
+unchanged. Node 24 supplies socket and crypto primitives. On supported hub-mac,
+`/usr/bin/xcrun clang` (provided by the already-required Xcode toolchain) compiles
+the small embedded C helper to a private temporary directory once per process;
+the helper is removed when that process exits. If compilation, execution or
+identity lookup fails, iPad operations refuse; do not bypass it or use `ps`.
+Abrupt process death may leave a private helper directory for later manual cleanup.
+Protect the private state directory and receipts;
 the key is an operational capability, not a defense against a hostile same-user
 process that can read those files. The complete socket pathname must be at most
 103 bytes; use a shorter private state directory if refused.

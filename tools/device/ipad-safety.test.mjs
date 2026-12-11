@@ -10,9 +10,10 @@ import { acquireLease, liveLease, processStart, releaseLease, reserve, withLock 
 import { hermetic } from '../ci/test-fixtures.mjs';
 import { BUNDLE, UDID, FILES, alive, command, context, guarded, leaseFence } from './ipad-safety.mjs';
 import { loadBackup, saveMain } from './ipad-tower-save.mjs';
-import { wdaMain } from './ipad-wda.mjs';
+import { wdaMain, runnerFence } from './ipad-wda.mjs';
 import { runnerChild } from './ipad-runner-child.mjs';
-import { newInstance } from './ipad-wda-broker.mjs';
+import { brokerRequest, newInstance, startBroker } from './ipad-wda-broker.mjs';
+import { macObservation } from './ipad-process-identity.mjs';
 hermetic();
 
 const bundlePath = '/private/var/containers/Bundle/Application/AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/TowerOfLostThings.app';
@@ -107,6 +108,46 @@ async function fixture(t) {
   });
   return { root, options, env, ownerPath, owner, device, calls, http, control, save, backup, backupDir, state, writeRunner, wda, shot, writes };
 }
+test('actual wdaMain, Lease, fine identity fence and real IPC cover identity loss at dispatch', async t => {
+  const f = await fixture(t); await f.backup(); const runner = f.writeRunner();
+  runner.supervisor = { pid: 4242, start: 'mac:1700000000:123456' };
+  runner.child = { pid: 4243, start: 'mac:1700000000:444444' };
+  writeFileSync(join(f.state, 'runner.json'), JSON.stringify(runner));
+  let supervisor = '2 1700000000 123456\n';
+  const observe = pid => macObservation(pid, { helperPath: () => '/fake', run: () => ({ status: supervisor && pid === 4242 || pid === 4243 ? 0 : 1, stdout: pid === 4242 ? supervisor : '2 1700000000 444444\n' }) });
+  const processAlive = r => alive(r, { platform: 'darwin', observe });
+  f.options.processAlive = processAlive;
+  const lease = leaseFence(f.options);
+  const fence = runnerFence({ fence: lease, processAlive }, f.state);
+  let gate = false, entered, resume, inFlight = false, flightEntered, flightAborted;
+  const latch = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+  const controller = new AbortController();
+  const broker = await startBroker({ socketPath: runner.socket, instance: runner.instance, signal: controller.signal, fence, getRunner: () => runner,
+    beforeDispatch: async () => { if (gate) { gate = false; entered.resolve(); await resume.promise; } },
+    request: async (url, init) => {
+      if (!inFlight) return f.options.request(url, init);
+      flightEntered.resolve();
+      return new Promise((resolve, reject) => init.signal.addEventListener('abort', () => { flightAborted.resolve(); reject(init.signal.reason); }, { once: true }));
+    },
+    onCreated: (doc, r) => writeFileSync(join(f.state, 'session.json'), JSON.stringify({ id: doc.value.sessionId, cleanup_only: true, lease: r.lease, supervisor: r.supervisor, child: r.child, instance: r.instance, created_at: new Date().toISOString() })) });
+  t.after(() => broker.close()); f.options.brokerRequest = brokerRequest;
+  await f.wda('launch', f.shot('identity-before'));
+  const count = f.http.length;
+  for (const value of ['2 1700000000 123457\n', '', '5 1700000000 123456\n']) {
+    supervisor = value; await assert.rejects(f.wda('tap', '1', '2', f.shot('bad'))); assert.equal(f.http.length, count);
+  }
+  supervisor = '2 1700000000 123456\n'; entered = latch(); resume = latch(); gate = true;
+  const pending = assert.rejects(f.wda('tap', '1', '2', f.shot('race')));
+  await entered.promise; supervisor = '2 1700000000 123457\n'; resume.resolve(); await pending;
+  assert.equal(f.http.length, count);
+  supervisor = '2 1700000000 123456\n'; flightEntered = latch(); flightAborted = latch(); inFlight = true;
+  const flying = assert.rejects(f.wda('tap', '1', '2', f.shot('inflight')));
+  await flightEntered.promise; supervisor = '';
+  await flightAborted.promise; await flying;
+  await assert.rejects(f.wda('tap', '1', '2', f.shot('after-death')));
+  assert.equal(f.http.length, count);
+});
+
 const bytes = f => [...f.device].map(([name, data]) => [name, data.toString()]);
 const mutable = f => { chmodSync(f.backupDir, 0o700); for (const name of [...FILES, 'journal.json', 'SHA256SUMS']) if (existsSync(join(f.backupDir, name))) chmodSync(join(f.backupDir, name), 0o600); };
 
@@ -472,9 +513,27 @@ for (const scenario of cliCases) {
     const deviceDir = join(f.root, 'device'); mkdirSync(deviceDir);
     for (const [name, data] of f.device) writeFileSync(join(deviceDir, name), data);
     writeFileSync(join(f.root, 'model.json'), JSON.stringify({ running: !!scenario.native, pid: 1610 }));
-    writeFileSync(join(f.root, 'platform.mjs'), scenario.psFallback
-      ? "import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module'; Object.defineProperty(process, 'platform', { value: 'darwin' }); const read = fs.readFileSync; fs.readFileSync = function(path, ...args) { if (String(path).startsWith('/proc/')) throw Object.assign(new Error('macOS has no /proc'), { code: 'ENOENT' }); return read.call(this, path, ...args); }; syncBuiltinESMExports();\n"
-      : "Object.defineProperty(process, 'platform', { value: 'darwin' });\n");
+    writeFileSync(join(f.root, 'platform.mjs'), `
+import fs from 'node:fs';
+import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const realRead = fs.readFileSync, realSpawn = cp.spawnSync;
+Object.defineProperty(process, 'platform', { value: 'darwin' });
+cp.spawnSync = function(program, args, options) {
+  if (program === '/usr/bin/xcrun' && args[0] === 'clang') return { status: 0, stdout: '', stderr: '' };
+  if (String(program).endsWith('/identity') && String(program).includes('/ipad-proc-')) {
+    try {
+      const stat = realRead('/proc/' + args[0] + '/stat', 'utf8');
+      const f = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\\s+/);
+      const state = ({ R: 2, S: 3, D: 3, I: 1, T: 4, Z: 5 })[f[0]] ?? 6;
+      return { status: 0, stdout: state + ' 1700000000 ' + String(Number(f[19]) % 1000000) + '\\n', stderr: '' };
+    } catch { return { status: 1, stdout: '', stderr: '' }; }
+  }
+  return realSpawn.call(this, program, args, options);
+};
+${scenario.psFallback ? "fs.readFileSync = function(path, ...args) { if (String(path).startsWith('/proc/')) throw Object.assign(new Error('macOS has no /proc'), { code: 'ENOENT' }); return realRead.call(this, path, ...args); };" : ''}
+syncBuiltinESMExports();
+`);
     writeFileSync(join(f.root, 'settings.json'), JSON.stringify({ bundlePath: f.control.path ?? bundlePath, bundle: BUNDLE, png, source: resolve('tools/device/ipad-wda.mjs'), ...scenario }));
     if (scenario.zombie) {
       // Keep the foreground supervisor unreaped so its PID and start still match.

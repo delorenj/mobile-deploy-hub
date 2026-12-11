@@ -10,13 +10,13 @@ import { isEntry } from '../ci/lib/entry.mjs';
 function readRunner(ctx, dir) {
   const record = JSON.parse(plainFile(join(dir, 'runner.json')));
   if (record.format !== 2 || JSON.stringify(record.lease) !== JSON.stringify(ctx.fence.take)
-    || !alive(record.supervisor) || !alive(record.child) || record.socket !== join(dir, 'wda.sock')
+    || !(ctx.processAlive ?? alive)(record.supervisor) || !(ctx.processAlive ?? alive)(record.child) || record.socket !== join(dir, 'wda.sock')
     || !/^[0-9a-f]{64}$/.test(record.instance?.key ?? '') || !/^\d+$/.test(record.instance?.monotonic ?? '')) fail('runner is stale or belongs to a different Lease/process lifetime');
   const url = new URL(record.url);
   if (url.protocol !== 'http:' || url.port !== '8100' || url.username || url.password || url.pathname !== '/' || url.search || url.hash) fail('invalid runner URL');
   return record;
 }
-function runnerFence(ctx, dir) {
+export function runnerFence(ctx, dir) {
   let original;
   return { check: () => {
     ctx.fence.check();
@@ -62,7 +62,7 @@ const point = value => { const n = Number(value); if (!/^[0-9]+$/.test(value) ||
 export async function wdaMain(args, options = {}) {
   const [action, stateDir, ...rest] = args;
   if (!['runner', 'launch', 'shot', 'tap', 'drag', 'end'].includes(action) || !stateDir) fail('usage: ipad-wda.mjs runner|launch|shot|tap|drag|end PRIVATE_STATE_DIR ... (see docs/ipad-touch-wda.md)');
-  let ctx = { ...context(options), ...(options.brokerRequest ? { brokerRequest: options.brokerRequest } : {}) };
+  let ctx = { ...context(options), ...(options.brokerRequest ? { brokerRequest: options.brokerRequest } : {}), ...(options.processAlive ? { processAlive: options.processAlive } : {}) };
   const dir = resolve(stateDir);
   if (action === 'runner') {
     const [backupPath, project, derived, ...extra] = rest;
