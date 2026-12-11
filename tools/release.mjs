@@ -411,7 +411,13 @@ if (rows.length !== 2 || main.length !== 1 || tags.length !== 1 || main[0][1] !=
   process.exit(1);
 }
 const hook = ${JSON.stringify(hook)};
-try { fs.accessSync(hook, fs.constants.X_OK); } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') process.exit(0); console.error('RELEASE_PAIR_REFUSED cannot execute configured pre-push hook:', e.message); process.exit(1); }
+try { fs.accessSync(hook, fs.constants.X_OK); } catch (e) {
+  if (e.code === 'ENOENT' || e.code === 'ENOTDIR') process.exit(0);
+  if (e.code === 'EACCES') {
+    try { if ((fs.statSync(hook).mode & 0o111) === 0) process.exit(0); } catch { /* an inaccessible hook is not proven disabled */ }
+  }
+  console.error('RELEASE_PAIR_REFUSED cannot execute configured pre-push hook:', e.message); process.exit(1);
+}
 const result = cp.spawnSync(hook, process.argv.slice(2), { input, stdio: ['pipe', 'inherit', 'inherit'], env: process.env });
 if (result.error) console.error('RELEASE_PAIR_REFUSED configured pre-push hook failed:', result.error.message);
 process.exit(result.status === 0 ? 0 : 1);

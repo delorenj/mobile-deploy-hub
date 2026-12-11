@@ -217,6 +217,14 @@ test('the effective pre-push hook is chained and may reject the paired update', 
   assert.equal(f.ref('refs/heads/main'), f.base); assert.equal(f.ref(`refs/tags/${tag}`), '');
 });
 
+test('a deliberately non-executable pre-push hook is ignored like Git', async t => {
+  const f = fixture(t); const hooks = join(f.root, 'disabled-hook'); mkdirSync(hooks);
+  const hook = join(hooks, 'pre-push');
+  writeFileSync(hook, '#!/bin/sh\nexit 1\n'); chmodSync(hook, 0o644);
+  f.sh(f.a, 'config', 'core.hooksPath', hooks);
+  const result = await f.candidate(); f.verify(result.commit);
+});
+
 test('checks that dirty the candidate stop before any publication', async t => {
   const f = fixture(t);
   await assert.rejects(f.candidate({ check: async () => writeFileSync(join(f.a, 'common'), 'modified') }), /checks changed HEAD or the work tree/);
