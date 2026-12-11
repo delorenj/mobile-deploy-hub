@@ -4,9 +4,17 @@ import { join, basename, relative, isAbsolute } from 'node:path';
 import { sha256File } from './receipt.mjs';
 import { digestOf, bundleFileName } from './play.mjs';
 
+const canonicalId = value => {
+  if (typeof value === 'string') return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) ? value : null;
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return `${value}`;
+  return null;
+};
+
 export async function recoverPlay({ config, env, manifest, target }) {
-  if (config.dryRun || !config.play || !env.GITHUB_RUN_ID || !/^[1-9]\d*$/.test(env.GITHUB_RUN_ATTEMPT ?? '') || Number(env.GITHUB_RUN_ATTEMPT) < 2) return null;
-  if (!/^\d+$/.test(String(env.GITHUB_RUN_ID))) throw new Error('HUB_PLAY_RECOVERY_REFUSED invalid run id');
+  if (config.dryRun || !config.play || !env.GITHUB_RUN_ID || !env.GITHUB_RUN_ATTEMPT) return null;
+  const runId = canonicalId(env.GITHUB_RUN_ID), currentAttempt = canonicalId(env.GITHUB_RUN_ATTEMPT), code = canonicalId(config.androidCode);
+  if (!runId || !currentAttempt || !code) throw new Error('HUB_PLAY_RECOVERY_REFUSED invalid run identity or code');
+  if (Number(currentAttempt) < 2) return null;
   const root = join(config.out, `recovery-${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}`);
   const entries = await readdir(root, { withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
   const names = entries.filter(entry => entry.isDirectory()).map(entry => entry.name);
@@ -27,14 +35,15 @@ export async function recoverPlay({ config, env, manifest, target }) {
     try { receipt = JSON.parse(await readFile(join(candidate.receiptDir, 'hub-receipt-android-play.json'), 'utf8')); }
     catch { throw new Error('HUB_PLAY_RECOVERY_REFUSED missing or invalid Play commit receipt'); }
     const play = receipt?.play;
-    const attempt = Number(receipt.run_attempt);
+    const attemptText = canonicalId(receipt.run_attempt);
+    const attempt = attemptText ? Number(attemptText) : null;
     const valid = receipt.lane === 'android-play' && receipt.outcome === 'success' && receipt.dry_run === false
-      && receipt.repo === env.GITHUB_REPOSITORY && String(receipt.run_id) === String(env.GITHUB_RUN_ID)
-      && Number.isSafeInteger(attempt) && attempt > 0 && attempt < Number(env.GITHUB_RUN_ATTEMPT)
-      && (candidate.name === 'legacy' || candidate.name === `play-recovery-${attempt}`) && receipt.dispatch_sha === env.GITHUB_SHA
-      && receipt.version === config.version && String(receipt.android_code) === String(config.androidCode)
+      && receipt.repo === env.GITHUB_REPOSITORY && canonicalId(receipt.run_id) === runId
+      && attempt !== null && attempt < Number(currentAttempt)
+      && (candidate.name === 'legacy' || candidate.name === `play-recovery-${attemptText}`) && receipt.dispatch_sha === env.GITHUB_SHA
+      && receipt.version === config.version && canonicalId(receipt.android_code) === code
       && (!config.buildSha || receipt.sha === config.buildSha)
-      && play?.package === target.package && play.track === config.track && String(play.versionCode) === String(config.androidCode)
+      && play?.package === target.package && play.track === config.track && canonicalId(play.versionCode) === code
       && typeof play.edit === 'string' && play.edit.length > 0 && play.bundle?.name === name
       && /^[0-9a-f]{64}$/.test(play.bundle.sha256 ?? '') && play.bundle.play_sha256 === play.bundle.sha256;
     if (!valid) throw new Error('HUB_PLAY_RECOVERY_REFUSED prior Play commit receipt does not match this run, attempt, package, track and plan');
@@ -50,14 +59,12 @@ export async function recoverPlay({ config, env, manifest, target }) {
 }
 
 export async function retainedReleaseAssets(recovery, config, env, assets, appReceiptName = null) {
-  // Only new attempt-bound artifacts retain the prior Android outputs. Legacy bundles can still
-  // recover Play, but cannot prove device-asset custody after a partial Release.
-  if (recovery.candidate === 'legacy') return assets;
+  if (recovery.candidate === 'legacy') throw new Error('HUB_RELEASE_RECOVERY_REFUSED retained device build is unavailable');
   const root = recovery.directory;
   let android;
   try { android = JSON.parse(await readFile(join(root, 'hub-receipt-android.json'), 'utf8')); }
   catch { throw new Error('HUB_RELEASE_RECOVERY_REFUSED missing Android receipt'); }
-  if (android.lane !== 'android' || android.outcome !== 'success' || android.dry_run !== false || android.repo !== env.GITHUB_REPOSITORY || String(android.run_id) !== String(env.GITHUB_RUN_ID) || String(android.run_attempt) !== String(recovery.attempt) || android.sha !== config.buildSha || android.version !== config.version || String(android.android_code) !== String(config.androidCode)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED Android receipt does not match Play commit');
+  if (android.lane !== 'android' || android.outcome !== 'success' || android.dry_run !== false || android.repo !== env.GITHUB_REPOSITORY || canonicalId(android.run_id) !== canonicalId(env.GITHUB_RUN_ID) || canonicalId(android.run_attempt) !== canonicalId(recovery.attempt) || android.sha !== config.buildSha || android.version !== config.version || canonicalId(android.android_code) !== canonicalId(config.androidCode)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED Android receipt does not match Play commit');
   const result = [];
   for (const asset of assets) {
     const rel = relative(join(config.out, 'android'), asset);
@@ -73,7 +80,7 @@ export async function retainedReleaseAssets(recovery, config, env, assets, appRe
       const editionName = rel.split('/')[1];
       let edition;
       try { edition = JSON.parse(await readFile(join(root, `hub-receipt-android-edition-${editionName}.json`), 'utf8')); } catch { throw new Error('HUB_RELEASE_RECOVERY_REFUSED missing edition receipt'); }
-      if (edition.repo !== android.repo || String(edition.run_id) !== String(android.run_id) || String(edition.run_attempt) !== String(android.run_attempt) || edition.sha !== android.sha || edition.outcome !== 'success') throw new Error('HUB_RELEASE_RECOVERY_REFUSED unrelated edition receipt');
+      if (edition.lane !== `android-edition-${editionName}` || edition.dry_run !== false || edition.repo !== android.repo || !canonicalId(edition.run_id) || canonicalId(edition.run_id) !== canonicalId(android.run_id) || !canonicalId(edition.run_attempt) || canonicalId(edition.run_attempt) !== canonicalId(android.run_attempt) || edition.sha !== android.sha || edition.version !== config.version || canonicalId(edition.android_code) !== canonicalId(config.androidCode) || edition.outcome !== 'success') throw new Error('HUB_RELEASE_RECOVERY_REFUSED unrelated edition receipt');
       const proof = edition.artifacts?.find(item => item.name === basename(asset));
       if (!proof || await sha256File(prior) !== proof.sha256) throw new Error('HUB_RELEASE_RECOVERY_REFUSED edition digest mismatch');
     } else if (/\.apk$/i.test(asset) && await sha256File(prior) !== expected.sha256) throw new Error('HUB_RELEASE_RECOVERY_REFUSED APK digest mismatch');

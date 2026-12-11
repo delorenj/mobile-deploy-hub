@@ -44,7 +44,7 @@ function fixture(t, { objects = new Map(), version = '0.2.2', commit = sha } = {
     const bin = join(home, 'bin'); mkdirSync(bin);
     writeFileSync(join(bin, 'gh'), fakeReleaseGh(home));
     chmodSync(join(bin, 'gh'), 0o755);
-    Object.assign(env, { PATH: `${bin}:${env.PATH}`, GH_TOKEN: 'fixture-only', GH_CAPTURE: join(home, 'gh.jsonl') });
+    Object.assign(env, { PATH: `${bin}:${env.PATH}`, GH_TOKEN: 'fixture-only', GH_CAPTURE: join(home, 'gh.jsonl'), GH_FIXTURE_SHA: commit });
     mkdirSync(join(out, 'android')); writeFileSync(join(out, 'android/App.apk'), 'fixture APK'); writeFileSync(join(out, 'android/hub-receipt-android.json'), '{}');
     return () => release(config, { env, fetchImpl, s3Factory: async () => s3 });
   }

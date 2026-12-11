@@ -59,9 +59,10 @@ const path = require('node:path');
 const args = process.argv.slice(2), root = ${JSON.stringify(root)}, statePath = path.join(root, 'gh-state.json');
 fs.appendFileSync(path.join(root, 'gh.log'), 'gh ' + args.join(' ') + '\\n');
 if (args[0] === 'api' && args.includes('.private')) { console.log(process.env.GH_PRIVATE || 'true'); process.exit(0); }
+if (args[0] === 'api' && args[1].includes('/git/ref/tags/')) { console.log(JSON.stringify({object:{type:'commit',sha:'a'.repeat(40)}})); process.exit(0); }
 let state = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath)) : null;
 if (args[0] === 'api') { if (!state) { console.error('HTTP 404'); process.exit(1); } console.log(JSON.stringify(state)); process.exit(0); }
-if (args[1] === 'create') state = { tag_name: args[2], assets: [] };
+if (args[1] === 'create') state = { tag_name: args[2], name: args[args.indexOf('--title')+1], body: args[args.indexOf('--notes')+1], draft:false, prerelease:false, published_at:'2026-01-01T00:00:00Z', assets: [] };
 if (args[1] === 'upload') { const file = args[3]; state.assets.push({ name: path.basename(file), digest: 'sha256:' + crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') }); }
 fs.writeFileSync(statePath, JSON.stringify(state));
 `);
@@ -167,6 +168,30 @@ test('a recovered committed Play bundle reaches the private Release unchanged wi
     assert.equal(result.play_bundle.sha256, sha);
     const state = await readJson(join(f.root, 'gh-state.json'));
     assert.equal(state.assets.find(asset => asset.name === name).digest, `sha256:${sha}`);
+  } finally { await f.cleanup(); }
+});
+
+test('actual Play command refuses malformed scalar commit proof before skip', async () => {
+  const f = await fixture();
+  try {
+    const aab = await readFile(join(f.out, 'android/App.aab'));
+    const sha = createHash('sha256').update(aab).digest('hex');
+    await writeFile(join(f.out, 'android/hub-receipt-android.json'), JSON.stringify({ lane: 'android', play: { sha256: sha } }));
+    const config = f.configure('play', ['--dry-run', 'false', '--play', 'true', '--build-sha', 'a'.repeat(40)]);
+    const env = { ...f.env, GITHUB_SHA: 'a'.repeat(40), GITHUB_RUN_ATTEMPT: '1', PLAY_TOKEN: 'tok' };
+    await play(config, { env, fetchImpl: playApi().fetchImpl });
+    const receipt = await readJson(join(f.out, 'android/hub-receipt-android-play.json'));
+    const name = receipt.play.bundle.name;
+    const dir = join(f.out, 'recovery-42-2/play-recovery-1'); await mkdir(dir, { recursive: true });
+    for (const file of [name, `${name}.sha256`]) await writeFile(join(dir, file), await readFile(join(f.out, 'android', file)));
+    for (const [field, bad] of [['run_id', ['42']], ['run_attempt', true], ['android_code', ['4']], ['play.versionCode', ['4']], ['run_id', '042'], ['run_attempt', '01'], ['android_code', '4.0'], ['play.versionCode', {}]]) {
+      const modified = structuredClone(receipt);
+      if (field === 'play.versionCode') modified.play.versionCode = bad; else modified[field] = bad;
+      await writeFile(join(dir, 'hub-receipt-android-play.json'), JSON.stringify(modified));
+      let calls = 0;
+      await assert.rejects(play(config, { env: { ...env, GITHUB_RUN_ATTEMPT: '2' }, fetchImpl: () => { calls++; throw Error('unexpected fetch'); } }), /HUB_PLAY_RECOVERY_REFUSED/, field);
+      assert.equal(calls, 0);
+    }
   } finally { await f.cleanup(); }
 });
 

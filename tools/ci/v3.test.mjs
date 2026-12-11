@@ -1066,9 +1066,15 @@ test('same-run recovery reuses committed AAB and original partial Release assets
     await assert.rejects(quiet(() => release(releaseConfig, { env: { ...env, GH_FAIL_UPLOAD: 'hub-receipt-android.json' }, fetchImpl: noLatest, s3Factory: async () => host.s3 })), /HUB_RELEASE_UPLOAD_FAILED/);
     const before = apiCalls.length;
     const rerun = { ...env, GITHUB_RUN_ATTEMPT: '2', APK_SALT: 'different-rebuild' };
+    await rm(join(recovery, 'App.apk'));
+    await assert.rejects(quiet(() => android(androidConfig, { env: rerun, home: f.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false, reason: 'fixture' }) })), /ENOENT|RECOVERY_REFUSED/);
+    assert.deepEqual(readFileSync(join(host.state, 'installed.apk')), priorApk, 'missing retained bytes fail before install');
+    await writeFile(join(recovery, 'App.apk'), priorApk);
     await quiet(() => android(androidConfig, { env: rerun, home: f.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false, reason: 'fixture' }) }));
     assert.equal(readFileSync(calls, 'utf8'), 'x', 'no second bundle hook');
-    assert.notDeepEqual(readFileSync(join(f.out, 'android/App.apk')), priorApk, 'device APK was rebuilt');
+    assert.deepEqual(readFileSync(join(f.out, 'android/App.apk')), priorApk, 'retained APK, not a rebuild');
+    assert.deepEqual(readFileSync(join(host.state, 'installed.apk')), priorApk, 'installed APK matches original');
+    assert.deepEqual(readFileSync(join(f.root, '.cache/mobile-deploy-hub/staging/delorenj-example-app/777/android/example-app-0.2.2-5.apk')), priorApk, 'deliver stages original APK');
     assert.notDeepEqual(readFileSync(join(f.out, 'android/hub-receipt-android.json')), priorReceipt, 'attempt receipt changed');
     await quiet(() => play(playConfig, { env: rerun, fetchImpl: api }));
     assert.equal(apiCalls.length, before, 'no second Play request');
@@ -1080,6 +1086,15 @@ test('same-run recovery reuses committed AAB and original partial Release assets
     assert.equal(state.assets.find(x => x.name === 'hub-receipt-android.json').digest, `sha256:${createHash('sha256').update(priorReceipt).digest('hex')}`);
     assert.equal(state.assets.length, 4);
     assert.doesNotMatch(host.calls('gh.log'), /--clobber/);
+    const uploads = host.calls('gh.log').split('\n').filter(line => line.startsWith('gh release upload ')).length;
+    await cp(recovery, join(f.out, 'recovery-777-3/play-recovery-1'), { recursive: true });
+    const third = { ...rerun, GITHUB_RUN_ATTEMPT: '3', APK_SALT: 'third-attempt' };
+    await quiet(() => android(androidConfig, { env: third, home: f.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false, reason: 'fixture' }) }));
+    await quiet(() => play(playConfig, { env: third, fetchImpl: api }));
+    await quiet(() => release(releaseConfig, { env: third, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
+    assert.deepEqual(readFileSync(join(f.out, 'android/App.apk')), priorApk);
+    assert.equal(apiCalls.length, before);
+    assert.equal(host.calls('gh.log').split('\n').filter(line => line.startsWith('gh release upload ')).length, uploads, 'complete Release is not uploaded again');
   } finally { await f.cleanup(); }
 });
 

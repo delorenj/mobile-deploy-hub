@@ -62,20 +62,25 @@ test('multiple attempts select latest consistent proof, historical layout joins,
   } finally { await f.cleanup(); }
 });
 
+const ref = args => args[0] === 'api' && args[1].includes('/git/ref/tags/');
+const refReply = { status: 0, stdout: JSON.stringify({ object: { type: 'commit', sha: 'a'.repeat(40) } }) };
+const releaseState = (title, assets = []) => ({ tag_name: 'v1', name: title, body: '', draft: false, prerelease: false, published_at: '2026-01-01T00:00:00Z', assets });
+
 test('Release reconciles uncertain create and upload and refuses conflicting bytes', async () => {
   const f = await fixture();
   try {
     const path = join(f.root, 'asset'); await writeFile(path, 'one'); const digest = `sha256:${digestOf(Buffer.from('one')).sha256}`;
     let exists = false, asset = false, writes = 0;
     const invoke = args => {
-      if (args[0] === 'api') return exists ? { status: 0, stdout: JSON.stringify({ tag_name: 'v1', assets: asset ? [{ name: 'asset', digest }] : [] }) } : { status: 1, stderr: 'HTTP 404' };
+      if (ref(args)) return refReply;
+      if (args[0] === 'api') return exists ? { status: 0, stdout: JSON.stringify(releaseState('x', asset ? [{ name: 'asset', digest }] : [])) } : { status: 1, stderr: 'HTTP 404' };
       writes++; if (args[1] === 'create') exists = true; else asset = true;
       return { status: 1, stderr: 'HTTP 502' };
     };
-    await reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'abc', title: 'x', notes: '', assets: [path], invoke, sleep: async () => {} });
+    await reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [path], invoke, sleep: async () => {} });
     assert.equal(writes, 2);
     await writeFile(path, 'different');
-    await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'abc', title: 'x', notes: '', assets: [path], invoke, sleep: async () => {} }), /HUB_RELEASE_ASSET_CONFLICT/);
+    await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [path], invoke, sleep: async () => {} }), /HUB_RELEASE_ASSET_CONFLICT/);
     assert.equal(writes, 2);
   } finally { await f.cleanup(); }
 });
@@ -89,24 +94,54 @@ test('write retries are bounded for 5xx; nontransient and uncertain failures rec
       for (const status of [503, 403]) {
         let exists = phase === 'upload', writes = 0, sleeps = [];
         const invoke = args => {
-          if (args[0] === 'api') return exists ? { status: 0, stdout: JSON.stringify({ tag_name: 'v1', assets: [] }) } : { status: 1, stderr: 'HTTP 404' };
+          if (ref(args)) return refReply;
+          if (args[0] === 'api') return exists ? { status: 0, stdout: JSON.stringify(releaseState('')) } : { status: 1, stderr: 'HTTP 404' };
           writes++;
           return { status: 1, stderr: `HTTP ${status}` };
         };
-        await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'abc', title: '', notes: '', assets: [assetPath], invoke, sleep: async ms => sleeps.push(ms) }), status === 503 ? /retry exhausted/ : /HTTP 403/);
+        await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: '', notes: '', assets: [assetPath], invoke, sleep: async ms => sleeps.push(ms) }), status === 503 ? /retry exhausted/ : /HTTP 403/);
         assert.equal(writes, status === 503 ? 4 : 1, `${phase} ${status}`);
         assert.deepEqual(sleeps, status === 503 ? [500, 1000, 2000] : []);
       }
     }
     let exists = false, stored = false, writes = 0;
     const invoke = args => {
-      if (args[0] === 'api') return exists ? { status: 0, stdout: JSON.stringify({ tag_name: 'v1', assets: stored ? [{ name: 'asset', digest }] : [] }) } : { status: 1, stderr: 'HTTP 404' };
+      if (ref(args)) return refReply;
+      if (args[0] === 'api') return exists ? { status: 0, stdout: JSON.stringify(releaseState('', stored ? [{ name: 'asset', digest }] : [])) } : { status: 1, stderr: 'HTTP 404' };
       writes++;
       if (args[1] === 'create') exists = true; else stored = true;
       return { status: null, error: new Error('ETIMEDOUT') };
     };
-    await reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'abc', title: '', notes: '', assets: [assetPath], invoke, sleep: async () => {} });
+    await reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: '', notes: '', assets: [assetPath], invoke, sleep: async () => {} });
     assert.equal(writes, 2, 'timed-out writes reconciled, never replayed');
+  } finally { await f.cleanup(); }
+});
+
+test('Release rejects incompatible publication metadata and tag targets before writes; peels annotated tags', async () => {
+  const sha = 'a'.repeat(40), annotation = 'b'.repeat(40), f = await fixture();
+  try {
+    const path = join(f.root, 'asset'); await writeFile(path, 'bytes');
+    const base = releaseState('title'); base.body = 'canonical';
+    for (const [change, badSha] of [[{ draft: true }, false], [{ prerelease: true }, false], [{ published_at: null }, false], [{ name: 'old' }, false], [{ body: 'old' }, false], [{}, true]]) {
+      let writes = 0;
+      const invoke = args => {
+        if (ref(args)) return { status: 0, stdout: JSON.stringify({ object: { type: 'commit', sha: badSha ? 'c'.repeat(40) : sha } }) };
+        if (args[0] === 'api') return { status: 0, stdout: JSON.stringify({ ...base, ...change }) };
+        writes++; return { status: 0 };
+      };
+      await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha, title: 'title', notes: 'canonical', assets: [path], invoke, sleep: async () => {} }), /HUB_RELEASE_REFUSED/);
+      assert.equal(writes, 0);
+    }
+    let peeled = 0;
+    const invoke = args => {
+      if (ref(args)) return { status: 0, stdout: JSON.stringify({ object: { type: 'tag', sha: annotation } }) };
+      if (args[1]?.includes('/git/tags/')) { peeled++; return { status: 0, stdout: JSON.stringify({ object: { type: 'commit', sha } }) }; }
+      return { status: 0, stdout: JSON.stringify(base) };
+    };
+    await reconcileRelease({ tag: 'v1', repo: 'o/r', sha, title: 'title', notes: 'canonical', assets: [], invoke });
+    assert.equal(peeled, 2);
+    const cyclic = args => ({ status: 0, stdout: JSON.stringify({ object: { type: 'tag', sha: annotation } }) });
+    await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha, title: 'title', notes: 'canonical', assets: [], invoke: cyclic }), /depth exceeded/);
   } finally { await f.cleanup(); }
 });
 
@@ -115,8 +150,8 @@ test('Release retries bounded 5xx and does not retry 403', async () => {
   try {
     for (const [status, count] of [[503, 4], [403, 1]]) {
       let calls = 0;
-      const invoke = () => { calls++; return { status: 1, stderr: `HTTP ${status}` }; };
-      await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'abc', title: 'x', notes: '', assets: [], invoke, sleep: async () => {} }), /HUB_RELEASE_VIEW_FAILED/);
+      const invoke = args => { if (ref(args)) return refReply; calls++; return { status: 1, stderr: `HTTP ${status}` }; };
+      await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [], invoke, sleep: async () => {} }), /HUB_RELEASE_VIEW_FAILED/);
       assert.equal(calls, count);
     }
   } finally { await f.cleanup(); }

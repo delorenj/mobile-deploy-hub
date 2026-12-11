@@ -34,7 +34,32 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
       await sleep(500 * 2 ** attempt);
     }
   };
+  const readApi = async endpoint => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const result = execute(['api', endpoint]);
+      if (result.ok) {
+        try { return JSON.parse(result.stdout); } catch { throw new Error(`HUB_RELEASE_REFUSED ${tag}: unreadable GitHub state`); }
+      }
+      if (!transient(result.text) || attempt === 3) throw new Error(`HUB_RELEASE_VERIFY_FAILED ${tag}: ${result.text}${attempt === 3 && transient(result.text) ? ' (retry exhausted)' : ''}`);
+      await sleep(500 * 2 ** attempt);
+    }
+  };
+  const verifyTag = async () => {
+    if (!/^[0-9a-f]{40}$/i.test(sha)) throw new Error(`HUB_RELEASE_REFUSED ${tag}: invalid planned commit`);
+    let object = (await readApi(`repos/${repo}/git/ref/tags/${encodeURIComponent(tag)}`))?.object;
+    for (let depth = 0; depth < 8; depth++) {
+      if (!object || !/^[0-9a-f]{40}$/i.test(object.sha ?? '')) throw new Error(`HUB_RELEASE_REFUSED ${tag}: invalid tag object`);
+      if (object.type === 'commit') {
+        if (object.sha.toLowerCase() !== sha.toLowerCase()) throw new Error(`HUB_RELEASE_REFUSED ${tag}: tag commit differs from plan`);
+        return;
+      }
+      if (object.type !== 'tag') throw new Error(`HUB_RELEASE_REFUSED ${tag}: tag is not a commit`);
+      object = (await readApi(`repos/${repo}/git/tags/${object.sha}`))?.object;
+    }
+    throw new Error(`HUB_RELEASE_REFUSED ${tag}: annotated tag depth exceeded`);
+  };
   const check = state => {
+    if (state.draft !== false || state.prerelease !== false || typeof state.published_at !== 'string' || !state.published_at || state.name !== title || state.body !== notes) throw new Error(`HUB_RELEASE_REFUSED ${tag}: release publication state, title or notes differ from plan`);
     const seen = new Set();
     for (const asset of state.assets) {
       if (!asset || typeof asset.name !== 'string' || seen.has(asset.name)) throw new Error(`HUB_RELEASE_REFUSED ${tag}: invalid or duplicate asset`);
@@ -44,8 +69,10 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
     }
     return seen;
   };
+  await verifyTag();
   let state = await view();
   const updated = state !== null;
+  if (state) check(state);
   if (!state) {
     for (let attempt = 0; attempt < 4; attempt++) {
       const result = execute(['release', 'create', tag, '--repo', repo, '--target', sha, '--title', title, '--notes', notes, '--verify-tag']);
@@ -66,5 +93,7 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
       await sleep(500 * 2 ** attempt);
     }
   }
+  check(state);
+  await verifyTag();
   return { updated };
 }

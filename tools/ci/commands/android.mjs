@@ -59,13 +59,29 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
   track.stage = 'build';
   applyBump(config, env);
   const hooks = hookEnvironment(config, env, { HUB_TEAM: devices.apple.team });
-  if (spec.prepare) hook('android.prepare', spec.prepare, { cwd: config.cwd, env: hooks });
-  if (spec.export) hook('android.export', spec.export, { cwd: config.cwd, env: hooks });
-  else await exportGodot({ project: join(config.cwd, spec.godot.path), preset: spec.godot.preset, output: join(config.cwd, spec.artifact), env: hooks });
-  const built = join(config.cwd, spec.artifact);
-  if (!exists(built)) throw new Error(`the export hook did not produce ${spec.artifact}`);
+  const target = config.play ? playTargetOf(policy.apps[env.GITHUB_REPOSITORY ?? ''], spec.package) : null;
+  const recovered = target ? await recoverPlay({ config, env, manifest, target }) : null;
+  const editionsDeclared = editionsOf(manifest);
+  let retained = null;
+  if (recovered) {
+    if (recovered.candidate === 'legacy') throw new Error('HUB_PLAY_RECOVERY_REFUSED retained device build is unavailable');
+    const assets = [join(out, basename(spec.artifact)), ...(spec.receipt ? [join(out, basename(spec.receipt))] : []), join(out, 'hub-receipt-android.json')];
+    for (const { name } of editionsDeclared) assets.push(join(out, 'editions', name, editionApkName(manifest.project.slug, name, config.version, config.androidCode)), join(out, `hub-receipt-${editionLane(name)}.json`));
+    retained = await retainedReleaseAssets(recovered, config, env, assets, spec.receipt ? basename(spec.receipt) : null);
+  }
   const apk = join(out, basename(spec.artifact));
-  await copyFile(built, apk);
+  if (retained) {
+    await copyFile(retained[0], apk);
+    if (spec.receipt) await copyFile(retained[1], join(out, basename(spec.receipt)));
+    log('HUB_ANDROID_RECOVERY_STAGED retained device APK; no rebuild');
+  } else {
+    if (spec.prepare) hook('android.prepare', spec.prepare, { cwd: config.cwd, env: hooks });
+    if (spec.export) hook('android.export', spec.export, { cwd: config.cwd, env: hooks });
+    else await exportGodot({ project: join(config.cwd, spec.godot.path), preset: spec.godot.preset, output: join(config.cwd, spec.artifact), env: hooks });
+    const built = join(config.cwd, spec.artifact);
+    if (!exists(built)) throw new Error(`the export hook did not produce ${spec.artifact}`);
+    await copyFile(built, apk);
+  }
   const sha256 = await sha256File(apk);
   const artifacts = [{ name: basename(spec.artifact), sha256 }];
   track.receipt.artifacts = artifacts;
@@ -74,16 +90,14 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
   const identity = apkIdentity({ apk, env, home });
   if (identity.package !== spec.package) throw new Error(`the APK is ${identity.package}, the manifest pins ${spec.package}`);
   if (identity.versionName !== config.version || String(identity.versionCode) !== config.androidCode) throw new Error(`the APK carries ${identity.versionName} (${identity.versionCode}) but the plan says ${config.version} (${config.androidCode}); the bump did not reach the export`);
-  if (spec.receipt && exists(join(config.cwd, spec.receipt))) {
+  if (!retained && spec.receipt && exists(join(config.cwd, spec.receipt))) {
     await checkAppReceipt(join(config.cwd, spec.receipt), config, spec.receipt);
     await copyFile(join(config.cwd, spec.receipt), join(out, basename(spec.receipt)));
   }
   if (config.play) {
     // The Play upload goes to the policy's store package (the device package when the app has no separate Play app).
     // The hook builds and signs with what the hub tells it; the hub then reads the copy it will upload.
-    const target = playTargetOf(policy.apps[env.GITHUB_REPOSITORY ?? ''], spec.package);
     log(`HUB_PLAY_TARGET ${target.package}${target.split ? ` (store package; the device app is ${spec.package})` : ' (the device package)'}`);
-    const recovered = await recoverPlay({ config, env, manifest, target });
     const stagedAab = join(out, basename(spec.bundle_artifact));
     if (recovered) {
       await stageRecoveredPlay(recovered, out, spec.bundle_artifact);
@@ -124,7 +138,30 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
 
   // The extra editions, built and verified before the S26 step; none of them is ever an install candidate.
   const editions = [];
-  for (const edition of editionsOf(manifest)) editions.push(await buildEdition(config, manifest, edition, { env, home, hooks, out, stageDir, log }));
+  for (const edition of editionsDeclared) {
+    if (!retained) editions.push(await buildEdition(config, manifest, edition, { env, home, hooks, out, stageDir, log }));
+    else {
+      const { name: editionName, spec: editionSpec } = edition;
+      const fileName = editionApkName(manifest.project.slug, editionName, config.version, config.androidCode);
+      const source = join(recovered.directory, 'editions', editionName, fileName);
+      const destination = join(out, 'editions', editionName, fileName);
+      await mkdir(join(out, 'editions', editionName), { recursive: true });
+      await copyFile(source, destination);
+      if (editionSpec.receipt) {
+        const priorReceipt = join(recovered.directory, 'editions', editionName, basename(editionSpec.receipt));
+        if (!exists(priorReceipt)) throw new Error(`HUB_PLAY_RECOVERY_REFUSED missing edition ${editionName} app receipt`);
+        await checkAppReceipt(priorReceipt, config, editionSpec.receipt);
+        await copyFile(priorReceipt, join(out, 'editions', editionName, basename(editionSpec.receipt)));
+      }
+      const signer = verifySigner({ apk: destination, expected: editionSpec.signer_sha256, env, home }).signer_sha256;
+      const identity = apkIdentity({ apk: destination, env, home });
+      if (identity.package !== editionSpec.package || identity.versionName !== config.version || String(identity.versionCode) !== config.androidCode) throw new Error(`HUB_PLAY_RECOVERY_REFUSED edition ${editionName} identity mismatch`);
+      const sha256 = await sha256File(destination), bytes = statSync(destination).size;
+      const stage = join(stageDir, 'editions', editionName);
+      mkdirSync(stage, { recursive: true }); copyFileSync(destination, join(stage, fileName));
+      editions.push({ edition: editionName, package: editionSpec.package, apk: destination, sha256, signer, bytes, staged: { name: fileName, bytes, sha256 }, public: Boolean(editionSpec.public) });
+    }
+  }
   if (editions.length > 0) track.receipt.editions = editions.map(({ edition, package: pkg, staged: copy }) => ({ edition, package: pkg, staged: copy }));
 
   const planned = Number(config.androidCode);
