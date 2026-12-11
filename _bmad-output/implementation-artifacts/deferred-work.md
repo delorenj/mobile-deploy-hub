@@ -91,7 +91,7 @@ location: tools/ci/lib/receipt.mjs publicReason; tools/ci/commands/plan.mjs:250
 source_spec: `spec-3-5-ios-contention-is-red-and-says-who.md`
 severity: low
 reason: publicReason (tools/ci/lib/receipt.mjs) redacts only when the receipt carries `contention`, which only the android and ios lanes write. This behaviour predates story 3.5: those lanes' raw lock messages already reached the bucket receipts and announce. One level up would be to have every Queued withLock caller record `contention` on its timeout, or to key publicReason on the AD-5 prefix alone.
-status: open
+status: done 2026-12-10
 
 ### DW-2: The repo's agent rules ("Where things are" in AGENTS.md, read through the CLAUDE.md symlink) still name hub-device.mjs as the place to extend device checkout and do not mention
 origin: spec-deferred c104e71be151
@@ -243,7 +243,7 @@ location: tools/catchup/catchup.mjs:298
 source_spec: `spec-11-1-v1c-tuning-lives-in-two-strict-policy-blocks.md`
 severity: low
 reason: tools/catchup/catchup.mjs:298 has `pendingLookbackMs = 6 * 3600_000`, which finds the delivery-pending event on the catch-up refusal path. It predates this story and is a different concept from the Epic 11 pending fold's first-snapshot look-back, so it does not violate AD-60 today. Two "pending look-back" values (6 h and 30 d) now exist side by side, and the key-name scan cannot catch a copied bare number. Story 11.4 (the pending fold) should name which one it uses and whether the catch-up's window belongs in policy.
-status: open
+status: done 2026-12-10
 
 ### DW-21: A Lease holder whose `why` is several KiB makes `blocked_by` (describe(owner), not truncatable) push a queuedLock timeout line over 4 KiB, so the whole event is skipped.
 origin: spec-deferred cdd58896f052
@@ -299,7 +299,7 @@ location: tools/hub-api/routes.mjs capacityRoute (contact/failure wiring)
 source_spec: `spec-12-5-get-capacity-is-one-additive-route-of-contract-1.md`
 severity: medium
 reason: The verification-gap layer removed the `contact:` and `failure:` lines in `capacityRoute`, and all 137 covering tests still passed. No `/capacity` test asserts a `host-reachability` mark after a failing peer call. `/history` and `/utilisation` share the same untested route-level wiring, so the gap predates this story.
-status: open
+status: done 2026-12-10
 
 ### DW-28: The proven terminal invocation of mobile-deploy-hub-health (one run whose textfile write is verified) has not happened; the job is registered paused.
 origin: spec-deferred 4e713d6ed326
