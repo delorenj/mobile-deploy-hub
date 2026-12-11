@@ -1,32 +1,37 @@
-// Reconcile private Release writes without replacing existing assets. A failed write may have reached GitHub;
-// always read the remote state before deciding whether it is safe to issue that write again.
+// Reconcile private Release writes without replacing existing assets. Every write is followed by a read,
+// including failures: a timeout or rejected response does not prove the remote write did not land.
 import { spawnSync } from 'node:child_process';
 import { basename } from 'node:path';
 import { sha256File } from './receipt.mjs';
 
-const transient = text => /(?:HTTP\s*|\b)(?:500|501|502|503|504|505|506|507|508|510|511)\b/i.test(text);
-const missing = text => /(?:HTTP\s*404\b|\b404\s+Not Found\b|release not found)/i.test(text);
+const transient = text => /\bHTTP\s+5\d\d\b/i.test(text);
+const missing = text => /\bHTTP\s+404\b/i.test(text);
 const sleepDefault = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export async function reconcileRelease({ tag, repo, sha, title, notes, assets, env, cwd, sleep = sleepDefault, invoke = args => spawnSync('gh', args, { cwd, env, encoding: 'utf8', timeout: 60_000, maxBuffer: 8 * 1024 * 1024 }) }) {
   const expected = new Map();
-  for (const file of assets) expected.set(basename(file), { file, digest: `sha256:${await sha256File(file)}` });
+  for (const file of assets) {
+    const name = basename(file);
+    if (expected.has(name)) throw new Error(`HUB_RELEASE_REFUSED ${tag}: duplicate local asset ${name}`);
+    expected.set(name, { file, digest: `sha256:${await sha256File(file)}` });
+  }
   const execute = args => {
     const result = invoke(args);
     return { ok: !result.error && result.status === 0, text: `${result.stderr ?? ''}\n${result.stdout ?? ''}\n${result.error?.message ?? ''}`.trim(), stdout: result.stdout ?? '' };
   };
   const view = async () => {
     for (let attempt = 0; attempt < 4; attempt++) {
-      const result = execute(['release', 'view', tag, '--repo', repo, '--json', 'tagName,assets']);
+      // REST's release-asset representation includes digest; gh release view --json assets does not.
+      const result = execute(['api', `repos/${repo}/releases/tags/${encodeURIComponent(tag)}`]);
       if (result.ok) {
         let parsed;
         try { parsed = JSON.parse(result.stdout); } catch { throw new Error(`HUB_RELEASE_REFUSED ${tag}: unreadable Release state`); }
-        if (parsed.tagName !== tag || !Array.isArray(parsed.assets)) throw new Error(`HUB_RELEASE_REFUSED ${tag}: invalid Release state`);
+        if (parsed.tag_name !== tag || !Array.isArray(parsed.assets)) throw new Error(`HUB_RELEASE_REFUSED ${tag}: invalid Release state`);
         return parsed;
       }
       if (missing(result.text)) return null;
-      if (!transient(result.text) || attempt === 3) throw new Error(`HUB_RELEASE_VIEW_FAILED ${tag}: ${result.text}`);
-      await sleep(500 * 2 ** attempt);
+      if (!transient(result.text) || attempt === 3) throw new Error(`HUB_RELEASE_VIEW_FAILED ${tag}: ${result.text}${attempt === 3 && transient(result.text) ? ' (retry exhausted)' : ''}`);
+      await sleep  (500 * 2 ** attempt);
     }
   };
   const check = state => {
@@ -44,10 +49,9 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
   if (!state) {
     for (let attempt = 0; attempt < 4; attempt++) {
       const result = execute(['release', 'create', tag, '--repo', repo, '--target', sha, '--title', title, '--notes', notes, '--verify-tag']);
-      if (!result.ok && !transient(result.text)) throw new Error(`HUB_RELEASE_CREATE_FAILED ${tag}: ${result.text}`);
       state = await view();
       if (state) break;
-      if (result.ok || attempt === 3) throw new Error(`HUB_RELEASE_CREATE_FAILED ${tag}: ${result.text || 'created Release not visible'}`);
+      if (result.ok || !transient(result.text) || attempt === 3) throw new Error(`HUB_RELEASE_CREATE_FAILED ${tag}: ${result.text || 'created Release not visible'}${attempt === 3 && transient(result.text) ? ' (retry exhausted)' : ''}`);
       await sleep(500 * 2 ** attempt);
     }
   }
@@ -55,11 +59,10 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
     for (let attempt = 0; attempt < 4; attempt++) {
       if (check(state).has(name)) break;
       const result = execute(['release', 'upload', tag, item.file, '--repo', repo]);
-      if (!result.ok && !transient(result.text)) throw new Error(`HUB_RELEASE_UPLOAD_FAILED ${tag} ${name}: ${result.text}`);
       state = await view();
       if (!state) throw new Error(`HUB_RELEASE_REFUSED ${tag}: Release disappeared`);
       if (check(state).has(name)) break;
-      if (result.ok || attempt === 3) throw new Error(`HUB_RELEASE_UPLOAD_FAILED ${tag} ${name}: ${result.text || 'uploaded asset not visible'}`);
+      if (result.ok || !transient(result.text) || attempt === 3) throw new Error(`HUB_RELEASE_UPLOAD_FAILED ${tag} ${name}: ${result.text || 'uploaded asset not visible'}${attempt === 3 && transient(result.text) ? ' (retry exhausted)' : ''}`);
       await sleep(500 * 2 ** attempt);
     }
   }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, readFile, cp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hermetic, makeBundle } from './test-fixtures.mjs';
@@ -16,7 +16,7 @@ async function fixture() {
   const manifest = { project: { slug: 'example' } }, target = { package: 'io.example.app' };
   const name = 'example-0.3.0-4.aab', bytes = makeBundle({ package: target.package, versionCode: 4 }), digest = digestOf(bytes);
   const receipt = { lane: 'android-play', outcome: 'success', dry_run: false, repo: env.GITHUB_REPOSITORY, run_id: '42', run_attempt: '1', dispatch_sha: 'abc', version: config.version, android_code: '4', play: { package: target.package, track: 'internal', versionCode: 4, edit: 'edit', bundle: { name, bytes: digest.bytes, sha256: digest.sha256, play_sha256: digest.sha256 } } };
-  const dir = join(root, 'recovery/play-recovery-1'); await mkdir(dir, { recursive: true });
+  const dir = join(root, 'recovery-42-2/play-recovery-1'); await mkdir(dir, { recursive: true });
   await writeFile(join(dir, name), bytes); await writeFile(join(dir, `${name}.sha256`), `${digest.sha256}  ${name}\n`);
   const save = () => writeFile(join(dir, 'hub-receipt-android-play.json'), JSON.stringify(receipt)); await save();
   return { root, config, env, manifest, target, receipt, name, bytes, dir, save, cleanup: () => rm(root, { recursive: true, force: true }) };
@@ -35,13 +35,35 @@ test('recovery joins prior commit to exact bytes; conflicting evidence fails clo
   } finally { await f.cleanup(); }
 });
 
+test('multiple attempts select latest consistent proof, historical layout joins, missing evidence refuses', async () => {
+  const f = await fixture();
+  try {
+    const args = { config: f.config, env: { ...f.env, GITHUB_RUN_ATTEMPT: '3' }, manifest: f.manifest, target: f.target };
+    await cp(join(f.root, 'recovery-42-2'), join(f.root, 'recovery-42-3'), { recursive: true });
+    const first = join(f.root, 'recovery-42-3/play-recovery-1');
+    const second = join(f.root, 'recovery-42-3/play-recovery-2');
+    await cp(first, second, { recursive: true });
+    await writeFile(join(second, 'hub-receipt-android-play.json'), JSON.stringify({ ...f.receipt, run_attempt: '2' }));
+    assert.equal((await recoverPlay(args)).attempt, 2);
+    await rm(second, { recursive: true });
+    await cp(first, join(f.root, 'recovery-42-3/android-out'), { recursive: true });
+    await cp(first, join(f.root, 'recovery-42-3/play-bundle'), { recursive: true });
+    await rm(first, { recursive: true });
+    assert.equal((await recoverPlay(args)).attempt, 1);
+    await rm(join(f.root, 'recovery-42-3/play-bundle', f.name));
+    await assert.rejects(recoverPlay(args), /bundle or digest is missing/);
+    await rm(join(f.root, 'recovery-42-3'), { recursive: true });
+    await assert.rejects(recoverPlay(args), /no prior evidence/);
+  } finally { await f.cleanup(); }
+});
+
 test('Release reconciles uncertain create and upload and refuses conflicting bytes', async () => {
   const f = await fixture();
   try {
     const path = join(f.root, 'asset'); await writeFile(path, 'one'); const digest = `sha256:${digestOf(Buffer.from('one')).sha256}`;
     let exists = false, asset = false, writes = 0;
     const invoke = args => {
-      if (args[1] === 'view') return exists ? { status: 0, stdout: JSON.stringify({ tagName: 'v1', assets: asset ? [{ name: 'asset', digest }] : [] }) } : { status: 1, stderr: 'HTTP 404' };
+      if (args[0] === 'api') return exists ? { status: 0, stdout: JSON.stringify({ tag_name: 'v1', assets: asset ? [{ name: 'asset', digest }] : [] }) } : { status: 1, stderr: 'HTTP 404' };
       writes++; if (args[1] === 'create') exists = true; else asset = true;
       return { status: 1, stderr: 'HTTP 502' };
     };

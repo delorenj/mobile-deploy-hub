@@ -303,8 +303,8 @@ jobs:
         if: ${{ github.run_attempt > 1 && !inputs.dry_run && needs.plan.outputs.play_lane == 'true' }}
         uses: actions/download-artifact@v4
         with:
-          pattern: play-recovery-*
-          path: ${{ runner.temp }}/hub-out/recovery
+          pattern: '{play-recovery-*,play-bundle,android-out}'
+          path: ${{ runner.temp }}/hub-out/recovery-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Build, check, stage, Quickdrop, install on the S26 (or pending)
         uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.95
         with:
@@ -344,6 +344,7 @@ jobs:
           dry_run: ${{ inputs.dry_run }}
           version: ${{ needs.plan.outputs.version }}
           android_code: ${{ needs.plan.outputs.android_code }}
+          build_sha: ${{ needs.plan.outputs.build_sha }}
           play_token: ${{ steps.auth.outputs.access_token }}
       - name: Retain committed Play evidence before Release
         if: ${{ !inputs.dry_run && steps.play.outputs.play_bundle != '' && steps.play.outputs.play_recovered != 'true' }}
