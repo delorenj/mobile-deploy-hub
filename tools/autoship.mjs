@@ -153,28 +153,46 @@ export async function reconcile(repo, app, deps) {
 }
 
 // ---- the real world
-function apiJson(path) { return JSON.parse(realGh(['api', path])); }
+// Project on the gh side, before spawnSync buffers stdout: neither comparison nor commit patches are needed.
+function apiJson(path, projection, gh = realGh) { return JSON.parse(gh(['api', path, '--jq', projection])); }
 
 // The commits main carries since the newest version tag it contains, bound to the inspected `sha`.
-export function inspectRemote(repo, app, sha) {
+export function inspectRemote(repo, app, sha, gh = realGh) {
   const prefix = app.tag_prefix ?? 'v';
   const shape = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\d+\\.\\d+\\.\\d+$`);
-  const tags = apiJson(`repos/${repo}/tags?per_page=100`).filter(tag => shape.test(tag.name));
-  tags.sort((a, b) => {
+  const tags = apiJson(`repos/${repo}/tags?per_page=100`, 'map({name})', gh);
+  if (!Array.isArray(tags) || tags.some(tag => typeof tag?.name !== 'string')) throw new Error(`${repo}: malformed tag list`);
+  const releases = tags.filter(tag => shape.test(tag.name));
+  releases.sort((a, b) => {
     const av = a.name.slice(prefix.length).split('.').map(Number), bv = b.name.slice(prefix.length).split('.').map(Number);
     return bv[0] - av[0] || bv[1] - av[1] || bv[2] - av[2];
   });
   let comparison;
-  for (const tag of tags) {
-    const found = apiJson(`repos/${repo}/compare/${encodeURIComponent(tag.name)}...${sha}?per_page=100`);
+  for (const tag of releases) {
+    const found = apiJson(`repos/${repo}/compare/${encodeURIComponent(tag.name)}...${sha}?per_page=100`, '{status,total_commits,commits: (if (.commits | type) == "array" then [.commits[] | {sha,commit: {message: .commit.message,committer: {date: .commit.committer.date}}}] else .commits end)}', gh);
+    if (!found || !['ahead', 'identical', 'behind', 'diverged'].includes(found.status)) throw new Error(`${repo}: malformed comparison`);
     if (['ahead', 'identical'].includes(found.status)) { comparison = found; break; }
   }
   if (!comparison) throw new Error(`${repo}: no release tag reachable from ${short(sha)} in the newest 100 tags`);
-  if (comparison.total_commits > comparison.commits.length) throw new Error(`${repo}: more than ${comparison.commits.length} commits since the last tag; refusing an incomplete history`);
+  if (!Number.isSafeInteger(comparison.total_commits) || comparison.total_commits < 0 || !Array.isArray(comparison.commits) || comparison.total_commits !== comparison.commits.length || (comparison.status === 'identical') !== (comparison.total_commits === 0) || (comparison.total_commits > 0 && !comparison.commits.some(commit => commit?.sha === sha))) throw new Error(`${repo}: incomplete history`);
+  const seen = new Set();
   return comparison.commits.map(commit => {
-    const detail = apiJson(`repos/${repo}/commits/${commit.sha}`);
-    if (!Array.isArray(detail.files) || detail.files.length >= 300) throw new Error(`${repo}: incomplete file list for ${commit.sha}`);
-    return { message: commit.commit.message, date: commit.commit.committer.date, files: detail.files.map(file => file.filename) };
+    if (!/^[0-9a-f]{40}$/.test(commit?.sha ?? '') || seen.has(commit.sha) || typeof commit.commit?.message !== 'string' || !commit.commit.message || !Number.isFinite(Date.parse(commit.commit?.committer?.date))) throw new Error(`${repo}: malformed commit history`);
+    seen.add(commit.sha);
+    const files = [], names = new Set();
+    // GitHub paginates commit files, up to 3,000. A full last page cannot prove completeness.
+    for (let page = 1; page <= 30; page++) {
+      const detail = apiJson(`repos/${repo}/commits/${commit.sha}?per_page=100&page=${page}`, '{sha,files: (if (.files | type) == "array" then [.files[] | {filename,status,previous_filename}] else .files end)}', gh);
+      if (detail?.sha !== commit.sha || !Array.isArray(detail.files) || detail.files.length > 100) throw new Error(`${repo}: incomplete file list for ${commit.sha}`);
+      for (const file of detail.files) {
+        if (typeof file?.filename !== 'string' || !file.filename || names.has(file.filename) || !['added', 'removed', 'modified', 'renamed', 'copied', 'changed', 'unchanged'].includes(file.status) || (file.status === 'renamed' && (typeof file.previous_filename !== 'string' || !file.previous_filename))) throw new Error(`${repo}: malformed file list for ${commit.sha}`);
+        names.add(file.filename);
+        files.push(file.filename);
+        if (file.status === 'renamed') files.push(file.previous_filename);
+      }
+      if (detail.files.length < 100) return { message: commit.commit.message, date: commit.commit.committer.date, files };
+    }
+    throw new Error(`${repo}: file list exceeds proof limit for ${commit.sha}`);
   });
 }
 
