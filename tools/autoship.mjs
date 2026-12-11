@@ -153,28 +153,110 @@ export async function reconcile(repo, app, deps) {
 }
 
 // ---- the real world
-function apiJson(path) { return JSON.parse(realGh(['api', path])); }
+// Project on the gh side, before spawnSync buffers stdout: neither comparison nor commit patches are needed.
+function apiJson(path, projection, gh = realGh) { return JSON.parse(gh(['api', path, '--jq', projection])); }
+const shaPattern = /^[0-9a-f]{40}$/;
+function githubDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(value)) return false;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value.replace('Z', '.000Z');
+}
+
+// Headers prove whether GitHub has a continuation. Never infer completeness from a short array.
+function apiPage(path, projection, gh) {
+  const output = gh(['api', path, '--include', '--jq', projection]);
+  const boundary = /\r?\n\r?\n/.exec(output);
+  if (!boundary) throw new Error('missing HTTP response headers');
+  const lines = output.slice(0, boundary.index).split(/\r?\n/);
+  if (!/^HTTP\/\S+ 200(?:\s|$)/.test(lines.shift() ?? '')) throw new Error('invalid HTTP response status');
+  const headers = new Map();
+  for (const line of lines) {
+    const match = /^([^:\s]+):\s*(.*)$/.exec(line);
+    if (!match) throw new Error('malformed HTTP response header');
+    const key = match[1].toLowerCase();
+    if (headers.has(key)) headers.set(key, `${headers.get(key)}, ${match[2]}`); else headers.set(key, match[2]);
+  }
+  if (!/^application\/(?:[^;]+\+)?json(?:;|$)/i.test(headers.get('content-type') ?? '')) throw new Error('missing JSON response content type');
+  const header = headers.get('link');
+  const links = new Map();
+  if (header !== undefined) {
+    for (const item of header.split(/,\s*(?=<)/)) {
+      const match = /^<([^>]+)>;\s*rel="([^"]+)"$/.exec(item.trim());
+      if (!match || !['next', 'prev', 'first', 'last'].includes(match[2]) || links.has(match[2])) throw new Error('malformed pagination link');
+      links.set(match[2], match[1]);
+    }
+  }
+  return { body: JSON.parse(output.slice(boundary.index + boundary[0].length)), links };
+}
 
 // The commits main carries since the newest version tag it contains, bound to the inspected `sha`.
-export function inspectRemote(repo, app, sha) {
+export function inspectRemote(repo, app, sha, gh = realGh) {
   const prefix = app.tag_prefix ?? 'v';
   const shape = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\d+\\.\\d+\\.\\d+$`);
-  const tags = apiJson(`repos/${repo}/tags?per_page=100`).filter(tag => shape.test(tag.name));
-  tags.sort((a, b) => {
+  const tags = apiJson(`repos/${repo}/tags?per_page=100`, 'map({name})', gh);
+  if (!Array.isArray(tags) || tags.some(tag => typeof tag?.name !== 'string')) throw new Error(`${repo}: malformed tag list`);
+  const releases = tags.filter(tag => shape.test(tag.name));
+  releases.sort((a, b) => {
     const av = a.name.slice(prefix.length).split('.').map(Number), bv = b.name.slice(prefix.length).split('.').map(Number);
     return bv[0] - av[0] || bv[1] - av[1] || bv[2] - av[2];
   });
   let comparison;
-  for (const tag of tags) {
-    const found = apiJson(`repos/${repo}/compare/${encodeURIComponent(tag.name)}...${sha}?per_page=100`);
-    if (['ahead', 'identical'].includes(found.status)) { comparison = found; break; }
+  for (const tag of releases) {
+    const found = apiJson(`repos/${repo}/compare/${encodeURIComponent(tag.name)}...${sha}?per_page=100`, '{status,total_commits,base_commit: {sha: .base_commit.sha},merge_base_commit: {sha: .merge_base_commit.sha},commits: (if (.commits | type) == "array" then [.commits[] | {sha,commit: {message: (if (.commit.message | type) == "string" then ((.commit.message | split("\\n")[0]) as $line | {first: $line[0:1024], length: ($line | length)}) else null end),committer: {date: .commit.committer.date}}}] else .commits end)}', gh);
+    if (!found || !['ahead', 'identical', 'behind', 'diverged'].includes(found.status) || !shaPattern.test(found.base_commit?.sha ?? '') || !shaPattern.test(found.merge_base_commit?.sha ?? '')) throw new Error(`${repo}: malformed comparison`);
+    if (['ahead', 'identical'].includes(found.status)) {
+      if (found.base_commit.sha !== found.merge_base_commit.sha || (found.status === 'identical' && found.base_commit.sha !== sha)) throw new Error(`${repo}: inconsistent comparison identity`);
+      comparison = found; break;
+    }
   }
   if (!comparison) throw new Error(`${repo}: no release tag reachable from ${short(sha)} in the newest 100 tags`);
-  if (comparison.total_commits > comparison.commits.length) throw new Error(`${repo}: more than ${comparison.commits.length} commits since the last tag; refusing an incomplete history`);
+  if (!Number.isSafeInteger(comparison.total_commits) || comparison.total_commits < 0 || !Array.isArray(comparison.commits) || comparison.total_commits !== comparison.commits.length || (comparison.status === 'identical') !== (comparison.total_commits === 0) || (comparison.total_commits > 0 && !comparison.commits.some(commit => commit?.sha === sha))) throw new Error(`${repo}: incomplete history`);
+  const seen = new Set();
   return comparison.commits.map(commit => {
-    const detail = apiJson(`repos/${repo}/commits/${commit.sha}`);
-    if (!Array.isArray(detail.files) || detail.files.length >= 300) throw new Error(`${repo}: incomplete file list for ${commit.sha}`);
-    return { message: commit.commit.message, date: commit.commit.committer.date, files: detail.files.map(file => file.filename) };
+    const message = commit?.commit?.message;
+    if (!shaPattern.test(commit?.sha ?? '') || seen.has(commit.sha) || typeof message?.first !== 'string' || !Number.isSafeInteger(message.length) || message.length < 1 || message.length > 1024 || [...message.first].length !== message.length || !githubDate(commit.commit?.committer?.date)) throw new Error(`${repo}: malformed or oversized commit history`);
+    seen.add(commit.sha);
+    const files = [], names = new Set(), totals = { additions: 0, deletions: 0 };
+    let stats, repoId, lastPage;
+    // GitHub paginates commit files, up to 3,000. A continuation beyond page 30 is refused.
+    for (let page = 1; page <= 30; page++) {
+      const path = `repos/${repo}/commits/${commit.sha}?per_page=100&page=${page}`;
+      const { body: detail, links } = apiPage(path, '{sha,stats: {total: .stats.total,additions: .stats.additions,deletions: .stats.deletions},files: (if (.files | type) == "array" then [.files[] | {filename,status,previous_filename,additions,deletions,changes}] else .files end)}', gh);
+      const s = detail?.stats;
+      if (detail?.sha !== commit.sha || !Array.isArray(detail.files) || detail.files.length > 100 || !s || ![s.total, s.additions, s.deletions].every(n => Number.isSafeInteger(n) && n >= 0) || s.total !== s.additions + s.deletions || (stats && JSON.stringify(s) !== JSON.stringify(stats))) throw new Error(`${repo}: incomplete file list or inconsistent stats for ${commit.sha}`);
+      stats = s;
+      for (const file of detail.files) {
+        if (typeof file?.filename !== 'string' || !file.filename || names.has(file.filename) || !['added', 'removed', 'modified', 'renamed', 'copied', 'changed', 'unchanged'].includes(file.status) || (file.status === 'renamed' && (typeof file.previous_filename !== 'string' || !file.previous_filename)) || ![file.additions, file.deletions, file.changes].every(n => Number.isSafeInteger(n) && n >= 0) || file.changes !== file.additions + file.deletions) throw new Error(`${repo}: malformed file list for ${commit.sha}`);
+        names.add(file.filename);
+        files.push(file.filename);
+        if (file.status === 'renamed') files.push(file.previous_filename);
+        totals.additions += file.additions;
+        totals.deletions += file.deletions;
+      }
+      const expected = new URL(`https://api.github.com/repos/${repo}/commits/${commit.sha}`);
+      const pages = {};
+      for (const [rel, target] of links) {
+        let actual;
+        try { actual = new URL(target); } catch { throw new Error(`${repo}: malformed pagination link`); }
+        const canonical = /^\/repositories\/([1-9]\d*)\/commits\/([0-9a-f]{40})$/.exec(actual.pathname);
+        if (canonical && repoId === undefined) {
+          repoId = apiJson(`repos/${repo}`, '{id}', gh)?.id;
+          if (!Number.isSafeInteger(repoId) || repoId <= 0) throw new Error(`${repo}: invalid repository identity`);
+        }
+        const samePath = actual.pathname === expected.pathname || (canonical && canonical[1] === String(repoId) && canonical[2] === commit.sha);
+        const number = actual.searchParams.get('page');
+        if (actual.origin !== expected.origin || actual.username || actual.password || actual.hash || !samePath || actual.searchParams.size !== 2 || actual.searchParams.get('per_page') !== '100' || !/^[1-9]\d*$/.test(number ?? '') || !Number.isSafeInteger(Number(number))) throw new Error(`${repo}: inconsistent pagination link`);
+        pages[rel] = Number(number);
+      }
+      if ((pages.next !== undefined && pages.next !== page + 1) || (pages.prev !== undefined && pages.prev !== page - 1) || (pages.first !== undefined && (page === 1 || pages.first !== 1)) || (pages.last !== undefined && pages.last <= page) || (pages.last !== undefined && pages.next === undefined) || (pages.last !== undefined && lastPage !== undefined && pages.last !== lastPage)) throw new Error(`${repo}: inconsistent pagination relations`);
+      if (pages.last !== undefined) lastPage = pages.last;
+      if (lastPage !== undefined && ((page < lastPage && pages.next === undefined) || (page >= lastPage && pages.next !== undefined) || page > lastPage)) throw new Error(`${repo}: inconsistent pagination extent`);
+      if (pages.next === undefined) {
+        if ((page === 30 && detail.files.length === 100) || totals.additions !== stats.additions || totals.deletions !== stats.deletions) throw new Error(`${repo}: unproven complete file list for ${commit.sha}`);
+        return { message: message.first, date: commit.commit.committer.date, files };
+      }
+    }
+    throw new Error(`${repo}: file list exceeds proof limit for ${commit.sha}`);
   });
 }
 
