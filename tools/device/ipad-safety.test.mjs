@@ -12,13 +12,14 @@ import { BUNDLE, UDID, FILES, alive, command, context, guarded, leaseFence } fro
 import { loadBackup, saveMain } from './ipad-tower-save.mjs';
 import { wdaMain } from './ipad-wda.mjs';
 import { runnerChild } from './ipad-runner-child.mjs';
+import { newInstance } from './ipad-wda-broker.mjs';
 hermetic();
 
 const bundlePath = '/private/var/containers/Bundle/Application/AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/TowerOfLostThings.app';
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jWZkAAAAASUVORK5CYII=';
 const ok = result => ({ info: { outcome: 'success' }, result });
 async function fixture(t) {
-  const root = mkdtempSync(join(tmpdir(), 'ipad-safety-test-'));
+  const root = mkdtempSync(join(tmpdir(), 'ip-'));
   const locks = join(root, 'locks');
   const env = { ...process.env, HUB_LOCK_DIR: locks, HUB_EVENT_DIR: join(root, 'events'), HUB_LEASE_ID: 'l-owner', HUB_DEVICE: 'ios-lane', HUB_IPAD_HOLDER: 'fixture' };
   await acquireLease('mac-ios', { env, id: 'l-owner', holder: 'fixture', why: 'hermetic', forMs: 60_000, log: () => {} });
@@ -78,7 +79,14 @@ async function fixture(t) {
       return doc;
     } };
   };
-  const options = { env, platform: 'darwin', devicectl, request };
+  const options = { env, platform: 'darwin', devicectl, request, brokerRequest: async (runner, path, method, body, signal) => {
+    const response = await request(`${runner.url}${path}`, { method, body: body === undefined ? undefined : JSON.stringify(body), signal });
+    const doc = await response.json();
+    if (path === '/session' && response.ok && doc?.value?.sessionId && !doc.value.error && (doc.status === undefined || doc.status === 0)) {
+      writeFileSync(join(state, 'session.json'), JSON.stringify({ id: doc.value.sessionId, cleanup_only: true, lease: runner.lease, supervisor: runner.supervisor, child: runner.child, instance: runner.instance, created_at: new Date().toISOString() }));
+    }
+    return { ...response, json: async () => doc };
+  } };
   const backupDir = join(root, 'S0');
   const save = (...args) => saveMain(args, options);
   const backup = () => save('backup', backupDir);
@@ -86,7 +94,7 @@ async function fixture(t) {
   const writeRunner = () => {
     mkdirSync(state, { recursive: true });
     const me = { pid: process.pid, start: processStart(process.pid) };
-    const record = { format: 1, lease: leaseFence(options).take, supervisor: me, child: me, url: 'http://fixture.invalid:8100', backup: backupDir, digest: loadBackup(backupDir).digest };
+    const record = { format: 2, lease: leaseFence(options).take, supervisor: me, child: me, instance: newInstance(), socket: join(state, 'wda.sock'), url: 'http://fixture.invalid:8100', backup: backupDir, digest: loadBackup(backupDir).digest };
     writeFileSync(join(state, 'runner.json'), JSON.stringify(record));
     return record;
   };

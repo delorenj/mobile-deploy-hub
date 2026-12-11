@@ -25,6 +25,27 @@ are not authority. Do not copy just a shell script; use a reviewed hub checkout
 with its `tools/ci/lib` dependencies. The `.zsh` files are thin compatibility
 entrypoints with the same new arguments as the `.mjs` files.
 
+The supervisor is the sole WDA HTTP sender for **all** requests, including
+session deletion. A private per-runner Unix socket uses mutual HMAC challenges
+bound to a random 256-bit instance key and high-resolution monotonic startup
+value stored in private runner/session receipts; macOS `ps lstart` is only an
+additional zombie/liveness check, never sufficient authority on its own. A
+reused PID or stale socket cannot answer for the original instance. This is an
+application-level instance identity, not a claim that `ps` gained microsecond
+resolution. Node 24 supplies the socket and crypto primitives; no native helper
+or extra package is required. Protect the private state directory and receipts;
+the key is an operational capability, not a defense against a hostile same-user
+process that can read those files. The complete socket pathname must be at most
+103 bytes; use a shorter private state directory if refused.
+
+The supervisor checks the live Lease and runner child before dispatch and monitors
+them during requests. Shutdown aborts in-flight work and closes IPC; abrupt death
+closes the sender and prevents later dispatch. HTTP abort cannot retract a touch
+or other command already received by WDA, and a death after session creation but
+before its reply is recorded can leave an unjournaled WDA session. A successful
+creation reply is journaled by the supervisor before post-response fence checks
+or forwarding the reply. No source test substitutes for native Mac/device proof.
+
 ## Diagnose first (read-only, no Lease required)
 
 ```sh

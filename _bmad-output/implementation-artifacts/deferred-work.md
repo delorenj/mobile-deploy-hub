@@ -387,7 +387,7 @@ location: tools/device/ipad-wda.mjs:9-33 (readRunner/runnerFence, then wda's ctx
 source_spec: MOBI-66 (fixed by 921b41e: an observed zombie, reaped or reused supervisor fails alive())
 severity: low
 reason: The original failure (a dead-but-unreaped supervisor authorizing touch) is closed whenever the zombie is observed. What is left is check-then-act: death between alive(supervisor) and the HTTP dispatch is not re-observed, and the runner child's own parent fence retires asynchronously. Closing it needs the request bound to the supervisor's lifetime (for example the supervisor as the only process that sends WDA input, holding a pidfd/kqueue NOTE_EXIT watch that aborts the request's signal) and a finer macOS start identity (proc_pidinfo pbi_start_tvsec+usec via a tiny helper, or ps -o etimes plus boot time).
-status: open
+status: done 2026-12-10
 
 ### DW-39: Two recovery regressions do not discriminate what they name: the fsmonitor marker passes even if the app's config were loaded (raw cat-file never runs fsmonitor), and the absent-historical-archive refusal is pinned on bindRecovery but not in the entry-point refusal matrix.
 origin: review 2026-12-10 (MOBI-65 and MOBI-67 close-out, adversarial verify)
