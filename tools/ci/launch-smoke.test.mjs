@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { launchSmoke, newLogLines, firstCrash, foregroundOf, observationMs } from './lib/launch-smoke.mjs';
+import { launchSmoke, newLogLines, firstCrash, foregroundOf, foregroundTaskOf, observationMs, restoreForeground } from './lib/launch-smoke.mjs';
 import { DUMPS, parseActivityProcess, parseMainPid, parseAwake, parseResumedPackage, phoneWord } from './lib/adb.mjs';
 import { hermetic } from './test-fixtures.mjs';
 hermetic();
@@ -74,6 +74,67 @@ test('a component with $ in it is launched and restored whole through the phone 
   assert.equal(phone(starts[0].args).at(-1), `${pkg}/.Main`);
   assert.equal(phone(starts[1].args).at(-1), prior);
   for (const odd of ["it's/.A$B", 'a/.B`c`', 'x/.Y"z']) assert.deepEqual(phone(['shell', phoneWord(odd)]), [odd]);
+});
+
+// The shell cannot start an activity its app does not export: Amazon's MainActivity answered SecurityException and failed a good build
+// (GIB run 48704271797 attempt 2). The prior app comes forward the way its icon brings it, and that counts only when its own task is
+// back on top; it never counts when the prior app is the app under smoke, and the cleanup stays inside its deadline.
+function restorePhone({ exact = 'Status: ok', launcher = 'com.amazon.mShop.android.shopping/com.amazon.mShop.splashscreen.StartupActivity', top = null, task = 11244, priorTask = 11244, pkg = 'io.example.app', prior = 'com.amazon.mShop.android.shopping/com.amazon.mShop.navigation.MainActivity', slow = 0, deadline = Infinity, launched = 'Status: ok' } = {}) {
+  const foreground = { user: 0, component: prior };
+  const calls = [];
+  let clock = 0;
+  let onTop = 'io.example.app/.Main t500';
+  const adb = { smokeCall(_id, args, timeout) {
+    const cmd = args.join(' ');
+    calls.push({ cmd, timeout });
+    clock += slow;
+    if (cmd.includes('resolve-activity')) return launcher === null ? 'No activity found' : `priority=0 preferredOrder=0\n${launcher}\n`;
+    if (cmd.includes(`-n '${prior}'`)) { if (exact === 'Status: ok') onTop = `${prior} t${priorTask}`; return exact; }
+    if (launcher && cmd.includes(`-n '${launcher}'`)) { onTop = `${top ?? prior} t${task}`; return launched; }
+    if (cmd === DUMPS.resumed.join(' ')) return `topResumedActivity=ActivityRecord{ab u0 ${onTop}}`;
+    throw new Error(`unexpected ${cmd}`);
+  } };
+  return { calls, run: () => restoreForeground(adb, 'emulator-5554', foreground, { pkg, priorTask, now: () => clock, deadline }) };
+}
+const security = "Starting: Intent { cmp=com.amazon.mShop.android.shopping/com.amazon.mShop.navigation.MainActivity } Exception occurred while executing 'start': java.lang.SecurityException";
+
+test('restore puts the exact prior screen back when the shell may start it', () => {
+  const f = restorePhone();
+  assert.equal(f.run(), 'exact');
+  assert.ok(!f.calls.some(c => c.cmd.includes('resolve-activity')));
+});
+
+test('a non-exported prior activity comes back as its own task through the icon intent; anything less still fails', () => {
+  const f = restorePhone({ exact: security });
+  assert.equal(f.run(), 'launcher');
+  assert.ok(f.calls.some(c => c.cmd.includes("-a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10000000 -n 'com.amazon.mShop.android.shopping/com.amazon.mShop.splashscreen.StartupActivity'")));
+  assert.equal(restorePhone({ exact: security, top: 'com.amazon.mShop.android.shopping/.Other' }).run(), 'launcher', 'the prior task on top, on whatever screen it keeps');
+  assert.equal(restorePhone({ exact: security, launched: 'Warning: Activity not started, its current task has been brought to the front\nStatus: ok' }).run(), 'launcher', 'Android brought the running task forward and started nothing');
+  assert.throws(() => restorePhone({ exact: security, task: 11300 }).run(), /SecurityException.*launcher fallback: prior task is not back on top/, 'a fresh task is not the user\'s task');
+  assert.throws(() => restorePhone({ exact: security, priorTask: null }).run(), /launcher fallback: prior task unknown/);
+  assert.throws(() => restorePhone({ exact: security, launcher: null }).run(), /launcher fallback: prior app has no launcher/);
+  assert.throws(() => restorePhone({ exact: security, launcher: 'io.other/.Main' }).run(), /launcher fallback: prior app has no launcher/);
+  assert.throws(() => restorePhone({ exact: security, top: 'io.example.app/.Main' }).run(), /launcher fallback: prior task is not back on top/);
+  const self = restorePhone({ exact: security, prior: 'io.example.app/io.example.app.Secret', pkg: 'io.example.app' });
+  assert.throws(() => self.run(), /launcher fallback: prior app is the app under smoke/);
+  assert.ok(!self.calls.some(c => c.cmd.includes('resolve-activity')));
+});
+
+test('the task id comes from the same resumed record as the component, or there is none', () => {
+  assert.equal(foregroundTaskOf('  topResumedActivity=ActivityRecord{ab u0 io.a/.Main t72}'), 72);
+  assert.equal(foregroundTaskOf('    mResumedActivity: ActivityRecord{ab u0 io.a/.Main t72 f}}'), 72);
+  const mixed = '    mResumedActivity: ActivityRecord{ab u0 io.a/.Main t-1}\n  topResumedActivity=ActivityRecord{cd u0 io.b/.Other t72}';
+  assert.deepEqual(foregroundOf(mixed), { user: 0, component: 'io.a/.Main' });
+  assert.equal(foregroundTaskOf(mixed), null);
+  assert.equal(foregroundTaskOf('    mResumedActivity: ActivityRecord{ab u0 io.a/.Main}\n  topResumedActivity=ActivityRecord{cd u0 io.b/.Other t72}'), null);
+  assert.equal(foregroundTaskOf(''), null);
+});
+
+test('the restore never outlives its deadline', () => {
+  const f = restorePhone({ exact: security, slow: 7000, deadline: 16000 });
+  assert.throws(() => f.run(), /restoration deadline exceeded/);
+  assert.ok(f.calls.every(c => c.timeout <= 8000));
+  assert.ok(f.calls.length <= 3);
 });
 
 test('crash before pid read is attributed and restored', async () => {

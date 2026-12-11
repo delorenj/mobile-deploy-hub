@@ -12,8 +12,10 @@ const pkgPattern = /^[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)+$/;
 const oneLine = value => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 250);
 const fault = reason => Object.assign(new Error(`launch smoke: ${reason}`), { stage: 'verify' });
 
+const resumedRecord = output => /\b(?:topResumedActivity|mResumedActivity)[=:]\s*ActivityRecord\{\S+\s+u(\d+)\s+([A-Za-z][\w.]*\/[A-Za-z0-9_.$]+)(?:\s+t(-?\d+))?/.exec(output ?? '');
+
 export function foregroundOf(output) {
-  const match = /\b(?:topResumedActivity|mResumedActivity)[=:]\s*ActivityRecord\{\S+\s+u(\d+)\s+([A-Za-z][\w.]*\/[A-Za-z0-9_.$]+)/.exec(output ?? '');
+  const match = resumedRecord(output);
   return match ? { user: Number(match[1]), component: match[2] } : null;
 }
 
@@ -80,9 +82,60 @@ export function activityStarts(lines, { user, uid, pkg, component }) {
   return [...new Set(found)];
 }
 
+const refused = output => /\b(?:Error|Exception|Permission Denial|SecurityException)\b/i.test(output);
+
+// The task id on the same resumed record foregroundOf reads (`ActivityRecord{<hash> u<user> <component> t<task>}`), or null when that
+// record carries none or a negative one: a task read off another line could belong to another component.
+export function foregroundTaskOf(output) {
+  const task = resumedRecord(output)?.[3];
+  return task !== undefined && Number(task) >= 0 ? Number(task) : null;
+}
+
+// Put the phone back the way the smoke found it. The exact resumed component comes first. The shell cannot start an activity its app
+// does not export (Amazon's com.amazon.mShop.navigation.MainActivity: SecurityException, GIB run 48704271797 attempt 2), so when the
+// exact start is refused, the prior app's launcher activity is started with FLAG_ACTIVITY_NEW_TASK (0x10000000) alone: when a task
+// for it is already running, Android brings that task to the front in the state it was last in and starts nothing. Never
+// RESET_TASK_IF_NEEDED, which lets clearTaskOnLaunch / finishOnTaskLaunch apps drop screens from the user's task. That counts only when the prior task itself, the same task id, is back on top. It is never tried when the prior app is
+// the app under smoke (the smoke's own launch would read as restored), nor when the prior record carries no task id. Every call
+// stays inside `deadline` (an absolute now() value), so the cleanup cannot outlive the smoke's overall budget.
+export function restoreForeground(adb, id, foreground, { pkg = null, priorTask = null, now = () => performance.now(), deadline = Infinity } = {}) {
+  const call = args => {
+    const remaining = deadline - now();
+    if (remaining <= 0) throw new Error('restoration deadline exceeded');
+    return adb.smokeCall(id, args, Math.max(1, Math.min(smokeOperationMs, Math.floor(remaining))));
+  };
+  const user = ['--user', String(foreground.user)];
+  const top = () => call(DUMPS.resumed);
+  let exactError;
+  try {
+    const restored = call(['shell', 'am', 'start', '-W', ...user, '-n', phoneWord(foreground.component)]);
+    if (refused(restored)) throw new Error(oneLine(restored));
+    const seen = foregroundOf(top());
+    if (!seen || seen.user !== foreground.user || seen.component !== foreground.component) throw new Error('foreground readback differs');
+    return 'exact';
+  } catch (error) { exactError = oneLine(error?.message ?? error); }
+  const prior = foreground.component.split('/')[0];
+  try {
+    if (!pkgPattern.test(prior)) throw new Error('prior package unreadable');
+    if (prior === pkg) throw new Error('prior app is the app under smoke');
+    if (!Number.isSafeInteger(priorTask)) throw new Error('prior task unknown');
+    const launcher = call(['shell', 'cmd', 'package', 'resolve-activity', '--brief', ...user, '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', prior]).trim().split(/\r?\n/).pop();
+    if (!componentPattern.test(launcher ?? '') || !launcher.startsWith(`${prior}/`)) throw new Error('prior app has no launcher');
+    const restored = call(['shell', 'am', 'start', '-W', ...user, '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-f', '0x10000000', '-n', phoneWord(launcher)]);
+    if (refused(restored)) throw new Error(oneLine(restored));
+    const dump = top();
+    const seen = foregroundOf(dump);
+    if (!seen || seen.user !== foreground.user || seen.component.split('/')[0] !== prior || foregroundTaskOf(dump) !== priorTask) throw new Error('prior task is not back on top');
+    return 'launcher';
+  } catch (error) {
+    throw new Error(`${exactError}; launcher fallback: ${oneLine(error?.message ?? error)}`);
+  }
+}
+
 export async function launchSmoke({ adb, id, pkg, user = null, now = () => performance.now(), sleep = sleepDefault }) {
   if (!pkgPattern.test(pkg ?? '')) throw fault('invalid package');
   let foreground = null;
+  let priorTask = null;
   let launched = false;
   let resultError = null;
   const started = now();
@@ -104,6 +157,7 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
     if (selected !== active) throw Object.assign(fault(`Android user ${selected} is not foreground; will not switch user`), { deferred: true });
     const activities = call(DUMPS.resumed);
     foreground = foregroundOf(activities);
+    priorTask = foregroundTaskOf(activities);
     if (!foreground) {
       // A locked or sleeping phone has no resumed activity, and a launch would land behind the keyguard. That is the
       // phone's normal state, not a bad build: the install is already proven by readback, so the launch proof waits.
@@ -192,10 +246,7 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
   } finally {
     if (launched && foreground) {
       try {
-        const restored = adb.smokeCall(id, ['shell', 'am', 'start', '-W', '--user', String(foreground.user), '-n', phoneWord(foreground.component)], smokeOperationMs);
-        if (/\b(?:Error|Exception|Permission Denial|SecurityException)\b/i.test(restored)) throw new Error(oneLine(restored));
-        const seen = foregroundOf(adb.smokeCall(id, DUMPS.resumed, smokeOperationMs));
-        if (!seen || seen.user !== foreground.user || seen.component !== foreground.component) throw new Error('foreground readback differs');
+        restoreForeground(adb, id, foreground, { pkg, priorTask, now, deadline: started + smokeMaximumMs });
       } catch (error) {
         const reason = `foreground restoration failed: ${oneLine(error?.message ?? error)}`;
         if (resultError) {
