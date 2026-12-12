@@ -27,7 +27,7 @@ import { readHistory } from '../lib/history-probe.mjs';
 import { handoffFolder, receiveHandoff, repoFolder, retried, sendHandoffDelta } from '../lib/handoff.mjs';
 import { compareBuild, compareSemver, ipaName } from '../lib/latest.mjs';
 import { holdsOf, withLock } from '../lib/lock.mjs';
-import { dropRunFolder, pruneRunFolders, touchRunFolder } from '../lib/retention.mjs';
+import { pruneHandoffFolders, retireHandoffFolder, touchRunFolder } from '../lib/retention.mjs';
 import { loadManifest } from '../lib/manifest.mjs';
 import { macGatewayLink, parseRsyncStats } from '../lib/metered.mjs';
 import { buildReceipt, sha256File, writeReceipt } from '../lib/receipt.mjs';
@@ -298,7 +298,7 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
     // Startup sweeps on every iOS lane, including apps without an export handoff.
     try {
       if (hasHandoff) touchRunFolder(join(home, devices.mac.handoff_dir), env);
-      pruneRunFolders({ root: join(home, devices.mac.handoff_dir), env, log });
+      pruneHandoffFolders({ root: join(home, devices.mac.handoff_dir), apps: Object.keys(policy.apps), log });
     } catch (error) { log(`::warning::handoff retention skipped (${firstLine(error.message)})`); }
     requirePlan(config);
     uploadHookEnvironment(config, env, {}); // refuse before build or any device/store side effect
@@ -481,7 +481,7 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
     }
     await writeReceipt(out, buildReceipt({ lane: 'ios', config, env, version: config.version, build: delivery.build, notes, delivery, ipa: ipa ? receiptIpa(ipa) : null, testflight, store: track.receipt.store ?? null, store_ipa: storeIpa ? receiptStoreIpa(storeIpa) : null, mac_bytes: macBytes }), env);
     if (hasHandoff) {
-      try { dropRunFolder(join(home, devices.mac.handoff_dir), env, log); }
+      try { retireHandoffFolder(join(home, devices.mac.handoff_dir), env, log); }
       catch (error) { log(`::warning::handoff cleanup skipped (${firstLine(error.message)})`); }
     }
     return { out, delivery, ipa, notes, macBytes };

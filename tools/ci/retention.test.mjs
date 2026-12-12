@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dropRunFolder, maxRunFolderAgeMs, pruneRunFolders, rerunWindowMs, touchRunFolder } from './lib/retention.mjs';
+import { dropRunFolder, maxRunFolderAgeMs, pruneHandoffFolders, pruneRunFolders, rerunWindowMs, retireHandoffFolder, retiredAgeMs, touchRunFolder } from './lib/retention.mjs';
 import { pruneStaging } from './commands/common.mjs';
 import { keepInOutbox } from './commands/ios.mjs';
 
@@ -120,10 +120,55 @@ test('run-folder cleanup refuses symlinked repository and run paths', () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('retired generations from multiple apps prune independently of live rerun paths', () => {
+  const root = tree(['own-app/50', 'other-app/7', 'own-app/49']);
+  try {
+    const a = { ...env, GITHUB_RUN_ATTEMPT: '1' };
+    const b = { GITHUB_REPOSITORY: 'other/app', GITHUB_RUN_ID: '7', GITHUB_RUN_ATTEMPT: '2' };
+    assert.equal(retireHandoffFolder(root, a), true);
+    assert.equal(retireHandoffFolder(root, b), true);
+    mkdirSync(join(root, 'own-app/50'));
+    writeFileSync(join(root, 'own-app/50/new-export'), 'new');
+    const apps = ['own/app', 'other/app'];
+    assert.deepEqual(pruneHandoffFolders({ root, apps }), []);
+    const removed = pruneHandoffFolders({ root, apps, now: Date.now() + retiredAgeMs + 1000 });
+    assert.equal(removed.length, 2);
+    assert.equal(readFileSync(join(root, 'own-app/50/new-export'), 'utf8'), 'new');
+    assert.ok(existsSync(join(root, 'own-app/49/export/build.tgz')));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('retired sweep rejects ambiguous identity and root symlink; logs per-entry deletion failure', () => {
+  const root = tree(['own-app/50', 'other-app/7']);
+  try {
+    retireHandoffFolder(root, { ...env, GITHUB_RUN_ATTEMPT: '1' });
+    retireHandoffFolder(root, { GITHUB_REPOSITORY: 'other/app', GITHUB_RUN_ID: '7', GITHUB_RUN_ATTEMPT: '1' });
+    const logs = [];
+    const result = pruneHandoffFolders({ root, apps: ['own/app', 'own-app/extra', 'other/app'], now: Date.now() + retiredAgeMs + 1000, log: text => logs.push(text), remove: path => { if (path.includes('other-app')) throw new Error('injected denial'); rmSync(path, { recursive: true }); } });
+    assert.equal(result.length, 1);
+    assert.ok(logs.some(text => text.includes('injected denial')));
+    const link = `${root}-link`;
+    symlinkSync(root, link);
+    try {
+      assert.throws(() => pruneHandoffFolders({ root: link, apps: [] }), /refuses/);
+      assert.throws(() => retireHandoffFolder(link, { ...env, GITHUB_RUN_ATTEMPT: '1' }), /refuses/);
+    } finally { unlinkSync(link); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('retired sweep retains colliding policy identity', () => {
+  const root = tree(['a-b-c/50']);
+  try {
+    retireHandoffFolder(root, { GITHUB_REPOSITORY: 'a-b/c', GITHUB_RUN_ID: '50', GITHUB_RUN_ATTEMPT: '1' });
+    assert.deepEqual(pruneHandoffFolders({ root, apps: ['a-b/c', 'a/b-c'], now: Date.now() + retiredAgeMs + 1000 }), []);
+    assert.equal(readdirSync(join(root, 'a-b-c')).length, 1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('the ios lane drops its handoff only on success, and prunes before it starts', () => {
   const source = readFileSync(new URL('./commands/ios.mjs', import.meta.url), 'utf8');
-  assert.match(source, /pruneRunFolders\(\{ root: join\(home, devices\.mac\.handoff_dir\)/);
-  assert.match(source, /dropRunFolder\(join\(home, devices\.mac\.handoff_dir\), env, log\)/);
+  assert.match(source, /pruneHandoffFolders\(\{ root: join\(home, devices\.mac\.handoff_dir\)/);
+  assert.match(source, /retireHandoffFolder\(join\(home, devices\.mac\.handoff_dir\), env, log\)/);
   assert.doesNotMatch(source, /finally \{[^}]*handoff_dir/, 'a failed run keeps its handoff for Re-run failed jobs');
 });
 
