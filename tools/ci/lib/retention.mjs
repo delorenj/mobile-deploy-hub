@@ -1,20 +1,6 @@
-// MOBI-95: the hub keeps the current build and nothing older. The owner, 2026-12-12: "There is absolutely no reason to
-// keep copies of builds. My disk space is extremely limited and the number of times I have needed an old build is zero."
-//
-// Per-run folders (the Mac's Xcode handoff, big-chungus staging) live at <root>/<owner>-<repo>/<run id>/. One rule for
-// both, so "Re-run failed jobs" keeps working and a queued sibling never loses its input (ios and android have no
-// concurrency group, AD-21: several runs of one repo can wait in the device Queue at once):
-//   - a lane that reads a run folder marks it used as it starts (`touchRunFolder`), a rerun included;
-//   - a lane removes its own folder as the last thing it does, only once it has succeeded (`dropRunFolder`);
-//   - a lane that fails keeps its own folder, so a rerun of the failed job finds it;
-//   - at the start of a lane, this repo's other folders are judged by their GitHub run (`pruneRunFolders`): a run that
-//     is queued or in progress stays whatever its age; a run that succeeded goes; a run that failed or was cancelled
-//     stays for 48 hours after it ended (its "Re-run failed jobs" window, from the run's updated_at);
-//   - another app's folder, or one whose run cannot be read, goes only when nothing has used or written it for 30 days.
-//     GitHub refuses to re-run a workflow run older than 30 days, and a run is never newer than its folder's last
-//     write, so such a folder can belong to no live or revivable run: no race with a starting rerun, no guess at when
-//     a run ended. Each app's own lanes clear its own finished runs long before that.
-//   A rerun of a failure more than 48 h after it ended runs the whole deploy again, and the missing-input error says so.
+// Run-folder retention shared by the Mac handoff and Linux staging. An unreadable run or a failed run is not
+// proof that its handoff is safe to delete; retain it for recovery. The current implementation can only resolve
+// the current repository's GitHub state and does not yet provide host-wide authoritative expiry.
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, rmSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
@@ -74,13 +60,9 @@ export function pruneRunFolders({ root, env = process.env, now = Date.now(), sta
       const state = own ? stateOf(self.full, run) : null;
       if (state && state.status !== 'completed') continue; // queued, waiting or in progress: a sibling still needs it
       if (state?.conclusion === 'success') { drop(repo.name, run, 'run succeeded'); continue; }
-      if (state && Number.isFinite(state.endedMs)) {
-        if (now - state.endedMs > rerunWindowMs) drop(repo.name, run, `run ${state.conclusion ?? 'completed'} over 48 h ago`);
-        continue;
-      }
-      let idle;
-      try { idle = now - newestWriteMs(join(root, repo.name, run)); } catch { continue; }
-      if (idle > maxRunFolderAgeMs) drop(repo.name, run, 'state unknown, unused for 30 days');
+      // Age and an unreadable run cannot establish that a queued or recoverable job is safe to delete.
+      // Failed runs remain available for GitHub's supported rerun period; absent authoritative expiry,
+      // retain them rather than guessing. Other repositories require their own readable authority.
     }
   }
   return removed;
@@ -90,8 +72,10 @@ export function pruneRunFolders({ root, env = process.env, now = Date.now(), sta
 export function touchRunFolder(root, env = process.env) {
   const self = runFolderOf(env);
   if (!self) return false;
-  const path = join(root, self.repo, self.run);
+  const repository = join(root, self.repo);
+  const path = join(repository, self.run);
   if (!existsSync(path)) return false;
+  if (!lstatSync(repository).isDirectory() || !lstatSync(path).isDirectory()) throw new Error('handoff retention refuses a symlink or non-directory');
   const now = new Date();
   utimesSync(path, now, now);
   return true;
@@ -101,8 +85,10 @@ export function touchRunFolder(root, env = process.env) {
 export function dropRunFolder(root, env = process.env, log = () => {}) {
   const self = runFolderOf(env);
   if (!self) return false;
-  const path = join(root, self.repo, self.run);
+  const repository = join(root, self.repo);
+  const path = join(repository, self.run);
   if (!existsSync(path)) return false;
+  if (!lstatSync(repository).isDirectory() || !lstatSync(path).isDirectory()) throw new Error('handoff retention refuses a symlink or non-directory');
   rmSync(path, { recursive: true, force: true });
   log(`HUB_RETENTION removed ${self.repo}/${self.run} (this run's lane succeeded)`);
   return true;

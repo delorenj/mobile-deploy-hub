@@ -295,10 +295,11 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
     const spec = manifest.ios ?? (() => { throw new Error('the manifest has no ios section'); })();
     const devices = loadDevices(env);
     const hasHandoff = Boolean(spec.export) && (!config.dryRun || config.dryHandoff);
-    // MOBI-95: other finished runs' handoffs go now; this run's goes when it succeeds (a failure keeps it for a rerun).
-    if (hasHandoff) {
-      try { touchRunFolder(join(home, devices.mac.handoff_dir), env); pruneRunFolders({ root: join(home, devices.mac.handoff_dir), env, log }); } catch (error) { log(`::warning::handoff retention skipped (${firstLine(error.message)})`); }
-    }
+    // Startup sweeps on every iOS lane, including apps without an export handoff.
+    try {
+      if (hasHandoff) touchRunFolder(join(home, devices.mac.handoff_dir), env);
+      pruneRunFolders({ root: join(home, devices.mac.handoff_dir), env, log });
+    } catch (error) { log(`::warning::handoff retention skipped (${firstLine(error.message)})`); }
     requirePlan(config);
     uploadHookEnvironment(config, env, {}); // refuse before build or any device/store side effect
     // Before anything can fail: the next run's checkout on this Mac fetches a delta, not the whole tree (lib/git.mjs).
@@ -479,7 +480,10 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
       try { installCurrent({ hubRef: env.HUB_REF, home, log }); } catch (error) { log(`::warning::could not refresh the catch-up code (${firstLine(error.message)})`); }
     }
     await writeReceipt(out, buildReceipt({ lane: 'ios', config, env, version: config.version, build: delivery.build, notes, delivery, ipa: ipa ? receiptIpa(ipa) : null, testflight, store: track.receipt.store ?? null, store_ipa: storeIpa ? receiptStoreIpa(storeIpa) : null, mac_bytes: macBytes }), env);
-    if (hasHandoff) dropRunFolder(join(home, devices.mac.handoff_dir), env, log);
+    if (hasHandoff) {
+      try { dropRunFolder(join(home, devices.mac.handoff_dir), env, log); }
+      catch (error) { log(`::warning::handoff cleanup skipped (${firstLine(error.message)})`); }
+    }
     return { out, delivery, ipa, notes, macBytes };
   });
 }

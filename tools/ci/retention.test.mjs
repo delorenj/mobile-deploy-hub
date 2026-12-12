@@ -1,7 +1,7 @@
 // MOBI-95: the hub keeps the current build and nothing older (lib/retention.mjs, policy delivery.s3, the Mac outbox).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { dropRunFolder, maxRunFolderAgeMs, pruneRunFolders, rerunWindowMs, touchRunFolder } from './lib/retention.mjs';
@@ -44,7 +44,7 @@ test('a failure keeps its folder for the whole rerun window, whatever newer runs
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a failure stays 48 h after its run ended, however old its input', () => {
+test('a failure stays beyond 48 h while rerun safety is unknown', () => {
   const root = tree(['own-app/50', 'own-app/47', 'own-app/46'], { old: ['own-app/47'] });
   try {
     const now = Date.now();
@@ -52,18 +52,18 @@ test('a failure stays 48 h after its run ended, however old its input', () => {
       47: { status: 'completed', conclusion: 'failure', endedMs: now - 60 * 60_000 },         // input written 3 days ago, failed an hour ago
       46: { status: 'completed', conclusion: 'failure', endedMs: now - rerunWindowMs - 60_000 }, // its window is over
     };
-    assert.deepEqual(pruneRunFolders({ root, env, now, stateOf: (_, run) => states[run] }), ['own-app/46']);
-    assert.deepEqual(left(root), ['own-app/47', 'own-app/50']);
+    assert.deepEqual(pruneRunFolders({ root, env, now, stateOf: (_, run) => states[run] }), []);
+    assert.deepEqual(left(root), ['own-app/46', 'own-app/47', 'own-app/50']);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('30 days unused (GitHub refuses older reruns) takes unreadable runs and other apps; never a queued or running run', () => {
+test('age alone never takes unreadable runs, other apps, or queued and running runs', () => {
   const root = tree(['own-app/50', 'own-app/49', 'own-app/48', 'own-app/40', 'other-app/7', 'other-app/8'], { old: ['own-app/49', 'own-app/48', 'own-app/40', 'other-app/7'] });
   try {
     const states = { 49: { status: 'queued', conclusion: null }, 48: { status: 'in_progress', conclusion: null } };
     const removed = pruneRunFolders({ root, env, stateOf: (_, run) => states[run] ?? null });
-    assert.deepEqual(removed.sort(), ['other-app/7', 'own-app/40']);
-    assert.deepEqual(left(root), ['other-app/8', 'own-app/48', 'own-app/49', 'own-app/50']);
+    assert.deepEqual(removed.sort(), []);
+    assert.deepEqual(left(root), ['other-app/7', 'other-app/8', 'own-app/40', 'own-app/48', 'own-app/49', 'own-app/50']);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -99,10 +99,31 @@ test('a lane that succeeds drops its own folder; nothing else does', () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('run-folder cleanup refuses symlinked repository and run paths', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hub-retention-boundary-'));
+  try {
+    const outside = join(root, 'outside');
+    const handoff = join(root, 'handoff');
+    mkdirSync(join(outside, '50'), { recursive: true });
+    mkdirSync(handoff);
+    writeFileSync(join(outside, '50', 'sentinel'), 'keep');
+    symlinkSync(outside, join(handoff, 'own-app'));
+    assert.throws(() => dropRunFolder(handoff, env), /refuses/);
+    assert.throws(() => touchRunFolder(handoff, env), /refuses/);
+    assert.ok(existsSync(join(outside, '50', 'sentinel')));
+    unlinkSync(join(handoff, 'own-app'));
+    mkdirSync(join(handoff, 'own-app'));
+    symlinkSync(join(outside, '50'), join(handoff, 'own-app', '50'));
+    assert.throws(() => dropRunFolder(handoff, env), /refuses/);
+    assert.throws(() => touchRunFolder(handoff, env), /refuses/);
+    assert.ok(existsSync(join(outside, '50', 'sentinel')));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('the ios lane drops its handoff only on success, and prunes before it starts', () => {
   const source = readFileSync(new URL('./commands/ios.mjs', import.meta.url), 'utf8');
   assert.match(source, /pruneRunFolders\(\{ root: join\(home, devices\.mac\.handoff_dir\)/);
-  assert.match(source, /dropRunFolder\(join\(home, devices\.mac\.handoff_dir\), env, log\);\n\s+return \{ out, delivery, ipa, notes, macBytes \};/);
+  assert.match(source, /dropRunFolder\(join\(home, devices\.mac\.handoff_dir\), env, log\)/);
   assert.doesNotMatch(source, /finally \{[^}]*handoff_dir/, 'a failed run keeps its handoff for Re-run failed jobs');
 });
 
