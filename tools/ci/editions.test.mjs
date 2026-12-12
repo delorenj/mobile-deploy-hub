@@ -593,7 +593,7 @@ test('the catch-up and the build directory see only the device edition: a beta b
   assert.deepEqual(removed, [], 'the device retention never removes an edition key');
   const pointer = { version: '0.2.2', key: editionApkKey('example-app', 'beta', '0.2.2', 4) };
   pruneEdition({ s3, policy, slug: 'example-app', edition: 'beta', pointer, listing });
-  assert.deepEqual(removed, [editionApkKey('example-app', 'beta', '0.1.0', 1), editionApkKey('example-app', 'beta', '0.1.1', 2)], 'the newest five edition versions and the pointer stay');
+  assert.deepEqual(removed, ['0.1.0', '0.1.1', '0.1.2', '0.1.3', '0.1.4', '0.1.5'].map((version, index) => editionApkKey('example-app', 'beta', version, index + 1)), 'only the current edition remains');
   // Quickdrop takes only the device edition's name, and dropping it leaves an edition file alone.
   assert.throws(() => dropApk({ apk: policyFile, dir: tmpdir(), name: editionApkName('example-app', 'beta', '0.2.2', 4), slug: 'example-app', maxBytes: 1e9 }), /not a hub APK name for example-app/);
 });

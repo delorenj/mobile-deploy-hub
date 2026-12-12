@@ -22,9 +22,15 @@ test('reusable ios job grants Actions read, preserving its contents read and oth
   assert.match(caller, /permissions:\n  contents: write\n  id-token: write\n  actions: read/);
   assert.match(job('ios'), /permissions:\n      contents: read\n      actions: read\n/);
   assert.doesNotMatch(job('ios'), /(?:contents|actions): write/);
-  for (const name of ['gate', 'preflight-ios', 'ios-export', 'deliver-ios']) {
+  for (const name of ['gate', 'preflight-ios', 'ios-export']) {
     assert.match(job(name), /permissions:\n      contents: read\n/);
     assert.doesNotMatch(job(name), /actions: read/);
+  }
+  // MOBI-95: both deliver jobs read this repo's run states to prune staging; still read-only.
+  for (const name of ['deliver-android', 'deliver-ios']) {
+    assert.match(job(name), /permissions:\n      contents: read\n      actions: read\n/);
+    assert.doesNotMatch(job(name), /(?:contents|actions): write/);
+    assert.match(job(name), /command: deliver[\s\S]*?github_token: \$\{\{ github\.token \}\}/);
   }
   assert.match(job('plan'), /permissions:\n      contents: write\n/);
 });

@@ -35,7 +35,8 @@ import { appFor, editionPinOf } from '../lib/policy.mjs';
 import { buildReceipt, publicReason, sha256File, writeReceipt } from '../lib/receipt.mjs';
 import { assertNotesRevision, notesKey, plannedNotes } from '../lib/release-notes.mjs';
 import { jobWriter, publishPages, pruneVersions, readObject } from '../lib/s3.mjs';
-import { catchupNote, firstLine, guarded, installCurrent, isoNow, parseNeeds, policyBanner, publicCopy, pruneStaging, readPlanReceipt, readReceipts, requirePlan, runOf, stagingDir } from './common.mjs';
+import { catchupNote, firstLine, guarded, installCurrent, isoNow, parseNeeds, policyBanner, publicCopy, pruneStaging, readPlanReceipt, readReceipts, requirePlan, runOf, stagingDir, stagingRoot } from './common.mjs';
+import { touchRunFolder } from '../lib/retention.mjs';
 
 // A device's state in latest.json, from its lane's own receipt: a lane that failed (the build, the device's checks, the
 // install or the readback) is failed; a lane that finished keeps the delivery it recorded (installed, pending), even
@@ -111,6 +112,7 @@ export async function deliver(config, { env = process.env, home = homedir(), fet
     const receipts = readReceipts(env.HUB_RECEIPTS || join(config.out, 'receipts'));
     const planReceipt = readPlanReceipt(config, env);
     const staging = stagingDir(env, devices, home);
+    try { touchRunFolder(stagingRoot(devices, home), env); } catch { /* best effort: marks this run's staging used (MOBI-95) */ }
     const run = runOf(env);
     const correlation = correlationFor(env);
     const stamp = isoNow(now());
@@ -243,11 +245,10 @@ export async function deliver(config, { env = process.env, home = homedir(), fet
           log(`HUB_EDITION_DRY_RUN ${edition.name} would publish ${verdict.replace ? `${edition.candidate.key}, its checksum, receipt, ${editionLatestKey(slug, edition.name)} and ${editionPageKey(slug, edition.name)}` : `nothing (${verdict.reason})`}; nothing was written`);
         } catch (error) { failEdition(edition, error, notes, log); }
       }
-      // Only this scope's staging: the other deliver job may still need its own half.
-      for (const platform of scope) rmSync(join(staging, platform), { recursive: true, force: true });
       log(`HUB_PUBLISH_DRY_RUN would publish ${uploads.map(item => item.key).join(', ') || 'no build'}${merged.moved ? `, ${latestKey(slug)} (android ${merged.pointer.android}, ios ${merged.pointer.ios}), the pages` : ''}; nothing was written`);
       await writeReceipt(join(config.out, 'deliver'), buildReceipt({ lane, config, env, version: config.version, androidCode: config.androidCode, notes: [...notes, 'dry run: checked and rendered, nothing written'], published: { ...published, dry_run: true }, pointer: merged.pointer, ...editionReport(editions) }), env);
       editionVerdict(editions, track, { published: { ...published, dry_run: true }, pointer: merged.pointer, notes, ...editionReport(editions) });
+      dropStaged(staging, scope, devices, { home, env, log });
       return { published, pointer: merged.pointer, dryRun: true, editions: editionReport(editions).editions ?? [] };
     }
 
@@ -302,13 +303,20 @@ export async function deliver(config, { env = process.env, home = homedir(), fet
     }, { env, timeoutMs: 30 * 60_000 });
 
     try { installCurrent({ hubRef: env.HUB_REF, home, log }); } catch (error) { log(`::warning::could not refresh the catch-up code (${firstLine(error.message)})`); }
-    pruneStaging(devices, { home });
     if (pointer.android !== 'replaced') { published.apk = null; published.apk_bytes = null; }
     if (pointer.ios !== 'replaced') { published.ota = null; published.ipa_bytes = null; }
     await writeReceipt(join(config.out, 'deliver'), buildReceipt({ lane, config, env, version: config.version, androidCode: config.androidCode, notes, published, pointer, ...editionReport(editions) }), env);
     editionVerdict(editions, track, { published, pointer, notes, ...editionReport(editions) });
+    dropStaged(staging, scope, devices, { home, env, log });
     return { published, pointer, dryRun: false, editions: editionReport(editions).editions ?? [] };
   });
+}
+
+// MOBI-95: the last step of a deliver that succeeded. Only this scope's staging (the other deliver job may still need its
+// own half); a job that failed never gets here, so "Re-run failed jobs" still finds its input. Then the sweep.
+function dropStaged(staging, scope, devices, { home, env, log }) {
+  for (const platform of scope) rmSync(join(staging, platform), { recursive: true, force: true });
+  try { pruneStaging(devices, { home, env, log }); } catch (error) { log(`::warning::staging retention skipped (${firstLine(error.message)})`); }
 }
 
 // The receipts as the build directory may show them: no edition lane, and no editions list in the android lane's own

@@ -127,8 +127,9 @@ export async function sendHandoffDelta({ host, base, cache, archives, receipts =
   const add = stats => { total.in += stats.sent ?? 0; total.out += stats.received ?? 0; };
   const failed = { bytes: 0 };
   try {
-    // Every value here is validated (host, fixed bases, owner/repo/run id), so the remote shell sees no input.
-    retried(() => runner('ssh', [...sshOptions, host, `find '${base}' -mindepth 2 -maxdepth 2 -type d -mtime +3 -exec rm -rf {} + 2>/dev/null; mkdir -p '${remoteRun}' '${remoteCache}'`], { env, timeout: 90_000, label: `ssh ${host}` }), { log, label: `ssh ${host}`, ...retryOptions });
+    // Every value here is validated (host, fixed bases, owner/repo/run id), so the remote shell sees no input. Old run
+    // folders are the ios lane's to remove, by their run's state (lib/retention.mjs, MOBI-95), never by age here.
+    retried(() => runner('ssh', [...sshOptions, host, `mkdir -p '${remoteRun}' '${remoteCache}'`], { env, timeout: 90_000, label: `ssh ${host}` }), { log, label: `ssh ${host}`, ...retryOptions });
   } catch (error) {
     throw new Error(`could not reach ${host} for the Xcode handoff (ssh as the runner user, BatchMode): ${error.message.split('\n')[0]}`);
   }
@@ -191,14 +192,14 @@ export async function receiveHandoff({ names, expected, archives = [], base, int
     const archive = modes[name];
     if (archive?.mode === 'tree') {
       const tree = join(folder, `${stemOf(name)}.tree`);
-      if (!existsSync(tree)) throw new Error(`${stemOf(name)}.tree did not arrive in ~/${base}/${handoffFolder(env)} on this Mac; the ios-export job sends it from big-chungus`);
+      if (!existsSync(tree)) throw new Error(`${stemOf(name)}.tree did not arrive in ~/${base}/${handoffFolder(env)} on this Mac; the ios-export job sends it from big-chungus (a failed run keeps its folder for 48 h after it ended, MOBI-95; later, rerun the whole deploy, not only the failed job)`);
       const digest = await treeDigest(tree);
       if (digest.sha256 !== archive.tree_sha256) throw new Error(`the ${stemOf(name)} tree on the Mac has tree_sha256 ${digest.sha256}, the ios-export receipt says ${archive.tree_sha256}`);
       runner('tar', ['-czf', target, '-C', tree, '.'], { env, timeout: 10 * 60_000, label: `tar -c ${name}` });
       continue;
     }
     const source = join(folder, name);
-    if (!existsSync(source)) throw new Error(`${name} did not arrive in ~/${base}/${handoffFolder(env)} on this Mac; the ios-export job sends it over ssh from big-chungus`);
+    if (!existsSync(source)) throw new Error(`${name} did not arrive in ~/${base}/${handoffFolder(env)} on this Mac; the ios-export job sends it over ssh from big-chungus (a failed run keeps its folder for 48 h after it ended, MOBI-95; later, rerun the whole deploy, not only the failed job)`);
     const digest = await sha256File(source);
     if (!expected[name]) throw new Error(`no checksum for ${name} in the ios-export receipt`);
     if (digest !== expected[name]) throw new Error(`${name} on the Mac has sha256 ${digest}, the ios-export receipt says ${expected[name]}`);

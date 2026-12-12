@@ -495,6 +495,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      actions: read
     steps:
       # The manifest at the commit the lanes built.
       - uses: actions/checkout@v4
@@ -518,6 +519,7 @@ jobs:
           android_code: ${{ needs.plan.outputs.android_code }}
           ios_build: ${{ needs.plan.outputs.ios_build }}
           build_sha: ${{ needs.plan.outputs.build_sha }}
+          github_token: ${{ github.token }}
           needs: ${{ toJSON(needs) }}
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
@@ -539,6 +541,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      actions: read
     steps:
       # The manifest (and project.icon) at the commit the lanes built.
       - uses: actions/checkout@v4
@@ -563,6 +566,7 @@ jobs:
           ios_build: ${{ needs.plan.outputs.ios_build }}
           build_sha: ${{ needs.plan.outputs.build_sha }}
           mac_link: ${{ needs.gate.outputs.mac_link }}
+          github_token: ${{ github.token }}
           needs: ${{ toJSON(needs) }}
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}

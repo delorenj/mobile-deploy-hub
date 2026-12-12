@@ -1,6 +1,6 @@
 // Helpers every hub command shares: the policy banner, failure receipts, receipts on disk, big-chungus staging, the
 // code the catch-up units run, the iPad's reachability, the Mac's link and the Mac's disk and secret checks.
-import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { homedir, tmpdir } from 'node:os';
@@ -11,6 +11,7 @@ import { freeGiB } from '../lib/apple.mjs';
 import { createGit } from '../lib/git.mjs';
 import { compareSemver } from '../lib/latest.mjs';
 import { releaseReservation, reserve } from '../lib/lock.mjs';
+import { pruneRunFolders } from '../lib/retention.mjs';
 import { macLink, macProbeOver, runnerStatusOver, tailscaleStatus } from '../lib/metered.mjs';
 import { loadPolicy, testflightPolicyOf } from '../lib/policy.mjs';
 import { buildReceipt, writeReceipt } from '../lib/receipt.mjs';
@@ -155,7 +156,7 @@ export function runOf(env) {
 }
 
 // big-chungus staging (B5): ~/.cache/mobile-deploy-hub/staging/<owner>-<repo>/<run>/. The three apps' Linux runners all
-// run as delorenj here, so they share it; deliver reads it; runs older than 7 days are pruned.
+// run as delorenj here, so they share it; deliver reads it, and removes its half once published (MOBI-95).
 export function stagingRoot(devices, home = homedir()) { return join(home, devices.linux.staging_dir); }
 export function stagingDir(env, devices, home = homedir()) {
   const [owner, repo] = (env.GITHUB_REPOSITORY ?? '').split('/');
@@ -164,15 +165,19 @@ export function stagingDir(env, devices, home = homedir()) {
   return join(stagingRoot(devices, home), `${owner}-${repo}`, run);
 }
 
-export function pruneStaging(devices, { home = homedir(), days = 7, now = Date.now() } = {}) {
+// MOBI-95: staging keeps only what an unfinished or rerunnable run still needs (lib/retention.mjs). A run folder whose
+// halves were both published and removed goes too, so nothing of an old build stays on big-chungus. rmdir, never a
+// recursive remove: the other half's lane may be creating its folder in this run right now.
+export function pruneStaging(devices, { home = homedir(), env = process.env, now = Date.now(), stateOf, log = () => {} } = {}) {
   const root = stagingRoot(devices, home);
-  const removed = [];
+  const removed = pruneRunFolders({ root, env, now, ...(stateOf ? { stateOf } : {}), log });
   let repos = [];
   try { repos = readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()); } catch { return removed; }
   for (const repo of repos) {
-    for (const run of readdirSync(join(root, repo.name), { withFileTypes: true }).filter(entry => entry.isDirectory())) {
-      const path = join(root, repo.name, run.name);
-      if (now - statSync(path).mtimeMs > days * 86_400_000) { rmSync(path, { recursive: true, force: true }); removed.push(`${repo.name}/${run.name}`); }
+    let runs = [];
+    try { runs = readdirSync(join(root, repo.name), { withFileTypes: true }).filter(entry => entry.isDirectory()); } catch { continue; }
+    for (const run of runs) {
+      try { rmdirSync(join(root, repo.name, run.name)); removed.push(`${repo.name}/${run.name}`); } catch { /* not empty, or gone */ }
     }
   }
   return removed;

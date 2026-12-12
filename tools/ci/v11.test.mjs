@@ -553,7 +553,7 @@ test('a rerun of the same release keeps a device state the run did not see (the 
   assert.deepEqual([merged.pointer.android, merged.latest.android.device.status, merged.latest.android.device.by], ['replaced', 'installed', 'catch-up']);
 });
 
-test('retention: five APK versions, the newest IPA only, and nothing latest.json names', () => {
+test('retention: current APK and IPA only, and nothing latest.json names', () => {
   const objects = [];
   for (let patch = 1; patch <= 7; patch += 1) {
     objects.push({ key: `gruvato/0.2.${patch}/gruvato-0.2.${patch}-${2000 + patch}.apk`, size: 1 }, { key: `gruvato/0.2.${patch}/receipt.json`, size: 1 });
@@ -565,7 +565,7 @@ test('retention: five APK versions, the newest IPA only, and nothing latest.json
   const latest = { android: { version: '0.2.7', key: 'gruvato/0.2.7/gruvato-0.2.7-2007.apk' }, ios: { version: '0.2.7', key: 'gruvato/0.2.7/gruvato-0.2.7-0.2.7.ipa' } };
   pruneVersions({ s3, policy, slug: 'gruvato', latest });
   const left = objects.map(item => item.key).filter(key => !removed.includes(key));
-  assert.deepEqual(left.filter(key => key.endsWith('.apk')).map(key => key.split('/')[1]), ['0.2.3', '0.2.4', '0.2.5', '0.2.6', '0.2.7']);
+  assert.deepEqual(left.filter(key => key.endsWith('.apk')).map(key => key.split('/')[1]), ['0.2.7']);
   assert.deepEqual(left.filter(key => key.endsWith('.ipa')), ['gruvato/0.2.7/gruvato-0.2.7-0.2.7.ipa'], 'an old IPA URL is a 404: OTA can never offer a downgrade');
   assert.ok(left.includes('gruvato/latest.json') && left.includes('gruvato/ios/manifest.plist'));
   assert.ok(!left.some(key => /0\.2\.[12]\//.test(key)), 'old version folders go entirely');

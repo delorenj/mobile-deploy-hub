@@ -119,11 +119,9 @@ test('F3 legacy saved provenance renders unknown without mutation; new plans sti
   assert.throws(() => plannedNotes({ version: '0.2.2', sha, release_notes: old }, null, { current: '0.2.2', commit: sha }), /exact revision/);
 });
 
-// The review's Earshot edition-only path: newer device pointer stays put while a
-// separately published beta must still pass canonical note validation.
-function publicEdition(f) {
-  const appRepo = 'delorenj/earshot', appSlug = 'earshot', app = policy.apps[appRepo], pin = app.android.editions.beta;
-  writeFileSync(join(f.cwd, 'mobile-deploy.json'), JSON.stringify({ schema: 2, project: { slug: appSlug, name: 'Earshot' }, version: { read: 'true', bump: 'true' }, android: { package: app.android.package, export: 'true', artifact: 'artifacts/App.apk', signer_sha256: app.android.signer_sha256, editions: { beta: { package: pin.package, export: 'true', artifact: 'artifacts/Beta.apk', signer_sha256: pin.signer_sha256, public: { title: 'Public beta' } } } } }));
+// The android lane's staged APKs and receipts. A deliver that succeeds removes its staging (MOBI-95), so a second
+// deliver of the same run is a "Re-run all jobs", which stages again first.
+function stageEarshot(f) {
   const staging = join(f.home, '.cache/mobile-deploy-hub/staging/delorenj-earshot/777/android');
   mkdirSync(join(staging, 'editions/beta'), { recursive: true });
   const digest = text => createHash('sha256').update(text).digest('hex');
@@ -131,6 +129,14 @@ function publicEdition(f) {
     writeFileSync(join(staging, subdir, name), text);
     writeFileSync(join(f.out, `receipts/hub-receipt-${lane}.json`), JSON.stringify({ lane, outcome: 'success', version: '0.2.2', staged: { name, sha256: digest(text) }, delivery: { platform: 'android', status: 'pending' } }));
   }
+}
+
+// The review's Earshot edition-only path: newer device pointer stays put while a
+// separately published beta must still pass canonical note validation.
+function publicEdition(f) {
+  const appRepo = 'delorenj/earshot', appSlug = 'earshot', app = policy.apps[appRepo], pin = app.android.editions.beta;
+  writeFileSync(join(f.cwd, 'mobile-deploy.json'), JSON.stringify({ schema: 2, project: { slug: appSlug, name: 'Earshot' }, version: { read: 'true', bump: 'true' }, android: { package: app.android.package, export: 'true', artifact: 'artifacts/App.apk', signer_sha256: app.android.signer_sha256, editions: { beta: { package: pin.package, export: 'true', artifact: 'artifacts/Beta.apk', signer_sha256: pin.signer_sha256, public: { title: 'Public beta' } } } } }));
+  stageEarshot(f);
   const sdk = join(f.home, 'sdk/build-tools/35.0.0'); mkdirSync(sdk, { recursive: true });
   writeFileSync(join(sdk, 'apksigner'), `#!/bin/sh\nprintf 'Signer #1 certificate SHA-256 digest: ${pin.signer_sha256}\\n'\n`);
   writeFileSync(join(sdk, 'aapt2'), `#!/bin/sh\ncase "$*" in *beta*) pkg='${pin.package}';; *) pkg='${app.android.package}';; esac\nprintf "package: name='%s' versionCode='5' versionName='0.2.2'\\n" "$pkg"\n`);
@@ -167,8 +173,8 @@ test('F4 published edition links exact validated canonical snapshot without publ
   assert.equal(isAnonymous(policy, pageKey), true);
   assert.equal(isAnonymous(policy, 'earshot/0.2.2/earshot-0.2.2-5.apk'), false);
   assertPublicText(policy, pageKey, page);
-  f.writePlan(note('Changed words')); await f.run();
+  f.writePlan(note('Changed words')); stageEarshot(f); await f.run();
   assert.equal(f.objects.get(key), frozen);
-  rmSync(f.planFile); await f.run();
+  rmSync(f.planFile); stageEarshot(f); await f.run();
   assert.equal(f.objects.get(key), frozen);
 });

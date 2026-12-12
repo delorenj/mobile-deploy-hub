@@ -56,7 +56,7 @@
   "runners": { "linux": ["self-hosted", "Linux"], "mac": ["self-hosted", "macOS"] },
   "devices": { "absent": "pending", "android_wait_s": 180, "ipad_wait_s": 60 },
   "delivery": {
-    "s3": { "bucket": "builds", "public": "https://s3.delo.sh/builds", "write": "http://127.0.0.1:9012", "keep_apk": 5, "keep_ipa": 1 },
+    "s3": { "bucket": "builds", "public": "https://s3.delo.sh/builds", "write": "http://127.0.0.1:9012", "keep_apk": 1, "keep_ipa": 1 },
     "quickdrop": { "dir": "quickdrop/builds", "max_mb": 120, "keep": 1 },
     "release": true,
     "install_base": "https://big-chungus.burro-salmon.ts.net:8794"

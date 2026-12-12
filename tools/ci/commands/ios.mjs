@@ -27,6 +27,7 @@ import { readHistory } from '../lib/history-probe.mjs';
 import { handoffFolder, receiveHandoff, repoFolder, retried, sendHandoffDelta } from '../lib/handoff.mjs';
 import { compareBuild, compareSemver, ipaName } from '../lib/latest.mjs';
 import { holdsOf, withLock } from '../lib/lock.mjs';
+import { dropRunFolder, pruneRunFolders, touchRunFolder } from '../lib/retention.mjs';
 import { loadManifest } from '../lib/manifest.mjs';
 import { macGatewayLink, parseRsyncStats } from '../lib/metered.mjs';
 import { buildReceipt, sha256File, writeReceipt } from '../lib/receipt.mjs';
@@ -102,8 +103,8 @@ export function newerOnDevice(before, facts) {
 // The IPA facts a receipt carries (no Mac paths).
 const receiptIpa = ipa => { const { path: _path, outbox: _outbox, ...rest } = ipa; return { ...rest }; };
 
-// The Mac outbox (B5): the newest two IPAs per app, which the iPad catch-up installs from without a download.
-export function keepInOutbox({ ipa, home, devices, slug, version, build, keep = 2, log = console.log }) {
+// The Mac outbox keeps the newest IPA per app for the iPad catch-up.
+export function keepInOutbox({ ipa, home, devices, slug, version, build, keep = 1, log = console.log }) {
   const dir = join(home, devices.mac.outbox, slug);
   mkdirSync(dir, { recursive: true });
   const name = `${version}-${build}.ipa`;
@@ -293,6 +294,11 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
   return guarded('ios', join(config.out, 'ios'), config, env, async track => {
     const spec = manifest.ios ?? (() => { throw new Error('the manifest has no ios section'); })();
     const devices = loadDevices(env);
+    const hasHandoff = Boolean(spec.export) && (!config.dryRun || config.dryHandoff);
+    // MOBI-95: other finished runs' handoffs go now; this run's goes when it succeeds (a failure keeps it for a rerun).
+    if (hasHandoff) {
+      try { touchRunFolder(join(home, devices.mac.handoff_dir), env); pruneRunFolders({ root: join(home, devices.mac.handoff_dir), env, log }); } catch (error) { log(`::warning::handoff retention skipped (${firstLine(error.message)})`); }
+    }
     requirePlan(config);
     uploadHookEnvironment(config, env, {}); // refuse before build or any device/store side effect
     // Before anything can fail: the next run's checkout on this Mac fetches a delta, not the whole tree (lib/git.mjs).
@@ -473,6 +479,7 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
       try { installCurrent({ hubRef: env.HUB_REF, home, log }); } catch (error) { log(`::warning::could not refresh the catch-up code (${firstLine(error.message)})`); }
     }
     await writeReceipt(out, buildReceipt({ lane: 'ios', config, env, version: config.version, build: delivery.build, notes, delivery, ipa: ipa ? receiptIpa(ipa) : null, testflight, store: track.receipt.store ?? null, store_ipa: storeIpa ? receiptStoreIpa(storeIpa) : null, mac_bytes: macBytes }), env);
+    if (hasHandoff) dropRunFolder(join(home, devices.mac.handoff_dir), env, log);
     return { out, delivery, ipa, notes, macBytes };
   });
 }
