@@ -189,6 +189,7 @@ const AGENT_GETS = Object.freeze({
 const POST_STEPS = side => [
   ...(side === 'hub' ? [['/agent/push', '/agent/push', { format: 1, host: 'mac', host_id: null, boot: '0123456789ab', seq: 1, sent_at: new Date().toISOString(), status: null, readings: null, events: null }, 200]] : []),
   ...(side === 'hub' ? [
+    ['/identity/verify', '/identity/verify', { platform: 'android', serial: PIXEL, model: 'Pixel 7' }, 200],
     ['/registry/resources', '/registry/resources', { kind: 'phone', name: 'pixel', host: 'linux', identity: { serial: 'PX9', model: 'Pixel 9' }, capabilities: { api_level: 35 }, holder: 'sweeper' }, 201],
     ['/registry/resources/{id}', '/registry/resources/res-pixel', async ask => ({ if_rev: (await ask({ url: '/resources' })).json().rev, name: 'pixel-9', capabilities: { api_level: 36 }, holder: 'sweeper' }), 200],
     ['/registry/resources/{id}/retire', '/registry/resources/res-pixel/retire', { holder: 'sweeper' }, 200],

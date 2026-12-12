@@ -14,6 +14,7 @@
 // handler as `request.params`; a literal route wins over a parameterised one.
 import { STATUS_CODES } from 'node:http';
 import { idMatchesSerial } from '../ci/lib/adb.mjs';
+import { verifyAndroidIdentity } from '../device/enroll-validation.mjs';
 import { HOST_PLATFORMS, cancel, checkCancelBody, checkExtendBody, checkForceReleaseBody, checkLeaseBody, checkReleaseBody, checkReservationForceReleaseBody, createContext, discover as discoverHost, exitCodeOf, findLease, forceReleaseReservation, hostKey as realHostKey, httpAnswerOf, leaseRequestId, phonesOf, lockActivity, restartingError, serviceExtend, serviceForceRelease, serviceLease, serviceRelease, statusView } from '../device/claims.mjs';
 import { hubRef } from '../ci/lib/receipt.mjs';
 import { NAMED, forwardHold, hubView, namedRecords, placeOf, transportOf, unwrapCarried, wrongHost } from '../device/forward.mjs';
@@ -209,6 +210,21 @@ export async function discovery(ctx) {
     format: document.format, host: document.host, via: document.via, port: document.port, note: document.note,
     devices: document.devices.filter(device => !named(device)).map(({ serial, model, id, state }) => ({ serial, model, id, state })),
   };
+}
+
+export async function verifyIdentityRoute(ctx, { body }) {
+  const empty = outcome => ({ outcome, verified: false, checked_at: null, observed: { serial: null, model: null, manufacturer: null } });
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw routeError(400, 'HUB_USAGE', 'body must be an object', 'usage');
+  if (Object.keys(body).some(key => !['platform', 'serial', 'model'].includes(key))) return empty('invalid_request');
+  if (body.platform === 'ios') return empty('platform_unavailable');
+  if (body.platform !== 'android') return empty('invalid_request');
+  const qa = (ctx.qaDevices ?? (() => loadQaDevices({ env: ctx.env ?? process.env })))()
+    .map(entry => entry?.serial).filter(serial => typeof serial === 'string' && serial !== '');
+  const privateValue = value => typeof value === 'string' && qa.some(serial => value.toLowerCase().includes(serial.toLowerCase()));
+  if (privateValue(body.serial)) return empty('unavailable');
+  const result = await verifyAndroidIdentity({ serial: body.serial, model: body.model }, { env: ctx.env, wire: ctx.adbWire, now: ctx.now });
+  if (Object.values(result.observed).some(privateValue)) return empty('unavailable');
+  return result;
 }
 
 // The pushed views of the spoke hosts: the context's `remotes` (the service's), or, for a bare `handle()` with none, one store per context.
@@ -720,6 +736,7 @@ export const ROUTES = Object.freeze([
   Object.freeze({ method: 'GET', path: '/resources/{id}', calls: 'store.readRegistry', shape: 'Resource', handler: getResource }),
   Object.freeze({ method: 'GET', path: '/pools', calls: 'store.readRegistry', shape: 'PoolList', handler: listPools }),
   Object.freeze({ method: 'GET', path: '/discovery', calls: 'claims.discover', shape: 'Discovery', handler: discovery }),
+  Object.freeze({ method: 'POST', path: '/identity/verify', calls: 'enroll.verifyAndroidIdentity', shape: 'IdentityVerification', handler: verifyIdentityRoute }),
   Object.freeze({ method: 'GET', path: '/status', calls: 'claims.statusView', shape: 'Status', handler: statusDocument }),
   Object.freeze({ method: 'GET', path: '/stream', calls: 'claims.statusView', shape: 'StreamFrame', handler: streamRoute, stream: true }),
   Object.freeze({ method: 'GET', path: '/history', calls: 'events.readEventsFrom', shape: 'History', handler: historyRoute }),

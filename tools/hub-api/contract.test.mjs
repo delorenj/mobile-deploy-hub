@@ -278,6 +278,7 @@ function prepareCapacity(ctx) {
 }
 
 const POST_SAMPLES = Object.freeze({
+  '/identity/verify': { status: 200, body: { platform: 'ios' } },
   // A push from the Mac to a Hub API on linux (Story 9.5).
   '/agent/push': { status: 200, body: { format: 1, host: 'mac', host_id: null, boot: '0123456789ab', seq: 1, sent_at: '2026-11-26T10:00:00.000Z', status: null, readings: null, events: null } },
   '/registry/resources': { status: 201, body: { kind: 'phone', name: 'pixel', host: 'linux', identity: { serial: 'PX9', model: 'Pixel 9' }, capabilities: { api_level: 35 }, holder: 'contract-test' } },
@@ -556,7 +557,7 @@ test('the Host Agent table of the document equals AGENT_ROUTES both ways, each w
   for (const route of AGENT_ROUTES.filter(candidate => !['AgentHealth', 'HostView', 'AgentSync'].includes(candidate.shape))) {
     assert.equal(ROUTES.find(candidate => routeKey(candidate) === agentKey(route))?.shape, route.shape, `${agentKey(route)} is the Hub API's route`);
   }
-  for (const route of ROUTES.filter(candidate => !candidate.path.startsWith('/registry') && !['/resources', '/resources/{id}', '/pools', '/discovery', '/stream', '/history', '/utilisation', '/capacity', '/health', '/status', '/agent/push', '/install/{slug}/android'].includes(candidate.path))) {
+  for (const route of ROUTES.filter(candidate => !candidate.path.startsWith('/registry') && !['/resources', '/resources/{id}', '/pools', '/discovery', '/identity/verify', '/stream', '/history', '/utilisation', '/capacity', '/health', '/status', '/agent/push', '/install/{slug}/android'].includes(candidate.path))) {
     assert.ok(AGENT_ROUTES.some(candidate => agentKey(candidate) === routeKey(route)), `${routeKey(route)} is a Hold route the agent serves`);
   }
 });
@@ -884,8 +885,9 @@ test('the freeze is a floor: a removed field, a renamed route, a lost code or me
 
 // ---- Calls: each route runs one named library export ----
 
-const CALLS_CELL = /^(claims|store|events|replica|receipt|capacity|s3|sigv4)\.([A-Za-z_$][\w$]*)$/;
+const CALLS_CELL = /^(claims|store|events|replica|receipt|capacity|s3|sigv4|enroll)\.([A-Za-z_$][\w$]*)$/;
 const CALLS_MODULES = Object.freeze({
+  enroll: '../device/enroll-validation.mjs',
   claims: '../device/claims.mjs',
   store: '../registry/store.mjs',
   events: '../ci/lib/events.mjs',
@@ -1296,6 +1298,7 @@ const READBACKS = Object.freeze({
     assert.deepEqual(read.body.resource, answer.body.resource);
     assert.equal((await readJson(ctx, '/resources')).body.rev, answer.body.rev);
   },
+  '/identity/verify': async ({ answer }) => { assert.equal(answer.body.outcome, 'platform_unavailable'); assert.equal(answer.body.verified, false); },
   '/registry/resources/{id}': async ({ ctx, answer }) => {
     const read = await readJson(ctx, `/resources/${answer.body.resource.id}`);
     assert.deepEqual(read.body.resource, answer.body.resource);

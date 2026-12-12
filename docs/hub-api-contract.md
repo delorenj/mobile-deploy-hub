@@ -46,6 +46,7 @@ The Hub API is the one writer of the Registry (design v1.1, AD-42). Holocene's p
 | GET | `/resources/{id}` | Resource | 6.5 | `store.readRegistry` |
 | GET | `/pools` | PoolList | 6.5 | `store.readRegistry` |
 | GET | `/discovery` | Discovery | 6.10 | `claims.discover` |
+| POST | `/identity/verify` | IdentityVerification | MOBI-98 | `enroll.verifyAndroidIdentity` |
 | GET | `/status` | Status | 8.1 | `claims.statusView` |
 | GET | `/stream` | StreamFrame | 8.4 | `claims.statusView` |
 | GET | `/history` | History | 10.2 | `events.readEventsFrom` |
@@ -64,7 +65,7 @@ The Hub API is the one writer of the Registry (design v1.1, AD-42). Holocene's p
 | POST | `/reservations/{run_key}/force-release` | ReservationForceRelease | 7.7 | `claims.forceReleaseReservation` |
 | GET | `/install/{slug}/android` | InstallApkRedirect | 13.1 | `s3.readObject` |
 
-`Calls` names the one library export a route runs, as `<module>.<export>`, so a client reads what a route does from the code that does it. The modules are `claims` (`tools/device/claims.mjs`), `store` (`tools/registry/store.mjs`), `events` (`tools/ci/lib/events.mjs`), `replica` (`tools/hub-api/replica.mjs`), `receipt` (`tools/ci/lib/receipt.mjs`), `capacity` (`tools/registry/capacity.mjs`), `s3` (`tools/ci/lib/s3.mjs`) and `sigv4` (`tools/ci/lib/sigv4.mjs`). `contract.test.mjs` checks each cell equals the route's `calls`, that the export is a function and that a service module imports it.
+`Calls` names the one library export a route runs, as `<module>.<export>`, so a client reads what a route does from the code that does it. The modules are `enroll` (`tools/device/enroll-validation.mjs`), `claims` (`tools/device/claims.mjs`), `store` (`tools/registry/store.mjs`), `events` (`tools/ci/lib/events.mjs`), `replica` (`tools/hub-api/replica.mjs`), `receipt` (`tools/ci/lib/receipt.mjs`), `capacity` (`tools/registry/capacity.mjs`), `s3` (`tools/ci/lib/s3.mjs`) and `sigv4` (`tools/ci/lib/sigv4.mjs`). `contract.test.mjs` checks each cell equals the route's `calls`, that the export is a function and that a service module imports it.
 
 ## Reserved
 
@@ -170,6 +171,19 @@ The age rule: a reader on the service's host computes `age_ms = age_ms_at_receip
 - `devices[].model` the model adb lists, or `null`
 - `devices[].id` the adb id: the serial over USB, the mDNS service name, or `host:port`
 - `devices[].state` the state adb lists it in (`device`, `unauthorized`, `offline`, ...)
+
+### IdentityVerification
+
+`POST /identity/verify` accepts only `{platform, serial, model}`. Android requires both serial and model with enrollment identity validation; iOS returns `platform_unavailable`. It queries the hub's existing adb server via a read-only socket and compares a fresh getprop read using the enrollment verifier. It never starts adb, registers, persists a choice, takes or changes a lease, pairs or modifies a device. Private QA serials are suppressed, including a private serial unexpectedly read from another target. A 200 is an operation result, not necessarily a verification success; invalid object fields return `invalid_request` in the same shape, while a non-object body is a 400 problem.
+
+- `outcome` `verified`, `identity_mismatch`, `missing_fields`, `readback_failed`, `unavailable`, `unauthorized`, `platform_unavailable` or `invalid_request`
+- `verified` true only when this call compared both requested fields against a successful readback
+- `checked_at` completion time on the hub clock as ISO 8601 for an attempted Android check; null when refused before checking. This is not an expiry or a promise of current identity.
+- `observed.serial` serial read back, or null
+- `observed.model` model read back, or null
+- `observed.manufacturer` manufacturer read back, or null
+
+Discovery and prior verification responses are not verification for a later operation. Enrollment with verification independently reads the phone again; its existing ambiguous-write recovery rules remain unchanged. Consumers should treat this result as point-in-time only.
 
 ### Status
 

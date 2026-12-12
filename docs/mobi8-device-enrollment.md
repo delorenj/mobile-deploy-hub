@@ -34,7 +34,7 @@ must not place pairing material or credentials in permitted free-text values, wh
 ## Scope
 
 - **Android only.** An iPad or iPhone is not enrolled here; the iOS lane stays a seeded Resource.
-- **No HTTP enrollment route.** Holocene's add-device wizard (HOLOC-25, HOLOC-83) asks over Bloodbank instead (MOBI-60, below). Both
+- **No HTTP enrollment route.** A separate read-only `POST /identity/verify` is documented in `hub-api-contract.md`; it does not enroll. Holocene's add-device wizard (HOLOC-25, HOLOC-83) asks over Bloodbank instead (MOBI-60, below). Both
   front doors share `enroll.mjs` `enrollDevice`, which writes through the Registry route; there is no second writer.
 - **Bloodbank schemas.** `bb-emit` holds an event to the schemas of the Bloodbank checkout (`schemas/bloodbank/project`). The
   `bloodbank.project.device.enrolled`, `.verified` and `.collision` types are registered there since Bloodbank `f751859` (schemas

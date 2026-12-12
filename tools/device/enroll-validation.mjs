@@ -3,6 +3,7 @@
 
 import { runBounded } from '../ci/lib/exec.mjs';
 import { adbPath, idMatchesSerial, parseDeviceList } from '../ci/lib/adb.mjs';
+import { createAdbWire } from './adb-wire.mjs';
 
 // Device identity validation schema
 export const IDENTITY_SCHEMA = {
@@ -175,6 +176,44 @@ export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPa
       errors
     };
   }
+}
+
+// A service-facing read, using the same comparison as enrollment but a socket that cannot start adb.
+// Neither a discovery row nor a previous result is accepted as proof.
+export async function verifyAndroidIdentity(identity, { env = process.env, wire, now = Date.now } = {}) {
+  if (!identity || typeof identity !== 'object' || Array.isArray(identity)
+      || Object.keys(identity).some(key => !['serial', 'model'].includes(key))
+      || typeof identity.serial !== 'string' || typeof identity.model !== 'string'
+      || !identity.serial.trim() || !identity.model.trim() || validateIdentityInput(identity).length) {
+    return { outcome: 'invalid_request', verified: false, checked_at: null, observed: { serial: null, model: null, manufacturer: null } };
+  }
+  const port = Number(env.HUB_ADB_SERVER_PORT) || 5037;
+  const adb = typeof wire === 'function' ? wire(port) : (wire ?? createAdbWire(port));
+  let state = null;
+  const run = async (_command, args) => {
+    if (args[0] === 'devices') {
+      const devices = await adb.devices();
+      const matching = devices.filter(device => device.id === identity.serial || idMatchesSerial(device.id, identity.serial));
+      const selected = matching.find(device => device.id === identity.serial) ?? matching[0];
+      state = selected?.state ?? 'unavailable';
+      if (state !== 'device') throw new Error('device not available');
+      return devices.map(device => `${device.id}\t${device.state}`).join('\n');
+    }
+    if (state !== 'device') throw new Error('device not available');
+    return adb.shell(args[1], 'getprop');
+  };
+  const result = await verifyDeviceIdentity(identity, { env, run });
+  let outcome;
+  if (result.verified) outcome = 'verified';
+  else if (state === 'unauthorized' || state === 'no') outcome = 'unauthorized';
+  else if (state !== 'device') outcome = 'unavailable';
+  else if (result.errors.some(error => error.startsWith('device verification failed:'))) outcome = 'readback_failed';
+  else if (!result.details.serial || !result.details.model) outcome = 'missing_fields';
+  else outcome = 'identity_mismatch';
+  return {
+    outcome, verified: outcome === 'verified', checked_at: new Date(now()).toISOString(),
+    observed: { serial: result.details.serial ?? null, model: result.details.model ?? null, manufacturer: result.details.manufacturer ?? null },
+  };
 }
 
 // Check for device collision in existing registry
