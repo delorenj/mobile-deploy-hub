@@ -262,8 +262,8 @@ export function requirePlan(config) {
 
 // The Mac's Xcode DerivedData: every CI checkout path gets its own <Project>-<28 letters> folder, so each iOS run of every
 // app leaves ~200 MB behind and the disk fills until preflight refuses (green-in-between's v1.2.47 release dry run, 14.9 of
-// 15 GiB). When the disk is short, checkDisk removes those per-project folders, oldest first and none used within a day
-// (a build in flight keeps its own fresh), until there is headroom. Xcode's shared caches (ModuleCache.noindex, SDK caches)
+// 15 GiB). Every preflight removes those per-project folders unused for a day (a build in flight keeps its own fresh),
+// short of room or not: they are old build copies, and the owner keeps none (MOBI-92, MOBI-95, 2026-12-12). Xcode's shared caches (ModuleCache.noindex, SDK caches)
 // are never touched. A cache only: Xcode rebuilds a removed folder on the next build.
 export const derivedDataDir = home => join(home, 'Library/Developer/Xcode/DerivedData');
 const derivedProject = /^.+-[a-z]{28}$/;
@@ -290,13 +290,13 @@ export function pruneDerivedData({ home = homedir(), enough = () => false, minAg
 export function checkDisk(path, devices, { home = path, log = console.log, freeOf = freeGiB, now = Date.now() } = {}) {
   const min = devices.mac.min_free_gib;
   let free = freeOf(path);
-  if (free < min) {
-    const removed = pruneDerivedData({ home, now, enough: () => freeOf(path) >= min + pruneHeadroomGiB });
-    if (removed.length) {
-      free = freeOf(path);
-      log(`HUB_DISK_PRUNED ${removed.length} DerivedData folder(s) unused for a day; ${free.toFixed(1)} GiB free now`);
-    }
+  const removed = pruneDerivedData({ home, now });
+  if (removed.length) {
+    free = freeOf(path);
+    log(`HUB_DISK_PRUNED ${removed.length} DerivedData folder(s) unused for a day; ${free.toFixed(1)} GiB free now`);
   }
+  // Early warning: the next few builds will hit the floor, and what is left is not the hub's to remove.
+  if (free >= min && free < min + pruneHeadroomGiB) log(`::warning::the Mac has ${free.toFixed(1)} GiB free, within ${pruneHeadroomGiB} GiB of the ${min} GiB iOS floor; the hub keeps no old builds there, so free space outside the hub (MOBI-92)`);
   if (free < min) throw new Error(`the Mac has ${free.toFixed(1)} GiB free; an iOS build needs ${devices.mac.min_free_gib} GiB. Free space (old Xcode archives, DerivedData) and run again`);
   return free;
 }

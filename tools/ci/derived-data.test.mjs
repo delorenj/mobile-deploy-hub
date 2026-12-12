@@ -1,4 +1,4 @@
-// checkDisk frees the Mac's stale per-project DerivedData before it refuses an iOS build (v1.2.48).
+// checkDisk frees the Mac's stale per-project DerivedData on every preflight (v1.2.48; always since MOBI-92) and warns near the floor.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
@@ -53,30 +53,38 @@ test('pruneDerivedData with no DerivedData folder does nothing', () => {
   assert.deepEqual(pruneDerivedData({ home: join(tmpdir(), 'mdh-dd-missing-home'), now }), []);
 });
 
-test('checkDisk with room prunes nothing', () => {
-  const f = fixture([[proj('Tower', 'a'), 10]]);
+test('checkDisk with room still removes day-old DerivedData and warns nothing (MOBI-92)', () => {
+  const f = fixture([[proj('Tower', 'a'), 10], [proj('Tower', 'b'), 0.1]]);
   try {
     const lines = [];
     assert.equal(checkDisk(f.home, devices, { freeOf: () => 40, now, log: line => lines.push(line) }), 40);
-    assert.ok(existsSync(join(f.root, proj('Tower', 'a'))));
-    assert.deepEqual(lines, []);
+    assert.ok(!existsSync(join(f.root, proj('Tower', 'a'))), 'an old build copy goes even with room');
+    assert.ok(existsSync(join(f.root, proj('Tower', 'b'))), 'a folder used within a day stays');
+    assert.deepEqual(lines, ['HUB_DISK_PRUNED 1 DerivedData folder(s) unused for a day; 40.0 GiB free now']);
   } finally { f.done(); }
 });
 
-test('checkDisk short of room prunes stale folders to the headroom and passes', () => {
+test('checkDisk short of room removes every stale folder and passes', () => {
   const f = fixture([[proj('Tower', 'a'), 10], [proj('Tower', 'b'), 8], [proj('Tower', 'c'), 6], [proj('Tower', 'd'), 0.1]]);
   try {
     const lines = [];
-    // the fake disk: each stale folder removed frees 3 GiB, so two of them leave 20.9 >= 15 + the headroom
-    assert.equal(pruneHeadroomGiB, 5);
+    // the fake disk: each stale folder removed frees 3 GiB
     const gone = () => ['a', 'b', 'c'].filter(x => !existsSync(join(f.root, proj('Tower', x)))).length;
     const result = checkDisk(f.home, devices, { now, log: line => lines.push(line), freeOf: () => Math.round((14.9 + gone() * 3) * 10) / 10 });
-    assert.equal(result, 20.9);
-    assert.ok(!existsSync(join(f.root, proj('Tower', 'a'))));
-    assert.ok(!existsSync(join(f.root, proj('Tower', 'b'))));
-    assert.ok(existsSync(join(f.root, proj('Tower', 'c'))));
+    assert.equal(result, 23.9);
+    for (const x of ['a', 'b', 'c']) assert.ok(!existsSync(join(f.root, proj('Tower', x))));
     assert.ok(existsSync(join(f.root, proj('Tower', 'd'))));
-    assert.match(lines.join('\n'), /^HUB_DISK_PRUNED 2 DerivedData folder\(s\) unused for a day; 20\.9 GiB free now$/);
+    assert.deepEqual(lines, ['HUB_DISK_PRUNED 3 DerivedData folder(s) unused for a day; 23.9 GiB free now']);
+  } finally { f.done(); }
+});
+
+test('checkDisk warns within the headroom of the floor (MOBI-92)', () => {
+  const f = fixture([]);
+  try {
+    const lines = [];
+    assert.equal(pruneHeadroomGiB, 5);
+    assert.equal(checkDisk(f.home, devices, { now, freeOf: () => 17.2, log: line => lines.push(line) }), 17.2);
+    assert.match(lines.join('\n'), /^::warning::the Mac has 17\.2 GiB free, within 5 GiB of the 15 GiB iOS floor/);
   } finally { f.done(); }
 });
 
