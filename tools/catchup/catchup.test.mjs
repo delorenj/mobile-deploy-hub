@@ -202,7 +202,7 @@ function linuxHost({ mode = 'live', s3 = fakeS3(), emit, writer, pages = async (
   const ctx = linuxContext({
     env, home: root, log: line => logs.push(line), now, devices, fetchImpl: s3.fetchImpl, writer: writer ? writer({ env, home: root }) : s3.writer,
     settings,
-    emit: emit ?? (event => { if (bus.down) throw new Error('bb-emit --strict refused the event:\nNATS 127.0.0.1:4222 refused the connection'); events.push(event); }),
+    emit: emit ?? (event => { if (bus.down) throw Object.assign(new Error('bb-emit --strict refused the event:\nNATS 127.0.0.1:4222 refused the connection'), { knownNotSent: true }); events.push(event); }),
     pages: pages ?? undefined, adbWaitMs: 300, lockWaitMs, inventoryOf: () => qaServers,
   });
   ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch?.(); return { status: 'passed' }; };
@@ -728,6 +728,7 @@ test('launch smoke crash records one failed event, preserves release identity an
       assert.equal(args.id, 'adb-R5GL43A7PCH-zz._adb-tls-connect._tcp');
       assert.equal(args.pkg, pkg); assert.equal(args.user, null);
       assert.match(host.phone.calls(), /install -r /);
+      args.beforeDispatch();
       return immediateFatalSmoke('io.example.app.FatalProblem: failed')(args);
     };
     host.bus.down = true;
@@ -815,40 +816,24 @@ test('the bytes are checked before any install: a wrong sha256 or a wrong signer
   } finally { other.cleanup(); }
 });
 
-test('the third failure gives up with one .failed event, then silence; retry starts over', async () => {
+test('a known install refusal is recorded once and cannot be redispatched on later passes or retry', async () => {
   const host = linuxHost();
   try {
     publish(host.s3, { latest: latestDoc(), apk: apkText() });
     host.phone.install(apkText({ version: '0.2.1', code: 3 }));
     host.phone.refuse(true);
-    for (const attempt of [1, 2]) {
-      await androidPass(host.ctx);
-      const device = latestOf(host.s3).android.device;
-      assert.deepEqual([device.status, device.failures], ['pending', attempt]);
-      assert.match(device.reason, new RegExp(`^catch-up attempt ${attempt} of 3 failed at install: adb install -r refused it: Failure \\[INSTALL_FAILED_UPDATE_INCOMPATIBLE`));
-    }
-    assert.equal(host.events.length, 0, 'no event while it is still trying');
+    assert.equal((await androidPass(host.ctx)).errors, 1);
+    const device = latestOf(host.s3).android.device;
+    assert.deepEqual([device.status, device.failures], ['pending', 1]);
+    assert.match(device.reason, /adb install -r refused it: Failure \[INSTALL_FAILED_UPDATE_INCOMPATIBLE/);
+    assert.equal((host.phone.calls().match(/install -r /g) ?? []).length, 1);
     await androidPass(host.ctx);
-    const failed = latestOf(host.s3).android.device;
-    assert.deepEqual([failed.status, failed.failures, failed.event_pending], ['failed', 3, undefined]);
-    assert.equal(host.lines(/^HUB_CATCHUP_FAILED tower-of-lost-things android 0\.2\.2 \(4\): catch-up failed 3 times at install/).length, 1);
-    assert.equal(host.events.length, 1);
-    const [event] = host.events;
-    assert.equal(event.type, 'bloodbank.project.deployment.failed');
-    assert.deepEqual([event.data.stage, event.data.trigger, event.data.deliveries[0].status], ['install', 'catch-up', 'failed']);
-    assert.deepEqual(event.data.links.map(link => link.rel), ['page', 'run']);
-
-    host.phone.clearCalls();
-    await androidPass(host.ctx);
-    assert.equal(host.phone.calls(), '', 'a failed device is left alone');
-    assert.equal(host.events.length, 1, 'then silence');
-
+    await retry(host.ctx, slug, 'android');
     host.phone.refuse(false);
-    const device = await retry(host.ctx, slug, 'android');
-    assert.deepEqual([device.status, device.failures], ['pending', 0]);
     await androidPass(host.ctx);
-    assert.equal(latestOf(host.s3).android.device.status, 'installed');
-    assert.equal(host.events.length, 2);
+    assert.equal((host.phone.calls().match(/install -r /g) ?? []).length, 1, 'no repeat delivery after an explicit refusal');
+    assert.equal(latestOf(host.s3).android.device.status, 'pending');
+    assert.equal(host.events.length, 0);
   } finally { host.cleanup(); }
 });
 

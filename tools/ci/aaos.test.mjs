@@ -878,14 +878,14 @@ test('MOBI-101: scheduled settlement fences competing passes and manual recovery
   const second = androidPass(ctx);
   const r = { slug: candidate.slug, repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: signer, commit: block.commit, run_id: block.run.id, attempt: block.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
   const proof = { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} };
-  const manual = recoverAndroid(ctx, r, proof).then(() => 'unexpected-success', error => error.message);
+  const manual = recoverAndroid(ctx, r, proof);
   await until(() => queueView(resource, { env: f.env }).filter(entry => entry.kind === 'hub-job').length >= 2, 'competitors queued');
   assert.equal(current.android.device.status, 'pending');
   assert.equal(smokes, 1);
   release();
-  const [one, two, refusal] = await Promise.all([first, second, manual]);
+  const [one, two, receipt] = await Promise.all([first, second, manual]);
   assert.equal(one.results.length, 1); assert.deepEqual(two.results, []);
-  assert.match(refusal, /installed state has no matching recovery receipt/);
+  assert.equal(receipt.reconciled, true); assert.equal(receipt.result, 'scheduled-verified');
   assert.equal(current.android.device.status, 'installed');
   assert.equal(smokes, 1); assert.equal(completions, 1); assert.ok(writes >= 1);
   assert.equal([...readEvents({ env: f.env })].filter(event => event.event === 'delivered' && event.lock === resource).length, 1);
@@ -905,6 +905,86 @@ test('MOBI-101: scheduled pass competing with recovery cannot deliver or overwri
   assert.equal(receipt.result, 'verified'); assert.deepEqual(pass.results, []);
   assert.equal(current.android.device.status, 'installed'); assert.equal(writes, 1); assert.equal(smokes, 1);
   assert.ok(!f.calls().some(call => call.args.includes('install') || call.args.includes('uninstall')));
+});
+
+test('MOBI-101: ambiguous event emission must not be repeated by scheduled resend', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t);
+  f.install(13, '0.2.11');
+  ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
+  let current = structuredClone(latest), emits = 0;
+  ctx.store = { latest: async () => structuredClone(current), inflight: async () => null, writeLatest: async (_slug, doc) => { current = structuredClone(doc); }, url: () => block.url };
+  ctx.record = (facts, options) => record(ctx, facts, options);
+  ctx.emit = () => { emits++; throw Error('ack lost after event acceptance'); };
+  ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); };
+  await androidPass(ctx);
+  assert.equal(emits, 1);
+  await androidPass(ctx);
+  assert.equal(emits, 1, 'an unknown accepted event must not be sent twice');
+});
+
+test('MOBI-101: scheduled verified proof cannot settle after device generation replacement', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t);
+  f.install(13, '0.2.11');
+  ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
+  let smokes = 0, writes = 0;
+  ctx.store = { latest: async () => structuredClone(latest), inflight: async () => null, writeLatest: async () => { writes++; throw new Error('write unavailable'); }, url: () => block.url };
+  ctx.record = (facts, options) => record(ctx, facts, options);
+  ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); smokes++; };
+  assert.equal((await androidPass(ctx)).errors, 1);
+  f.put(join(f.root, 'changed-generation'), '');
+  const second = await androidPass(ctx);
+  assert.equal(second.results[0].kind, 'idle');
+  assert.match(second.results[0].message, /identity changed/);
+  assert.equal(smokes, 1); assert.equal(writes, 1);
+});
+
+test('MOBI-101: unknown scheduled smoke fences manual and competing scheduled consumers', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t);
+  f.install(13, '0.2.11');
+  ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
+  let current = structuredClone(latest), smokes = 0;
+  ctx.store = { latest: async () => structuredClone(current), inflight: async () => null, writeLatest: async (_slug, doc) => { current = structuredClone(doc); }, url: () => block.url };
+  ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); smokes++; throw new Error('timeout'); };
+  const first = await androidPass(ctx);
+  assert.equal(first.results[0].kind, 'idle');
+  ctx.home = join(f.root, 'different-home');
+  const second = await androidPass(ctx);
+  assert.equal(second.results[0].kind, 'idle');
+  current.android.device.status = 'failed';
+  const r = { slug: candidate.slug, repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: signer, commit: block.commit, run_id: block.run.id, attempt: block.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
+  await assert.rejects(recoverAndroid(ctx, r, { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} }), /outcome unknown/);
+  assert.equal(smokes, 1);
+  assert.ok(!f.calls().some(call => call.args.includes('install')));
+});
+
+test('MOBI-101: actual process restart preserves unknown and verified scheduled dispatch boundaries', async t => {
+  for (const scenario of ['unknown', 'verified']) {
+    const { f, ctx, latest, block } = catchupFixture(t);
+    f.install(13, '0.2.11');
+    const pointer = join(f.root, 'pointer.json'), count = join(f.root, 'smoke-count'), script = join(f.root, 'restart-fixture.mjs');
+    f.put(pointer, latest); f.put(count, '');
+    const entry = new URL('../catchup/catchup.mjs', import.meta.url).href;
+    f.put(script, `import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+import { androidPass, linuxContext, settingsFrom } from ${JSON.stringify(entry)};
+import { loadPolicy } from ${JSON.stringify(new URL('./lib/policy.mjs', import.meta.url).href)};
+const root=process.env.AAOS_STATE, pointer=root+'/pointer.json', latest=()=>JSON.parse(readFileSync(pointer,'utf8'));
+const settings=settingsFrom(loadPolicy(root+'/policy.json').policy); settings.apps=settings.apps.filter(x=>x.slug==='holocene-auto'); settings.events=false;
+const ctx=linuxContext({env:process.env,home:root,devices:JSON.parse(readFileSync(root+'/devices.json','utf8')),settings,log(){},emit(){},pages(){},adbWaitMs:1,lockWaitMs:1000});
+ctx.store={latest:async()=>latest(),inflight:async()=>null,url:()=>'',writeLatest:async(_slug,doc)=>{if(process.env.PHASE==='verified-first')throw Error('write unavailable');writeFileSync(pointer,JSON.stringify(doc));}};
+ctx.fetchApk=async()=>root+'/candidate.apk'; ctx.checkApk=()=>{};
+ctx.launchSmoke=async({beforeDispatch})=>{beforeDispatch();appendFileSync(root+'/smoke-count','x');if(process.env.PHASE==='unknown-first')process.exit(77);};
+await androidPass(ctx);`);
+    const run = (phase, home) => {
+      try { execFileSync(process.execPath, [script], { env: { ...f.env, HOME: join(f.root, home), PHASE: phase }, timeout: 15000, stdio: 'pipe' }); return 0; }
+      catch (error) { if (error.status !== null) return error.status; throw error; }
+    };
+    assert.equal(run(`${scenario}-first`, 'first-home'), scenario === 'unknown' ? 77 : 0);
+    assert.equal(readFileSync(count, 'utf8'), 'x');
+    assert.equal(run('restart', 'other-home'), 0);
+    assert.equal(readFileSync(count, 'utf8'), 'x', 'restart never repeats dispatch');
+    assert.equal(json(pointer).android.device.status, scenario === 'unknown' ? 'pending' : 'installed');
+    assert.equal(f.calls().filter(call => call.args.includes('install')).length, 0);
+  }
 });
 
 test('off-thread gather carries declared target servers as separate observations without starting one', async t => {
