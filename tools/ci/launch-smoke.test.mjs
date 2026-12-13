@@ -17,21 +17,26 @@ const fatal = [
   '1700000001.002 10123 42 42 E AndroidRuntime: java.lang.VerifyError: rejected class',
 ].join('\n');
 function fixture(options = {}) {
+  const pkg = options.pkg ?? 'io.example.app';
+  const user = options.deviceUser ?? 0;
+  const uid = options.uid ?? 10123;
+  const pid = options.pid ?? '42';
+  const component = options.component ?? `${pkg}/.Main`;
   let clock = 0, logReads = 0, eventReads = 0, pids = 0, fgReads = 0, finalCrash = false;
   const calls = [];
   const prior = options.prior ?? 'com.launcher/.Home';
-  const foreground = component => `topResumedActivity=ActivityRecord{abcd u0 ${component} t1}`;
+  const foreground = component => `topResumedActivity=ActivityRecord{abcd u${user} ${component} t1}`;
   const adb = { smokeCall(id, args, timeout) {
     calls.push({ id, args, timeout });
     const cmd = args.join(' ');
     if (options.fail && cmd.includes(options.fail)) throw new Error('adb unavailable');
-    if (cmd === 'shell am get-current-user') return '0\n';
-    if (cmd === DUMPS.processes(pkg).join(' ')) return options.processDump ?? `  *APP* UID 10123 ProcessRecord{aa 77:com.other/u0a55}\n  *APP* UID 10123 ProcessRecord{bb 88:${pkg}:remote/u0a123}\n  *APP* UID 10123 ProcessRecord{cc 42:${pkg}/u0a123}\n  PID #42: ProcessRecord{cc 42:${pkg}/u0a123}\n`;
+    if (cmd === 'shell am get-current-user') return `${user}\n`;
+    if (cmd === DUMPS.processes(pkg).join(' ')) return options.processDump ?? `  *APP* UID ${uid} ProcessRecord{aa 77:com.other/u${user}a55}\n  *APP* UID ${uid} ProcessRecord{bb 88:${pkg}:remote/u${user}a123}\n  *APP* UID ${uid} ProcessRecord{cc ${pid}:${pkg}/u${user}a123}\n  PID #${pid}: ProcessRecord{cc ${pid}:${pkg}/u${user}a123}\n`;
     if (cmd === DUMPS.launched.join(' ')) return options.launchedDump ?? (options.noTop ? '' : `    * Hist  #0: ActivityRecord{abc u0 ${pkg}/.Main t7}\n      app=ProcessRecord{def ${options.topPid ?? '42'}:${options.topProcess ?? pkg}/u0a123}\n    * Hist  #0: ActivityRecord{fed u0 com.launcher/.Home t1}\n      app=ProcessRecord{999 77:com.launcher/u0a50}\n`);
     if (cmd === DUMPS.keyguard.join(' ')) return options.locked ? '    isKeyguardShowing=true\n' : '    isKeyguardShowing=false\n';
     if (cmd === DUMPS.resumed.join(' ') && (options.locked || options.asleep || options.noPrior) && fgReads === 0) { fgReads++; return `    mLastPausedActivity: ActivityRecord{abcd u0 io.other/.Screen t1}\n    isSleeping=${options.asleep ? 'true' : 'false'}\n`; }
-    if (cmd === DUMPS.resumed.join(' ')) { fgReads++; return foreground(fgReads === 1 ? prior : fgReads === 2 ? (options.noFocus ? prior : `${pkg}/.Main`) : (options.badRestore ? 'io.other/.Screen' : prior)); }
-    if (cmd.includes('resolve-activity')) return options.noLauncher ? 'No activity found' : `${pkg}/.Main\n`;
+    if (cmd === DUMPS.resumed.join(' ')) { fgReads++; return foreground(fgReads === 1 ? prior : fgReads === 2 ? (options.noFocus ? prior : component) : (options.badRestore ? 'io.other/.Screen' : prior)); }
+    if (cmd.includes('resolve-activity')) return options.noLauncher ? 'No activity found' : `${component}\n`;
     if (cmd.includes('list packages -U')) return `package:${pkg} uid:${uid}\n`;
     if (cmd.startsWith('logcat -b events')) { eventReads++; return eventReads === 1 ? (options.eventBefore ?? '') : (options.eventAfter ?? options.eventBefore ?? ''); }
     if (cmd.startsWith('logcat ')) {
@@ -44,12 +49,12 @@ function fixture(options = {}) {
       pids++;
       if (options.finalFatal && clock >= observationMs) finalCrash = true;
       if (options.noPid) return '';
-      return options.restart && pids > 1 ? '43' : (options.pidof ?? '42');
+      return options.restart && pids > 1 ? '43' : (options.pidof ?? pid);
     }
-    if (cmd.startsWith('shell cat /proc/')) return `Uid:\t${uid}\t${uid}\n42 (app) S ${Array(18).fill('0').join(' ')} 123 0\n`;
+    if (cmd.startsWith('shell cat /proc/')) return `Uid:\t${uid}\t${uid}\n${pid} (app) S ${Array(18).fill('0').join(' ')} 123 0\n`;
     throw new Error(`unexpected ${cmd}`);
   } };
-  return { calls, run: () => launchSmoke({ adb, id: 'emulator-5554', pkg, user: options.user ?? 0, now: () => clock, sleep: async ms => { clock += ms; } }), elapsed: () => clock };
+  return { calls, run: () => launchSmoke({ adb, id: 'emulator-5554', pkg, user: options.user ?? user, now: () => clock, sleep: async ms => { clock += ms; } }), elapsed: () => clock };
 }
 
 test('healthy process observes full window and restores launcher or another app on same target', async () => {
@@ -202,6 +207,37 @@ test('API 33 ActivityRecord closes before its task; identity remains bound to th
     assert.equal(parseActivityProcess(dump, component, 0), null);
     assert.equal(parseActivityProcess(dump, component + 'Other', 10), null);
   }
+  const options = { pkg: 'io.automaticai.holocene', component, deviceUser: 10, uid: 1010182, pid: '5759' };
+  for (const launchedDump of [`${hist} ${app}`, `${hist}\n      ${app}`]) {
+    const exact = fixture({ ...options, launchedDump });
+    assert.deepEqual(await exact.run(), { status: 'passed', user: 10 });
+    assert.equal(exact.elapsed(), observationMs);
+  }
+  for (const launchedDump of [
+    `${hist} ${app}`, `${hist}\n      ${app}`, `${hist}\n      ${app}\n      app=null`,
+    `${hist} app=ProcessRecord{broken} ${app}`,
+  ]) {
+    const filtered = spawnSync('sh', ['-c', DUMPS.launched[1].replace('dumpsys activity activities', 'printf "%s\\n" "$DUMP"')], { encoding: 'utf8', env: { ...process.env, DUMP: launchedDump } });
+    assert.equal(filtered.status, 0);
+    assert.equal(filtered.stdout, `${launchedDump}\n`, 'the phone filter preserves malformed and contradictory host evidence');
+  }
+  for (const launchedDump of [
+    `${hist} ${app} app=ProcessRecord{fff 5758:io.automaticai.holocene:ui/u10a182}`,
+    `${hist} app=ProcessRecord{broken} ${app}`,
+    `${hist} ${app}\n      app=ProcessRecord{fff 5758:io.automaticai.holocene:ui/u10a182}`,
+    `${hist}\n      ${app}\n      app=ProcessRecord{broken}`,
+    `${hist}\n      ${app}\n      app=null`,
+    `${hist.replace('} t1000430}', ' BAD')} ${app}`,
+    `${hist.replace('} t1000430}', ' t1000430')} ${app}`,
+    `${hist} ${app.slice(0, -1)}`,
+    `${hist} ${app.replace('u10a182', 'u0a182')}`,
+    `${hist}\n      ${app.replace('u10a182', 'u0a182')}`,
+  ]) {
+    assert.equal(parseActivityProcess(launchedDump, component, 10), null, launchedDump);
+    await assert.rejects(fixture({ ...options, launchedDump }).run(), /identity unavailable/, launchedDump);
+  }
+  assert.deepEqual(parseActivityProcess(`${hist} ${app.replace('u10a182', 'u10s1000')}`, component, 10), { pid: '5759', process: options.pkg });
+
   const resumed = `topResumedActivity=ActivityRecord{cc3983f u10 ${component}} t1000430}`;
   assert.deepEqual(foregroundOf(resumed), { user: 10, component });
   assert.equal(parseResumedPackage(resumed), 'io.automaticai.holocene');

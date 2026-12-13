@@ -59,7 +59,7 @@ export const DUMPS = Object.freeze({
   // task's resumed app to dump itself and took 5 to 10 s on the S26 whenever one of them was slow (a wedged VPN app held it), so a good
   // build failed its launch smoke; and its first ACTIVITY line was that app, not the launched one. This is the activity manager's own
   // record of which process hosts which activity, read in about 0.1 s.
-  launched: filteredDump('activity activities', '[*] Hist |^[[:space:]]*app=ProcessRecord[{]'),
+  launched: filteredDump('activity activities', '[*] Hist |^[[:space:]]*app='),
   // Read the package's main process from ActivityManager, not another app's activity dump.
   processes: pkg => {
     if (!/^[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)+$/.test(pkg ?? '')) throw new Error('invalid Android package');
@@ -70,21 +70,36 @@ export const DUMPS = Object.freeze({
 });
 
 // The filtered `dumpsys activity activities` (DUMPS.launched): the pid and process name hosting an activity component for an Android user,
-// or null when it is not listed, has no process, or is listed in more than one process (fails closed). The process is read from the
-// record, so an activity declared in `<pkg>:ui` is reported as that process, and any uid form (u0a806, u10s1000) is accepted.
+// or null when the record/host is malformed or ambiguous. Collect every app field until the next Hist line so a second or
+// contradictory host cannot be ignored. The process user must agree with the activity user (app or shared-system UID forms).
 export function parseActivityProcess(output, component, user) {
   const found = new Map();
-  let inRecord = false;
+  let record = null;
+  let invalid = false;
+  const finish = () => {
+    if (!record) return;
+    if (record.fields.length !== 1) { invalid = true; return; }
+    const app = /^app=ProcessRecord\{[^\s{}]+\s+(\d+):([^/\s{}]+)\/u(\d+)[as]\d+(?:i\d+)?\}(?=\s|$)/.exec(record.fields[0]);
+    if (!app || Number(app[3]) !== user || !Number.isSafeInteger(Number(app[1])) || Number(app[1]) <= 0) { invalid = true; return; }
+    found.set(`${app[1]}:${app[2]}`, { pid: app[1], process: app[2] });
+  };
   for (const line of String(output ?? '').split(/\r?\n/)) {
-    const histLine = /[*] Hist\b/.test(line);
-    if (histLine) {
-      const hist = /[*] Hist\b.*?ActivityRecord\{\S+\s+u(\d+)\s+([^\s}]+)[\s}]/.exec(line);
-      inRecord = !!hist && Number(hist[1]) === user && hist[2] === component;
+    if (/[*] Hist\b/.test(line)) {
+      finish();
+      record = null;
+      const hist = /[*] Hist\s+#\d+:\s+ActivityRecord\{[^\s{}]+\s+u(\d+)\s+([^\s{}]+)(?:\s+t-?\d+\}|\}\s+t-?\d+\})(?=\s|$)/.exec(line);
+      if (!hist) {
+        if (line.includes(component)) invalid = true;
+        continue;
+      }
+      if (Number(hist[1]) === user && hist[2] === component) record = { fields: [] };
+      if (record) record.fields.push(...line.slice(hist.index + hist[0].length).split(/(?=\bapp=)/).filter(part => part.startsWith('app=')));
+    } else if (record && /^\s*app=/.test(line)) {
+      record.fields.push(...line.trimStart().split(/(?=\bapp=)/).filter(part => part.startsWith('app=')));
     }
-    const app = (histLine ? /\bapp=ProcessRecord\{\S+\s+(\d+):([^/\s]+)\/[^}\s]+\}/ : /^\s*app=ProcessRecord\{\S+\s+(\d+):([^/\s]+)\/[^}\s]+\}/).exec(line);
-    if (app && inRecord) { found.set(`${app[1]}:${app[2]}`, { pid: app[1], process: app[2] }); inRecord = false; }
   }
-  return found.size === 1 ? [...found.values()][0] : null;
+  finish();
+  return !invalid && found.size === 1 ? [...found.values()][0] : null;
 }
 
 // ActivityManager may print the same process in several sections; only one positive main PID for the selected user is usable.
