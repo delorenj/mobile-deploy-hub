@@ -488,10 +488,69 @@ function signerMismatch(item, state, label) {
   });
 }
 
+const recoveryFields = ['slug', 'repo', 'version', 'code', 'key', 'sha256', 'bytes', 'signer_sha256', 'commit', 'run_id', 'attempt', 'target', 'serial', 'port', 'user'];
+const recoveryId = r => createHash('sha256').update(JSON.stringify(recoveryFields.map(key => r[key]))).digest('hex');
+const recoveryFile = (ctx, r) => join(lockDir(ctx.env), 'recovery', `${recoveryId(r)}.json`);
+function readRecovery(path) {
+  try { return JSON.parse(readFileSync(path, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; return null; }
+}
+function saveRecovery(path, data) { writeDurable(path, `${JSON.stringify(data, null, 2)}\n`); }
+
 // One app's build against the device the pass found: in place only, never over a newer build, always read back.
 async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock = 'adb', port = 5037 } = {}) {
   const { block } = item;
   const pkg = block.package;
+  let activeUser = user;
+  let r, path, journal;
+  try {
+    if (ctx.mode === 'live') {
+      activeUser ??= ctx.adb.currentUser(id);
+      if (!Number.isSafeInteger(activeUser) || activeUser < 0) throw new Error('foreground Android user unavailable');
+      r = { slug: item.app.slug, repo: item.app.repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: block.signer_sha256, commit: block.commit, run_id: String(block.run.id), attempt: block.run.attempt, target: lock, serial: ctx.devices.android.serial, port, user: activeUser };
+      path = recoveryFile(ctx, r);
+      journal = readRecovery(path);
+      if (journal && (journal.id !== recoveryId(r) || recoveryFields.some(key => journal.request?.[key] !== r[key]))) throw new Error('invalid shared Android transaction');
+      if (journal?.result === 'smoke-started' || journal?.result === 'scheduled-smoke-started') throw new Error('smoke outcome unknown; manual reconciliation required');
+      if (journal && journal.origin !== 'scheduled') throw new Error('manual recovery transaction exists; refusing scheduled dispatch');
+      if (journal && JSON.stringify(journal.observed_block) !== JSON.stringify(block)) throw new Error('scheduled observed generation changed');
+    }
+  } catch (error) { return outcome(item, 'android', 'idle', { message: oneLine(error) }); }
+  const save = (result, extra = {}) => {
+    journal = { schema: 1, id: recoveryId(r), request: r, origin: 'scheduled', observed_block: block, ...journal, ...extra, result };
+    saveRecovery(path, journal);
+  };
+  const exact = () => {
+    const installed = ctx.adb.installed(id, pkg);
+    const base = ctx.adb.baseApk(id, pkg, activeUser);
+    const hash = base ? ctx.adb.sha256(id, base) : null;
+    const signer = ctx.adb.installedSigner(id, pkg, activeUser);
+    if (!installed || installed.versionName !== block.version || installed.versionCode !== block.code || !base || hash !== block.sha256 || signer !== block.signer_sha256) throw new Error('scheduled installed identity differs');
+    return { package: pkg, version: block.version, code: block.code, sha256: block.sha256, signer_sha256: block.signer_sha256, user: activeUser, base };
+  };
+  const smoke = async (kind, message = `${label} exact build verified in place`) => {
+    const before = exact();
+    let dispatched = false;
+    await (ctx.launchSmoke ?? launchSmoke)({ adb: ctx.adb, id, pkg, user, beforeDispatch: () => { save('scheduled-smoke-started', { readback: before, kind }); dispatched = true; } });
+    if (!dispatched) throw new Error('scheduled smoke returned without dispatch proof');
+    const after = exact();
+    if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error('scheduled identity changed during smoke');
+    save('scheduled-verified', { readback: after, kind });
+    return outcome(item, 'android', kind, { message });
+  };
+  if (journal?.result === 'scheduled-verified') {
+    try {
+      if (JSON.stringify(exact()) !== JSON.stringify(journal.readback)) throw new Error('scheduled verified identity changed');
+      return outcome(item, 'android', journal.kind, { message: 'reconciled durable scheduled proof without a second dispatch' });
+    } catch (error) { return outcome(item, 'android', 'idle', { message: oneLine(error) }); }
+  }
+  if (journal?.result === 'scheduled-install-started' || journal?.result === 'scheduled-install-observed') {
+    try {
+      exact();
+      save('scheduled-install-observed');
+      return await smoke('installed');
+    } catch (error) { return outcome(item, 'android', 'idle', { message: `scheduled dispatch outcome uncertain: ${oneLine(error)}` }); }
+  }
+  if (journal) return outcome(item, 'android', 'idle', { message: 'unknown scheduled transaction state' });
   let installed;
   try {
     installed = ctx.adb.installed(id, pkg);
@@ -512,9 +571,8 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock 
       if (onDevice === block.sha256) {
         if (ctx.mode !== 'live') return outcome(item, 'android', 'would-install', { message: `${label} already has matching bytes; live mode would launch-smoke before confirmation` });
         if (typeof ctx.adb.inUse === 'function' && ctx.adb.inUse(id, pkg)) return outcome(item, 'android', 'idle', { message: `${pkg} is on screen on ${label}; launch smoke waits until it is not in use` });
-        await (ctx.launchSmoke ?? launchSmoke)({ adb: ctx.adb, id, pkg, user });
         const mine = ctx.journal.mine(item.app.slug, 'android', block);
-        return outcome(item, 'android', mine ? 'installed' : 'confirmed', { message: `${label} already runs ${plan.was}, base.apk sha256 matches${mine ? ' (installed by an earlier catch-up pass)' : ' (installed from the link or Quickdrop)'}` });
+        return await smoke(mine ? 'installed' : 'confirmed');
       }
       reinstall = true;
     }
@@ -534,17 +592,16 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock 
     const currentSigner = signerState(ctx.adb, id, pkg, current, item.app.android.signer_sha256, { lock, port, user });
     if (currentSigner.state === 'unknown') return outcome(item, 'android', 'idle', { message: `${label} installed signer unknown (${currentSigner.reason}); not touching it` });
     if (currentSigner.state === 'mismatch') return signerMismatch(item, currentSigner, label);
+    save('scheduled-install-started');
     try { ctx.adb.install(id, apk, user); } catch (error) { throw stageError('install', error.message); }
-    const after = ctx.adb.installed(id, pkg);
-    if (!after || after.versionCode !== block.code || after.versionName !== block.version) throw stageError('verify', `readback: ${label} reports ${after ? describe(after.versionName, after.versionCode) : 'no package'}, expected ${describe(block.version, block.code)}`);
-    const base = ctx.adb.baseApk(id, pkg, user);
-    if (base === null) throw stageError('verify', `readback: ${label} has no package for Android user ${user} after the install`);
-    const onDevice = ctx.adb.sha256(id, base);
-    if (onDevice !== block.sha256) throw stageError('verify', `readback: base.apk on ${label} has sha256 ${String(onDevice).slice(0, 12)}, the build has ${block.sha256.slice(0, 12)}`);
-    await (ctx.launchSmoke ?? launchSmoke)({ adb: ctx.adb, id, pkg, user });
+    exact();
+    save('scheduled-install-observed');
+    const result = await smoke('installed', `installed over ${over}; readback ${describe(block.version, block.code)}, base.apk sha256 matches`);
     ctx.journal.put(item.app.slug, 'android', block);
-    return outcome(item, 'android', 'installed', { message: `installed over ${over}; readback ${describe(block.version, block.code)}, base.apk sha256 matches` });
+    return result;
   } catch (error) {
+    if (journal) return outcome(item, 'android', 'idle', { message: `scheduled dispatch outcome uncertain: ${oneLine(error)}` });
+    if (error?.deferred) return outcome(item, 'android', 'idle', { message: oneLine(error) });
     return failure(item, 'android', error);
   }
 }
@@ -1178,7 +1235,7 @@ export async function iosPass(ctx) {
 
 // Verify an already installed exact Android build. It never enqueues pending work or invokes install.
 export async function recoverAndroid(ctx, request, provenance) {
-  const fields = ['slug', 'repo', 'version', 'code', 'key', 'sha256', 'bytes', 'signer_sha256', 'commit', 'run_id', 'attempt', 'target', 'serial', 'port', 'user'];
+  const fields = recoveryFields;
   if (!request || typeof request !== 'object' || Array.isArray(request) || Object.keys(request).sort().join(',') !== [...fields].sort().join(',')) throw new Error('recovery: request fields are not exact');
   const r = request;
   if (!slugPattern.test(r.slug) || !/^[\w.-]+\/[\w.-]+$/.test(r.repo) || !semver.test(r.version) || !Number.isSafeInteger(r.code) || r.code < 1 || r.key !== apkKey(r.slug, r.version, r.code) || !sha256Pattern.test(r.sha256) || !sha256Pattern.test(r.signer_sha256) || !Number.isSafeInteger(r.bytes) || r.bytes < 1 || !/^[0-9a-f]{40}$/.test(r.commit) || !/^\d{1,20}$/.test(r.run_id) || !Number.isSafeInteger(r.attempt) || r.attempt < 1 || !/^(adb|res-[a-z0-9-]+)$/.test(r.target) || !/^[A-Za-z0-9_.:-]+$/.test(r.serial) || !Number.isSafeInteger(r.port) || r.port < 1 || r.port > 65535 || !Number.isSafeInteger(r.user) || r.user < 0) throw new Error('recovery: malformed identity');
@@ -1188,8 +1245,8 @@ export async function recoverAndroid(ctx, request, provenance) {
   const port = r.target === 'adb' ? Number(ctx.env.ANDROID_ADB_SERVER_PORT || 5037) : target?.adb_port;
   if (!target || target.serial !== r.serial || port !== r.port || (r.target !== 'adb' && target.user !== r.user)) throw new Error('recovery: target differs from declaration');
   if (!provenance?.tag || !provenance?.commit || !provenance?.modules) throw new Error('recovery: released parser proof required');
-  const id = createHash('sha256').update(JSON.stringify(fields.map(key => r[key]))).digest('hex');
-  const receiptFile = join(lockDir(ctx.env), 'recovery', `${id}.json`);
+  const id = recoveryId(r);
+  const receiptFile = recoveryFile(ctx, r);
   const delivery = { repo: r.repo, run: r.run_id, version: r.version };
   return ctx.lock(r.target, () => ctx.lock(`s3-${r.slug}`, async () => {
     const latest = await ctx.store.latest(r.slug, { fresh: true });

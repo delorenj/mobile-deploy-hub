@@ -170,7 +170,7 @@ case "$1" in
           done
         fi ;;
       "pm path") user=""; [ "$3" = "--user" ] && user="$4"; for last; do :; done
-        if [ -n "$user" ]; then [ -f "$st/user-$user-$last" ] || [ -f "$st/has-user-$user-$last" ] || exit 1; fi
+        if [ -n "$user" ] && [ "$ANDROID_ADB_SERVER_PORT" = "5060" ]; then [ -f "$st/user-$user-$last" ] || [ -f "$st/has-user-$user-$last" ] || exit 1; fi
         echo "package:/data/app/$last/base.apk" ;;
       "dumpsys activity") if [ -f "$st/playing" ]; then echo "  topResumedActivity=ActivityRecord{1a2b u0 $(cat "$st/playing")/com.godot.game.GodotApp t9}"; else echo "  topResumedActivity=ActivityRecord{1a2b u0 com.android.launcher3/.Launcher t1}"; fi ;;
       "stat -c") p=\${4#/data/app/}; p=\${p%/base.apk}; stat -c '%d:%i:%s:%y:%z' "$st/apps/$p.apk" ;;
@@ -205,7 +205,7 @@ function linuxHost({ mode = 'live', s3 = fakeS3(), emit, writer, pages = async (
     emit: emit ?? (event => { if (bus.down) throw new Error('bb-emit --strict refused the event:\nNATS 127.0.0.1:4222 refused the connection'); events.push(event); }),
     pages: pages ?? undefined, adbWaitMs: 300, lockWaitMs, inventoryOf: () => qaServers,
   });
-  ctx.launchSmoke = async () => ({ status: 'passed' });
+  ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch?.(); return { status: 'passed' }; };
   const phone = {
     install: text => writeFileSync(join(state, 'apps', `${text.split(' ')[0]}.apk`), text),
     installed: () => { try { return readFileSync(join(state, 'apps', `${pkg}.apk`), 'utf8'); } catch { return null; } },
@@ -759,7 +759,7 @@ test('CONFIRMED: the same bytes are already on the S26 (from the link or Quickdr
     await androidPass(host.ctx);
     assert.doesNotMatch(host.phone.calls(), /\binstall -r\b/);
     assert.equal(host.s3.requests.filter(request => request.key.endsWith('.apk')).length, 0, 'nothing downloaded');
-    assert.equal(host.lines(/^HUB_CATCHUP_CONFIRMED /).length, 1);
+    assert.equal(host.lines(/^HUB_CATCHUP_CONFIRMED /).length, 1, JSON.stringify(host.lines(/HUB_CATCHUP/)));
     assert.deepEqual([latestOf(host.s3).android.device.status, latestOf(host.s3).android.device.by], ['installed', 'manual']);
     assert.equal(host.events[0].data.deliveries[0].by, 'manual');
   } finally { host.cleanup(); }

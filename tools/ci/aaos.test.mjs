@@ -418,7 +418,7 @@ test('delayed catch-up uses AAOS lock/server/user and QA never installs the AAOS
   const events = [], locks = [];
   const ctx = linuxContext({ env: f.env, home: f.root, devices: deviceSource(), settings: settingsFrom(p), fetchImpl: noLatest, writer: { putJson() {} }, log() {}, emit: e => events.push(e), pages() {}, adbWaitMs: 1, lockWaitMs: 5 });
   ctx.store = { latest: async () => latest, inflight: async () => null, url: () => block.url };
-  ctx.launchSmoke = async () => {};
+  ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch?.(); };
   ctx.fetchApk = async () => apk; ctx.checkApk = () => {};
   ctx.lock = async (name, fn) => { locks.push(name); return fn(); };
   ctx.record = async () => ({ changed: true });
@@ -642,7 +642,7 @@ function catchupFixture(t) {
   const policy = loadPolicy(f.policyPath).policy;
   writeMode('live', { env: f.env, home: f.root });
   const ctx = linuxContext({ env: f.env, home: f.root, devices: deviceSource(), settings: settingsFrom(policy), fetchImpl: noLatest, writer: { putJson() {} }, log() {}, emit() {}, pages() {}, adbWaitMs: 1, lockWaitMs: 200 });
-  ctx.launchSmoke = async () => {};
+  ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch?.(); };
   ctx.fetchApk = async () => apk; ctx.checkApk = () => {};
   ctx.record = async () => ({ changed: true });
   return { f, ctx, latest, block };
@@ -856,7 +856,7 @@ test('MOBI-101: scheduled settlement fences competing passes and manual recovery
   const atRecord = new Promise(resolve => { entered = resolve; });
   const gate = new Promise(resolve => { release = resolve; });
   ctx.record = async (facts, options) => { entered(); await gate; return record(ctx, facts, options); };
-  ctx.launchSmoke = async () => { smokes++; };
+  ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); smokes++; };
   const first = androidPass(ctx);
   await atRecord;
   const second = androidPass(ctx);
