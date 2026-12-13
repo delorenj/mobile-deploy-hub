@@ -31,6 +31,7 @@
 //
 // latest.json is the hub's contract (tools/ci/lib/latest.mjs parses, validates and updates it); the rules come from
 // tools/ci/policy.json at the code this runs; writes go through the hub's builds writer (tools/ci/lib/s3.mjs).
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -51,8 +52,9 @@ import { inventory } from '../device/inventory.mjs';
 import { awayHint, dedicatedPhones, foreignHolders, giveUsbBack, qaAdbEnv, reapIfFree, reapQaServer, takeUsb } from '../ci/lib/qa-phones.mjs';
 import { createS3, publishPages, writerCredentials } from '../ci/lib/s3.mjs';
 import { presign } from '../ci/lib/sigv4.mjs';
-import { hubOwnedTarget, signerMigrationGuidance } from '../ci/lib/signer-migration.mjs';
+import { signerMigrationGuidance } from '../ci/lib/signer-migration.mjs';
 import { catchupEvent, sendCatchupEvent } from './report.mjs';
+import { releasedProvenance } from './recovery-provenance.mjs';
 import { qaInstallUsers } from './qa-install-generation.mjs';
 import { createStore, downloadVerified } from './store.mjs';
 
@@ -476,11 +478,7 @@ function signerMismatch(item, state, label) {
 }
 
 // One app's build against the device the pass found: in place only, never over a newer build, always read back.
-// `label` and `user` carry the selected device's display name and Android user.
-// `owned` (a hub-owned emulator, hubOwnedTarget) turns a signer mismatch into a migration: watch mode says it would, live mode
-// uninstalls the differently signed package (every user, data included) under this batch's lock, then installs and reads back.
-// `confirm` (owned targets only) re-proves the emulator's identity (serial, pinned AVD, AAOS, foreground user) right before the migration removes anything.
-async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock = 'adb', port = 5037, owned = false, confirm = null } = {}) {
+async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock = 'adb', port = 5037 } = {}) {
   const { block } = item;
   const pkg = block.package;
   let installed;
@@ -494,11 +492,10 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock 
     if (plan.action === 'ahead') return outcome(item, 'android', 'ahead', { marker: 'HUB_CATCHUP_AHEAD', was: plan.was, reason: `${label} runs ${plan.was}, ahead of this build`, message: `${label} runs ${plan.was}; not touched` });
     const signature = signerState(ctx.adb, id, pkg, installed, item.app.android.signer_sha256, { lock, port, user });
     if (signature.state === 'unknown') return outcome(item, 'android', 'idle', { message: `${label} installed signer unknown (${signature.reason}); not touching it` });
-    if (signature.state === 'mismatch' && !owned) return signerMismatch(item, signature, label);
-    const migrating = signature.state === 'mismatch';
-    if (plan.action === 'conflict' && !migrating) throw stageError('install', `${label} has versionCode ${block.code} as ${installed.versionName}, not ${block.version}; something else installed that code`);
+    if (signature.state === 'mismatch') return signerMismatch(item, signature, label);
+    if (plan.action === 'conflict') throw stageError('install', `${label} has versionCode ${block.code} as ${installed.versionName}, not ${block.version}; something else installed that code`);
     let reinstall = false;
-    if (plan.action === 'compare-bytes' && !migrating && (user === null || signature.userBase !== null)) {
+    if (plan.action === 'compare-bytes' && (user === null || signature.userBase !== null)) {
       const base = user === null ? ctx.adb.baseApk(id, pkg, user) : signature.userBase;
       const onDevice = base === null ? null : ctx.adb.sha256(id, base);
       if (onDevice === block.sha256) {
@@ -510,8 +507,7 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock 
       }
       reinstall = true;
     }
-    const migration = migrating ? ` signed ${signature.metadata.installed_sha256.slice(0, 12)} (signer migration on a hub-owned emulator: uninstalled first, its app data with it)` : '';
-    const over = `${reinstall ? `${plan.was} (other bytes of the same code, replaced in place)` : plan.was}${migration}`;
+    const over = reinstall ? `${plan.was} (other bytes of the same code, replaced in place)` : plan.was;
     // adb install -r closes a running app: a kid playing (the app on top, the screen on) waits for the next pass.
     let playing = false;
     try { playing = typeof ctx.adb.inUse === 'function' && ctx.adb.inUse(id, pkg) === true; } catch { playing = false; }
@@ -526,21 +522,7 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock 
     if (androidPlan(current, block).action !== plan.action) return outcome(item, 'android', 'idle', { message: `${label} changed while the APK was prepared; next pass` });
     const currentSigner = signerState(ctx.adb, id, pkg, current, item.app.android.signer_sha256, { lock, port, user });
     if (currentSigner.state === 'unknown') return outcome(item, 'android', 'idle', { message: `${label} installed signer unknown (${currentSigner.reason}); not touching it` });
-    if (currentSigner.state === 'mismatch' && !owned) return signerMismatch(item, currentSigner, label);
-    if (currentSigner.state === 'mismatch') {
-      const { installed_sha256: was, installed_version_code: code } = currentSigner.metadata;
-      // The id was proven when the batch opened; an emulator restarted on the same port since then is another device.
-      let same = false;
-      try { same = typeof confirm === 'function' && await confirm() === true; } catch { same = false; }
-      if (!same) return outcome(item, 'android', 'idle', { message: `${label} could not be re-identified (serial, AVD, AAOS, user) just before the signer migration; nothing removed, next pass` });
-      ctx.log(`HUB_CATCHUP_SIGNER_MIGRATION ${item.app.slug} android on ${label}: uninstalling ${pkg} versionCode ${code} signed ${was} (not the policy signer ${item.app.android.signer_sha256}); a hub-owned emulator, so catch-up migrates it`);
-      try { ctx.adb.uninstall(id, pkg); } catch (error) { throw stageError('install', `signer migration: uninstall of ${pkg} failed: ${error.message}`); }
-      let left;
-      try { left = ctx.adb.installed(id, pkg); } catch (error) { throw stageError('install', `signer migration: ${label} did not answer after the uninstall: ${error.message}`); }
-      if (left) throw stageError('install', `signer migration: ${label} still has ${pkg} ${describe(left.versionName, left.versionCode)} after the uninstall`);
-    } else if (migrating) {
-      return outcome(item, 'android', 'idle', { message: `${label} changed while the APK was prepared; next pass` });
-    }
+    if (currentSigner.state === 'mismatch') return signerMismatch(item, currentSigner, label);
     try { ctx.adb.install(id, apk, user); } catch (error) { throw stageError('install', error.message); }
     const after = ctx.adb.installed(id, pkg);
     if (!after || after.versionCode !== block.code || after.versionName !== block.version) throw stageError('verify', `readback: ${label} reports ${after ? describe(after.versionName, after.versionCode) : 'no package'}, expected ${describe(block.version, block.code)}`);
@@ -653,9 +635,19 @@ async function androidBatch(ctx, work, { lock, label, open }) {
       // regardless of the requested wait budget; the install path also checks after artifact preparation.
       const found = [];
       for (const item of work) {
-        const again = await notInFlight(ctx, [item], 'android');
-        errors += again.errors;
-        if (again.work.length > 0) found.push(await androidApp(side.ctx, item, side.id, side));
+        const result = await ctx.lock(`s3-${item.app.slug}`, async () => {
+          const latest = await ctx.store.latest(item.app.slug, { fresh: true });
+          if (!latest || latestProblems(latest, item.app.slug, ctx.settings.publicRoot, item.app).length ||
+              JSON.stringify(latest.android) !== JSON.stringify(item.block) || latest.android.device.status !== 'pending') {
+            ctx.log(`HUB_CATCHUP_IDLE ${item.app.slug} android: pointer or device state changed while queued; next pass`);
+            return null;
+          }
+          const fresh = { ...item, latest, block: latest.android };
+          const again = await notInFlight(ctx, [fresh], 'android');
+          errors += again.errors;
+          return again.work.length ? androidApp(side.ctx, fresh, side.id, side) : null;
+        }, { timeoutMs: 120_000, pollMs: 250 });
+        if (result) found.push(result);
       }
       return found;
     }, options);
@@ -669,38 +661,10 @@ async function androidBatch(ctx, work, { lock, label, open }) {
   return { errors, results };
 }
 
-// MOBI-62: a signer-mismatch on a hub-owned emulator is not left for an operator. A record settled as signer-mismatch
-// (by a hub before the migration, or one that found the signer again) goes back to pending through `retry`, the same
-// path the operator guidance ends with, so this pass migrates it under the target's lock with the usual failure budget.
-async function requeueOwnedMismatches(ctx) {
-  let errors = 0;
-  for (const app of ctx.settings.apps) {
-    const resource = app.android?.target;
-    const target = resource ? ctx.devices?.android_targets?.[resource] : null;
-    if (!target || !hubOwnedTarget(target)) continue;
-    let latest;
-    try { latest = await ctx.store.latest(app.slug); } catch { continue; } // readApps reports an unreadable latest.json
-    const seen = latest?.android;
-    if (seen?.device?.status !== 'signer-mismatch') continue;
-    if (ctx.mode !== 'live') { ctx.log(`HUB_CATCHUP_SIGNER_MIGRATION ${app.slug} android on the ${target.name}: signer-mismatch on a hub-owned emulator; live would put it back to pending and migrate it`); continue; }
-    try {
-      // Only the mismatch seen here: under the S3 lock retry re-reads, and anything else (another pass already requeued it, a
-      // new release, a counted failure) is left exactly as it is.
-      const moved = await retry(ctx, app.slug, 'android', { expect: { status: 'signer-mismatch', key: seen.key, sha256: seen.sha256 } });
-      if (moved === null) continue;
-      ctx.log(`HUB_CATCHUP_SIGNER_MIGRATION ${app.slug} android on the ${target.name}: signer-mismatch on a hub-owned emulator, back to pending for migration`);
-    } catch (error) {
-      errors += 1;
-      ctx.log(`HUB_CATCHUP_ERROR ${app.slug} android: signer-mismatch on the hub-owned ${target.name} not requeued (${oneLine(error)})`);
-    }
-  }
-  return errors;
-}
-
+// The failed block stays settled until an explicit, bound recovery or operator retry.
 export async function androidPass(ctx) {
-  const requeueErrors = await requeueOwnedMismatches(ctx);
   const { work: listed, quiet, errors: readErrors, resend, unreadable } = await readApps(ctx, 'android');
-  let errors = readErrors + requeueErrors;
+  let errors = readErrors;
   for (const { app, platform } of resend) if (!await resendEvent(ctx, app, platform)) errors += 1;
   const held = await notInFlight(ctx, listed, 'android');
   const { work } = held;
@@ -739,9 +703,7 @@ export async function androidPass(ctx) {
         const adb = ctx.targetAdb(target);
         const routed = { ...target, resource };
         const id = await ctx.targetFind(routed, adb);
-        const owned = hubOwnedTarget(target);
-        const confirm = owned ? async () => (await ctx.targetFind(routed, adb)) === id : null;
-        return { ctx: { ...ctx, adb, devices: { ...ctx.devices, android: routed } }, id, label, user: target.user ?? null, lock: resource, port: target.adb_port, owned, confirm };
+        return { ctx: { ...ctx, adb, devices: { ...ctx.devices, android: routed } }, id, label, user: target.user ?? null, lock: resource, port: target.adb_port };
       },
     });
     errors += done.errors;
@@ -1004,7 +966,17 @@ async function qaPhonePass(ctx, phone) {
           return null;
         }
         const found = [];
-        for (const item of work) found.push(await qaApp(ctx, phone, adb, item, id));
+        for (const item of work) {
+          const result = await ctx.lock(`s3-${item.app.slug}`, async () => {
+            const latest = await ctx.store.latest(item.app.slug, { fresh: true });
+            if (!latest || latestProblems(latest, item.app.slug, ctx.settings.publicRoot, item.app).length || JSON.stringify(latest.android) !== JSON.stringify(item.block)) return null;
+            const fresh = { ...item, latest, block: latest.android };
+            const again = await notInFlight(ctx, [fresh], 'android');
+            if (again.errors) { errors += again.errors; return null; }
+            return again.work.length ? qaApp(ctx, phone, adb, fresh, id) : null;
+          }, { timeoutMs: 120_000, pollMs: 250 });
+          if (result) found.push(result);
+        }
         return found;
       } finally {
         ctx.qaReap(phone);
@@ -1187,6 +1159,77 @@ export async function iosPass(ctx) {
   const fine = results.filter(result => result.kind === 'quiet');
   if (fine.length > 0 && fine.length === results.length) ctx.log(`HUB_CATCHUP_IDLE ios ${ctx.mode}: nothing pending (${fine.map(result => `${result.slug} ${describe(result.version, result.build)} on the iPad`).join(', ')})`);
   return { errors, results };
+}
+
+// Verify an already installed exact Android build. It never enqueues pending work or invokes install.
+export async function recoverAndroid(ctx, request, provenance) {
+  const fields = ['slug', 'repo', 'version', 'code', 'key', 'sha256', 'bytes', 'signer_sha256', 'commit', 'run_id', 'attempt', 'target', 'serial', 'port', 'user'];
+  if (!request || typeof request !== 'object' || Array.isArray(request) || Object.keys(request).sort().join(',') !== [...fields].sort().join(',')) throw new Error('recovery: request fields are not exact');
+  const r = request;
+  if (!slugPattern.test(r.slug) || !/^[\w.-]+\/[\w.-]+$/.test(r.repo) || !semver.test(r.version) || !Number.isSafeInteger(r.code) || r.code < 1 || r.key !== apkKey(r.slug, r.version, r.code) || !sha256Pattern.test(r.sha256) || !sha256Pattern.test(r.signer_sha256) || !Number.isSafeInteger(r.bytes) || r.bytes < 1 || !/^[0-9a-f]{40}$/.test(r.commit) || !/^\d{1,20}$/.test(r.run_id) || !Number.isSafeInteger(r.attempt) || r.attempt < 1 || !/^(adb|res-[a-z0-9-]+)$/.test(r.target) || !/^[A-Za-z0-9_.:-]+$/.test(r.serial) || !Number.isSafeInteger(r.port) || r.port < 1 || r.port > 65535 || !Number.isSafeInteger(r.user) || r.user < 0) throw new Error('recovery: malformed identity');
+  const app = appOf(ctx, r.slug);
+  if (!app?.android || app.repo !== r.repo || lockOf('android', app) !== r.target || app.android.signer_sha256 !== r.signer_sha256) throw new Error('recovery: request differs from policy');
+  const target = r.target === 'adb' ? ctx.devices.android : ctx.devices.android_targets?.[r.target];
+  const port = r.target === 'adb' ? Number(ctx.env.ANDROID_ADB_SERVER_PORT || 5037) : target?.adb_port;
+  if (!target || target.serial !== r.serial || port !== r.port || (r.target !== 'adb' && target.user !== r.user)) throw new Error('recovery: target differs from declaration');
+  if (!provenance?.tag || !provenance?.commit || !provenance?.modules) throw new Error('recovery: released parser proof required');
+  const id = createHash('sha256').update(JSON.stringify(fields.map(key => r[key]))).digest('hex');
+  const receiptFile = join(ctx.home, '.local/state/mobile-deploy-hub/recovery', `${id}.json`);
+  const delivery = { repo: r.repo, run: r.run_id, version: r.version };
+  return ctx.lock(r.target, () => ctx.lock(`s3-${r.slug}`, async () => {
+    const latest = await ctx.store.latest(r.slug, { fresh: true });
+    if (!latest || latestProblems(latest, r.slug, ctx.settings.publicRoot, app).length) throw new Error('recovery: pointer unavailable or invalid');
+    const b = latest.android;
+    if (!b || b.package !== app.android.package || b.version !== r.version || b.code !== r.code || b.key !== r.key || b.sha256 !== r.sha256 || b.bytes !== r.bytes || b.signer_sha256 !== r.signer_sha256 || b.commit !== r.commit || b.run.repo !== r.repo || b.run.id !== r.run_id || b.run.attempt !== r.attempt) throw new Error('recovery: bound pointer changed');
+    if (!['failed', 'installed'].includes(b.device.status)) throw new Error('recovery: device state is not failed or already recovered');
+    if (b.device.event_pending) throw new Error('recovery: an earlier device event is unsent');
+    const inflight = await ctx.store.inflight(r.slug);
+    if (inflightHolds(inflight, b, ctx.now(), 'android')) throw new Error('recovery: deploy in flight');
+    let prior = null;
+    try { prior = JSON.parse(readFileSync(receiptFile, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (prior && (prior.id !== id || JSON.stringify(prior.request) !== JSON.stringify(r))) throw new Error('recovery: invalid existing receipt');
+    if (prior?.result === 'smoke-started') throw new Error('recovery: smoke outcome unknown; manual reconciliation required');
+    if (b.device.status === 'installed' && (prior?.result !== 'verified' || b.device.by !== 'manual')) throw new Error('recovery: installed state has no matching recovery receipt');
+    const adb = r.target === 'adb' ? ctx.adb : ctx.targetAdb(target);
+    const discover = r.target === 'adb' ? () => ctx.findPhone() : () => ctx.targetFind({ ...target, resource: r.target }, adb);
+    const device = await discover();
+    if (r.target !== 'adb' && device !== r.serial) throw new Error('recovery: target identity changed');
+    if (r.target === 'adb' && (adb.currentUser(device) !== r.user || r.port !== 5037)) throw new Error('recovery: wrong foreground user or ADB server');
+    const apk = await ctx.fetchApk(r.slug, b);
+    if (statSync(apk).size !== b.bytes || await sha256File(apk) !== b.sha256) throw new Error('recovery: artifact bytes differ');
+    ctx.checkApk(apk, b, app);
+    const readback = () => {
+      const installed = adb.installed(device, b.package);
+      if (!installed || installed.versionName !== b.version || installed.versionCode !== b.code) throw new Error('recovery: installed version differs');
+      const base = adb.baseApk(device, b.package, r.user);
+      if (!base || adb.sha256(device, base) !== b.sha256 || adb.installedSigner(device, b.package, r.user) !== b.signer_sha256) throw new Error('recovery: installed bytes or signer differ');
+      return { package: b.package, version: b.version, code: b.code, sha256: b.sha256, signer_sha256: b.signer_sha256, user: r.user, base };
+    };
+    const before = readback();
+    if (prior?.result === 'verified') {
+      if (JSON.stringify(before) !== JSON.stringify(prior.readback)) throw new Error('recovery: receipt readback changed');
+      if (b.device.status === 'failed') {
+        const { doc, updated } = updateDevice(latest, 'android', { version: b.version, code: b.code }, { status: 'installed', since: stamp(ctx.now()), by: 'manual', reason: null });
+        if (!updated) throw new Error('recovery: receipt compare-and-set refused');
+        await ctx.store.writeLatest(r.slug, doc);
+      }
+      return { ...prior, reconciled: true };
+    }
+    if (prior) throw new Error('recovery: unknown receipt state');
+    if (adb.inUse(device, b.package)) throw new Error('recovery: app in use');
+    writeAtomic(receiptFile, `${JSON.stringify({ schema: 1, id, request: r, provenance, result: 'smoke-started', readback: before, started_at: ctx.now().toISOString() }, null, 2)}\n`);
+    await (ctx.launchSmoke ?? launchSmoke)({ adb, id: device, pkg: b.package, user: r.user });
+    if ((await discover()) !== device) throw new Error('recovery: target changed during smoke');
+    const after = readback();
+    if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error('recovery: installed generation changed during smoke');
+    const receipt = { schema: 1, id, request: r, provenance, result: 'verified', readback: after, verified_at: ctx.now().toISOString(), original_run_preserved: true, play: 'unchanged; inspect original run separately' };
+    writeAtomic(receiptFile, `${JSON.stringify(receipt, null, 2)}\n`);
+    const { doc, updated } = updateDevice(latest, 'android', { version: b.version, code: b.code }, { status: 'installed', since: stamp(ctx.now()), by: 'manual', reason: null });
+    if (!updated) throw new Error('recovery: receipt compare-and-set refused');
+    await ctx.store.writeLatest(r.slug, doc);
+    ctx.log(`HUB_RECOVERY_VERIFIED ${r.slug} ${r.version} (${r.code}) receipt=${receiptFile} hub=${provenance.tag} commit=${provenance.commit}`);
+    return receipt;
+  }, { timeoutMs: 120_000, pollMs: 250 }), { timeoutMs: ctx.lockWaitMs ?? ctx.settings.pendingWaitMs, pollMs: 100, delivery });
 }
 
 // ---------------------------------------------------------------------------------------------------- record (big-chungus)
@@ -1709,6 +1752,18 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   if (command === 'ios') {
     requireHost('darwin', command);
     return (await iosPass(macContext({ env }))).errors > 0 ? 1 : 0;
+  }
+  if (command === 'recover-android') {
+    requireHost('linux', command);
+    if (rest.length !== 1) throw new Error('usage: catchup.mjs recover-android <request.json>');
+    const overrides = ['HUB_DEVICES', 'HUB_LOCK_DIR', 'HUB_ADB', 'ANDROID_ADB_SERVER_PORT', 'ANDROID_ADB_SERVER_ADDRESS', 'ADB_SERVER_SOCKET', 'ANDROID_SERIAL', 'HUB_STAGING'];
+    if (process.execArgv.length || overrides.some(key => env[key])) throw new Error('recovery: runtime or device overrides are forbidden');
+    const provenance = releasedProvenance({ home });
+    console.log(`HUB_RECOVERY_PROVENANCE ${JSON.stringify(provenance)}`);
+    const request = JSON.parse(readFileSync(rest[0], 'utf8'));
+    const receipt = await recoverAndroid(linuxContext({ env }), request, provenance);
+    console.log(`HUB_RECOVERY_RECEIPT ${JSON.stringify(receipt)}`);
+    return 0;
   }
   if (command === 'record') {
     requireHost('linux', command);

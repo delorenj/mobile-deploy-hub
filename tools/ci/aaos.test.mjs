@@ -25,7 +25,7 @@ import { targetOf } from './lib/announce.mjs';
 import { checkApp } from '../conformance.mjs';
 import { androidPreflightTarget } from '../deploy.mjs';
 import { seed } from '../registry/seed.mjs';
-import { androidPass, latestProblems, linuxContext, qaPass, settingsFrom, writeMode } from '../catchup/catchup.mjs';
+import { androidPass, latestProblems, linuxContext, qaPass, recoverAndroid, settingsFrom, writeMode } from '../catchup/catchup.mjs';
 import { parseConfig } from './lib/config.mjs';
 import { parseAndroidUser } from './lib/adb.mjs';
 import { targetIdentityMismatch } from './lib/target-refusal.mjs';
@@ -689,15 +689,9 @@ test('MOBI-62: a foreign global package on user 0 of the hub-owned AAOS emulator
   ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
   ctx.store = { latest: async () => latest, inflight: async () => null, url: () => block.url };
   const done = await androidPass(ctx);
-  assert.deepEqual([done.errors, done.results[0].kind], [0, 'installed'], JSON.stringify(done.results[0]));
-  assert.match(done.results[0].message, /signer migration on a hub-owned emulator/);
-  const calls = f.calls().map(call => call.args.join(' '));
-  const uninstalls = calls.filter(call => /\buninstall\b/.test(call));
-  assert.deepEqual(uninstalls, [`-s emulator-5554 uninstall ${pkg}`]);
-  const at = calls.indexOf(uninstalls[0]);
-  assert.ok(calls.slice(0, at).filter(call => call === '-s emulator-5554 emu avd name').length >= 2, 'the AVD is proven when the batch opens and again just before the removal');
-  assert.match(calls.slice(at + 1).join('\n'), /-s emulator-5554 install -r --user 10 /);
-  assert.ok(f.calls().every(call => call.port === '5045'));
+  assert.deepEqual([done.errors, done.results[0].kind], [1, 'signer-mismatch']);
+  assert.doesNotMatch(f.calls().map(call => call.args.join(' ')).join('\n'), /\buninstall\b|\binstall\b/);
+  assert.equal(json(join(f.root, 'installed.apk')).versionCode, 12);
 });
 
 const newDeploy = () => ({ version: '0.2.12', run: 'new-deploy', started_at: new Date().toISOString(), platforms: ['android'] });
@@ -722,7 +716,7 @@ test('catch-up rechecks target inflight under its lock after a different device 
     const done = await androidPass(ctx);
     assert.equal(done.errors, 0);
     assert.equal(publishing, true);
-    assert.deepEqual(locks, ['adb', resource]);
+    assert.deepEqual(locks, ['adb', 's3-tower-of-lost-things', resource, 's3-holocene-auto']);
     assert.ok(reads.some(read => read.slug === candidate.slug && !read.publishing));
     assert.ok(reads.some(read => read.slug === candidate.slug && read.publishing && read.locked), 'fresh inflight read holds the AAOS Resource');
     assert.ok(!done.results.some(result => result.slug === candidate.slug && result.kind === 'installed'));
@@ -755,7 +749,7 @@ for (const unreadable of [false, true]) {
   });
 }
 
-test('MOBI-101 diagnostic: queued catch-up can install a stale pointer after a competing writer', async t => {
+test('MOBI-101: queued catch-up refuses a pointer moved by a competing writer', async t => {
   const { f, ctx, latest, block } = catchupFixture(t);
   ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
   let current = structuredClone(latest);
@@ -780,10 +774,76 @@ test('MOBI-101 diagnostic: queued catch-up can install a stale pointer after a c
     assert.deepEqual(latestProblems(current, candidate.slug, ctx.settings.publicRoot, ctx.settings.apps[0]), []);
     releaseLease(resource, held.lease_id, { env: f.env });
     const done = await pass;
-    assert.equal(done.results[0].kind, 'installed');
-    assert.equal(json(join(f.root, 'installed.apk')).versionCode, 13);
-    assert.ok(f.calls().some(call => call.args.includes('install')));
+    assert.deepEqual(done.results, []);
+    assert.equal(json(join(f.root, 'installed.apk')).versionCode, 12);
+    assert.ok(!f.calls().some(call => call.args.includes('install')));
   } finally { releaseLease(resource, held.lease_id, { env: f.env }); if (pass) await pass; }
+});
+
+test('MOBI-101: verify-only recovery survives an unknown write outcome without double dispatch', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t);
+  f.install(13, '0.2.11');
+  latest.android.device = { ...latest.android.device, status: 'failed', reason: 'original smoke failed' };
+  let current = structuredClone(latest), writes = 0, smokes = 0;
+  ctx.store = { latest: async () => structuredClone(current), inflight: async () => null, writeLatest: async (_slug, doc) => { current = structuredClone(doc); writes++; throw new Error('reply lost after write'); } };
+  ctx.launchSmoke = async () => { smokes++; };
+  const r = { slug: candidate.slug, repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: signer, commit: block.commit, run_id: block.run.id, attempt: block.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
+  const proof = { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} };
+  await assert.rejects(recoverAndroid(ctx, r, proof), /reply lost/);
+  assert.equal(current.android.device.status, 'installed');
+  const again = await recoverAndroid(ctx, r, proof);
+  assert.equal(again.reconciled, true);
+  assert.equal(writes, 1); assert.equal(smokes, 1);
+  assert.ok(!f.calls().some(call => call.args.includes('install') || call.args.includes('uninstall')));
+});
+
+test('MOBI-101: recovery refuses every changed binding and unproved device generation', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t);
+  f.install(13, '0.2.11');
+  latest.android.device = { ...latest.android.device, status: 'failed', reason: 'original smoke failed' };
+  let current = structuredClone(latest), writes = 0, smokes = 0;
+  ctx.store = { latest: async () => structuredClone(current), inflight: async () => null, writeLatest: async () => { writes++; } };
+  ctx.launchSmoke = async () => { smokes++; };
+  const r = { slug: candidate.slug, repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: signer, commit: block.commit, run_id: block.run.id, attempt: block.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
+  const proof = { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} };
+  for (const patch of [{ repo: 'other/repo' }, { version: '0.2.12' }, { code: 14 }, { key: 'x/0.2.11/x.apk' }, { sha256: 'f'.repeat(64) }, { run_id: '999' }, { attempt: 2 }, { target: 'adb' }, { serial: 'emulator-5556' }, { port: 5046 }, { user: 0 }, { signer_sha256: 'f'.repeat(64) }, { commit: 'f'.repeat(40) }, { bytes: 99 }]) {
+    await assert.rejects(recoverAndroid(ctx, { ...r, ...patch }, proof));
+  }
+  f.put(join(f.root, 'wrong-readback-bytes'), '');
+  await assert.rejects(recoverAndroid(ctx, r, proof), /bytes or signer differ/);
+  assert.equal(writes, 0); assert.equal(smokes, 0);
+  assert.ok(!f.calls().some(call => call.args.includes('install') || call.args.includes('uninstall')));
+});
+
+test('MOBI-101: unknown smoke outcome refuses a second launch after restart', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t);
+  f.install(13, '0.2.11');
+  latest.android.device = { ...latest.android.device, status: 'failed', reason: 'original smoke failed' };
+  let writes = 0, smokes = 0;
+  ctx.store = { latest: async () => structuredClone(latest), inflight: async () => null, writeLatest: async () => { writes++; } };
+  ctx.launchSmoke = async () => { smokes++; throw new Error('smoke timeout'); };
+  const r = { slug: candidate.slug, repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: signer, commit: block.commit, run_id: block.run.id, attempt: block.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
+  const proof = { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} };
+  await assert.rejects(recoverAndroid(ctx, r, proof), /smoke timeout/);
+  await assert.rejects(recoverAndroid(ctx, r, proof), /outcome unknown/);
+  assert.equal(smokes, 1); assert.equal(writes, 0);
+  assert.ok(!f.calls().some(call => call.args.includes('install') || call.args.includes('uninstall')));
+});
+
+test('MOBI-101: scheduled pass competing with recovery cannot deliver or overwrite a failed block', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t);
+  f.install(13, '0.2.11');
+  latest.android.device = { ...latest.android.device, status: 'failed', reason: 'original smoke failed' };
+  let current = structuredClone(latest), writes = 0, smokes = 0;
+  ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
+  ctx.store = { latest: async () => structuredClone(current), inflight: async () => null, writeLatest: async (_slug, doc) => { current = structuredClone(doc); writes++; }, url: () => block.url };
+  ctx.launchSmoke = async () => { smokes++; await new Promise(done => setTimeout(done, 100)); };
+  const r = { slug: candidate.slug, repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: signer, commit: block.commit, run_id: block.run.id, attempt: block.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
+  const proof = { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} };
+  const [receipt, pass] = await Promise.all([recoverAndroid(ctx, r, proof), androidPass(ctx)]);
+  assert.equal(receipt.result, 'verified'); assert.deepEqual(pass.results, []);
+  assert.equal(current.android.device.status, 'installed'); assert.equal(writes, 1); assert.equal(smokes, 1);
+  assert.ok(!f.calls().some(call => call.args.includes('install') || call.args.includes('uninstall')));
 });
 
 test('off-thread gather carries declared target servers as separate observations without starting one', async t => {
