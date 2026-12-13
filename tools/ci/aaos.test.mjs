@@ -127,6 +127,7 @@ if(a.join(' ')==='am get-current-user'){if(existsSync(r+'/user-error'))process.e
 if(a[0]==='getprop'){if(a[1]==='ro.product.model'&&existsSync(r+'/model-error'))process.exit(42);console.log(a[1]==='ro.product.model'?(existsSync(r+'/identity-output')?readFileSync(r+'/identity-output','utf8'):existsSync(r+'/blank-model')?'':existsSync(r+'/malformed-model')?'error: device offline':existsSync(r+'/wrong-model')?'Other_Model':process.env.FIXTURE_PHONE?'SM-S948U':'Fixture AAOS'):(process.env.FIXTURE_PHONE?'R5GL43A7PCH':'emulator-5554'));process.exit(0);}
 if(a[0]==='dumpsys'&&a[1]==='package'){if(existsSync(r+'/installed.apk')){const p=JSON.parse(readFileSync(r+'/installed.apk'));console.log(\`Packages:\\n  Package [\${p.package}] (1):\\n    versionCode=\${p.versionCode}\\n    versionName=\${p.versionName}\\n\`);}process.exit(0);}
 if(a[0]==='pm'&&a[1]==='path'){if(a[2]!=='--user'||!['10','0'].includes(a[3])||a[4]!=='${pkg}')throw Error('wrong user/package query');if(a[3]==='10'&&existsSync(r+'/unreadable-user-path'))process.exit(42);if(a[3]==='10'&&(existsSync(r+'/missing-user')||existsSync(r+'/persistent-missing-user')||existsSync(r+'/foreign-global')))process.exit(0);console.log('package:/data/app/fixture/base.apk');process.exit(0);}
+if(a[0]==='stat'){console.log('1:2:3:2026-12-12:2026-12-12'+(existsSync(r+'/changed-generation')?'-changed':''));process.exit(0);}
 if(a[0]==='sha256sum'){if(!a[1])throw Error('null APK path');console.log(existsSync(r+'/wrong-readback-bytes')?'f'.repeat(64):createHash('sha256').update(readFileSync(r+'/installed.apk')).digest('hex'));process.exit(0);}
 if(a[0]==='dumpsys'||a[0].startsWith('dumpsys '))process.exit(0);
 throw Error('unknown '+a.join(' '));`);
@@ -795,6 +796,21 @@ test('MOBI-101: verify-only recovery survives an unknown write outcome without d
   assert.equal(again.reconciled, true);
   assert.equal(writes, 1); assert.equal(smokes, 1);
   assert.ok(!f.calls().some(call => call.args.includes('install') || call.args.includes('uninstall')));
+});
+
+test('MOBI-101: verified recovery refuses a replaced device generation after uncertain settlement', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t);
+  f.install(13, '0.2.11');
+  latest.android.device = { ...latest.android.device, status: 'failed', reason: 'original smoke failed' };
+  let writes = 0, smokes = 0;
+  ctx.store = { latest: async () => structuredClone(latest), inflight: async () => null, writeLatest: async () => { writes++; throw new Error('write unavailable'); } };
+  ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); smokes++; };
+  const r = { slug: candidate.slug, repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: signer, commit: block.commit, run_id: block.run.id, attempt: block.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
+  const proof = { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} };
+  await assert.rejects(recoverAndroid(ctx, r, proof), /write unavailable/);
+  f.put(join(f.root, 'changed-generation'), '');
+  await assert.rejects(recoverAndroid(ctx, r, proof), /receipt readback changed/);
+  assert.equal(smokes, 1); assert.equal(writes, 1);
 });
 
 test('MOBI-101: recovery refuses every changed binding and unproved device generation', async t => {

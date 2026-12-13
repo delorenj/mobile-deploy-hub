@@ -1275,7 +1275,9 @@ export async function recoverAndroid(ctx, request, provenance) {
       if (!installed || installed.versionName !== b.version || installed.versionCode !== b.code) throw new Error('recovery: installed version differs');
       const base = adb.baseApk(device, b.package, r.user);
       if (!base || adb.sha256(device, base) !== b.sha256 || adb.installedSigner(device, b.package, r.user) !== b.signer_sha256) throw new Error('recovery: installed bytes or signer differ');
-      return { package: b.package, version: b.version, code: b.code, sha256: b.sha256, signer_sha256: b.signer_sha256, user: r.user, base };
+      const generation = adb.smokeCall(device, ['shell', 'stat', '-c', '%d:%i:%s:%y:%z', base], smokeOperationMs).trim();
+      if (!/^\d+:\d+:\d+:.+:.+$/.test(generation)) throw new Error('recovery: installed generation unavailable');
+      return { package: b.package, version: b.version, code: b.code, sha256: b.sha256, signer_sha256: b.signer_sha256, user: r.user, base, generation };
     };
     const before = readback();
     if (prior?.result === 'verified') {

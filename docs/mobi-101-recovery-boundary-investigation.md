@@ -1,6 +1,6 @@
 # MOBI-101 recovery candidate and boundary evidence
 
-Status: candidate for independent review, not released or authorized for live use. Baseline: v1.2.97 (`73762096b4e195817bf3275c025ac4663e3a532b`). No live device, retry, pointer, workflow, release, schedule, host install or board mutation was performed.
+Status: **incomplete WIP; do not review, release or use live.** Baseline: v1.2.97 (`73762096b4e195817bf3275c025ac4663e3a532b`). The Node 24.15.0 focused catch-up/AAOS run at dd3b969 had 143 passes and 5 failures: the scheduled intent currently treats known smoke crashes and failed install/readback as unknown, regressing failure and crash settlement. Scheduled/manual reconciliation, generation fencing for scheduled and dedicated QA paths, and actual process-restart/competing-consumer acceptance are not complete. No full gate was run on this WIP. No live device, retry, pointer, workflow, release, schedule, host install or board mutation was performed.
 
 ## The race and shared boundary
 
