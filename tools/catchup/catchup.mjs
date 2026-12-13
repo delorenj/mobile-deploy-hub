@@ -506,6 +506,36 @@ function readRecovery(path) {
     return value;
   } catch (error) { if (error.code !== 'ENOENT') throw error; return null; }
 }
+function validTransaction(ctx, journal, slug, target) {
+  const obj = x => x && typeof x === 'object' && !Array.isArray(x);
+  const app = appOf(ctx, slug), sha = x => typeof x === 'string' && /^[a-f0-9]{64}$/.test(x);
+  const qa = journal.result.startsWith('qa-');
+  if (qa) {
+    const b = journal.binding, phone = ctx.qaPhones().phones.find(p => p.lock === target);
+    if (journal.origin !== 'qa' || !obj(b) || !phone || b.target !== target || b.slug !== slug || b.repo !== app.repo || b.serial !== phone.serial || b.port !== phone.port || JSON.stringify(b.users) !== JSON.stringify(phone.users) || journal.id !== createHash('sha256').update(JSON.stringify(b)).digest('hex') || !obj(journal.installs) || !obj(journal.smokes) || !sha(b.sha256) || !sha(b.signer_sha256) || b.signer_sha256 !== app.android.signer_sha256 || !Number.isSafeInteger(b.code) || b.code < 1 || !Number.isSafeInteger(b.bytes) || b.bytes < 1 || b.key !== apkKey(slug, b.version, b.code) || !semver.test(b.version ?? '') || !/^[a-f0-9]{40}$/.test(b.commit ?? '') || !obj(b.run) || b.run.repo !== b.repo || !/^\d{1,20}$/.test(String(b.run.id ?? '')) || !Number.isSafeInteger(b.run.attempt) || b.run.attempt < 1) return false;
+    if (Object.entries(journal.smokes).some(([user, state]) => !phone.users.includes(Number(user)) || !/^\d+$/.test(user) || !['started', 'verified', 'crashed'].includes(state))) return false;
+    if (Object.entries(journal.installs).some(([user, state]) => !phone.users.includes(Number(user)) || !/^\d+$/.test(user) || !['started', 'observed', 'refused'].includes(state))) return false;
+    if (journal.result === 'qa-verified' && (!Array.isArray(journal.proof_generation) || !Object.values(journal.smokes).includes('verified'))) return false;
+    if (journal.result === 'qa-failed' && !obj(journal.terminal_failure)) return false;
+    if (journal.event !== undefined && journal.event !== null && !['started', 'sent'].includes(journal.event)) return false;
+    return true;
+  }
+  if (journal.origin === 'qa') return false;
+  const r = journal.request, device = target === 'adb' ? ctx.devices.android : ctx.devices.android_targets?.[target];
+  if (!obj(r) || Object.keys(r).sort().join() !== [...recoveryFields].sort().join() || r.target !== target || r.slug !== slug || r.repo !== app.repo || r.signer_sha256 !== app.android.signer_sha256 || !device || r.serial !== device.serial || (target !== 'adb' && (r.port !== device.adb_port || r.user !== device.user)) || !Number.isSafeInteger(r.port) || r.port < 1 || r.port > 65535 || !Number.isSafeInteger(r.user) || r.user < 0 || !semver.test(r.version ?? '') || !Number.isSafeInteger(r.code) || r.code < 1 || r.key !== apkKey(slug, r.version, r.code) || !sha(r.sha256) || !sha(r.signer_sha256) || !Number.isSafeInteger(r.bytes) || r.bytes < 1 || !/^[a-f0-9]{40}$/.test(r.commit ?? '') || typeof r.run_id !== 'string' || !/^\d{1,20}$/.test(r.run_id) || !Number.isSafeInteger(r.attempt) || r.attempt < 1 || journal.id !== recoveryId(r)) return false;
+  const scheduled = journal.result.startsWith('scheduled-');
+  const block = journal.observed_block;
+  if (scheduled && (journal.origin !== 'scheduled' || !obj(block) || block.package !== app.android.package || block.version !== r.version || block.code !== r.code || block.key !== r.key || block.sha256 !== r.sha256 || block.bytes !== r.bytes || block.signer_sha256 !== r.signer_sha256 || block.commit !== r.commit || block.run?.repo !== r.repo || String(block.run?.id) !== r.run_id || block.run?.attempt !== r.attempt)) return false;
+  if (!scheduled && journal.origin !== undefined) return false;
+  const rb = journal.readback;
+  if (['verified', 'scheduled-verified'].includes(journal.result) && (!obj(rb) || rb.package !== app.android.package || rb.version !== r.version || rb.code !== r.code || rb.sha256 !== r.sha256 || rb.signer_sha256 !== r.signer_sha256 || rb.user !== r.user || typeof rb.base !== 'string' || !/^\/.*\/base\.apk$/.test(rb.base) || typeof rb.generation !== 'string' || !/^\d+:\d+:\d+:.+:.+$/.test(rb.generation))) return false;
+  if (journal.result === 'verified' && (!obj(journal.provenance) || typeof journal.provenance.tag !== 'string' || typeof journal.provenance.commit !== 'string' || !obj(journal.provenance.modules) || !obj(journal.failed_block) || journal.failed_block.package !== app.android.package || journal.failed_block.version !== r.version || journal.failed_block.code !== r.code || journal.failed_block.key !== r.key || journal.failed_block.sha256 !== r.sha256 || journal.failed_block.bytes !== r.bytes || journal.failed_block.signer_sha256 !== r.signer_sha256 || journal.failed_block.commit !== r.commit || journal.failed_block.run?.repo !== r.repo || String(journal.failed_block.run?.id) !== r.run_id || journal.failed_block.run?.attempt !== r.attempt || journal.failed_block.device?.status !== 'failed' || !obj(journal.intended_device) || journal.intended_device.status !== 'installed' || journal.intended_device.by !== 'manual' || journal.original_run_preserved !== true || !Number.isFinite(Date.parse(journal.verified_at)))) return false;
+  if (journal.result === 'scheduled-verified' && !['installed', 'confirmed'].includes(journal.kind)) return false;
+  if (journal.result === 'scheduled-failed' && (!obj(journal.failure) || typeof journal.failure.kind !== 'string' || typeof journal.failure.stage !== 'string' || typeof journal.failure.reason !== 'string')) return false;
+  if (journal.event !== undefined && journal.event !== null && !['started', 'sent'].includes(journal.event)) return false;
+  return true;
+}
+
 // Call only with the app's S3 lock held, which also serializes intent creation.
 function assertNoUnknownSmoke(ctx, slug, extraTarget = null) {
   const targets = new Set([lockOf('android', appOf(ctx, slug)), extraTarget].filter(Boolean));
@@ -517,6 +547,7 @@ function assertNoUnknownSmoke(ctx, slug, extraTarget = null) {
     const qa = journal.result.startsWith('qa-');
     if (qa !== (journal.origin === 'qa') || (qa && (!journal.smokes || typeof journal.smokes !== 'object' || Array.isArray(journal.smokes) || Object.entries(journal.smokes).some(([user, state]) => !/^\d+$/.test(user) || !['started', 'verified', 'crashed'].includes(state))))) throw new Error('invalid Android transaction; refusing mutation');
     if (['smoke-started', 'scheduled-smoke-started'].includes(journal.result) || (qa && Object.values(journal.smokes).includes('started'))) throw new Error('smoke outcome unknown; changed binding or mutation refused');
+    if (!validTransaction(ctx, journal, slug, target)) throw new Error('invalid Android transaction binding or proof; refusing mutation');
   }
 }
 function saveRecovery(path, data) { writeDurable(path, `${JSON.stringify(data, null, 2)}\n`); }
@@ -1175,7 +1206,12 @@ async function qaPhonePass(ctx, phone) {
         const found = [];
         for (const item of work) {
           const result = await ctx.lock(`s3-${item.app.slug}`, async () => {
-            assertNoUnknownSmoke(ctx, item.app.slug, phone.lock);
+            try { assertNoUnknownSmoke(ctx, item.app.slug, phone.lock); }
+            catch (error) {
+              errors += 1;
+              ctx.log(`HUB_CATCHUP_ERROR ${item.app.slug} android on the ${phone.name}: ${oneLine(error)}`);
+              return null;
+            }
             const latest = await ctx.store.latest(item.app.slug, { fresh: true });
             if (!latest || latestProblems(latest, item.app.slug, ctx.settings.publicRoot, item.app).length || JSON.stringify(latest.android) !== JSON.stringify(item.block)) return null;
             const fresh = { ...item, latest, block: latest.android };

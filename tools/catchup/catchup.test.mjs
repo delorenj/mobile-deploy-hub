@@ -271,6 +271,62 @@ function targetLatest(app, { version = '0.2.12', code = 12, failures = 0 } = {})
 
 // ---------------------------------------------------------------------------------------------------- decisions
 
+test('MOBI-102 malformed terminal journal refuses direct record and event-only resend', async () => {
+  const host = linuxHost();
+  try {
+    const latest = latestDoc({ android: androidBlock({ status: 'pending', device: { event_pending: true } }) });
+    publish(host.s3, { latest });
+    const path = join(host.env.HUB_LOCK_DIR, 'recovery', `${sha(JSON.stringify(['adb', slug]))}.json`);
+    mkdirSync(join(host.env.HUB_LOCK_DIR, 'recovery'), { recursive: true });
+    for (const journal of [{ schema: 1, result: 'verified' }, { schema: 1, result: 'scheduled-verified', origin: 'scheduled', id: 'wrong', request: { slug, target: 'adb' } }]) {
+      const bytes = JSON.stringify(journal); writeFileSync(path, bytes);
+      const writes = host.s3.writer.writes.length, events = host.events.length;
+      await assert.rejects(record(host.ctx, { slug, platform: 'android', version: '0.2.2', build: '4', status: 'installed', by: 'manual', sha256: latest.android.sha256, commit, run: runOf(runId) }), /invalid Android transaction/);
+      await androidPass(host.ctx);
+      assert.equal(host.s3.writer.writes.length, writes); assert.equal(host.events.length, events); assert.equal(readFileSync(path, 'utf8'), bytes);
+    }
+  } finally { host.cleanup(); }
+});
+
+for (const source of ['qa', 'production', 'malformed']) for (const reverse of [false, true]) {
+  test(`MOBI-102 ${source} fence does not starve unrelated QA app (reverse=${reverse})`, async () => {
+    const host = linuxHost();
+    try {
+      const app = host.ctx.settings.apps.find(a => a.slug === slug), otherSlug = 'another-test-app';
+      const other = JSON.parse(JSON.stringify(app).replaceAll(slug, otherSlug));
+      host.ctx.settings.apps = reverse ? [other, app] : [app, other];
+      const latest = latestDoc(), otherLatest = JSON.parse(JSON.stringify(latest).replaceAll(slug, otherSlug));
+      publish(host.s3, { latest, apk: apkText() }); publish(host.s3, { latest: otherLatest, apk: apkText() }); host.qa.install(apkText());
+      const path = join(host.env.HUB_LOCK_DIR, 'recovery', `${sha(JSON.stringify([source === 'qa' ? 's24' : 'adb', slug]))}.json`);
+      mkdirSync(join(host.env.HUB_LOCK_DIR, 'recovery'), { recursive: true });
+      const bytes = JSON.stringify(source === 'qa' ? { schema: 1, result: 'qa-active', origin: 'qa', smokes: { '0': 'started' } } : source === 'production' ? { schema: 1, result: 'smoke-started' } : { schema: 1, result: 'verified' });
+      writeFileSync(path, bytes);
+      const result = await qaPass(host.ctx);
+      assert.ok(result.errors >= 1); assert.ok(result.results.some(x => x.slug === otherSlug));
+      assert.ok(host.ctx.qaState.get(host.ctx.qaPhones().phones[0], otherSlug));
+      assert.equal(host.ctx.qaState.get(host.ctx.qaPhones().phones[0], slug), null); assert.equal(readFileSync(path, 'utf8'), bytes);
+    } finally { host.cleanup(); }
+  });
+}
+
+for (const mode of ['stale', 'disabled', 'current']) {
+  test(`MOBI-102 fenced QA ${mode} resend preserves pending event and journal`, async () => {
+    const settings = settingsFrom(policy); if (mode === 'disabled') settings.events = false;
+    const host = linuxHost({ settings });
+    try {
+      const latest = latestDoc(); publish(host.s3, { latest, apk: apkText() });
+      const phone = host.ctx.qaPhones().phones[0];
+      const entry = { version: mode === 'stale' ? '0.2.1' : latest.android.version, build: mode === 'stale' ? '3' : String(latest.android.code), sha256: latest.android.sha256, status: 'installed', failures: 0, event: { status: 'installed', by: 'manual' } };
+      host.ctx.qaState.put(phone, slug, entry);
+      const path = join(host.env.HUB_LOCK_DIR, 'recovery', `${sha(JSON.stringify(['adb', slug]))}.json`);
+      mkdirSync(join(host.env.HUB_LOCK_DIR, 'recovery'), { recursive: true });
+      const bytes = JSON.stringify({ schema: 1, result: 'smoke-started' }); writeFileSync(path, bytes);
+      await qaPass(host.ctx);
+      assert.deepEqual(host.ctx.qaState.get(phone, slug), entry); assert.equal(readFileSync(path, 'utf8'), bytes); assert.equal(host.events.length, 0); assert.equal(host.s3.writer.writes.length, 0);
+    } finally { host.cleanup(); }
+  });
+}
+
 test('MOBI-102 actual scheduled exit 255 after intent stays unknown and is assessed once', async () => {
   const host = linuxHost();
   try {
