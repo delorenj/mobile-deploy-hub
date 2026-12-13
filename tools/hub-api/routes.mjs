@@ -215,7 +215,7 @@ export async function discovery(ctx) {
 export async function verifyIdentityRoute(ctx, { body }) {
   const empty = outcome => ({ outcome, verified: false, checked_at: null, observed: { serial: null, model: null, manufacturer: null } });
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw routeError(400, 'HUB_USAGE', 'body must be an object', 'usage');
-  if (Object.keys(body).some(key => !['platform', 'serial', 'model'].includes(key))) return empty('invalid_request');
+  if (Object.keys(body).some(key => !['platform', 'serial', 'model', 'transport_id'].includes(key))) return empty('invalid_request');
   if (body.platform === 'ios') return empty('platform_unavailable');
   if (body.platform !== 'android') return empty('invalid_request');
   const privateIds = () => {
@@ -230,10 +230,10 @@ export async function verifyIdentityRoute(ctx, { body }) {
   };
   const containsPrivate = (value, ids) => typeof value === 'string' && ids.some(id => value.toLowerCase().includes(id.toLowerCase()));
   const before = privateIds();
-  if (before === null || containsPrivate(body.serial, before)) return empty('unavailable');
-  const result = await verifyAndroidIdentity({ serial: body.serial, model: body.model }, { env: ctx.env, wire: ctx.adbWire, now: ctx.now });
+  if (before === null || containsPrivate(body.serial, before) || containsPrivate(body.transport_id, before)) return empty('unavailable');
+  const result = await verifyAndroidIdentity({ serial: body.serial, model: body.model }, { env: ctx.env, wire: ctx.adbWire, now: ctx.now, transportId: body.transport_id });
   const after = privateIds();
-  if (after === null || containsPrivate(body.serial, after)
+  if (after === null || containsPrivate(body.serial, after) || containsPrivate(body.transport_id, after)
       || Object.values(result.observed).some(value => containsPrivate(value, [...before, ...after]))) return empty('unavailable');
   return result;
 }

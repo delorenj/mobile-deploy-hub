@@ -68,6 +68,51 @@ test('default runtime speaks the read-only protocol to the configured loopback s
   } finally { s.cleanup(); for (const socket of sockets) socket.destroy(); await new Promise(resolve => server.close(resolve)); }
 });
 
+test('host:port hint selects only a listed transport and verifies fresh over the real wire', async () => {
+  const endpoint = '192.0.2.10:5555'; const requests = []; const sockets = new Set();
+  let listing = `${endpoint}\tdevice\n`; let output = props();
+  const server = createServer(socket => {
+    sockets.add(socket); socket.on('close', () => sockets.delete(socket)); let buffer = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (buffer.length >= 4) {
+        const length = parseInt(buffer.subarray(0, 4).toString(), 16); if (buffer.length < 4 + length) break;
+        const request = buffer.subarray(4, 4 + length).toString(); buffer = buffer.subarray(4 + length); requests.push(request);
+        if (request === 'host:devices') socket.end(`OKAY${Buffer.byteLength(listing).toString(16).padStart(4, '0')}${listing}`);
+        else if (request === `host:transport:${endpoint}`) socket.write('OKAY');
+        else if (request === 'shell:getprop') socket.end(`OKAY${output}`);
+        else socket.destroy();
+      }
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const s = context(undefined, () => [{ serial: 'SECRETQA' }]); s.ctx.env.HUB_ADB_SERVER_PORT = String(server.address().port);
+  const check = async expected => {
+    requests.length = 0;
+    const result = (await post(s.ctx, { platform: 'android', ...identity, transport_id: endpoint })).body;
+    assert.equal(result.outcome, expected); assert.equal(result.verified, expected === 'verified');
+    return result;
+  };
+  try {
+    assert.equal((await check('verified')).observed.serial, identity.serial);
+    assert.deepEqual(requests, ['host:devices', `host:transport:${endpoint}`, 'shell:getprop']);
+    output = props('ABC123', 'Pixel 8'); await check('identity_mismatch');
+    output = props('OTHER123', 'Pixel 9'); assert.equal((await check('identity_mismatch')).observed.serial, 'OTHER123');
+    output = props('', 'Pixel 9'); await check('missing_fields');
+    output = props('ABC123', ''); await check('missing_fields');
+    output = props('SECRETQA', 'Pixel 9'); const hidden = await check('unavailable'); assert.equal(hidden.observed.serial, null);
+    listing = `${endpoint}\toffline\n`; await check('unavailable'); assert.deepEqual(requests, ['host:devices']);
+    listing = '192.0.2.11:5555\tdevice\n'; await check('unavailable'); assert.deepEqual(requests, ['host:devices']);
+    listing = `${endpoint}\tunauthorized\n`; await check('unauthorized'); assert.deepEqual(requests, ['host:devices']);
+    for (const invalid of ['', null, '192.0.2.10:0', '192.0.2.10:65536', 'host:5555\nshell:bad', 'ABC123']) {
+      requests.length = 0;
+      assert.equal((await post(s.ctx, { platform: 'android', ...identity, transport_id: invalid })).body.outcome, 'invalid_request');
+      assert.deepEqual(requests, []);
+    }
+    assert.deepEqual(readdirSync(s.root), []);
+  } finally { s.cleanup(); for (const socket of sockets) socket.destroy(); await new Promise(resolve => server.close(resolve)); }
+});
+
 test('live wireless beats offline exact regardless of listing order; exact live wins otherwise', async () => {
   const wifi = 'adb-ABC123-zz._adb-tls-connect._tcp';
   for (const listed of [

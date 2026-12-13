@@ -180,7 +180,11 @@ export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPa
 
 // A service-facing read, using the same comparison as enrollment but a socket that cannot start adb.
 // Neither a discovery row nor a previous result is accepted as proof.
-export async function verifyAndroidIdentity(identity, { env = process.env, wire, now = Date.now } = {}) {
+export async function verifyAndroidIdentity(identity, { env = process.env, wire, now = Date.now, transportId } = {}) {
+  const hint = typeof transportId === 'string' && /^([A-Za-z0-9._-]+):(\d{1,5})$/.exec(transportId);
+  if (transportId !== undefined && (!hint || transportId.length > 128 || Number(hint[2]) < 1 || Number(hint[2]) > 65535)) {
+    return { outcome: 'invalid_request', verified: false, checked_at: null, observed: { serial: null, model: null, manufacturer: null } };
+  }
   if (!identity || typeof identity !== 'object' || Array.isArray(identity)
       || Object.keys(identity).some(key => !['serial', 'model'].includes(key))
       || typeof identity.serial !== 'string' || typeof identity.model !== 'string'
@@ -194,16 +198,18 @@ export async function verifyAndroidIdentity(identity, { env = process.env, wire,
   const run = async (_command, args) => {
     if (args[0] === 'devices') {
       const devices = await adb.devices();
-      const matching = devices.filter(device => device.id === identity.serial || idMatchesSerial(device.id, identity.serial));
+      const matching = devices.filter(device => transportId !== undefined ? device.id === transportId : (device.id === identity.serial || idMatchesSerial(device.id, identity.serial)));
       const live = matching.filter(device => device.state === 'device');
       const selected = live.find(device => device.id === identity.serial) ?? live[0]
         ?? matching.find(device => device.id === identity.serial) ?? matching[0];
       state = selected?.state ?? 'unavailable';
       if (state !== 'device') throw new Error('device not available');
-      return devices.map(device => `${device.id}\t${device.state}`).join('\n');
+      // The enrollment comparator selects by serial. For a listed endpoint, adapt only its target selection;
+      // the comparator still reads and compares the actual properties returned by that endpoint.
+      return transportId === undefined ? devices.map(device => `${device.id}\t${device.state}`).join('\n') : `${identity.serial}\tdevice`;
     }
     if (state !== 'device') throw new Error('device not available');
-    try { return await adb.shell(args[1], 'getprop'); }
+    try { return await adb.shell(transportId ?? args[1], 'getprop'); }
     catch (error) {
       if (error?.code === 'ADB_FAIL' && error.adbRequest?.startsWith('host:transport:')) {
         const message = String(error.adbMessage ?? '').trim();
