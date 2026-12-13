@@ -83,19 +83,28 @@ export function parseActivityProcess(output, component, user) {
     if (!app || Number(app[3]) !== user || !Number.isSafeInteger(Number(app[1])) || Number(app[1]) <= 0) { invalid = true; return; }
     found.set(`${app[1]}:${app[2]}`, { pid: app[1], process: app[2] });
   };
+  const collectFields = text => {
+    for (const match of text.matchAll(/app=/g)) {
+      if (match.index > 0 && !/\s/.test(text[match.index - 1])) { invalid = true; continue; }
+      record.fields.push(text.slice(match.index));
+    }
+  };
   for (const line of String(output ?? '').split(/\r?\n/)) {
-    if (/[*] Hist\b/.test(line)) {
+    const histCount = [...line.matchAll(/[*]\s*Hist\b/g)].length;
+    const activityCount = [...line.matchAll(/ActivityRecord\b/g)].length;
+    if (histCount > 1 || activityCount > 1 || (!histCount && activityCount)) { invalid = true; record = null; continue; }
+    if (histCount) {
       finish();
       record = null;
-      const hist = /[*] Hist\s+#\d+:\s+ActivityRecord\{[^\s{}]+\s+u(\d+)\s+([^\s{}]+)(?:\s+t-?\d+\}|\}\s+t-?\d+\})(?=\s|$)/.exec(line);
+      const hist = /^\s*[*] Hist\s+#\d+:\s+ActivityRecord\{[^\s{}]+\s+u(\d+)\s+([^\s{}]+)(?:\s+t-?\d+\}|\}\s+t-?\d+\})(?=\s|$)/.exec(line);
       if (!hist) {
         if (line.includes(component)) invalid = true;
         continue;
       }
       if (Number(hist[1]) === user && hist[2] === component) record = { fields: [] };
-      if (record) record.fields.push(...line.slice(hist.index + hist[0].length).split(/(?=\bapp=)/).filter(part => part.startsWith('app=')));
+      if (record) collectFields(line.slice(hist[0].length));
     } else if (record && /^\s*app=/.test(line)) {
-      record.fields.push(...line.trimStart().split(/(?=\bapp=)/).filter(part => part.startsWith('app=')));
+      collectFields(line.trimStart());
     }
   }
   finish();

@@ -257,6 +257,44 @@ test('API 33 ActivityRecord closes before its task; identity remains bound to th
   ]) await assert.rejects(fixture({ launchedDump }).run(), reason);
 });
 
+test('activity and host boundaries cannot transfer identity between records or fields', async () => {
+  const component = `${pkg}/.Main`;
+  const host = `app=ProcessRecord{def 42:${pkg}/u0a123}`;
+  const other = '* Hist  #1: ActivityRecord{bad u0 io.other/.X} t8}';
+  for (const hist of [
+    `* Hist  #0: ActivityRecord{abc u0 ${component}} t7}`,
+    `* Hist  #0: ActivityRecord{abc u0 ${component} t7}`,
+  ]) {
+    for (const dump of [`${hist} ${host}`, `${hist}\n  ${host}`, `${hist}\t${host}`]) {
+      assert.deepEqual(parseActivityProcess(dump, component, 0), { pid: '42', process: pkg });
+      assert.equal((await fixture({ launchedDump: dump }).run()).status, 'passed');
+    }
+    // Two Hist markers or ActivityRecords, nested/malformed boundaries, and host lookalikes are never proof.
+    const cases = [
+      `${hist} ${other} ${host}`,
+      `${hist} ${host} ${other}`,
+      `${other} ${hist} ${host}`,
+      `${hist} ActivityRecord{bad u0 io.other/.X t8} ${host}`,
+      `${hist} ActivityRecord{bad ${host}`,
+      `${hist} * Hist #broken ${host}`,
+      `${hist}\n  ${host} ActivityRecord{bad u0 io.other/.X t8}`,
+      `prefix ${hist} ${host}`,
+      ...['notapp=', 'x', '=', ':', '/', '{', '(', '.', '-'].map(prefix => `${hist} ${prefix}${host}`),
+      `${hist} ${host} notapp=${host}`,
+      `${hist}\n  ${host} notapp=${host}`,
+      `${hist} ${host}${host}`,
+      `${hist} ${host} app=null`,
+      `${hist}\n  app=null\n  ${host}`,
+    ];
+    for (const dump of cases) {
+      const filtered = spawnSync('sh', ['-c', DUMPS.launched[1].replace('dumpsys activity activities', 'printf "%s\\n" "$DUMP"')], { encoding: 'utf8', env: { ...process.env, DUMP: dump } });
+      assert.equal(filtered.status, 0);
+      assert.equal(parseActivityProcess(filtered.stdout, component, 0), null, dump);
+      await assert.rejects(fixture({ launchedDump: filtered.stdout }).run(), /identity unavailable/, dump);
+    }
+  }
+});
+
 test('process-start evidence attributes an immediate fatal before any live activity or PID snapshot', async () => {
   const event = '1700000001.000  1000  200  200 I am_proc_start: [0,42,10123,io.example.app,activity,{io.example.app/.Main}]';
   const f = fixture({ eventAfter: event, log: fatal, noFocus: true, noTop: true, noPid: true, start: 'Status: timeout' });
