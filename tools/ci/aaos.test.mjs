@@ -25,7 +25,7 @@ import { targetOf } from './lib/announce.mjs';
 import { checkApp } from '../conformance.mjs';
 import { androidPreflightTarget } from '../deploy.mjs';
 import { seed } from '../registry/seed.mjs';
-import { androidPass, linuxContext, qaPass, settingsFrom, writeMode } from '../catchup/catchup.mjs';
+import { androidPass, latestProblems, linuxContext, qaPass, settingsFrom, writeMode } from '../catchup/catchup.mjs';
 import { parseConfig } from './lib/config.mjs';
 import { parseAndroidUser } from './lib/adb.mjs';
 import { targetIdentityMismatch } from './lib/target-refusal.mjs';
@@ -754,6 +754,37 @@ for (const unreadable of [false, true]) {
     assert.ok(!f.calls().some(call => call.args.includes('install')));
   });
 }
+
+test('MOBI-101 diagnostic: queued catch-up can install a stale pointer after a competing writer', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t);
+  ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
+  let current = structuredClone(latest);
+  ctx.store = { latest: async () => structuredClone(current), inflight: async () => null, url: () => block.url };
+  const held = await acquireLease(resource, { env: f.env, id: 'mobi101-diagnostic', holder: 'fixture', why: 'queue stale read', forMs: 60000, log() {} });
+  let pass;
+  try {
+    ctx.lockWaitMs = 5000;
+    pass = androidPass(ctx);
+    await until(() => queueView(resource, { env: f.env }).some(entry => entry.kind === 'hub-job'), 'catch-up queued');
+    await withLock(`s3-${candidate.slug}`, async () => {
+      const newer = JSON.stringify({ package: pkg, versionName: '0.2.12', versionCode: 14 });
+      current = structuredClone(current);
+      current.version = '0.2.12';
+      Object.assign(current.android, {
+        version: '0.2.12', code: 14,
+        key: 'holocene-auto/0.2.12/holocene-auto-0.2.12-14.apk',
+        url: 'https://s3.delo.sh/builds/holocene-auto/0.2.12/holocene-auto-0.2.12-14.apk',
+        bytes: Buffer.byteLength(newer), sha256: createHash('sha256').update(newer).digest('hex'),
+      });
+    }, { env: f.env, log() {} });
+    assert.deepEqual(latestProblems(current, candidate.slug, ctx.settings.publicRoot, ctx.settings.apps[0]), []);
+    releaseLease(resource, held.lease_id, { env: f.env });
+    const done = await pass;
+    assert.equal(done.results[0].kind, 'installed');
+    assert.equal(json(join(f.root, 'installed.apk')).versionCode, 13);
+    assert.ok(f.calls().some(call => call.args.includes('install')));
+  } finally { releaseLease(resource, held.lease_id, { env: f.env }); if (pass) await pass; }
+});
 
 test('off-thread gather carries declared target servers as separate observations without starting one', async t => {
   const f = fixture(t);
