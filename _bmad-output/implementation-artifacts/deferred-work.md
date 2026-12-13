@@ -396,3 +396,11 @@ source_spec: MOBI-65 (091d7ab: private bare GIT_DIR, restricted env, raw cat-fil
 severity: low
 reason: The code is right: recovery.mjs:32-71 never loads the app repository's config and permits only raw cat-file by full SHA, and recovery.mjs:487-490 refuses before any provider read without bound, authenticated evidence. The tests would still pass under a regression that loaded app config for a command that does honour it, or that reached the adapter before the absent-archive refusal. Fix: assert the child git sees no app-repo config (for example a `git config --show-origin --list` probe through the same runner must list nothing from the app's .git/config), and add the absent-archive case to the matrix that proves no adapter/provider access.
 status: done 2026-12-10
+
+### DW-40: A moved-pointer record can repeat a previously accepted event whose outcome was unknown.
+origin: independent review 2026-12-13 (MOBI-102, candidate 5820eb5)
+location: tools/catchup/catchup.mjs record, moved-pointer event branch
+source_spec: MOBI-102 (separate pre-existing verified-scheduled transaction observation)
+severity: medium
+reason: An independent private fixture observed an event accepted by the emitter followed by an uncertain error for a verified scheduled journal; a later moved-pointer record emitted the old event again. The best-effort moved-pointer branch predates MOBI-102 and the observation is not an unknown-smoke fence failure. Add a discriminating hermetic regression and independently design durable event-outcome fencing before changing that branch.
+status: open
