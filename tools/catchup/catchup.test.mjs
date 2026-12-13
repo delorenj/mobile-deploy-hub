@@ -929,7 +929,7 @@ test('the catch-up queues as a hub-job: it waits its turn behind the deploy, and
     await held;
     // free again: it is taken at once, as a hub-job, and the pass goes ahead
     await androidPass(host.ctx);
-    assert.deepEqual([...readEvents({ env: host.env })].filter(event => event.claimant.kind === 'hub-job').map(event => event.event), ['request', 'timeout', 'request', 'acquire', 'release', 'delivered']);
+    assert.deepEqual([...readEvents({ env: host.env })].filter(event => event.claimant.kind === 'hub-job').map(event => event.event), ['request', 'timeout', 'request', 'acquire', 'delivered', 'release']);
   } finally { host.cleanup(); }
 });
 
@@ -966,7 +966,7 @@ test('a busy-pending build waits past the short attempt and installs in its turn
     assert.equal(host.phone.installed(), apkText());
     assert.deepEqual([latestOf(host.s3).android.device.status, latestOf(host.s3).android.device.by], ['installed', 'catch-up']);
     const mine = hubEvents(host);
-    assert.deepEqual(mine.map(event => event.event), ['request', 'acquire', 'release', 'delivered']);
+    assert.deepEqual(mine.map(event => event.event), ['request', 'acquire', 'delivered', 'release']);
     assert.deepEqual(mine.map(event => event.delivery), [deliveryOf, deliveryOf, deliveryOf, deliveryOf]);
   } finally { host.cleanup(); }
 });

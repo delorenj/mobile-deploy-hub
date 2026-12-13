@@ -6,6 +6,20 @@ import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const fixed = '73762096b4e195817bf3275c025ac4663e3a532b';
+// The successor's dispatch hook is reviewed along with this change; changes require an explicit re-review and pin update.
+const reviewed = Object.freeze({
+  'tools/ci/lib/adb.mjs': '2486291ad641bdebebdeddd01b5d66fa06d1d19bbfa86e4708bc3bca86f52ed4',
+  'tools/ci/lib/launch-smoke.mjs': '917260473f8bbf633543710d2485bd2fdb6f047e35790df2888f137a58c772e8',
+  'tools/ci/lib/android.mjs': '9076b0bfd24a792a7a12d23d45a4430d3cc30e65f7433e4a4184899cf8cd9105',
+  'tools/ci/lib/android-target.mjs': '05ed8924bfc4ff30c97bfae0b0e79062aeb85d3d9257c5d38c0f984763210e5c',
+  'tools/ci/lib/latest.mjs': 'a2e902c8b47cefd9b339bc8036684284e0b5b772c1f4bd5e5b7cf201854d39a8',
+  'tools/ci/lib/lock.mjs': 'db3e91bf7cf9a62f06ce0efd88bfae302b95592ccb85fbfd45537855c8c779d4',
+  'tools/ci/lib/policy.mjs': 'a18a31afe30b817742a5faabdd1fd4d33ed66fdd663c7789f3673a88170e4a85',
+  'tools/ci/lib/devices.mjs': '909b35225d641fa373e7463721919974068143b4201b1d3cbcea168581bacc20',
+  'tools/ci/lib/exec.mjs': 'b014ce3182b3b4f2a5cc763ef4fc2745fe68753b34522e4127f3c33102f592f9',
+  'tools/ci/lib/pause.mjs': 'd5375b09e264555999cc6ed2deffa5210550d396e553b49794332bc4fee0790b',
+  'tools/ci/lib/target-refusal.mjs': 'c331776a73fa70ec62c81372e071d6c2dddd94fdae14ae099c12531850c7fe56',
+});
 const entry = fileURLToPath(new URL('./catchup.mjs', import.meta.url));
 const proofEntry = fileURLToPath(import.meta.url);
 const version = /^v(\d+)\.(\d+)\.(\d+)$/;
@@ -42,8 +56,10 @@ export function releasedProvenance({ home = homedir(), repo = join(home, 'code/m
     const bytes = readFileSync(file);
     const blob = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
     if (blob !== expected) throw new Error(`recovery provenance: installed ${name} differs from release`);
-    if (['tools/catchup/catchup.mjs', 'tools/catchup/recovery-provenance.mjs', 'tools/ci/lib/launch-smoke.mjs', 'tools/ci/lib/adb.mjs'].includes(name)) hashes[name] = createHash('sha256').update(bytes).digest('hex');
+    const sha = createHash('sha256').update(bytes).digest('hex');
+    if (reviewed[name] && reviewed[name] !== sha) throw new Error(`recovery provenance: ${name} is not the reviewed parser`);
+    if (reviewed[name] || ['tools/catchup/catchup.mjs', 'tools/catchup/recovery-provenance.mjs'].includes(name)) hashes[name] = sha;
   }
-  if (Object.keys(hashes).length !== 4) throw new Error('recovery provenance: parser path incomplete');
+  if (Object.keys(hashes).length !== Object.keys(reviewed).length + 2) throw new Error('recovery provenance: parser path incomplete');
   return { tag, commit, root: current, modules: hashes };
 }

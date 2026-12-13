@@ -32,7 +32,7 @@
 // latest.json is the hub's contract (tools/ci/lib/latest.mjs parses, validates and updates it); the rules come from
 // tools/ci/policy.json at the code this runs; writes go through the hub's builds writer (tools/ci/lib/s3.mjs).
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { accessOf, isAnonymous, linkCacheControl, linkLifetimeS } from '../ci/lib/access.mjs';
@@ -45,7 +45,7 @@ import { createDevicectl, createIpad } from '../ci/lib/devicectl.mjs';
 import { runBounded } from '../ci/lib/exec.mjs';
 import { devicesForApp, findAndroid, targetEnv } from '../ci/lib/android-target.mjs';
 import { apkKey, compareRelease, compareSemver, inflightKey, ipaKey, isBusyPending, latestKey, platforms, serializeLatest, updateDevice, validateLatest } from '../ci/lib/latest.mjs';
-import { checkDelivery, deliveryPendingEvent, leaseHoldersSince, noteDelivered, noteRefused, withLock } from '../ci/lib/lock.mjs';
+import { checkDelivery, deliveryPendingEvent, leaseHoldersSince, lockDir, noteDelivered, noteRefused, withLock } from '../ci/lib/lock.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { sha256File } from '../ci/lib/receipt.mjs';
 import { inventory } from '../device/inventory.mjs';
@@ -205,6 +205,19 @@ function writeAtomic(path, text) {
   renameSync(part, path);
 }
 
+function writeDurable(path, text) {
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const parent = openSync(dirname(dir), 'r');
+  try { fsyncSync(parent); } finally { closeSync(parent); }
+  const part = `${path}.${process.pid}.part`;
+  const fd = openSync(part, 'w', 0o600);
+  try { writeFileSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
+  renameSync(part, path);
+  const directory = openSync(dir, 'r');
+  try { fsyncSync(directory); } finally { closeSync(directory); }
+}
+
 export function writeMode(mode, { env = process.env, home = homedir(), now = new Date() } = {}) {
   if (!['watch', 'live'].includes(mode)) throw new Error(`mode must be watch or live, got "${mode}"`);
   writeAtomic(modeFile(env, home), `${JSON.stringify({ mode, changed_at: stamp(now) })}\n`);
@@ -342,7 +355,7 @@ export function whoInstalled(ctx, result) {
 const installedByText = who => `installed by ${who.holders.length > 0 ? who.holders.map(hold => `${hold.holder ?? 'someone'} (lease ${hold.lease_id})`).join(', ') : 'unknown'} (Leases on ${who.lock} since ${new Date(who.since).toISOString()})`;
 
 // Logs one result; in live mode also records it. Returns false when something went wrong that the logs must show.
-async function settle(ctx, result) {
+async function settle(ctx, result, { locked = false } = {}) {
   const where = `${result.slug} ${result.platform} ${describe(result.version, result.build)}`;
   if (result.kind === 'idle') { ctx.log(`HUB_CATCHUP_IDLE ${where}: ${result.message}`); return true; }
   // A checked build that needs nothing (the iPad holds it, or something newer) is summed up once per pass, not recorded.
@@ -364,9 +377,14 @@ async function settle(ctx, result) {
     ctx.log(`HUB_CATCHUP_OPERATOR ${where}: ${guidance.context}; ${guidance.warning}`);
   } else if (result.kind === 'failure' || result.kind === 'crashed') ctx.log(`HUB_CATCHUP_${result.kind === 'crashed' ? 'CRASHED' : 'PENDING'} ${where}: attempt failed at ${result.stage}: ${result.reason}`);
   else ctx.log(`${result.marker ?? markerOf[result.kind]} ${where}: ${result.message}${named}`);
-  // Story 11.4 (AD-58): an installed or confirmed build closes its pending delivery in the Event Log with one `delivered`
-  // event on the device's lock. Written before the record, because the device runs the build whatever the recording does;
-  // a false return, a throw or a bad delivery is one line and never changes the result. Watch mode returned above.
+  let recorded;
+  try {
+    recorded = await ctx.record(factsOf(result), { locked, expectedBlock: locked ? result.block : null });
+  } catch (error) {
+    ctx.log(`HUB_CATCHUP_ERROR ${where}: could not record it (${oneLine(error)}); the next pass finds it again`);
+    return false;
+  }
+  if (recorded?.changed === false || recorded?.moved) return true;
   if (result.kind === 'installed' || result.kind === 'confirmed') {
     try {
       const delivery = { repo: result.repo, run: String(result.block.run.id), version: result.block.version };
@@ -375,13 +393,6 @@ async function settle(ctx, result) {
     } catch (error) {
       ctx.log(`HUB_CATCHUP_EVENT_FAILED ${where}: the delivered event was not written (${oneLine(error)}); the install stands`);
     }
-  }
-  let recorded;
-  try {
-    recorded = await ctx.record(factsOf(result));
-  } catch (error) {
-    ctx.log(`HUB_CATCHUP_ERROR ${where}: could not record it (${oneLine(error)}); the next pass finds it again`);
-    return false;
   }
   // Written unless record reports `changed: false` (latest.json already said it). A moved pointer still counts: the device does run a
   // newer build. The Mac's ssh record reports nothing and counts as taken; a repeat there is unreachable, since a skipped build never
@@ -645,7 +656,10 @@ async function androidBatch(ctx, work, { lock, label, open }) {
           const fresh = { ...item, latest, block: latest.android };
           const again = await notInFlight(ctx, [fresh], 'android');
           errors += again.errors;
-          return again.work.length ? androidApp(side.ctx, fresh, side.id, side) : null;
+          if (!again.work.length) return null;
+          const outcome = await androidApp(side.ctx, fresh, side.id, side);
+          if (!await settle(side.ctx, outcome, { locked: true })) errors += 1;
+          return outcome;
         }, { timeoutMs: 120_000, pollMs: 250 });
         if (result) found.push(result);
       }
@@ -657,7 +671,6 @@ async function androidBatch(ctx, work, { lock, label, open }) {
     return { errors, results: [] };
   }
   if (!results) return { errors, results: [] };
-  for (const result of results) if (!await settle(sideCtx, result)) errors += 1;
   return { errors, results };
 }
 
@@ -973,7 +986,10 @@ async function qaPhonePass(ctx, phone) {
             const fresh = { ...item, latest, block: latest.android };
             const again = await notInFlight(ctx, [fresh], 'android');
             if (again.errors) { errors += again.errors; return null; }
-            return again.work.length ? qaApp(ctx, phone, adb, fresh, id) : null;
+            if (!again.work.length || qaSkip(ctx, phone)(item.app, latest.android) !== null) return null;
+            const outcome = await qaApp(ctx, phone, adb, fresh, id);
+            if (!await qaSettle(ctx, phone, outcome)) errors += 1;
+            return outcome;
           }, { timeoutMs: 120_000, pollMs: 250 });
           if (result) found.push(result);
         }
@@ -987,7 +1003,6 @@ async function qaPhonePass(ctx, phone) {
     return { errors, results: [] };
   }
   if (!results) return { errors, results: [] };
-  for (const result of results) if (!await qaSettle(ctx, phone, result)) errors += 1;
   return { errors, results };
 }
 
@@ -1174,7 +1189,7 @@ export async function recoverAndroid(ctx, request, provenance) {
   if (!target || target.serial !== r.serial || port !== r.port || (r.target !== 'adb' && target.user !== r.user)) throw new Error('recovery: target differs from declaration');
   if (!provenance?.tag || !provenance?.commit || !provenance?.modules) throw new Error('recovery: released parser proof required');
   const id = createHash('sha256').update(JSON.stringify(fields.map(key => r[key]))).digest('hex');
-  const receiptFile = join(ctx.home, '.local/state/mobile-deploy-hub/recovery', `${id}.json`);
+  const receiptFile = join(lockDir(ctx.env), 'recovery', `${id}.json`);
   const delivery = { repo: r.repo, run: r.run_id, version: r.version };
   return ctx.lock(r.target, () => ctx.lock(`s3-${r.slug}`, async () => {
     const latest = await ctx.store.latest(r.slug, { fresh: true });
@@ -1209,6 +1224,7 @@ export async function recoverAndroid(ctx, request, provenance) {
     if (prior?.result === 'verified') {
       if (JSON.stringify(before) !== JSON.stringify(prior.readback)) throw new Error('recovery: receipt readback changed');
       if (b.device.status === 'failed') {
+        if (JSON.stringify(b.device) !== JSON.stringify(prior.failed_device)) throw new Error('recovery: failed device generation changed since verification');
         const { doc, updated } = updateDevice(latest, 'android', { version: b.version, code: b.code }, { status: 'installed', since: stamp(ctx.now()), by: 'manual', reason: null });
         if (!updated) throw new Error('recovery: receipt compare-and-set refused');
         await ctx.store.writeLatest(r.slug, doc);
@@ -1217,13 +1233,17 @@ export async function recoverAndroid(ctx, request, provenance) {
     }
     if (prior) throw new Error('recovery: unknown receipt state');
     if (adb.inUse(device, b.package)) throw new Error('recovery: app in use');
-    writeAtomic(receiptFile, `${JSON.stringify({ schema: 1, id, request: r, provenance, result: 'smoke-started', readback: before, started_at: ctx.now().toISOString() }, null, 2)}\n`);
-    await (ctx.launchSmoke ?? launchSmoke)({ adb, id: device, pkg: b.package, user: r.user });
+    let dispatched = false;
+    await (ctx.launchSmoke ?? launchSmoke)({ adb, id: device, pkg: b.package, user: r.user, beforeDispatch: () => {
+      writeDurable(receiptFile, `${JSON.stringify({ schema: 1, id, request: r, provenance, result: 'smoke-started', readback: before, started_at: ctx.now().toISOString() }, null, 2)}\n`);
+      dispatched = true;
+    } });
+    if (!dispatched) throw new Error('recovery: smoke returned without dispatch proof');
     if ((await discover()) !== device) throw new Error('recovery: target changed during smoke');
     const after = readback();
     if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error('recovery: installed generation changed during smoke');
-    const receipt = { schema: 1, id, request: r, provenance, result: 'verified', readback: after, verified_at: ctx.now().toISOString(), original_run_preserved: true, play: 'unchanged; inspect original run separately' };
-    writeAtomic(receiptFile, `${JSON.stringify(receipt, null, 2)}\n`);
+    const receipt = { schema: 1, id, request: r, provenance, result: 'verified', failed_device: structuredClone(b.device), readback: after, verified_at: ctx.now().toISOString(), original_run_preserved: true, play: 'unchanged; inspect original run separately' };
+    writeDurable(receiptFile, `${JSON.stringify(receipt, null, 2)}\n`);
     const { doc, updated } = updateDevice(latest, 'android', { version: b.version, code: b.code }, { status: 'installed', since: stamp(ctx.now()), by: 'manual', reason: null });
     if (!updated) throw new Error('recovery: receipt compare-and-set refused');
     await ctx.store.writeLatest(r.slug, doc);
@@ -1306,16 +1326,17 @@ export function transition(device, facts, { maxFailures, now }) {
   return { change: { failures, reason: `catch-up attempt ${failures} of ${maxFailures} failed at ${stage}: ${why}`.slice(0, 300) }, event: false };
 }
 
-export async function record(ctx, facts) {
+export async function record(ctx, facts, { locked = false, expectedBlock = null } = {}) {
   const app = ctx.settings.apps.find(entry => entry.slug === facts.slug);
   if (!app) throw new Error(`${facts.slug} is not an app in the policy`);
-  return ctx.lock(`s3-${facts.slug}`, async () => {
+  const apply = async () => {
     const where = `${facts.slug} ${facts.platform} ${describe(facts.version, facts.build)}`;
     const latest = await ctx.store.latest(facts.slug, { fresh: true });
     if (!latest) throw new Error(`builds/${latestKey(facts.slug)} is gone`);
     const problems = latestProblems(latest, facts.slug, ctx.settings.publicRoot, app);
     if (problems.length > 0) throw new Error(`builds/${latestKey(facts.slug)} refused (${problems.join('; ')})`);
     const block = latest[facts.platform];
+    if (expectedBlock && JSON.stringify(block) !== JSON.stringify(expectedBlock)) return { moved: true, changed: false, sent: false };
     const sameRelease = Boolean(block) && block.version === facts.version && buildOf(block, facts.platform) === String(facts.build);
     if (!sameRelease || (facts.sha256 && block.sha256 !== facts.sha256)) {
       // A newer deploy moved the pointer (or a rerun replaced the bytes) while this pass worked. The install still
@@ -1364,7 +1385,8 @@ export async function record(ctx, facts) {
     try { await ctx.pages(facts.slug, doc); } catch (error) { ctx.log(`HUB_CATCHUP_PAGES ${facts.slug}: not re-rendered (${oneLine(error).slice(0, 160)})`); }
     const sent = next.event ? await flushEvent(ctx, facts.slug, doc, facts.platform) : false;
     return { moved: false, changed: true, device: doc[facts.platform].device, sent };
-  }, { timeoutMs: 120_000, pollMs: 250 });
+  };
+  return locked ? apply() : ctx.lock(`s3-${facts.slug}`, apply, { timeoutMs: 120_000, pollMs: 250 });
 }
 
 // E4.5: an event the bus refused is sent by the next S26 pass, exactly once (the mark is cleared after the send).
@@ -1614,7 +1636,7 @@ export function linuxContext({
     await publishPages({ s3: await writer.open(), policy: settings.policy, slug, latest, fetchImpl, env, credentials: credentials ? await credentials() : null });
     log(`HUB_CATCHUP_PAGES ${slug}: app page and index re-rendered`);
   });
-  ctx.record = facts => record(ctx, facts);
+  ctx.record = (facts, options) => record(ctx, facts, options);
   return ctx;
 }
 
@@ -1756,7 +1778,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   if (command === 'recover-android') {
     requireHost('linux', command);
     if (rest.length !== 1) throw new Error('usage: catchup.mjs recover-android <request.json>');
-    const overrides = ['HUB_DEVICES', 'HUB_LOCK_DIR', 'HUB_ADB', 'ANDROID_ADB_SERVER_PORT', 'ANDROID_ADB_SERVER_ADDRESS', 'ADB_SERVER_SOCKET', 'ANDROID_SERIAL', 'HUB_STAGING'];
+    const overrides = ['HUB_DEVICES', 'HUB_LOCK_DIR', 'HUB_ADB', 'ANDROID_HOME', 'ANDROID_SDK_ROOT', 'JAVA_HOME', 'ANDROID_ADB_SERVER_PORT', 'ANDROID_ADB_SERVER_ADDRESS', 'ADB_SERVER_SOCKET', 'ANDROID_SERIAL', 'HUB_STAGING', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'BASH_ENV', 'ENV', 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS'];
     if (process.execArgv.length || overrides.some(key => env[key])) throw new Error('recovery: runtime or device overrides are forbidden');
     const provenance = releasedProvenance({ home });
     console.log(`HUB_RECOVERY_PROVENANCE ${JSON.stringify(provenance)}`);

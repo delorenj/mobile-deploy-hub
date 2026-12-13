@@ -54,8 +54,20 @@ function fixture(options = {}) {
     if (cmd.startsWith('shell cat /proc/')) return `Uid:\t${uid}\t${uid}\n${pid} (app) S ${Array(18).fill('0').join(' ')} 123 0\n`;
     throw new Error(`unexpected ${cmd}`);
   } };
-  return { calls, run: () => launchSmoke({ adb, id: 'emulator-5554', pkg, user: options.user ?? user, now: () => clock, sleep: async ms => { clock += ms; } }), elapsed: () => clock };
+  return { calls, run: (beforeDispatch = () => {}) => launchSmoke({ adb, id: 'emulator-5554', pkg, user: options.user ?? user, beforeDispatch, now: () => clock, sleep: async ms => { clock += ms; } }), elapsed: () => clock };
 }
+
+test('MOBI-101 dispatch hook follows preflight and precedes the first launch', async () => {
+  for (const options of [{ locked: true }, { asleep: true }, { user: 10 }]) {
+    const f = fixture(options); let dispatches = 0;
+    await assert.rejects(f.run(() => { dispatches++; }));
+    assert.equal(dispatches, 0);
+    assert.equal(f.calls.some(c => c.args.includes('start')), false);
+  }
+  const f = fixture(); let dispatches = 0;
+  await f.run(() => { assert.equal(f.calls.some(c => c.args.includes('start')), false); dispatches++; });
+  assert.equal(dispatches, 1);
+});
 
 test('healthy process observes full window and restores launcher or another app on same target', async () => {
   for (const prior of ['com.launcher/.Home', 'io.other/.Screen']) {

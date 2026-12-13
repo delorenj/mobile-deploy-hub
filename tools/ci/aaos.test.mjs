@@ -25,7 +25,7 @@ import { targetOf } from './lib/announce.mjs';
 import { checkApp } from '../conformance.mjs';
 import { androidPreflightTarget } from '../deploy.mjs';
 import { seed } from '../registry/seed.mjs';
-import { androidPass, latestProblems, linuxContext, qaPass, recoverAndroid, settingsFrom, writeMode } from '../catchup/catchup.mjs';
+import { androidPass, latestProblems, linuxContext, qaPass, record, recoverAndroid, settingsFrom, writeMode } from '../catchup/catchup.mjs';
 import { parseConfig } from './lib/config.mjs';
 import { parseAndroidUser } from './lib/adb.mjs';
 import { targetIdentityMismatch } from './lib/target-refusal.mjs';
@@ -786,7 +786,7 @@ test('MOBI-101: verify-only recovery survives an unknown write outcome without d
   latest.android.device = { ...latest.android.device, status: 'failed', reason: 'original smoke failed' };
   let current = structuredClone(latest), writes = 0, smokes = 0;
   ctx.store = { latest: async () => structuredClone(current), inflight: async () => null, writeLatest: async (_slug, doc) => { current = structuredClone(doc); writes++; throw new Error('reply lost after write'); } };
-  ctx.launchSmoke = async () => { smokes++; };
+  ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); smokes++; };
   const r = { slug: candidate.slug, repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: signer, commit: block.commit, run_id: block.run.id, attempt: block.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
   const proof = { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} };
   await assert.rejects(recoverAndroid(ctx, r, proof), /reply lost/);
@@ -803,7 +803,7 @@ test('MOBI-101: recovery refuses every changed binding and unproved device gener
   latest.android.device = { ...latest.android.device, status: 'failed', reason: 'original smoke failed' };
   let current = structuredClone(latest), writes = 0, smokes = 0;
   ctx.store = { latest: async () => structuredClone(current), inflight: async () => null, writeLatest: async () => { writes++; } };
-  ctx.launchSmoke = async () => { smokes++; };
+  ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); smokes++; };
   const r = { slug: candidate.slug, repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: signer, commit: block.commit, run_id: block.run.id, attempt: block.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
   const proof = { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} };
   for (const patch of [{ repo: 'other/repo' }, { version: '0.2.12' }, { code: 14 }, { key: 'x/0.2.11/x.apk' }, { sha256: 'f'.repeat(64) }, { run_id: '999' }, { attempt: 2 }, { target: 'adb' }, { serial: 'emulator-5556' }, { port: 5046 }, { user: 0 }, { signer_sha256: 'f'.repeat(64) }, { commit: 'f'.repeat(40) }, { bytes: 99 }]) {
@@ -821,13 +821,58 @@ test('MOBI-101: unknown smoke outcome refuses a second launch after restart', as
   latest.android.device = { ...latest.android.device, status: 'failed', reason: 'original smoke failed' };
   let writes = 0, smokes = 0;
   ctx.store = { latest: async () => structuredClone(latest), inflight: async () => null, writeLatest: async () => { writes++; } };
-  ctx.launchSmoke = async () => { smokes++; throw new Error('smoke timeout'); };
+  ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); smokes++; throw new Error('smoke timeout'); };
   const r = { slug: candidate.slug, repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: signer, commit: block.commit, run_id: block.run.id, attempt: block.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
   const proof = { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} };
   await assert.rejects(recoverAndroid(ctx, r, proof), /smoke timeout/);
+  ctx.home = join(f.root, 'another-home');
   await assert.rejects(recoverAndroid(ctx, r, proof), /outcome unknown/);
   assert.equal(smokes, 1); assert.equal(writes, 0);
   assert.ok(!f.calls().some(call => call.args.includes('install') || call.args.includes('uninstall')));
+});
+
+test('MOBI-101: pre-dispatch deferral is safely retryable', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t);
+  f.install(13, '0.2.11');
+  latest.android.device = { ...latest.android.device, status: 'failed', reason: 'original smoke failed' };
+  let current = structuredClone(latest), calls = 0;
+  ctx.store = { latest: async () => structuredClone(current), inflight: async () => null, writeLatest: async (_slug, doc) => { current = structuredClone(doc); } };
+  ctx.launchSmoke = async ({ beforeDispatch }) => { if (++calls === 1) throw new Error('locked'); beforeDispatch(); };
+  const r = { slug: candidate.slug, repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: signer, commit: block.commit, run_id: block.run.id, attempt: block.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
+  const proof = { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} };
+  await assert.rejects(recoverAndroid(ctx, r, proof), /locked/);
+  assert.equal((await recoverAndroid(ctx, r, proof)).result, 'verified');
+  assert.equal(calls, 2);
+});
+
+test('MOBI-101: scheduled settlement fences competing passes and manual recovery', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t);
+  f.install(13, '0.2.11');
+  ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
+  ctx.lockWaitMs = 5000;
+  let current = structuredClone(latest), smokes = 0, writes = 0, completions = 0;
+  ctx.store = { latest: async () => structuredClone(current), inflight: async () => null, writeLatest: async (_slug, doc) => { if (current.android.device.status !== 'installed' && doc.android.device.status === 'installed') completions++; current = structuredClone(doc); writes++; }, url: () => block.url };
+  let entered, release;
+  const atRecord = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  ctx.record = async (facts, options) => { entered(); await gate; return record(ctx, facts, options); };
+  ctx.launchSmoke = async () => { smokes++; };
+  const first = androidPass(ctx);
+  await atRecord;
+  const second = androidPass(ctx);
+  const r = { slug: candidate.slug, repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: signer, commit: block.commit, run_id: block.run.id, attempt: block.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
+  const proof = { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} };
+  const manual = recoverAndroid(ctx, r, proof).then(() => 'unexpected-success', error => error.message);
+  await until(() => queueView(resource, { env: f.env }).filter(entry => entry.kind === 'hub-job').length >= 2, 'competitors queued');
+  assert.equal(current.android.device.status, 'pending');
+  assert.equal(smokes, 1);
+  release();
+  const [one, two, refusal] = await Promise.all([first, second, manual]);
+  assert.equal(one.results.length, 1); assert.deepEqual(two.results, []);
+  assert.match(refusal, /installed state has no matching recovery receipt/);
+  assert.equal(current.android.device.status, 'installed');
+  assert.equal(smokes, 1); assert.equal(completions, 1); assert.ok(writes >= 1);
+  assert.equal([...readEvents({ env: f.env })].filter(event => event.event === 'delivered' && event.lock === resource).length, 1);
 });
 
 test('MOBI-101: scheduled pass competing with recovery cannot deliver or overwrite a failed block', async t => {
@@ -837,7 +882,7 @@ test('MOBI-101: scheduled pass competing with recovery cannot deliver or overwri
   let current = structuredClone(latest), writes = 0, smokes = 0;
   ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
   ctx.store = { latest: async () => structuredClone(current), inflight: async () => null, writeLatest: async (_slug, doc) => { current = structuredClone(doc); writes++; }, url: () => block.url };
-  ctx.launchSmoke = async () => { smokes++; await new Promise(done => setTimeout(done, 100)); };
+  ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); smokes++; await new Promise(done => setTimeout(done, 100)); };
   const r = { slug: candidate.slug, repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: signer, commit: block.commit, run_id: block.run.id, attempt: block.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
   const proof = { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} };
   const [receipt, pass] = await Promise.all([recoverAndroid(ctx, r, proof), androidPass(ctx)]);

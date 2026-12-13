@@ -132,7 +132,7 @@ export function restoreForeground(adb, id, foreground, { pkg = null, priorTask =
   }
 }
 
-export async function launchSmoke({ adb, id, pkg, user = null, now = () => performance.now(), sleep = sleepDefault }) {
+export async function launchSmoke({ adb, id, pkg, user = null, now = () => performance.now(), sleep = sleepDefault, beforeDispatch = () => {} }) {
   if (!pkgPattern.test(pkg ?? '')) throw fault('invalid package');
   let foreground = null;
   let priorTask = null;
@@ -175,6 +175,7 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
     const baseline = snapshot();
     const eventSnapshot = () => call(['logcat', '-b', 'events', '-d', '-v', 'epoch', 'am_proc_start:I', '*:S']);
     const eventBaseline = eventSnapshot();
+    beforeDispatch();
     launched = true;
     let startResult = '';
     let startError = null;
