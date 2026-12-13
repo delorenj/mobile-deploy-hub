@@ -847,8 +847,8 @@ const qaSkip = (ctx, phone) => (app, block) => {
   if (!qaSame(entry, block)) return null;
   if (entry.status === 'installed') return `on the ${phone.name}`;
   if (entry.status === 'skipped') return `skipped on the ${phone.name} (it runs a newer build)`;
-  if (entry.status === 'crashed') return `crashed on the ${phone.name} (catchup.mjs qa-retry ${phone.lock} ${app.slug})`;
-  if (entry.status === 'failed') return `failed on the ${phone.name} (gave up; catchup.mjs qa-retry ${phone.lock} ${app.slug})`;
+  if (entry.status === 'crashed') return `crashed on the ${phone.name} (investigate before retry)`;
+  if (entry.status === 'failed') return `failed on the ${phone.name} (investigate before retry)`;
   return null;
 };
 
@@ -1065,7 +1065,7 @@ async function qaSettle(ctx, phone, result) {
     const stage = facts.stage === 'verify' ? 'verify' : 'install';
     if (facts.terminal || failures >= ctx.settings.maxFailures) {
       const reason = (facts.terminal ? `catch-up terminal failure at ${stage}: ${facts.reason ?? 'no reason given'}; investigate before any retry` : `catch-up failed ${failures} times at ${stage}: ${facts.reason ?? 'no reason given'}`).slice(0, 300);
-      ctx.log(`HUB_CATCHUP_FAILED ${where}: ${reason}; no more attempts on this build (catchup.mjs qa-retry ${phone.lock} ${result.slug} starts over)`);
+      ctx.log(`HUB_CATCHUP_FAILED ${where}: ${reason}; no more attempts on this build; investigate before retry`);
       entry = { ...base, status: 'failed', failures, since, by: null, reason, event: { status: 'failed' } };
     } else {
       entry = { ...base, status: 'pending', failures, since: same ? prior.since : since, by: null, reason: `catch-up attempt ${failures} of ${ctx.settings.maxFailures} failed at ${stage}: ${facts.reason ?? 'no reason given'}`.slice(0, 300), event: null };
@@ -1197,17 +1197,20 @@ export async function qaPass(ctx) {
   return { errors, results };
 }
 
-// A QA phone that gave up goes back to pending: the next pass tries that build again.
-export function qaRetry(ctx, lock, slug) {
+// A retry must not discard visible state while an unresolved dispatch or event owns the transaction slot.
+export async function qaRetry(ctx, lock, slug) {
   const phone = ctx.qaPhones().phones.find(entry => entry.lock === lock);
   if (!phone) throw new Error(`${lock} is not a dedicated QA phone here`);
   if (!ctx.settings.apps.some(app => app.slug === slug)) throw new Error(`${slug} is not an app in the policy`);
-  const entry = ctx.qaState.get(phone, slug);
-  if (!entry || !['failed', 'pending', 'crashed'].includes(entry.status)) throw new Error(`${slug} on the ${phone.name} is ${entry?.status ?? 'not recorded'}; qa-retry starts over a failed or pending build only`);
-  if (entry.event && entry.status === 'crashed') throw new Error('the crash event is still unsent; retry after the next resend');
-  ctx.qaState.drop(phone, slug);
-  ctx.log(`HUB_CATCHUP_REPORTED ${slug} android on the ${phone.name}: back to pending; the next pass tries again`);
-  return true;
+  return ctx.lock(phone.lock, async () => {
+    const entry = ctx.qaState.get(phone, slug);
+    if (!entry || !['failed', 'pending', 'crashed'].includes(entry.status)) throw new Error(`${slug} on the ${phone.name} is ${entry?.status ?? 'not recorded'}; qa-retry starts over a failed or pending build only`);
+    if (entry.event) throw new Error('the event is still unsent or its outcome is unknown; reconcile it before retry');
+    if (readRecovery(recoveryFile(ctx, { target: phone.lock, slug }))) throw new Error('a durable Android transaction exists; investigate and reconcile its outcome before retry (do not delete its journal)');
+    ctx.qaState.drop(phone, slug);
+    ctx.log(`HUB_CATCHUP_REPORTED ${slug} android on the ${phone.name}: back to pending; the next pass tries again`);
+    return true;
+  }, { timeoutMs: 120_000, pollMs: 250 });
 }
 
 // ---------------------------------------------------------------------------------------------------- the iPad pass
@@ -1574,7 +1577,7 @@ export async function record(ctx, facts, { locked = false, expectedBlock = null 
     }
     await ctx.store.writeLatest(facts.slug, doc);
     const device = doc[facts.platform].device;
-    if (next.gaveUp) ctx.log(`HUB_CATCHUP_FAILED ${where}: ${device.reason}; no more attempts on this build (catchup.mjs retry ${facts.slug} ${facts.platform} starts over)`);
+    if (next.gaveUp) ctx.log(`HUB_CATCHUP_FAILED ${where}: ${device.reason}; no more attempts on this build; investigate before retry`);
     ctx.log(`HUB_CATCHUP_REPORTED ${where}: device ${device.status}${device.by ? ` by ${device.by}` : ''}${device.status === 'pending' ? ` (${device.failures} failed)` : ''}`);
     try { await ctx.pages(facts.slug, doc); } catch (error) { ctx.log(`HUB_CATCHUP_PAGES ${facts.slug}: not re-rendered (${oneLine(error).slice(0, 160)})`); }
     const sent = next.event ? await flushEvent(ctx, facts.slug, doc, facts.platform) : false;
@@ -1605,13 +1608,17 @@ async function resendEvent(ctx, app, platform) {
 export async function retry(ctx, slug, platform, { expect = null } = {}) {
   if (!ctx.settings.apps.some(app => app.slug === slug)) throw new Error(`${slug} is not an app in the policy`);
   if (!platforms.includes(platform)) throw new Error('retry <slug> <android|ios>');
-  return ctx.lock(`s3-${slug}`, async () => {
+  const run = () => ctx.lock(`s3-${slug}`, async () => {
     const latest = await ctx.store.latest(slug, { fresh: true });
     const block = latest?.[platform];
     if (!block) throw new Error(`builds/${latestKey(slug)} has no ${platform} build`);
     if (expect && (block.device.status !== expect.status || block.key !== expect.key || block.sha256 !== expect.sha256)) return null;
     if (!['failed', 'pending', 'signer-mismatch', 'crashed'].includes(block.device.status)) throw new Error(`${slug} ${platform} is ${block.device.status}; retry starts over a failed, pending or signer-mismatch device only`);
     if (block.device.status === 'signer-mismatch' && platform !== 'android') throw new Error('signer-mismatch is Android only');
+    if (platform === 'android') {
+      if (block.device.event_pending) throw new Error('the Android event is still unsent or its outcome is unknown; reconcile it before retry');
+      if (readRecovery(recoveryFile(ctx, { target: lockOf('android', appOf(ctx, slug)), slug }))) throw new Error('a durable Android transaction exists; investigate and reconcile its outcome before retry (do not delete its journal)');
+    }
     if (['signer-mismatch', 'crashed'].includes(block.device.status) && block.device.event_pending && !await flushEvent(ctx, slug, latest, platform)) throw new Error('the mismatch event is still unsent; retry after the next resend');
     const { event_pending: unsent, ...device } = latest[platform].device;
     if (unsent) ctx.log(`HUB_CATCHUP_REPORTED ${slug} ${platform}: the unsent ${device.status} event is dropped by the retry`);
@@ -1621,6 +1628,8 @@ export async function retry(ctx, slug, platform, { expect = null } = {}) {
     try { await ctx.pages(slug, next); } catch (error) { ctx.log(`HUB_CATCHUP_PAGES ${slug}: not re-rendered (${oneLine(error).slice(0, 160)})`); }
     return next[platform].device;
   }, { timeoutMs: 120_000, pollMs: 250 });
+  if (platform === 'android') return ctx.lock(lockOf('android', appOf(ctx, slug)), run, { timeoutMs: 120_000, pollMs: 250 });
+  return run();
 }
 
 // ---------------------------------------------------------------------------------------------------- record over ssh
@@ -1988,7 +1997,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   }
   if (command === 'qa-retry') {
     requireHost('linux', command);
-    qaRetry(linuxContext({ env }), rest[0], rest[1]);
+    await qaRetry(linuxContext({ env }), rest[0], rest[1]);
     return 0;
   }
   if (command === 'retry') {

@@ -829,10 +829,35 @@ test('a known install refusal is recorded once and cannot be redispatched on lat
     assert.equal((host.phone.calls().match(/install -r /g) ?? []).length, 1);
     assert.equal(host.events.length, 1);
     assert.equal(host.events[0].type, 'bloodbank.project.deployment.failed');
+    const failed = structuredClone(latestOf(host.s3));
+    host.phone.refuse(false);
+    await assert.rejects(retry(host.ctx, slug, 'android'), /durable Android transaction.*reconcile/);
+    assert.deepEqual(latestOf(host.s3), failed);
     await androidPass(host.ctx);
     assert.equal((host.phone.calls().match(/install -r /g) ?? []).length, 1, 'no repeat delivery after an explicit refusal');
     assert.equal(latestOf(host.s3).android.device.status, 'failed');
     assert.equal(host.events.length, 1);
+  } finally { host.cleanup(); }
+});
+
+test('Android retry preserves a failed state and ambiguous event', async () => {
+  let emits = 0;
+  const host = linuxHost({ emit: () => { emits++; throw Error('accepted; acknowledgement lost'); } });
+  try {
+    publish(host.s3, { latest: latestDoc(), apk: apkText() });
+    host.phone.install(apkText({ version: '0.2.1', code: 3 }));
+    host.phone.refuse(true);
+    assert.equal((await androidPass(host.ctx)).errors, 1);
+    const failed = structuredClone(latestOf(host.s3));
+    assert.equal(failed.android.device.status, 'failed');
+    assert.equal(failed.android.device.event_pending, true);
+    host.phone.refuse(false);
+    await assert.rejects(retry(host.ctx, slug, 'android'), /event.*outcome is unknown/);
+    assert.deepEqual(latestOf(host.s3), failed);
+    await androidPass(host.ctx);
+    assert.equal(emits, 1);
+    assert.equal((host.phone.calls().match(/install -r /g) ?? []).length, 1);
+    assert.deepEqual(latestOf(host.s3), failed);
   } finally { host.cleanup(); }
 });
 
@@ -2300,7 +2325,7 @@ test('QA launch crash remains failed and resends once without overwriting the po
     host.bus.down = true;
     assert.equal((await qaPass(host.ctx)).errors, 1);
     assert.equal(host.qa.stateFile().deliveries[`s24/${slug}`].status, 'crashed');
-    assert.throws(() => qaRetry(host.ctx, 's24', slug), /still unsent/);
+    await assert.rejects(qaRetry(host.ctx, 's24', slug), /still unsent/);
     host.bus.down = false;
     await qaPass(host.ctx); await qaPass(host.ctx);
     assert.equal(host.events.length, 1);
@@ -2401,10 +2426,36 @@ test('QA: a known install refusal is terminal and never redispatched', async () 
     assert.deepEqual([event.data.stage, event.data.deliveries[0].device, event.data.trigger, event.correlation], ['install', 'S24', 'catch-up', correlationOf(runId)]);
     assert.match(event.data.reason, /INSTALL_FAILED_UPDATE_INCOMPATIBLE/);
     assert.equal(host.qa.stateFile().deliveries['s24/tower-of-lost-things'].status, 'failed');
+    const failed = structuredClone(host.qa.stateFile());
+    host.qa.refuse(false);
+    await assert.rejects(qaRetry(host.ctx, 's24', slug), /durable Android transaction.*reconcile/);
+    assert.deepEqual(host.qa.stateFile(), failed);
     host.qa.clearCalls();
     await qaPass(host.ctx);
     assert.doesNotMatch(host.qa.calls(), /install|dumpsys/);
     assert.equal(host.events.length, 1);
+  } finally { host.cleanup(); }
+});
+
+test('QA retry preserves a failed state and ambiguous event after an accepted send', async () => {
+  let emits = 0;
+  const host = linuxHost({ emit: () => { emits++; throw Error('accepted; acknowledgement lost'); } });
+  try {
+    publish(host.s3, { latest: latestDoc({ android: androidBlock({ status: 'installed', by: 'deploy' }) }), apk: apkText() });
+    host.qa.install(apkText({ version: '0.2.1', code: 3 }));
+    host.qa.refuse(true);
+    assert.equal((await qaPass(host.ctx)).errors, 1);
+    const failed = structuredClone(host.qa.stateFile());
+    assert.equal(failed.deliveries[`s24/${slug}`].status, 'failed');
+    assert.deepEqual(failed.deliveries[`s24/${slug}`].event, { status: 'failed' });
+    host.qa.refuse(false);
+    await assert.rejects(qaRetry(host.ctx, 's24', slug), /event.*outcome is unknown/);
+    assert.deepEqual(host.qa.stateFile(), failed);
+    host.qa.clearCalls();
+    await qaPass(host.ctx);
+    assert.equal(emits, 1);
+    assert.doesNotMatch(host.qa.calls(), /install -r/);
+    assert.deepEqual(host.qa.stateFile(), failed);
   } finally { host.cleanup(); }
 });
 
