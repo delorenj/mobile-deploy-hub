@@ -653,7 +653,7 @@ syncBuiltinESMExports();
         child.once('close', status => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
       });
       try {
-        await wait(() => existsSync(receipt)); record = JSON.parse(readFileSync(receipt));
+        await wait(() => output.includes('RUNNER READY:')); record = JSON.parse(readFileSync(receipt));
         if (zombie) {
           const { alive } = await import(new URL('./ipad-safety.mjs', `file://${source}`));
           const launcher = Number(readFileSync(join(root, 'launcher.pid')));

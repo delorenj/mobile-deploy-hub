@@ -833,7 +833,7 @@ test('cancel takes an emulator request off the gate: one gate cancel and one Poo
     const queue = join(f.root, 'locks/emulator.queue');
     const tickets = () => (existsSync(queue) ? readdirSync(queue).filter(file => file.endsWith('.json')).length : 0);
     const ownerOf = lock => { try { return f.owner(lock); } catch { return null; } };
-    const next = spawnCli(f, ['lease', 'emulator', '--for', '1m', '--why', 'next', '--wait', '60s', '--id', NEXT]);
+    const next = spawnCli(f, ['lease', 'emulator', '--for', '1m', '--why', 'next', '--wait', '60s', '--id', NEXT], { FAKE_BOOT_MS: '1200' });
     assert.ok(await waitFor(() => ownerOf('emulator')?.lease_id === NEXT), 'the next request holds the gate');
     const late = spawnCli(f, ['lease', 'emulator', '--for', '1m', '--why', 'late', '--wait', '60s', '--id', LATE]);
     assert.ok(await waitFor(() => tickets() === 1), 'the late request waits on the gate');
@@ -854,13 +854,15 @@ test('cancel takes an emulator request off the gate: one gate cancel and one Poo
     assert.deepEqual(readdirSync(queue), [], 'no ticket and no note is left');
     assert.equal((await f.run(['release', HOLDER])).code, 0);
     assert.ok(await waitFor(() => ownerOf('emulator-1')?.lease_id === NEXT, 15_000), 'the request holding the gate still gets the emulator');
+    // Slot ownership precedes boot completion; wait until the lease CLI grants it before releasing.
+    const granted = await next.exit;
+    assert.equal(granted.code, 0, granted.err);
     // Now it holds a slot, not the gate: still a Hold, still "release it".
     const slotHeld = await f.run(['cancel', NEXT, '--resource', 'emulator', '--holder', 'ops']);
     assert.equal(slotHeld.code, 2);
     assert.match(slotHeld.err.join('\n'), /^HUB_REQUEST_NOT_FOUND .*release it/m);
-    assert.equal((await f.run(['release', 'emulator', NEXT])).code, 0);
-    next.child.kill('SIGTERM');
-    await next.exit;
+    const released = await f.run(['release', 'emulator', NEXT]);
+    assert.equal(released.code, 0, released.err.join('\n'));
     f.clean();
   } finally { f.cleanup(); }
 });
