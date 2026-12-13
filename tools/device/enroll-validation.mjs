@@ -190,23 +190,35 @@ export async function verifyAndroidIdentity(identity, { env = process.env, wire,
   const port = Number(env.HUB_ADB_SERVER_PORT) || 5037;
   const adb = typeof wire === 'function' ? wire(port) : (wire ?? createAdbWire(port));
   let state = null;
+  let transportFailure = null;
   const run = async (_command, args) => {
     if (args[0] === 'devices') {
       const devices = await adb.devices();
       const matching = devices.filter(device => device.id === identity.serial || idMatchesSerial(device.id, identity.serial));
-      const selected = matching.find(device => device.id === identity.serial) ?? matching[0];
+      const live = matching.filter(device => device.state === 'device');
+      const selected = live.find(device => device.id === identity.serial) ?? live[0]
+        ?? matching.find(device => device.id === identity.serial) ?? matching[0];
       state = selected?.state ?? 'unavailable';
       if (state !== 'device') throw new Error('device not available');
       return devices.map(device => `${device.id}\t${device.state}`).join('\n');
     }
     if (state !== 'device') throw new Error('device not available');
-    return adb.shell(args[1], 'getprop');
+    try { return await adb.shell(args[1], 'getprop'); }
+    catch (error) {
+      if (error?.code === 'ADB_FAIL' && error.adbRequest?.startsWith('host:transport:')) {
+        const message = String(error.adbMessage ?? '').trim();
+        if (/^device unauthorized(?:\.|$)/i.test(message) || /^device no permissions(?:\b|$)/i.test(message)) transportFailure = 'unauthorized';
+        else if (/^device (?:offline|not found)(?:\.|$)/i.test(message) || /^device ['"].+['"] not found(?:\.|$)/i.test(message) || /^no devices?(?:\/emulators?)? found(?:\.|$)/i.test(message)) transportFailure = 'unavailable';
+      }
+      throw error;
+    }
   };
   const result = await verifyDeviceIdentity(identity, { env, run });
   let outcome;
   if (result.verified) outcome = 'verified';
   else if (state === 'unauthorized' || state === 'no') outcome = 'unauthorized';
   else if (state !== 'device') outcome = 'unavailable';
+  else if (transportFailure) outcome = transportFailure;
   else if (result.errors.some(error => error.startsWith('device verification failed:'))) outcome = 'readback_failed';
   else if (!result.details.serial || !result.details.model) outcome = 'missing_fields';
   else outcome = 'identity_mismatch';

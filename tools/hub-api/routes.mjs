@@ -218,12 +218,23 @@ export async function verifyIdentityRoute(ctx, { body }) {
   if (Object.keys(body).some(key => !['platform', 'serial', 'model'].includes(key))) return empty('invalid_request');
   if (body.platform === 'ios') return empty('platform_unavailable');
   if (body.platform !== 'android') return empty('invalid_request');
-  const qa = (ctx.qaDevices ?? (() => loadQaDevices({ env: ctx.env ?? process.env })))()
-    .map(entry => entry?.serial).filter(serial => typeof serial === 'string' && serial !== '');
-  const privateValue = value => typeof value === 'string' && qa.some(serial => value.toLowerCase().includes(serial.toLowerCase()));
-  if (privateValue(body.serial)) return empty('unavailable');
+  const privateIds = () => {
+    try {
+      const registry = readIt(ctx);
+      if (registry.unreadable) return null;
+      const file = (ctx.qaDevices ?? (() => loadQaDevices({ env: ctx.env ?? process.env })))().map(entry => entry?.serial);
+      const records = registry.resources.filter(record => record.capabilities?.dedicated_qa === true)
+        .flatMap(record => [record.identity?.serial, record.identity?.udid, record.identity?.adb_id]);
+      return [...file, ...records].filter(value => typeof value === 'string' && value !== '');
+    } catch { return null; }
+  };
+  const containsPrivate = (value, ids) => typeof value === 'string' && ids.some(id => value.toLowerCase().includes(id.toLowerCase()));
+  const before = privateIds();
+  if (before === null || containsPrivate(body.serial, before)) return empty('unavailable');
   const result = await verifyAndroidIdentity({ serial: body.serial, model: body.model }, { env: ctx.env, wire: ctx.adbWire, now: ctx.now });
-  if (Object.values(result.observed).some(privateValue)) return empty('unavailable');
+  const after = privateIds();
+  if (after === null || containsPrivate(body.serial, after)
+      || Object.values(result.observed).some(value => containsPrivate(value, [...before, ...after]))) return empty('unavailable');
   return result;
 }
 

@@ -40,7 +40,8 @@ function exchange(port, requests, { signal, timeout = 10_000, noReply = false } 
           if (buffer.length < 8) return;
           const length = Number.parseInt(buffer.subarray(4, 8).toString('latin1'), 16);
           if (buffer.length < 8 + length) return;
-          finish(Object.assign(new Error(`adb ${requests[step]}: ${buffer.subarray(8, 8 + length).toString('utf8')}`), { code: 'ADB_FAIL' }));
+          const adbMessage = buffer.subarray(8, 8 + length).toString('utf8');
+          finish(Object.assign(new Error(`adb ${requests[step]}: ${adbMessage}`), { code: 'ADB_FAIL', adbMessage, adbRequest: requests[step] }));
           return;
         }
         if (status !== 'OKAY') { finish(new Error(`adb ${requests[step]}: unexpected answer ${JSON.stringify(status)}`)); return; }
