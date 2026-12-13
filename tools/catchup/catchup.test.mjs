@@ -824,16 +824,15 @@ test('a known install refusal is recorded once and cannot be redispatched on lat
     host.phone.refuse(true);
     assert.equal((await androidPass(host.ctx)).errors, 1);
     const device = latestOf(host.s3).android.device;
-    assert.deepEqual([device.status, device.failures], ['pending', 1]);
+    assert.deepEqual([device.status, device.failures], ['failed', 1]);
     assert.match(device.reason, /adb install -r refused it: Failure \[INSTALL_FAILED_UPDATE_INCOMPATIBLE/);
     assert.equal((host.phone.calls().match(/install -r /g) ?? []).length, 1);
-    await androidPass(host.ctx);
-    await retry(host.ctx, slug, 'android');
-    host.phone.refuse(false);
+    assert.equal(host.events.length, 1);
+    assert.equal(host.events[0].type, 'bloodbank.project.deployment.failed');
     await androidPass(host.ctx);
     assert.equal((host.phone.calls().match(/install -r /g) ?? []).length, 1, 'no repeat delivery after an explicit refusal');
-    assert.equal(latestOf(host.s3).android.device.status, 'pending');
-    assert.equal(host.events.length, 0);
+    assert.equal(latestOf(host.s3).android.device.status, 'failed');
+    assert.equal(host.events.length, 1);
   } finally { host.cleanup(); }
 });
 
@@ -2072,6 +2071,39 @@ test('delivered: an iPad build installed from the outbox writes one delivered ev
 // latest.json's device block stays the S26's, so none of these tests may write it.
 const qaOf = host => host.ctx.qaPhones().phones[0];
 
+test('MOBI-101: dedicated QA fences ambiguous smoke, install and event dispatches', async () => {
+  {
+    const host = linuxHost();
+    try {
+      publish(host.s3, { latest: latestDoc({ android: androidBlock({ status: 'installed', by: 'deploy' }) }), apk: apkText() });
+      host.qa.install(apkText()); let smokes = 0;
+      host.ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); smokes++; throw Error('launch result timed out'); };
+      await qaPass(host.ctx); await qaPass(host.ctx);
+      assert.equal(smokes, 1); assert.equal(host.events.length, 0);
+      assert.notEqual(host.qa.stateFile()?.deliveries?.[`s24/${slug}`]?.status, 'installed');
+    } finally { host.cleanup(); }
+  }
+  {
+    const host = linuxHost({ qaUsers: [0, 10] });
+    try {
+      publish(host.s3, { latest: latestDoc({ android: androidBlock({ status: 'installed', by: 'deploy' }) }), apk: apkText() });
+      host.qa.install(apkText({ version: '0.2.1', code: 3 }), { users: [0] });
+      const base = host.ctx.qaAdb; let calls = 0;
+      host.ctx.qaAdb = (...args) => { const adb = base(...args), install = adb.install; adb.install = (...args) => { calls++; install(...args); if (calls === 1) throw Error('ack lost'); }; return adb; };
+      await qaPass(host.ctx); await qaPass(host.ctx);
+      assert.equal(calls, 2); assert.equal((host.qa.calls().match(/install -r /g) ?? []).length, 2);
+    } finally { host.cleanup(); }
+  }
+  {
+    let calls = 0; const host = linuxHost({ emit: () => { calls++; throw Error('accepted; ack lost'); } });
+    try {
+      publish(host.s3, { latest: latestDoc({ android: androidBlock({ status: 'installed', by: 'deploy' }) }), apk: apkText() });
+      host.qa.install(apkText()); await qaPass(host.ctx); await qaPass(host.ctx);
+      assert.equal(calls, 1); assert.ok(host.qa.stateFile().deliveries[`s24/${slug}`].event);
+    } finally { host.cleanup(); }
+  }
+});
+
 test('QA: a dedicated phone behind the build is brought to it in place, under its own lock, to its allowed users only, with one event', async () => {
   const host = linuxHost();
   try {
@@ -2112,7 +2144,7 @@ test('QA multiuser proof accumulates only for active users and survives restart 
       publish(host.s3, { latest: latestDoc(), apk: apkText() });
       host.qa.install(apkText(), { users: [0, 10] });
       const proved = [];
-      host.ctx.launchSmoke = async ({ user }) => { proved.push(user); };
+      host.ctx.launchSmoke = async ({ user, beforeDispatch }) => { beforeDispatch(); proved.push(user); };
       host.qa.active(order[0]);
       await qaPass(host.ctx); await qaPass(host.ctx); await qaPass(host.ctx);
       let entry = host.qa.stateFile().deliveries[`s24/${slug}`];
@@ -2149,7 +2181,7 @@ test('per-user installation time change invalidates proof with shared APK unchan
     try {
       publish(host.s3, { latest: latestDoc(), apk: apkText() });
       host.qa.install(apkText(), { users: [0, 10] });
-      const seen = []; host.ctx.launchSmoke = async ({ user }) => seen.push(user);
+      const seen = []; host.ctx.launchSmoke = async ({ user, beforeDispatch }) => { beforeDispatch(); seen.push(user); };
       host.qa.active(order[0]); await qaPass(host.ctx);
       host.qa.installTime(order[0], '1700000000001');
       host.ctx.qaState = createQaState({ env: host.env, home: host.root });
@@ -2196,7 +2228,7 @@ test('QA replacement and reinstall invalidates partial proof even for the same r
     try {
       publish(host.s3, { latest: latestDoc(), apk: apkText() });
       host.qa.install(apkText(), { users: [0, 10] });
-      const seen = []; host.ctx.launchSmoke = async ({ user }) => { seen.push(user); };
+      const seen = []; host.ctx.launchSmoke = async ({ user, beforeDispatch }) => { beforeDispatch(); seen.push(user); };
       host.qa.active(0); await qaPass(host.ctx);
       const replacementText = replacement === 'older' ? apkText({ version: '0.2.1', code: 3 }) : replacement === 'other-bytes' ? apkText({ salt: 'changed' }) : apkText();
       if (replacement === 'missing-user') host.qa.removeUser(0);
@@ -2235,7 +2267,7 @@ test('QA reinstall followed by crash never emits installed', async () => {
     host.qa.active(0); await qaPass(host.ctx);
     host.qa.install(apkText({ version: '0.2.1', code: 3 }), { users: [0, 10] });
     host.qa.active(10);
-    host.ctx.launchSmoke = async () => { throw Object.assign(new Error('VerifyError'), { crashed: true, exception: 'java.lang.VerifyError: after reinstall', stage: 'verify' }); };
+    host.ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); throw Object.assign(new Error('VerifyError'), { crashed: true, exception: 'java.lang.VerifyError: after reinstall', stage: 'verify' }); };
     await qaPass(host.ctx);
     const entry = host.qa.stateFile().deliveries[`s24/${slug}`];
     assert.equal(entry.status, 'crashed'); assert.equal(host.events.length, 1);
@@ -2356,18 +2388,13 @@ test('QA: an app the allowed user does not have is installed for that user; a di
   } finally { host.cleanup(); }
 });
 
-test('QA: the third failed attempt sends one .failed event, then silence; qa-retry starts over', async () => {
+test('QA: a known install refusal is terminal and never redispatched', async () => {
   const host = linuxHost();
   try {
     publish(host.s3, { latest: latestDoc({ android: androidBlock({ status: 'installed', by: 'deploy' }) }), apk: apkText() });
     host.qa.install(apkText({ version: '0.2.1', code: 3 }));
     host.qa.refuse(true);
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-      assert.equal((await qaPass(host.ctx)).errors, 1);
-      assert.equal(host.events.length, 0, `attempt ${attempt} is not an event`);
-      assert.equal(host.qa.stateFile().deliveries['s24/tower-of-lost-things'].failures, attempt);
-    }
-    await qaPass(host.ctx);
+    assert.equal((await qaPass(host.ctx)).errors, 1);
     assert.equal(host.events.length, 1);
     const [event] = host.events;
     assert.equal(event.type, 'bloodbank.project.deployment.failed');
@@ -2376,14 +2403,8 @@ test('QA: the third failed attempt sends one .failed event, then silence; qa-ret
     assert.equal(host.qa.stateFile().deliveries['s24/tower-of-lost-things'].status, 'failed');
     host.qa.clearCalls();
     await qaPass(host.ctx);
-    assert.doesNotMatch(host.qa.calls(), /install|dumpsys/, 'a build that gave up is left alone');
+    assert.doesNotMatch(host.qa.calls(), /install|dumpsys/);
     assert.equal(host.events.length, 1);
-    host.qa.refuse(false);
-    qaRetry(host.ctx, 's24', slug);
-    await qaPass(host.ctx);
-    assert.equal(host.qa.installed(), apkText());
-    assert.equal(host.events.length, 2);
-    assert.equal(host.events[1].type, 'bloodbank.project.deployment.completed');
   } finally { host.cleanup(); }
 });
 

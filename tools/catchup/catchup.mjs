@@ -310,6 +310,7 @@ export function factsOf(result) {
     reason: result.reason ?? null,
     signer_mismatch: result.signer_mismatch ?? null,
     stage: result.stage ?? null,
+    terminal: result.terminal === true,
     commit: block.commit,
     run: { ...block.run },
     correlation: block.correlation,
@@ -496,6 +497,13 @@ function readRecovery(path) {
   try { return JSON.parse(readFileSync(path, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; return null; }
 }
 function saveRecovery(path, data) { writeDurable(path, `${JSON.stringify(data, null, 2)}\n`); }
+function supersedeRecovery(path, journal, r) {
+  if (!journal || (journal.id === recoveryId(r) && recoveryFields.every(key => journal.request?.[key] === r[key]))) return journal;
+  const old = journal.request;
+  if (!['verified', 'scheduled-verified', 'scheduled-failed'].includes(journal.result) || journal.event === 'started' || !old || old.target !== r.target || old.slug !== r.slug || old.serial !== r.serial || old.port !== r.port || old.user !== r.user || !Number.isSafeInteger(old.code) || r.code <= old.code) throw new Error('invalid existing receipt or changed binding');
+  saveRecovery(join(dirname(path), `history-${journal.id}.json`), journal);
+  return null;
+}
 
 // One app's build against the device the pass found: in place only, never over a newer build, always read back.
 async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock = 'adb', port = 5037, rediscover = null } = {}) {
@@ -511,15 +519,7 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock 
       if (!declared?.serial) throw new Error('declared target serial unavailable');
       r = { slug: item.app.slug, repo: item.app.repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: block.signer_sha256, commit: block.commit, run_id: String(block.run.id), attempt: block.run.attempt, target: lock, serial: declared.serial, port, user: activeUser };
       path = recoveryFile(ctx, r);
-      journal = readRecovery(path);
-      if (journal && (journal.id !== recoveryId(r) || recoveryFields.some(key => journal.request?.[key] !== r[key]))) {
-        const old = journal.request;
-        const terminal = ['verified', 'scheduled-verified', 'scheduled-failed'].includes(journal.result);
-        if (!terminal || !old || old.target !== r.target || old.slug !== r.slug || old.serial !== r.serial || old.port !== r.port || old.user !== r.user || !Number.isSafeInteger(old.code) || r.code <= old.code) throw new Error('invalid shared Android transaction or changed binding');
-        // Preserve the terminal predecessor in the same authority; unknown transactions are never superseded.
-        saveRecovery(join(dirname(path), `history-${journal.id}.json`), journal);
-        journal = null;
-      }
+      journal = supersedeRecovery(path, readRecovery(path), r);
       if (journal?.result === 'smoke-started' || journal?.result === 'scheduled-smoke-started') throw new Error('smoke outcome unknown; manual reconciliation required');
       if (journal && journal.origin !== 'scheduled' && journal.result !== 'verified') throw new Error('manual recovery transaction exists; refusing scheduled dispatch');
       if (journal?.origin === 'scheduled' && JSON.stringify(journal.observed_block) !== JSON.stringify(block)) throw new Error('scheduled observed generation changed');
@@ -558,7 +558,7 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock 
     return outcome(item, 'android', 'idle', { message: 'manual verified receipt exists; refusing scheduled dispatch for changed device state' });
   }
   if (journal?.result === 'scheduled-failed') {
-    return outcome(item, 'android', journal.failure.kind, { stage: journal.failure.stage, reason: journal.failure.reason });
+    return outcome(item, 'android', journal.failure.kind, { stage: journal.failure.stage, reason: journal.failure.reason, terminal: true });
   }
   if (journal?.result === 'scheduled-verified') {
     try {
@@ -627,7 +627,7 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock 
     return result;
   } catch (error) {
     if (journal && (error?.crashed || error?.knownInstallRefusal || (journal.result === 'scheduled-install-started' && error?.stage === 'verify'))) {
-      const result = failure(item, 'android', error);
+      const result = { ...failure(item, 'android', error), terminal: true };
       save('scheduled-failed', { failure: { kind: result.kind, stage: result.stage, reason: result.reason } });
       return result;
     }
@@ -855,7 +855,23 @@ const qaSkip = (ctx, phone) => (app, block) => {
 // The device a QA phone's event names, in the shape the S26's `devices.android` has.
 const qaKnown = phone => ({ name: phone.name, model: phone.model, serial: phone.serial });
 
-async function qaProof(ctx, phone, adb, item, id, message, kind = 'installed') {
+function qaTransaction(ctx, phone, item) {
+  const b = item.block;
+  const path = recoveryFile(ctx, { target: phone.lock, slug: item.app.slug });
+  const binding = { target: phone.lock, serial: phone.serial, port: phone.port, users: phone.users, slug: item.app.slug, repo: item.app.repo, version: b.version, code: b.code, key: b.key, sha256: b.sha256, bytes: b.bytes, signer_sha256: b.signer_sha256, commit: b.commit, run: b.run };
+  const id = createHash('sha256').update(JSON.stringify(binding)).digest('hex');
+  let value = readRecovery(path);
+  if (value && (value.origin !== 'qa' || value.id !== id)) {
+    const old = value.binding;
+    if (value.origin !== 'qa' || !['qa-complete', 'qa-verified', 'qa-active'].includes(value.result) || Object.values(value.installs ?? {}).includes('started') || Object.values(value.smokes ?? {}).includes('started') || value.event === 'started' || !old || old.target !== binding.target || old.serial !== binding.serial || old.port !== binding.port || JSON.stringify(old.users) !== JSON.stringify(binding.users) || old.code >= binding.code) throw new Error('shared Android transaction exists or binding changed');
+    saveRecovery(join(dirname(path), `history-${value.id}.json`), value);
+    value = null;
+  }
+  value ??= { schema: 1, origin: 'qa', id, binding, result: 'qa-active', installs: {}, smokes: {} };
+  return { get: () => value, save(patch) { value = { ...value, ...patch }; saveRecovery(path, value); } };
+}
+
+async function qaProof(ctx, phone, adb, item, id, message, kind = 'installed', tx) {
   const readGeneration = () => {
     const paths = phone.users.map(user => adb.baseApk(id, item.block.package, user));
     if (paths.some(path => !path)) throw stageError('verify', 'a QA user has no installed APK');
@@ -872,36 +888,54 @@ async function qaProof(ctx, phone, adb, item, id, message, kind = 'installed') {
   };
   const generation = readGeneration();
   const prior = ctx.qaState.get(phone, item.app.slug);
+  let proof = tx.get();
+  if (proof.proof_generation && JSON.stringify(proof.proof_generation) !== JSON.stringify(generation)) {
+    if (Object.values(proof.smokes).includes('started')) throw stageError('verify', 'QA installed generation changed after unknown dispatch');
+    tx.save({ proof_generation: null, smokes: {}, proof_kind: kind });
+    proof = tx.get();
+  }
   const same = qaSame(prior, item.block) && prior?.proof_run === String(item.block.run.id) && prior?.proof_commit === item.block.commit && JSON.stringify(prior?.proof_generation) === JSON.stringify(generation);
-  let proved = same && Array.isArray(prior.proved_users) ? prior.proved_users.filter(user => phone.users.includes(user)) : [];
+  let proved = Object.entries(proof.smokes).filter(([, state]) => state === 'verified').map(([user]) => Number(user));
   let active = phone.users[0];
   if (phone.users.length > 1) {
     const raw = adb.smokeCall(id, ['shell', 'am', 'get-current-user'], smokeOperationMs).trim();
     if (!/^\d+$/.test(raw)) throw stageError('verify', 'Android foreground user unavailable');
     active = Number(raw);
-    if (!phone.users.includes(active) || proved.includes(active)) return outcome(item, 'android', 'idle', { message: `waiting for an unproved allowed user on ${phone.name} to become foreground` });
+    if (!phone.users.includes(active) || (proved.includes(active) && phone.users.some(user => !proved.includes(user)))) return outcome(item, 'android', 'idle', { message: `waiting for an unproved allowed user on ${phone.name} to become foreground` });
   }
-  try { await (ctx.launchSmoke ?? launchSmoke)({ adb, id, pkg: item.block.package, user: active }); }
-  catch (error) {
-    if (error?.deferred) return outcome(item, 'android', 'idle', { message: error.message });
-    throw error;
+  if (proof.smokes[active] === 'started') return outcome(item, 'android', 'idle', { message: 'QA smoke outcome unknown; manual reconciliation required' });
+  if (!proved.includes(active)) {
+    let dispatched = false;
+    try { await (ctx.launchSmoke ?? launchSmoke)({ adb, id, pkg: item.block.package, user: active, beforeDispatch: () => { tx.save({ proof_generation: generation, smokes: { ...tx.get().smokes, [active]: 'started' }, proof_kind: tx.get().proof_kind ?? kind }); dispatched = true; } }); }
+    catch (error) {
+      if (dispatched && error?.crashed) { tx.save({ result: 'qa-failed', smoke_failure: oneLine(error), smokes: { ...tx.get().smokes, [active]: 'crashed' } }); throw error; }
+      if (dispatched) return outcome(item, 'android', 'idle', { message: `QA smoke outcome unknown: ${oneLine(error)}` });
+      if (error?.deferred) return outcome(item, 'android', 'idle', { message: error.message });
+      throw error;
+    }
+    if (!dispatched) throw stageError('verify', 'QA smoke returned without dispatch intent');
+    if (JSON.stringify(readGeneration()) !== JSON.stringify(generation)) throw stageError('verify', 'installed APK generation changed during launch proof');
+    tx.save({ proof_generation: generation, smokes: { ...tx.get().smokes, [active]: 'verified' } });
+    proved = [...proved, active];
   }
-  if (JSON.stringify(readGeneration()) !== JSON.stringify(generation)) throw stageError('verify', 'installed APK generation changed during launch proof');
-  proved = [...new Set([...proved, active])];
   if (phone.users.some(user => !proved.includes(user))) {
     ctx.qaState.put(phone, item.app.slug, { version: item.block.version, build: String(item.block.code), sha256: item.block.sha256, status: 'pending', failures: same ? prior.failures ?? 0 : 0, since: same ? prior.since : stamp(ctx.now()), by: null, reason: 'waiting for remaining Android users to become foreground', event: null, proved_users: proved, proof_kind: same && prior.proof_kind ? prior.proof_kind : kind, proof_run: String(item.block.run.id), proof_commit: item.block.commit, proof_generation: generation });
     return outcome(item, 'android', 'idle', { message: `launch proof retained for user ${active}; waiting for remaining users` });
   }
   if (JSON.stringify(readGeneration()) !== JSON.stringify(generation)) throw stageError('verify', 'installed APK generation changed before accumulated completion');
-  return outcome(item, 'android', same && prior.proof_kind ? prior.proof_kind : kind, { message });
+  tx.save({ result: 'qa-verified', proof_kind: tx.get().proof_kind ?? kind });
+  return outcome(item, 'android', tx.get().proof_kind, { message });
 }
 
 async function qaApp(ctx, phone, adb, item, id) {
   const { block } = item;
   const pkg = block.package;
   const name = phone.name;
-  // A dedicated-QA configuration must never bypass a transaction for the same Resource and app.
-  if (ctx.mode === 'live' && readRecovery(recoveryFile(ctx, { target: phone.lock, slug: item.app.slug }))) return outcome(item, 'android', 'idle', { message: 'shared Android transaction exists on this Resource; QA dispatch refused' });
+  let tx;
+  try { if (ctx.mode === 'live') tx = qaTransaction(ctx, phone, item); }
+  catch (error) { return outcome(item, 'android', 'idle', { message: oneLine(error) }); }
+  if (tx?.get().result === 'qa-failed') return outcome(item, 'android', 'idle', { message: 'QA terminal dispatch failure; manual investigation required' });
+  if (tx && Object.values(tx.get().smokes).includes('started')) return outcome(item, 'android', 'idle', { message: 'QA smoke outcome unknown; manual reconciliation required' });
   const asked = `${name} (users ${phone.users.join(', ')})`;
   let installed;
   let missing;
@@ -922,7 +956,7 @@ async function qaApp(ctx, phone, adb, item, id) {
       if (onDevice === block.sha256) {
         if (ctx.mode !== 'live') return outcome(item, 'android', 'would-install', { message: `the ${name} already has matching bytes; live mode would launch-smoke before confirmation` });
         if (typeof adb.inUse === 'function' && adb.inUse(id, pkg)) return outcome(item, 'android', 'idle', { message: `${pkg} is on screen on the ${name}; launch smoke waits until it is not in use` });
-        return await qaProof(ctx, phone, adb, item, id, `the ${name} already runs ${plan.was}, base.apk sha256 matches`, 'confirmed');
+        return await qaProof(ctx, phone, adb, item, id, `the ${name} already runs ${plan.was}, base.apk sha256 matches`, 'confirmed', tx);
       }
       reinstall = true;
     }
@@ -936,7 +970,24 @@ async function qaApp(ctx, phone, adb, item, id) {
     const previous = ctx.qaState.get(phone, item.app.slug);
     if (previous?.proved_users) ctx.qaState.put(phone, item.app.slug, { ...previous, proved_users: [], proof_generation: null });
     for (const user of phone.users) {
-      try { adb.install(id, apk, user); } catch (error) { throw stageError('install', error.message); }
+      const state = tx.get().installs[user];
+      if (state) {
+        const base = adb.baseApk(id, pkg, user);
+        if (!base || adb.sha256(id, base) !== block.sha256 || adb.installedSigner(id, pkg, user) !== block.signer_sha256) return outcome(item, 'android', 'idle', { message: `QA user ${user} install outcome unknown; manual reconciliation required` });
+        tx.save({ installs: { ...tx.get().installs, [user]: 'observed' } });
+        continue;
+      }
+      tx.save({ installs: { ...tx.get().installs, [user]: 'started' }, proof_kind: 'installed' });
+      try { adb.install(id, apk, user); } catch (error) {
+        if (/Failure \[[A-Z_]+[^\]]*\]/.test(error?.message ?? '')) {
+          tx.save({ result: 'qa-failed', installs: { ...tx.get().installs, [user]: 'refused' } });
+          return { ...failure(item, 'android', error), terminal: true };
+        }
+        return outcome(item, 'android', 'idle', { message: `QA user ${user} install outcome unknown: ${oneLine(error)}` });
+      }
+      const base = adb.baseApk(id, pkg, user);
+      if (!base || adb.sha256(id, base) !== block.sha256 || adb.installedSigner(id, pkg, user) !== block.signer_sha256) return outcome(item, 'android', 'idle', { message: `QA user ${user} install readback differs; manual reconciliation required` });
+      tx.save({ installs: { ...tx.get().installs, [user]: 'observed' } });
     }
     const after = adb.installed(id, pkg);
     if (!after || after.versionCode !== block.code || after.versionName !== block.version) throw stageError('verify', `readback: the ${name} reports ${after ? describe(after.versionName, after.versionCode) : 'no package'}, expected ${describe(block.version, block.code)}`);
@@ -944,7 +995,7 @@ async function qaApp(ctx, phone, adb, item, id) {
       const onDevice = adb.sha256(id, adb.baseApk(id, pkg, user));
       if (onDevice !== block.sha256) throw stageError('verify', `readback: base.apk on the ${name} (user ${user}) has sha256 ${String(onDevice).slice(0, 12)}, the build has ${block.sha256.slice(0, 12)}`);
     }
-    return await qaProof(ctx, phone, adb, item, id, `installed over ${over} on ${asked}; readback ${describe(block.version, block.code)}, base.apk sha256 matches`);
+    return await qaProof(ctx, phone, adb, item, id, `installed over ${over} on ${asked}; readback ${describe(block.version, block.code)}, base.apk sha256 matches`, 'installed', tx);
   } catch (error) {
     return failure(item, 'android', error);
   }
@@ -956,16 +1007,25 @@ async function qaSend(ctx, phone, slug, block, entry, { name, hubRef }) {
     if (entry.event) ctx.qaState.put(phone, slug, { ...entry, event: null });
     return true;
   }
+  const app = appOf(ctx, slug);
+  const tx = qaTransaction(ctx, phone, { app, block });
+  if (tx.get().event === 'started') { ctx.log(`HUB_CATCHUP_ERROR ${slug} qa ${phone.name}: event outcome unknown; manual reconciliation required`); return false; }
   const failed = ['failed', 'crashed'].includes(entry.event.status);
   const device = failed ? { status: entry.event.status, reason: entry.reason } : { status: 'installed', by: entry.event.by };
   const event = await eventFor({ ...ctx, devices: { ...ctx.devices, android: qaKnown(phone) } }, { name, slug, platform: 'android', block, device, hubRef });
   try {
-    ctx.emit(event);
+    if (tx.get().event !== 'sent') {
+      tx.save({ event: 'started' });
+      ctx.emit(event);
+      tx.save({ event: 'sent' });
+    }
   } catch (error) {
-    ctx.log(`HUB_CATCHUP_REPORTED ${slug} android on the ${phone.name}: ${event.type} not sent (${oneLine(error).slice(0, 160)}); the next pass sends it`);
+    if (error?.knownNotSent) tx.save({ event: null });
+    ctx.log(`HUB_CATCHUP_REPORTED ${slug} android on the ${phone.name}: ${event.type} ${error?.knownNotSent ? 'not sent' : 'outcome unknown; manual reconciliation required'} (${oneLine(error).slice(0, 160)})`);
     return false;
   }
   ctx.qaState.put(phone, slug, { ...entry, event: null });
+  tx.save({ result: 'qa-complete' });
   ctx.log(`HUB_CATCHUP_REPORTED ${slug} android on the ${phone.name}: ${event.type} sent: ${event.data.summary}`);
   return true;
 }
@@ -996,8 +1056,8 @@ async function qaSettle(ctx, phone, result) {
   } else {
     const failures = (same && Number.isSafeInteger(prior.failures) ? prior.failures : 0) + 1;
     const stage = facts.stage === 'verify' ? 'verify' : 'install';
-    if (failures >= ctx.settings.maxFailures) {
-      const reason = `catch-up failed ${failures} times at ${stage}: ${facts.reason ?? 'no reason given'}`.slice(0, 300);
+    if (facts.terminal || failures >= ctx.settings.maxFailures) {
+      const reason = (facts.terminal ? `catch-up terminal failure at ${stage}: ${facts.reason ?? 'no reason given'}; investigate before any retry` : `catch-up failed ${failures} times at ${stage}: ${facts.reason ?? 'no reason given'}`).slice(0, 300);
       ctx.log(`HUB_CATCHUP_FAILED ${where}: ${reason}; no more attempts on this build (catchup.mjs qa-retry ${phone.lock} ${result.slug} starts over)`);
       entry = { ...base, status: 'failed', failures, since, by: null, reason, event: { status: 'failed' } };
     } else {
@@ -1005,6 +1065,7 @@ async function qaSettle(ctx, phone, result) {
     }
   }
   ctx.qaState.put(phone, result.slug, entry);
+  if (ctx.mode === 'live' && !ctx.settings.events) qaTransaction(ctx, phone, { app: appOf(ctx, result.slug), block: result.block }).save({ result: 'qa-complete' });
   const sent = await qaSend(ctx, phone, result.slug, result.block, entry, { name: facts.name, hubRef: facts.hub_ref });
   return !['failure', 'crashed'].includes(result.kind) && sent;
 }
@@ -1037,7 +1098,14 @@ async function qaResend(ctx, phone) {
 async function qaPhonePass(ctx, phone) {
   // Nobody holds the phone's lock: whatever hub QA server is still up is a leftover (a lease that expired, a pass that was killed).
   await ctx.qaReapIfFree(phone);
-  let errors = await qaResend(ctx, phone);
+  let errors = 0;
+  const hasResend = ctx.settings.apps.some(app => ctx.qaState.get(phone, app.slug)?.event);
+  try {
+    if (hasResend) errors = await ctx.lock(phone.lock, () => qaResend(ctx, phone), { timeoutMs: ctx.lockWaitMs ?? ctx.settings.attemptMs, pollMs: 100, timeoutReason: 'catchup-idle' });
+  } catch (error) {
+    if (!idleOnQueue(ctx, error, { platform: `qa ${phone.name}`, lock: phone.lock, items: 'event resend', waitedMs: ctx.lockWaitMs ?? ctx.settings.attemptMs })) throw error;
+    return { errors: 0, results: [] };
+  }
   const { work: listed, quiet, errors: readErrors, unreadable } = await readApps(ctx, 'android', { skip: qaSkip(ctx, phone) });
   errors += readErrors;
   const held = await notInFlight(ctx, listed, 'android');
@@ -1290,11 +1358,9 @@ export async function recoverAndroid(ctx, request, provenance) {
     if (b.device.event_pending) throw new Error('recovery: an earlier device event is unsent');
     const inflight = await ctx.store.inflight(r.slug);
     if (inflightHolds(inflight, b, ctx.now(), 'android')) throw new Error('recovery: deploy in flight');
-    let prior = null;
-    try { prior = JSON.parse(readFileSync(receiptFile, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if (prior && (prior.id !== id || recoveryFields.some(key => prior.request?.[key] !== r[key]))) throw new Error('recovery: invalid existing receipt or changed binding');
+    const prior = supersedeRecovery(receiptFile, readRecovery(receiptFile), r);
     if (prior && ['smoke-started', 'scheduled-smoke-started', 'scheduled-install-started', 'scheduled-install-observed'].includes(prior.result)) throw new Error('recovery: outcome unknown after smoke or install; manual reconciliation required');
-    if (prior?.result === 'scheduled-verified' && b.device.status !== 'installed') throw new Error('recovery: scheduled proof predates the current device state');
+    if (prior?.result === 'scheduled-verified' && (b.device.status !== 'installed' || JSON.stringify(b.device) !== JSON.stringify(prior.settlement_device))) throw new Error('recovery: scheduled receipt does not bind installed device generation');
     if (b.device.status === 'installed' && !((prior?.result === 'verified' && b.device.by === 'manual') || (prior?.result === 'scheduled-verified' && ['manual', 'catch-up'].includes(b.device.by)))) throw new Error('recovery: installed state has no matching recovery receipt');
     const adb = r.target === 'adb' ? ctx.adb : ctx.targetAdb(target);
     const discover = r.target === 'adb' ? () => ctx.findPhone() : () => ctx.targetFind({ ...target, resource: r.target }, adb);
@@ -1316,10 +1382,12 @@ export async function recoverAndroid(ctx, request, provenance) {
     const before = readback();
     if (prior?.result === 'verified' || prior?.result === 'scheduled-verified') {
       if (JSON.stringify(before) !== JSON.stringify(prior.readback)) throw new Error('recovery: receipt readback changed');
+      if (prior.result === 'verified' && b.device.status === 'installed' && JSON.stringify(b.device) !== JSON.stringify(prior.intended_device)) throw new Error('recovery: installed device generation differs from receipt intent');
       if (b.device.status === 'failed') {
-        if (JSON.stringify(b.device) !== JSON.stringify(prior.failed_device)) throw new Error('recovery: failed device generation changed since verification');
-        const { doc, updated } = updateDevice(latest, 'android', { version: b.version, code: b.code }, { status: 'installed', since: stamp(ctx.now()), by: 'manual', reason: null });
-        if (!updated) throw new Error('recovery: receipt compare-and-set refused');
+        if (JSON.stringify(b) !== JSON.stringify(prior.failed_block)) throw new Error('recovery: failed block generation changed since verification');
+        const doc = structuredClone(latest);
+        doc.android.device = structuredClone(prior.intended_device);
+        validateLatest(doc);
         await ctx.store.writeLatest(r.slug, doc);
       }
       return { ...prior, reconciled: true };
@@ -1336,10 +1404,10 @@ export async function recoverAndroid(ctx, request, provenance) {
     if (adb.currentUser(device) !== r.user) throw new Error('recovery: foreground user changed during smoke');
     const after = readback();
     if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error('recovery: installed generation changed during smoke');
-    const receipt = { schema: 1, id, request: r, provenance, result: 'verified', failed_device: structuredClone(b.device), readback: after, verified_at: ctx.now().toISOString(), original_run_preserved: true, play: 'unchanged; inspect original run separately' };
-    writeDurable(receiptFile, `${JSON.stringify(receipt, null, 2)}\n`);
     const { doc, updated } = updateDevice(latest, 'android', { version: b.version, code: b.code }, { status: 'installed', since: stamp(ctx.now()), by: 'manual', reason: null });
     if (!updated) throw new Error('recovery: receipt compare-and-set refused');
+    const receipt = { schema: 1, id, request: r, provenance, result: 'verified', failed_block: structuredClone(b), intended_device: structuredClone(doc.android.device), readback: after, verified_at: ctx.now().toISOString(), original_run_preserved: true, play: 'unchanged; inspect original run separately' };
+    writeDurable(receiptFile, `${JSON.stringify(receipt, null, 2)}\n`);
     await ctx.store.writeLatest(r.slug, doc);
     ctx.log(`HUB_RECOVERY_VERIFIED ${r.slug} ${r.version} (${r.code}) receipt=${receiptFile} hub=${provenance.tag} commit=${provenance.commit}`);
     return receipt;
@@ -1430,6 +1498,7 @@ export function transition(device, facts, { maxFailures, now }) {
   const failures = (Number.isSafeInteger(device.failures) ? device.failures : 0) + 1;
   const stage = facts.stage === 'verify' ? 'verify' : 'install';
   const why = facts.reason ?? 'no reason given';
+  if (facts.terminal === true) return { change: { status: 'failed', since, by: null, failures, reason: `catch-up terminal failure at ${stage}: ${why}; investigate before any retry`.slice(0, 300), event_pending: true }, event: true, gaveUp: true };
   if (failures >= maxFailures) {
     return { change: { status: 'failed', since, by: null, failures, reason: `catch-up failed ${failures} times at ${stage}: ${why}`.slice(0, 300), event_pending: true }, event: true, gaveUp: true };
   }
@@ -1488,6 +1557,14 @@ export async function record(ctx, facts, { locked = false, expectedBlock = null 
     }
     const { doc, updated } = updateDevice(latest, facts.platform, releaseOf(facts.platform, facts.version, facts.build), next.change);
     if (!updated) throw new Error(`latest.json did not take the ${facts.platform} device change`);
+    if (locked && facts.platform === 'android') {
+      const path = recoveryFile(ctx, { target: lockOf('android', app), slug: facts.slug });
+      const journal = readRecovery(path);
+      if (journal?.origin === 'scheduled' && journal.request?.sha256 === block.sha256 && journal.result === 'scheduled-verified') {
+        const { event_pending: _pending, ...settlement_device } = doc.android.device;
+        saveRecovery(path, { ...journal, settlement_device });
+      }
+    }
     await ctx.store.writeLatest(facts.slug, doc);
     const device = doc[facts.platform].device;
     if (next.gaveUp) ctx.log(`HUB_CATCHUP_FAILED ${where}: ${device.reason}; no more attempts on this build (catchup.mjs retry ${facts.slug} ${facts.platform} starts over)`);

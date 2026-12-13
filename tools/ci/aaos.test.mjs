@@ -781,6 +781,42 @@ test('MOBI-101: queued catch-up refuses a pointer moved by a competing writer', 
   } finally { releaseLease(resource, held.lease_id, { env: f.env }); if (pass) await pass; }
 });
 
+test('MOBI-101: recovery advances past a terminal predecessor but not an unknown one', async t => {
+  for (const unknown of [false, true]) {
+    const { f, ctx, latest, block } = catchupFixture(t); f.install(13, '0.2.11');
+    ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
+    let current = structuredClone(latest), smokes = 0;
+    ctx.store = { latest: async () => structuredClone(current), inflight: async () => null, url: () => block.url, writeLatest: async (_slug, doc) => { current = structuredClone(doc); } };
+    ctx.record = (facts, options) => record(ctx, facts, options);
+    ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); smokes++; if (unknown) throw Error('timeout'); };
+    await androidPass(ctx);
+    const newer = JSON.stringify({ package: pkg, versionName: '0.2.12', versionCode: 14 });
+    f.put(join(f.root, 'candidate.apk'), newer); f.install(14, '0.2.12');
+    current.version = '0.2.12';
+    Object.assign(current.android, { version: '0.2.12', code: 14, key: 'holocene-auto/0.2.12/holocene-auto-0.2.12-14.apk', url: 'https://s3.delo.sh/builds/holocene-auto/0.2.12/holocene-auto-0.2.12-14.apk', bytes: Buffer.byteLength(newer), sha256: createHash('sha256').update(newer).digest('hex') });
+    current.android.device = { ...current.android.device, status: 'failed', by: null, reason: 'new run failed' };
+    const b = current.android;
+    const r = { slug: candidate.slug, repo, version: b.version, code: b.code, key: b.key, sha256: b.sha256, bytes: b.bytes, signer_sha256: signer, commit: b.commit, run_id: b.run.id, attempt: b.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
+    const proof = { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} };
+    if (unknown) { await assert.rejects(recoverAndroid(ctx, r, proof), /changed binding/); assert.equal(smokes, 1); }
+    else { assert.equal((await recoverAndroid(ctx, r, proof)).result, 'verified'); assert.equal(smokes, 2); assert.equal(current.android.device.status, 'installed'); }
+  }
+});
+
+test('MOBI-101: manual verified receipt rejects an unrelated installed pointer', async t => {
+  const { f, ctx, latest, block } = catchupFixture(t); f.install(13, '0.2.11');
+  latest.android.device = { ...latest.android.device, status: 'failed', reason: 'original smoke failed' };
+  let current = structuredClone(latest), writes = 0, smokes = 0;
+  ctx.store = { latest: async () => structuredClone(current), inflight: async () => null, writeLatest: async () => { writes++; throw Error('before write'); } };
+  ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); smokes++; };
+  const r = { slug: candidate.slug, repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: signer, commit: block.commit, run_id: block.run.id, attempt: block.run.attempt, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
+  const proof = { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} };
+  await assert.rejects(recoverAndroid(ctx, r, proof), /before write/);
+  current.android.device = { ...current.android.device, status: 'installed', by: 'manual', reason: null, since: '2026-01-01T00:00:00Z' };
+  await assert.rejects(recoverAndroid(ctx, r, proof), /generation differs/);
+  assert.equal(writes, 1); assert.equal(smokes, 1);
+});
+
 test('MOBI-101: verify-only recovery survives an unknown write outcome without double dispatch', async t => {
   const { f, ctx, latest, block } = catchupFixture(t);
   f.install(13, '0.2.11');
