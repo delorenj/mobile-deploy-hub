@@ -32,7 +32,7 @@
 // latest.json is the hub's contract (tools/ci/lib/latest.mjs parses, validates and updates it); the rules come from
 // tools/ci/policy.json at the code this runs; writes go through the hub's builds writer (tools/ci/lib/s3.mjs).
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { accessOf, isAnonymous, linkCacheControl, linkLifetimeS } from '../ci/lib/access.mjs';
@@ -55,6 +55,7 @@ import { presign } from '../ci/lib/sigv4.mjs';
 import { signerMigrationGuidance } from '../ci/lib/signer-migration.mjs';
 import { catchupEvent, sendCatchupEvent } from './report.mjs';
 import { releasedProvenance } from './recovery-provenance.mjs';
+import { unknownAssessment, readProtectedRequest } from './unknown-assessment.mjs';
 import { qaInstallUsers } from './qa-install-generation.mjs';
 import { createStore, downloadVerified } from './store.mjs';
 
@@ -494,7 +495,29 @@ const recoveryId = r => createHash('sha256').update(JSON.stringify(recoveryField
 // A target and app have one transaction slot: changing a run, user or artifact cannot bypass an uncertain dispatch.
 const recoveryFile = (ctx, r) => join(lockDir(ctx.env), 'recovery', `${createHash('sha256').update(JSON.stringify([r.target, r.slug])).digest('hex')}.json`);
 function readRecovery(path) {
-  try { return JSON.parse(readFileSync(path, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; return null; }
+  try {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    let value;
+    try {
+      if (!fstatSync(fd).isFile()) throw new Error('invalid Android transaction');
+      value = JSON.parse(readFileSync(fd, 'utf8'));
+    } finally { closeSync(fd); }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid Android transaction');
+    return value;
+  } catch (error) { if (error.code !== 'ENOENT') throw error; return null; }
+}
+// Call only with the app's S3 lock held, which also serializes intent creation.
+function assertNoUnknownSmoke(ctx, slug, extraTarget = null) {
+  const targets = new Set([lockOf('android', appOf(ctx, slug)), extraTarget].filter(Boolean));
+  for (const target of targets) {
+    const journal = readRecovery(recoveryFile(ctx, { target, slug }));
+    if (!journal) continue;
+    const states = ['smoke-started', 'scheduled-smoke-started', 'verified', 'scheduled-verified', 'scheduled-failed', 'scheduled-install-started', 'scheduled-install-observed', 'qa-active', 'qa-verified', 'qa-complete', 'qa-failed'];
+    if (journal.schema !== 1 || !states.includes(journal.result)) throw new Error('invalid Android transaction; refusing mutation');
+    const qa = journal.result.startsWith('qa-');
+    if (qa !== (journal.origin === 'qa') || (qa && (!journal.smokes || typeof journal.smokes !== 'object' || Array.isArray(journal.smokes) || Object.entries(journal.smokes).some(([user, state]) => !/^\d+$/.test(user) || !['started', 'verified', 'crashed'].includes(state))))) throw new Error('invalid Android transaction; refusing mutation');
+    if (['smoke-started', 'scheduled-smoke-started'].includes(journal.result) || (qa && Object.values(journal.smokes).includes('started'))) throw new Error('smoke outcome unknown; changed binding or mutation refused');
+  }
 }
 function saveRecovery(path, data) { writeDurable(path, `${JSON.stringify(data, null, 2)}\n`); }
 function supersedeRecovery(path, journal, r) {
@@ -735,6 +758,9 @@ async function androidBatch(ctx, work, { lock, label, open }) {
       const found = [];
       for (const item of work) {
         const result = await ctx.lock(`s3-${item.app.slug}`, async () => {
+          try { assertNoUnknownSmoke(ctx, item.app.slug); } catch (error) {
+            return outcome(item, 'android', 'idle', { message: oneLine(error) });
+          }
           const latest = await ctx.store.latest(item.app.slug, { fresh: true });
           if (!latest || latestProblems(latest, item.app.slug, ctx.settings.publicRoot, item.app).length ||
               JSON.stringify(latest.android) !== JSON.stringify(item.block) || latest.android.device.status !== 'pending') {
@@ -745,9 +771,9 @@ async function androidBatch(ctx, work, { lock, label, open }) {
           const again = await notInFlight(ctx, [fresh], 'android');
           errors += again.errors;
           if (!again.work.length) return null;
-          const outcome = await androidApp(side.ctx, fresh, side.id, side);
-          if (!await settle(side.ctx, outcome, { locked: true })) errors += 1;
-          return outcome;
+          const result = await androidApp(side.ctx, fresh, side.id, side);
+          if (!await settle(side.ctx, result, { locked: true })) errors += 1;
+          return result;
         }, { timeoutMs: 120_000, pollMs: 250 });
         if (result) found.push(result);
       }
@@ -1084,15 +1110,18 @@ async function qaResend(ctx, phone) {
     const entry = ctx.qaState.get(phone, app.slug);
     if (!entry?.event) continue;
     try {
+      await ctx.lock(`s3-${app.slug}`, async () => {
+      assertNoUnknownSmoke(ctx, app.slug, phone.lock);
       const latest = await ctx.store.latest(app.slug);
       const block = latest?.android;
       if (!block || !qaSame(entry, block) || latestProblems(latest, app.slug, ctx.settings.publicRoot, app).length > 0) {
         ctx.qaState.put(phone, app.slug, { ...entry, event: null });
         ctx.log(`HUB_CATCHUP_REPORTED ${app.slug} android on the ${phone.name}: the unsent ${entry.event.status} event is dropped (latest.json names another build now)`);
-        continue;
+        return;
       }
-      if (ctx.mode !== 'live') { ctx.log(`HUB_CATCHUP_WATCH ${app.slug} android on the ${phone.name}: would send the unsent catch-up event`); continue; }
+      if (ctx.mode !== 'live') { ctx.log(`HUB_CATCHUP_WATCH ${app.slug} android on the ${phone.name}: would send the unsent catch-up event`); return; }
       if (!await qaSend(ctx, phone, app.slug, block, entry, { name: latest.name, hubRef: hubRefOf(latest, block) })) errors += 1;
+      }, { timeoutMs: 120_000, pollMs: 250 });
     } catch (error) {
       errors += 1;
       ctx.log(`HUB_CATCHUP_ERROR ${app.slug} android on the ${phone.name}: could not resend the event (${oneLine(error)})`);
@@ -1146,6 +1175,7 @@ async function qaPhonePass(ctx, phone) {
         const found = [];
         for (const item of work) {
           const result = await ctx.lock(`s3-${item.app.slug}`, async () => {
+            assertNoUnknownSmoke(ctx, item.app.slug, phone.lock);
             const latest = await ctx.store.latest(item.app.slug, { fresh: true });
             if (!latest || latestProblems(latest, item.app.slug, ctx.settings.publicRoot, item.app).length || JSON.stringify(latest.android) !== JSON.stringify(item.block)) return null;
             const fresh = { ...item, latest, block: latest.android };
@@ -1202,7 +1232,8 @@ export async function qaRetry(ctx, lock, slug) {
   const phone = ctx.qaPhones().phones.find(entry => entry.lock === lock);
   if (!phone) throw new Error(`${lock} is not a dedicated QA phone here`);
   if (!ctx.settings.apps.some(app => app.slug === slug)) throw new Error(`${slug} is not an app in the policy`);
-  return ctx.lock(phone.lock, async () => {
+  return ctx.lock(phone.lock, () => ctx.lock(`s3-${slug}`, async () => {
+    assertNoUnknownSmoke(ctx, slug, phone.lock);
     const entry = ctx.qaState.get(phone, slug);
     if (!entry || !['failed', 'pending', 'crashed'].includes(entry.status)) throw new Error(`${slug} on the ${phone.name} is ${entry?.status ?? 'not recorded'}; qa-retry starts over a failed or pending build only`);
     if (entry.event) throw new Error('the event is still unsent or its outcome is unknown; reconcile it before retry');
@@ -1210,7 +1241,7 @@ export async function qaRetry(ctx, lock, slug) {
     ctx.qaState.drop(phone, slug);
     ctx.log(`HUB_CATCHUP_REPORTED ${slug} android on the ${phone.name}: back to pending; the next pass tries again`);
     return true;
-  }, { timeoutMs: 120_000, pollMs: 250 });
+  }, { timeoutMs: 120_000, pollMs: 250 }), { timeoutMs: 120_000, pollMs: 250 });
 }
 
 // ---------------------------------------------------------------------------------------------------- the iPad pass
@@ -1360,6 +1391,7 @@ export async function recoverAndroid(ctx, request, provenance) {
   const receiptFile = recoveryFile(ctx, r);
   const delivery = { repo: r.repo, run: r.run_id, version: r.version };
   return ctx.lock(r.target, () => ctx.lock(`s3-${r.slug}`, async () => {
+    assertNoUnknownSmoke(ctx, r.slug);
     const latest = await ctx.store.latest(r.slug, { fresh: true });
     if (!latest || latestProblems(latest, r.slug, ctx.settings.publicRoot, app).length) throw new Error('recovery: pointer unavailable or invalid');
     const b = latest.android;
@@ -1449,6 +1481,7 @@ const hubRefOf = (latest, block) => (block.run.id === latest.run.id ? latest.hub
 
 // Sends the event a device block is marked for, then clears the mark. Called under the s3-<slug> lock.
 async function flushEvent(ctx, slug, latest, platform) {
+  if (platform === 'android') assertNoUnknownSmoke(ctx, slug);
   const block = latest[platform];
   let path, journal;
   if (platform === 'android') {
@@ -1519,6 +1552,7 @@ export async function record(ctx, facts, { locked = false, expectedBlock = null 
   const app = ctx.settings.apps.find(entry => entry.slug === facts.slug);
   if (!app) throw new Error(`${facts.slug} is not an app in the policy`);
   const apply = async () => {
+    if (facts.platform === 'android') assertNoUnknownSmoke(ctx, facts.slug);
     const where = `${facts.slug} ${facts.platform} ${describe(facts.version, facts.build)}`;
     const latest = await ctx.store.latest(facts.slug, { fresh: true });
     if (!latest) throw new Error(`builds/${latestKey(facts.slug)} is gone`);
@@ -1595,6 +1629,7 @@ async function resendEvent(ctx, app, platform) {
   try {
     return await ctx.lock(`s3-${app.slug}`, async () => {
       const latest = await ctx.store.latest(app.slug, { fresh: true });
+      if (platform === 'android') assertNoUnknownSmoke(ctx, app.slug);
       if (!latest?.[platform]?.device?.event_pending || latestProblems(latest, app.slug, ctx.settings.publicRoot, app).length > 0) return true;
       return flushEvent(ctx, app.slug, latest, platform);
     }, { timeoutMs: 60_000, pollMs: 250 });
@@ -1609,6 +1644,7 @@ export async function retry(ctx, slug, platform, { expect = null } = {}) {
   if (!ctx.settings.apps.some(app => app.slug === slug)) throw new Error(`${slug} is not an app in the policy`);
   if (!platforms.includes(platform)) throw new Error('retry <slug> <android|ios>');
   const run = () => ctx.lock(`s3-${slug}`, async () => {
+    if (platform === 'android') assertNoUnknownSmoke(ctx, slug);
     const latest = await ctx.store.latest(slug, { fresh: true });
     const block = latest?.[platform];
     if (!block) throw new Error(`builds/${latestKey(slug)} has no ${platform} build`);
@@ -1977,6 +2013,29 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   if (command === 'ios') {
     requireHost('darwin', command);
     return (await iosPass(macContext({ env }))).errors > 0 ? 1 : 0;
+  }
+  if (command === 'inspect-android-unknown' || command === 'assess-android-unknown') {
+    requireHost('linux', command);
+    if (rest.length !== 1) { console.error(`HUB_ANDROID_UNKNOWN_REFUSED usage: catchup.mjs ${command} <request.json>`); return 2; }
+    const overrides = ['HUB_DEVICES', 'HUB_LOCK_DIR', 'HUB_ADB', 'ANDROID_HOME', 'ANDROID_SDK_ROOT', 'JAVA_HOME', 'ANDROID_ADB_SERVER_PORT', 'ANDROID_ADB_SERVER_ADDRESS', 'ADB_SERVER_SOCKET', 'ANDROID_SERIAL', 'HUB_STAGING', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'BASH_ENV', 'ENV', 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS'];
+    if (process.execArgv.length || overrides.some(key => env[key])) { console.error('HUB_ANDROID_UNKNOWN_REFUSED runtime or device overrides are forbidden'); return 2; }
+    let request;
+    try { request = readProtectedRequest(rest[0]); }
+    catch (error) {
+      const refused = error?.code === 'HUB_UNKNOWN_REFUSED' || ['ENOENT', 'ELOOP'].includes(error?.code);
+      console.error(`HUB_ANDROID_UNKNOWN_${refused ? 'REFUSED' : 'ERROR'} ${oneLine(error)}`);
+      return refused ? 2 : 1;
+    }
+    try {
+      const provenance = releasedProvenance({ home });
+      const result = await unknownAssessment(linuxContext({ env }), request, provenance, { assess: command === 'assess-android-unknown', latestProblems });
+      console.log(`HUB_ANDROID_UNKNOWN_ASSESSMENT ${JSON.stringify(result)}`);
+      return 0;
+    } catch (error) {
+      const refused = error?.code === 'HUB_UNKNOWN_REFUSED';
+      console.error(`HUB_ANDROID_UNKNOWN_${refused ? 'REFUSED' : 'ERROR'} ${oneLine(error)}`);
+      return refused ? 2 : 1;
+    }
   }
   if (command === 'recover-android') {
     requireHost('linux', command);

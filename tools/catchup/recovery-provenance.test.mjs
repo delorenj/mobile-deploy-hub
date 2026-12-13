@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { releasedProvenance } from './recovery-provenance.mjs';
 
-const names = ['tools/catchup/catchup.mjs', 'tools/catchup/recovery-provenance.mjs', ...['launch-smoke', 'adb', 'android', 'android-target', 'latest', 'lock', 'policy', 'devices', 'exec', 'pause', 'target-refusal'].map(name => `tools/ci/lib/${name}.mjs`)];
+const names = ['tools/catchup/catchup.mjs', 'tools/catchup/recovery-provenance.mjs', ...['launch-smoke', 'adb', 'android', 'android-target', 'latest', 'lock', 'policy', 'devices', 'exec', 'pause', 'target-refusal'].map(name => `tools/ci/lib/${name}.mjs`), 'tools/catchup/unknown-assessment.mjs'];
 const commit = 'a'.repeat(40);
 test('provenance checks the remote tag, fixed ancestry and every installed module byte', t => {
   const home = mkdtempSync(join(tmpdir(), 'hub-provenance-'));
@@ -16,7 +16,7 @@ test('provenance checks the remote tag, fixed ancestry and every installed modul
   const share = join(home, '.local/share/mobile-deploy-hub');
   const root = join(share, 'releases/v1.2.98');
   const records = names.map(name => {
-    const file = join(root, name), bytes = name.startsWith('tools/ci/lib/') ? readFileSync(new URL(`../ci/lib/${name.split('/').at(-1)}`, import.meta.url)) : Buffer.from(`fixture ${name}`);
+    const file = join(root, name), bytes = name.startsWith('tools/ci/lib/') ? readFileSync(new URL(`../ci/lib/${name.split('/').at(-1)}`, import.meta.url)) : name.endsWith('/unknown-assessment.mjs') ? readFileSync(new URL('./unknown-assessment.mjs', import.meta.url)) : Buffer.from(`fixture ${name}`);
     mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, bytes);
     const blob = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
     return `100644 blob ${blob}\t${name}`;

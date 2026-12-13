@@ -28,6 +28,7 @@ import {
   androidPass, androidPlan, createQaState, qaPass, qaRetry, catchupWait, compareIos, createJournal, hubWriter, iosRepairsPerDay, inCidr, iosPass, iosPlan, latestProblems, linuxContext,
   loadSettings, macContext, parseRecordArgs, passLimitMs, passReserveMs, readMode, reasonText, record, recordArgs, retry, serviceAccountEnv, settingsFrom, sshRecordCommand, withFallback, writeMode,
 } from './catchup.mjs';
+import { unknownAssessment } from './unknown-assessment.mjs';
 import { catchupEvent, producer, sendCatchupEvent } from './report.mjs';
 import { presignedFacts } from '../ci/lib/sigv4.mjs';
 import { createStore, downloadVerified, readJson } from './store.mjs';
@@ -269,6 +270,50 @@ function targetLatest(app, { version = '0.2.12', code = 12, failures = 0 } = {})
 }
 
 // ---------------------------------------------------------------------------------------------------- decisions
+
+test('MOBI-102 actual scheduled exit 255 after intent stays unknown and is assessed once', async () => {
+  const host = linuxHost();
+  try {
+    const latest = latestDoc(); publish(host.s3, { latest, apk: apkText() }); host.phone.install(apkText());
+    let launches = 0;
+    host.ctx.launchSmoke = async ({ beforeDispatch }) => { launches++; beforeDispatch(); throw Error('adb exit 255 after Starting: Intent'); };
+    await androidPass(host.ctx);
+    const path = join(host.env.HUB_LOCK_DIR, 'recovery', `${sha(JSON.stringify(['adb', slug]))}.json`);
+    const bytes = readFileSync(path), journal = JSON.parse(bytes);
+    assert.equal(journal.result, 'scheduled-smoke-started'); assert.equal(launches, 1);
+    const modules = Object.fromEntries(['tools/catchup/catchup.mjs', 'tools/catchup/recovery-provenance.mjs', 'tools/catchup/unknown-assessment.mjs', ...['adb', 'android', 'android-target', 'devices', 'exec', 'latest', 'launch-smoke', 'lock', 'pause', 'policy', 'target-refusal'].map(n => `tools/ci/lib/${n}.mjs`)].map(n => [n, 'a'.repeat(64)]));
+    const provenance = { tag: 'v1.2.99', commit, root: '/fixture/releases/v1.2.99', modules };
+    const beforeWrites = host.s3.writer.writes.length;
+    const a = await unknownAssessment(host.ctx, journal.request, provenance, { assess: true, latestProblems });
+    const b = await unknownAssessment(host.ctx, journal.request, provenance, { assess: true, latestProblems });
+    assert.equal(a.record.outcome, 'unknown'); assert.equal(a.created, true); assert.equal(b.created, false); assert.equal(a.sha256, b.sha256);
+    await androidPass(host.ctx);
+    assert.equal(launches, 1); assert.equal(host.s3.writer.writes.length, beforeWrites); assert.equal(host.events.length, 0); assert.deepEqual(readFileSync(path), bytes);
+  } finally { host.cleanup(); }
+});
+
+test('MOBI-102 unknown canonical intent fences moved record, event-only resend and QA retry before writes', async () => {
+  let pages = 0;
+  const host = linuxHost({ pages: async () => { pages++; } });
+  try {
+    const latest = latestDoc({ android: androidBlock({ status: 'failed', device: { event_pending: true } }) });
+    publish(host.s3, { latest });
+    const path = join(host.env.HUB_LOCK_DIR, 'recovery', `${sha(JSON.stringify(['adb', slug]))}.json`);
+    mkdirSync(join(host.env.HUB_LOCK_DIR, 'recovery'), { recursive: true });
+    const bytes = JSON.stringify({ schema: 1, result: 'smoke-started', request: { slug, target: 'adb' } });
+    writeFileSync(path, bytes);
+    const writes = host.s3.writer.writes.length;
+    await assert.rejects(record(host.ctx, { slug, platform: 'android', version: '0.2.1', build: '3', status: 'installed', by: 'manual', sha256: 'a'.repeat(64), commit, run: runOf(runId) }), /outcome unknown/);
+    await androidPass(host.ctx);
+    const phone = host.ctx.qaPhones().phones[0];
+    host.ctx.qaState.put(phone, slug, { version: '0.2.2', build: '4', sha256: latest.android.sha256, status: 'failed', event: null });
+    await assert.rejects(qaRetry(host.ctx, phone.lock, slug), /outcome unknown/);
+    assert.equal(host.s3.writer.writes.length, writes); assert.equal(host.events.length, 0); assert.equal(pages, 0);
+    assert.equal(readFileSync(path, 'utf8'), bytes);
+  } finally { host.cleanup(); }
+});
+
+// ---------------------------------------------------------------------------------------------------- original decisions
 
 test('versions: semver first, then the build as a number or a dotted version; unknown shapes cannot be compared', () => {
   assert.equal(compareBuild('10', '9'), 1);
