@@ -230,6 +230,8 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
     // its gate output is false under the current policy, so no TestFlight work is attempted in plan.
     if (config.testflight && !scope.ios) log(`HUB_TESTFLIGHT_SKIPPED the iOS lane does not run (ios_lane=${iosLane}); TestFlight cannot run on this lane`);
     if (config.play) {
+      // No account-level and production-track-specific evidence source has been established.
+      if (config.track === 'production') throw refuse('play-eligibility', 'HUB_PLAY_PRODUCTION_UNKNOWN production permission and eligibility are unverified; no Play edit or version was spent');
       if (!scope.android) throw refuse('play', '--play needs the Android lane (platform both or android)');
       if (!manifest.android.bundle) throw refuse('play', `--play needs an android.bundle hook and ${manifest.android.package} declares none; Play stays blocked on the Play launch spec`);
       // A dry run needs them too: it mints the Play token for the access probe below (read-only; it never writes to Play).

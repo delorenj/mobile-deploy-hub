@@ -32,6 +32,7 @@ import { ios, iosExport, keepInOutbox, newerOnDevice } from './commands/ios.mjs'
 import { plan, preflightIos, sampleEvent } from './commands/plan.mjs';
 import { playListing } from './commands/play-listing.mjs';
 import { playReadback } from './commands/readback.mjs';
+import { storeInspect } from './commands/store-inspect.mjs';
 import { checkCallerRef } from './lib/caller.mjs';
 import { parseConfig } from './lib/config.mjs';
 import { loadPolicy } from './lib/policy.mjs';
@@ -42,7 +43,7 @@ export { android, announce, checkManifest, checkRun, deliver, gate, ios, iosExpo
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const config = parseConfig(argv, env);
   checkCallerRef({ policy: loadPolicy().policy, env });
-  const commands = { gate, 'preflight-ios': preflightIos, plan, android, play, release, 'ios-export': iosExport, ios, deliver, announce, 'play-readback': playReadback, 'play-listing': playListing };
+  const commands = { gate, 'preflight-ios': preflightIos, plan, android, play, release, 'ios-export': iosExport, ios, deliver, announce, 'play-readback': playReadback, 'play-listing': playListing, 'store-inspect': storeInspect };
   return commands[config.command](config, { env });
 }
 
