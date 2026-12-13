@@ -908,7 +908,7 @@ async function qaProof(ctx, phone, adb, item, id, message, kind = 'installed', t
     let dispatched = false;
     try { await (ctx.launchSmoke ?? launchSmoke)({ adb, id, pkg: item.block.package, user: active, beforeDispatch: () => { tx.save({ proof_generation: generation, smokes: { ...tx.get().smokes, [active]: 'started' }, proof_kind: tx.get().proof_kind ?? kind }); dispatched = true; } }); }
     catch (error) {
-      if (dispatched && error?.crashed) { tx.save({ result: 'qa-failed', smoke_failure: oneLine(error), smokes: { ...tx.get().smokes, [active]: 'crashed' } }); throw error; }
+      if (dispatched && error?.crashed) { const result = failure(item, 'android', error); tx.save({ result: 'qa-failed', terminal_failure: { kind: result.kind, stage: result.stage, reason: result.reason }, smokes: { ...tx.get().smokes, [active]: 'crashed' } }); return { ...result, terminal: true }; }
       if (dispatched) return outcome(item, 'android', 'idle', { message: `QA smoke outcome unknown: ${oneLine(error)}` });
       if (error?.deferred) return outcome(item, 'android', 'idle', { message: error.message });
       throw error;
@@ -934,7 +934,13 @@ async function qaApp(ctx, phone, adb, item, id) {
   let tx;
   try { if (ctx.mode === 'live') tx = qaTransaction(ctx, phone, item); }
   catch (error) { return outcome(item, 'android', 'idle', { message: oneLine(error) }); }
-  if (tx?.get().result === 'qa-failed') return outcome(item, 'android', 'idle', { message: 'QA terminal dispatch failure; manual investigation required' });
+  if (tx?.get().result === 'qa-failed') {
+    const prior = ctx.qaState.get(phone, item.app.slug);
+    if (qaSame(prior, block) && ['failed', 'crashed'].includes(prior.status)) return outcome(item, 'android', 'idle', { message: 'QA terminal dispatch failure; manual investigation required' });
+    const failure = tx.get().terminal_failure;
+    if (!failure) return outcome(item, 'android', 'idle', { message: 'QA terminal failure lacks settlement facts; manual investigation required' });
+    return outcome(item, 'android', failure.kind, { stage: failure.stage, reason: failure.reason, terminal: true });
+  }
   if (tx && Object.values(tx.get().smokes).includes('started')) return outcome(item, 'android', 'idle', { message: 'QA smoke outcome unknown; manual reconciliation required' });
   const asked = `${name} (users ${phone.users.join(', ')})`;
   let installed;
@@ -980,8 +986,9 @@ async function qaApp(ctx, phone, adb, item, id) {
       tx.save({ installs: { ...tx.get().installs, [user]: 'started' }, proof_kind: 'installed' });
       try { adb.install(id, apk, user); } catch (error) {
         if (/Failure \[[A-Z_]+[^\]]*\]/.test(error?.message ?? '')) {
-          tx.save({ result: 'qa-failed', installs: { ...tx.get().installs, [user]: 'refused' } });
-          return { ...failure(item, 'android', error), terminal: true };
+          const result = { ...failure(item, 'android', stageError('install', error.message)), terminal: true };
+          tx.save({ result: 'qa-failed', terminal_failure: { kind: result.kind, stage: result.stage, reason: result.reason }, installs: { ...tx.get().installs, [user]: 'refused' } });
+          return result;
         }
         return outcome(item, 'android', 'idle', { message: `QA user ${user} install outcome unknown: ${oneLine(error)}` });
       }
