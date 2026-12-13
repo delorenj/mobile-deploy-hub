@@ -27,7 +27,7 @@ function fixture(options = {}) {
     if (options.fail && cmd.includes(options.fail)) throw new Error('adb unavailable');
     if (cmd === 'shell am get-current-user') return '0\n';
     if (cmd === DUMPS.processes(pkg).join(' ')) return options.processDump ?? `  *APP* UID 10123 ProcessRecord{aa 77:com.other/u0a55}\n  *APP* UID 10123 ProcessRecord{bb 88:${pkg}:remote/u0a123}\n  *APP* UID 10123 ProcessRecord{cc 42:${pkg}/u0a123}\n  PID #42: ProcessRecord{cc 42:${pkg}/u0a123}\n`;
-    if (cmd === DUMPS.launched.join(' ')) return options.noTop ? '' : `    * Hist  #0: ActivityRecord{abc u0 ${pkg}/.Main t7}\n      app=ProcessRecord{def ${options.topPid ?? '42'}:${options.topProcess ?? pkg}/u0a123}\n    * Hist  #0: ActivityRecord{fed u0 com.launcher/.Home t1}\n      app=ProcessRecord{999 77:com.launcher/u0a50}\n`;
+    if (cmd === DUMPS.launched.join(' ')) return options.launchedDump ?? (options.noTop ? '' : `    * Hist  #0: ActivityRecord{abc u0 ${pkg}/.Main t7}\n      app=ProcessRecord{def ${options.topPid ?? '42'}:${options.topProcess ?? pkg}/u0a123}\n    * Hist  #0: ActivityRecord{fed u0 com.launcher/.Home t1}\n      app=ProcessRecord{999 77:com.launcher/u0a50}\n`);
     if (cmd === DUMPS.keyguard.join(' ')) return options.locked ? '    isKeyguardShowing=true\n' : '    isKeyguardShowing=false\n';
     if (cmd === DUMPS.resumed.join(' ') && (options.locked || options.asleep || options.noPrior) && fgReads === 0) { fgReads++; return `    mLastPausedActivity: ActivityRecord{abcd u0 io.other/.Screen t1}\n    isSleeping=${options.asleep ? 'true' : 'false'}\n`; }
     if (cmd === DUMPS.resumed.join(' ')) { fgReads++; return foreground(fgReads === 1 ? prior : fgReads === 2 ? (options.noFocus ? prior : `${pkg}/.Main`) : (options.badRestore ? 'io.other/.Screen' : prior)); }
@@ -190,6 +190,35 @@ test('package-specific main PID joins the activity and pidof, and fails closed o
   assert.equal(parseMainPid(`ProcessRecord{aa 42:${pkg}/u0s1000}`, pkg, 0), '42');
   assert.equal(parseMainPid(`ProcessRecord{aa 42:${pkg}extra/u0a123}`, pkg, 0), null);
   assert.throws(() => DUMPS.processes('io.example;bad'), /invalid Android package/);
+});
+
+test('API 33 ActivityRecord closes before its task; identity remains bound to the right record', async () => {
+  const component = 'io.automaticai.holocene/sh.delo.holocene.auto.MainActivity';
+  const hist = `    * Hist  #0: ActivityRecord{cc3983f u10 ${component}} t1000430}`;
+  const app = 'app=ProcessRecord{765350c 5759:io.automaticai.holocene/u10a182}';
+  for (const dump of [`${hist} ${app}`, `${hist}\n      ${app}`]) {
+    assert.deepEqual(parseActivityProcess(dump, component, 10), { pid: '5759', process: 'io.automaticai.holocene' });
+    assert.equal(parseActivityProcess(dump, `${component}}`, 10), null);
+    assert.equal(parseActivityProcess(dump, component, 0), null);
+    assert.equal(parseActivityProcess(dump, component + 'Other', 10), null);
+  }
+  const resumed = `topResumedActivity=ActivityRecord{cc3983f u10 ${component}} t1000430}`;
+  assert.deepEqual(foregroundOf(resumed), { user: 10, component });
+  assert.equal(parseResumedPackage(resumed), 'io.automaticai.holocene');
+  assert.equal(foregroundTaskOf(resumed), null, 'a task outside the record is not attributed');
+
+  const target = `    * Hist  #0: ActivityRecord{abc u0 ${pkg}/.Main} t7}`;
+  const good = `${target}\n      app=ProcessRecord{def 42:${pkg}/u0a123}`;
+  assert.equal((await fixture({ launchedDump: good }).run()).status, 'passed');
+  for (const [launchedDump, reason] of [
+    [good.replace('/.Main}', '/.Other}'), /identity unavailable/],
+    [good.replace(' u0 ', ' u10 '), /identity unavailable/],
+    [good.replace(`42:${pkg}/`, `42:${pkg}:ui/`), /runs in process/],
+    [good.replace(`42:${pkg}/`, `43:${pkg}/`), /replaced/],
+    [good.replace('42:', 'bad:'), /identity unavailable/],
+    [`${good}\n${good.replace('42:', '43:')}`, /identity unavailable/],
+    [`${target}\n    * Hist  #1: ActivityRecord{malformed}\n      app=ProcessRecord{def 42:${pkg}/u0a123}`, /identity unavailable/],
+  ]) await assert.rejects(fixture({ launchedDump }).run(), reason);
 });
 
 test('process-start evidence attributes an immediate fatal before any live activity or PID snapshot', async () => {

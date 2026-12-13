@@ -54,7 +54,8 @@ export const DUMPS = Object.freeze({
   // the launch smoke's locked test
   keyguard: filteredDump('window', 'isKeyguardShowing|mDreamingLockscreen'),
   // the launched activity's process, parseActivityProcess: each task's `* Hist #n: ActivityRecord{<hash> u<user> <component> t<task>}`
-  // and the `app=ProcessRecord{<hash> <pid>:<process>/<uid>}` line under it. MOBI-88: this replaced `dumpsys activity top`, which asks every
+  // (or `<component>} t<task>}` on API 33) and its `app=ProcessRecord{<hash> <pid>:<process>/<uid>}`, on the same or a following line.
+  // MOBI-88: this replaced `dumpsys activity top`, which asks every
   // task's resumed app to dump itself and took 5 to 10 s on the S26 whenever one of them was slow (a wedged VPN app held it), so a good
   // build failed its launch smoke; and its first ACTIVITY line was that app, not the launched one. This is the activity manager's own
   // record of which process hosts which activity, read in about 0.1 s.
@@ -75,9 +76,12 @@ export function parseActivityProcess(output, component, user) {
   const found = new Map();
   let inRecord = false;
   for (const line of String(output ?? '').split(/\r?\n/)) {
-    const hist = /[*] Hist\b.*?ActivityRecord\{\S+\s+u(\d+)\s+(\S+)\s/.exec(line);
-    if (hist) { inRecord = Number(hist[1]) === user && hist[2] === component; continue; }
-    const app = /^\s*app=ProcessRecord\{\S+\s+(\d+):([^/\s]+)\/[^}\s]+\}/.exec(line);
+    const histLine = /[*] Hist\b/.test(line);
+    if (histLine) {
+      const hist = /[*] Hist\b.*?ActivityRecord\{\S+\s+u(\d+)\s+([^\s}]+)[\s}]/.exec(line);
+      inRecord = !!hist && Number(hist[1]) === user && hist[2] === component;
+    }
+    const app = (histLine ? /\bapp=ProcessRecord\{\S+\s+(\d+):([^/\s]+)\/[^}\s]+\}/ : /^\s*app=ProcessRecord\{\S+\s+(\d+):([^/\s]+)\/[^}\s]+\}/).exec(line);
     if (app && inRecord) { found.set(`${app[1]}:${app[2]}`, { pid: app[1], process: app[2] }); inRecord = false; }
   }
   return found.size === 1 ? [...found.values()][0] : null;
