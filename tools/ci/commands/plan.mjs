@@ -143,8 +143,7 @@ export function sampleEvent({ manifest, devices, version, androidCode, commit, e
 }
 
 // bb-emit validates against the live bloodbank checkout, so the contract it enforces must be committed there, and
-// the event this deploy will send must pass it. A real run stops here, before any version is spent; a dry run records
-// the gap and goes on to prove the device lanes, and its announce job still fails on the same check.
+// the event this deploy will send must pass it. A run stops here, dry or real, before any version is spent (MOBI-105).
 async function eventPreflight({ config, manifest, devices, version, androidCode, commit, env, home, notes, groups }) {
   const tree = bloodbankTree({ env, home });
   const problems = [];
@@ -157,13 +156,9 @@ async function eventPreflight({ config, manifest, devices, version, androidCode,
     console.log(error.message);
     problems.push(`the ${sample.type} event this deploy sends fails its contract (${firstLine(error.message)})`);
   }
-  if (problems.length > 0) {
-    if (!config.dryRun) throw new Error(`${problems.join('; ')}. Nothing was bumped.`);
-    for (const problem of problems) {
-      console.log(`::warning::${problem}`);
-      notes.push(`UNVERIFIED: ${problem}`);
-    }
-  }
+  // Dry runs too (MOBI-105): a dry run that warns here goes green for a deploy whose real plan refuses before the bump. A
+  // refusal (not a plain failure), so the run gives up the Android and Mac places it holds (MOBI-76) instead of keeping them.
+  if (problems.length > 0) throw refuse('event-contract', `${problems.join('; ')}. Nothing was bumped.`);
   return tree;
 }
 
@@ -250,6 +245,8 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
         // MOBI-70(b) review: a real plan spends a version, so it never goes ahead without the proof, wherever it runs.
         throw refuse('play-access', `HUB_PLAY_ACCESS_REFUSED ${target.package}: a real --play plan needs PLAY_TOKEN for the access probe, and this local plan has none. Deploy through the hub workflow (mise run deploy). Nothing was bumped`);
       } else {
+        // Not a dry/real mismatch (MOBI-105 audit): every hub dry run is a workflow run, where the probe is required in both
+        // modes. Only a local fixture plan lands here, and no real deploy is ever dispatched on its strength.
         log(`HUB_PLAY_ACCESS_SKIPPED ${target.package}: a local dry plan has no PLAY_TOKEN; the probe runs in the plan job of every --play deploy, and a real plan without it refuses`);
       }
     }

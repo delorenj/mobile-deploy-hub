@@ -1316,7 +1316,14 @@ test('the plan holds the event to its contract before it spends a version', asyn
     const host = await laneHost(f);
     await host.installApk('io.example.app 0.2.1 4');
     await script(join(f.root, 'bin/bb-emit'), 'echo "Additional properties are not allowed" >&2\nexit 1');
-    await assert.rejects(quiet(() => plan(host.configure('plan', ['--dry-run', 'false']), { env: host.env, home: f.root, fetchImpl: noLatest, s3Factory: async () => host.s3 })), /fails its contract.*Nothing was bumped/);
+    // MOBI-105: real and dry plans refuse the same contract failure (a dry plan used to warn its way to green), and the
+    // refusal gives up the run's place on the Android target instead of holding it through its grace.
+    for (const args of [['--dry-run', 'false'], []]) {
+      reserve('adb', { env: host.env, log: () => {} });
+      await assert.rejects(quiet(() => plan(host.configure('plan', args), { env: host.env, home: f.root, fetchImpl: noLatest, s3Factory: async () => host.s3, log: () => {} })),
+        error => /fails its contract.*Nothing was bumped/.test(error.message) && error.refused === 'event-contract');
+      assert.deepEqual(listReservations('adb', { env: host.env }), [], `${args.join(' ') || 'dry'}: the refused plan holds no place`);
+    }
     assert.equal(f.remote(['tag', '--list']), '');
     assert.equal(f.remote(['log', '-1', '--format=%s', 'main']), 'init');
   } finally { await f.cleanup(); }

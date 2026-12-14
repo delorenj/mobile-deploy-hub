@@ -85,9 +85,7 @@ test('strict completion requires TestFlight for store apps even when the caller 
     ['non-store app without TestFlight', manifest({ store: false }), [], home, null, ['run', 'false', 'false']],
     ['store app with ios.store.preflight', manifest({ preflight: true }), real, home, null, ['run', 'true', 'true']],
     ['no ios.store', manifest({ store: false }), real, home, null, ['run', 'false', 'false']],
-    ['--platform android in a dry run retains required targets', manifest(), ['--platform', 'android'], offline, null, ['skip-platform', 'false', 'false']],
-    ['a dry run with the Mac offline still owes TestFlight', manifest(), [], offline, null, ['skip-offline', 'true', 'false']],
-    ['a dry run over the metered budget still owes TestFlight', manifest(), [], metered, heavyLatest, ['skip-metered', 'true', 'false']],
+    // (--platform android in a dry run of a store app is refused like the real run since MOBI-105; tested below.)
     ['a real run over budget with --metered allow', manifest(), [...real, '--metered', 'allow'], metered, heavyLatest, ['run', 'true', 'false']],
   ];
   for (const [name, app, flags, tailscale, latest, expected] of table) {
@@ -103,12 +101,17 @@ test('strict completion requires TestFlight for store apps even when the caller 
   }
 });
 
-test('a real run whose required iOS lane would not run is refused at the gate, before plan and before anything is written', async () => {
+test('a run (real or dry) whose required iOS lane would not run is refused at the gate, before plan and before anything is written', async () => {
   const cases = [
     ['Mac offline', manifest(), real, offline, null, /HUB_GATE_REFUSED lane_unavailable: the Mac is offline \(.*\), so the iPad and TestFlight would not be delivered; bring the Mac back before deploying.*Nothing was spent/],
     ['metered over budget', manifest(), real, metered, heavyLatest, /HUB_GATE_REFUSED lane_unavailable: the Mac is on a metered link .*150 MiB budget, so the iPad and TestFlight would not be delivered; pass --metered allow/],
     ['no store app: the iPad alone', manifest({ store: false }), real, offline, null, /HUB_GATE_REFUSED lane_unavailable: the Mac is offline .*so the iPad would not be delivered/],
     ['--platform ios with the Mac offline', manifest(), [...real, '--platform', 'ios'], offline, null, /HUB_GATE_REFUSED platform/],
+    // MOBI-105: the dry run of the same arguments refuses with the same reason, never a green that the real run breaks.
+    ['dry: Mac offline', manifest(), [], offline, null, /HUB_GATE_REFUSED lane_unavailable: the Mac is offline \(.*\), so the iPad and TestFlight would not be delivered/],
+    ['dry: metered over budget', manifest(), [], metered, heavyLatest, /HUB_GATE_REFUSED lane_unavailable: the Mac is on a metered link .*150 MiB budget/],
+    ['dry: --platform ios', manifest(), ['--platform', 'ios'], home, null, /HUB_GATE_REFUSED platform: /],
+    ['dry: --platform android', manifest(), ['--platform', 'android'], home, null, /HUB_GATE_REFUSED platform: /],
   ];
   for (const [name, app, flags, tailscale, latest, refusal] of cases) {
     const f = await fixture({ app });
@@ -124,11 +127,11 @@ test('a real run whose required iOS lane would not run is refused at the gate, b
   }
 });
 
-test('strict real platform narrowing refuses before any probe or plan; compatibility still permits it', async () => {
-  for (const platform of ['android', 'ios']) {
+test('strict platform narrowing refuses before any probe or plan, dry or real; compatibility still permits it', async () => {
+  for (const platform of ['android', 'ios']) for (const mode of [real, []]) {
     const f = await fixture();
     try {
-      await assert.rejects(f.run([...real, '--platform', platform]), /HUB_GATE_REFUSED platform: .*Nothing was spent/);
+      await assert.rejects(f.run([...mode, '--platform', platform]), /HUB_GATE_REFUSED platform: .*Nothing was spent/);
       assert.deepEqual(f.writes, []);
       assert.deepEqual(f.outputs(), {});
       assert.equal(f.receipt().outcome, 'failure');
@@ -208,12 +211,18 @@ test('the released policy owes TestFlight on every deploy of a store app: no fla
     const result = await allowed.run([...real, '--metered', 'allow'], { tailscale: metered, latest: heavyLatest });
     assert.deepEqual([result.ios_lane, result.testflight], ['run', true]);
   } finally { await allowed.cleanup(); }
-  // A dry run changes nothing, so it may narrow or sit offline and only reports TestFlight as owed.
+  // A dry run may sit offline (the Mac's link is transient) and only reports TestFlight as owed.
   const dry = await fixture({ policyText: released });
   try {
     const result = await dry.run([], { tailscale: offline });
     assert.deepEqual([result.ios_lane, result.testflight], ['skip-offline', true]);
   } finally { await dry.cleanup(); }
+  // But it never narrows past what the real run allows (MOBI-105): the same --platform android is refused dry, too.
+  const dryNarrow = await fixture({ policyText: released });
+  try {
+    await assert.rejects(dryNarrow.run(['--platform', 'android'], { tailscale: home }), /HUB_GATE_REFUSED testflight: .*owes TestFlight on every deploy/);
+    assert.deepEqual(dryNarrow.writes, []);
+  } finally { await dryNarrow.cleanup(); }
   // An app with no ios.store owes no TestFlight, and its iPad stays optional: a Mac that is away skips, as before.
   const plain = await fixture({ app: manifest({ store: false }), policyText: released });
   try {
