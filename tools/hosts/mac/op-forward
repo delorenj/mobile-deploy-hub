@@ -38,12 +38,22 @@ die() { echo "op-forward: $*" >&2; exit 1; }
 # One argument as a single-quoted word for the remote POSIX shell (bash or zsh).
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
-# Runs the remote op with the given args; stdin, stdout, stderr and the status pass through.
-remote() {
+ssh_opts=(-T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o LogLevel=ERROR)
+remote_cmd() {
   local cmd="$remote_op" a
   for a in "$@"; do cmd="$cmd $(quote "$a")"; done
-  "$ssh_bin" -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
-    -o LogLevel=ERROR "$host" "$cmd"
+  printf '%s' "$cmd"
+}
+
+# Replaces this process with ssh: a caller's timeout (hub checkSecrets SIGKILLs `op`) then kills ssh itself, not a
+# wrapper shell that would leave ssh running.
+remote_exec() {
+  exec "$ssh_bin" "${ssh_opts[@]}" "$host" "$(remote_cmd "$@")"
+}
+
+# Runs the remote op with the given args; stdin, stdout, stderr and the status pass through.
+remote() {
+  "$ssh_bin" "${ssh_opts[@]}" "$host" "$(remote_cmd "$@")"
   local rc=$?
   [ $rc -eq 255 ] && echo "op-forward: could not reach op-router on $host over ssh (exit 255); DeLoSecrets is served from big-chungus's OpenBao, check the tailnet and that host" >&2
   return $rc
@@ -85,9 +95,12 @@ with_local_files() {
     [ -r "$in" ] || die "cannot read $in"
     exec 0<"$in"
   fi
-  if [ -z "$out" ]; then
-    remote ${rest[@]+"${rest[@]}"}
-    return $?
+  [ -z "$out" ] && remote_exec ${rest[@]+"${rest[@]}"}
+  # A file holds the exact stored bytes: the real CLI never appends a newline to --out-file, op-router's stdout does.
+  if [ "${rest[0]}" = read ]; then
+    local has_n=0 r
+    for r in "${rest[@]}"; do case "$r" in -n|--no-newline) has_n=1 ;; esac; done
+    [ $has_n = 1 ] || rest=(read --no-newline "${rest[@]:1}")
   fi
   local tmpout rc
   tmpout=$(mktemp "${TMPDIR:-/tmp}/op-forward.XXXXXX") || die "no temp file"
@@ -103,7 +116,7 @@ with_local_files() {
 
 # op run: resolve every op:// value (the environment, then each --env-file in order) remotely, then exec CMD here.
 run_local() {
-  local a line key val
+  local a line key val masking=1
   local -a envfiles=()
   while [ $# -gt 0 ]; do
     a=$1
@@ -111,7 +124,7 @@ run_local() {
       --) shift; break ;;
       --env-file) [ $# -ge 2 ] || die "--env-file needs a value"; envfiles+=("$2"); shift 2; continue ;;
       --env-file=*) envfiles+=("${a#--env-file=}") ;;
-      --no-masking) ;;
+      --no-masking) masking=0 ;;
       -*) ;;  # --account and friends mean nothing here
       *) break ;;
     esac
@@ -131,14 +144,42 @@ run_local() {
       export "$key=$val"
     done < "$f"
   done
-  local name ref value
+  local name ref value masks=""
   for name in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=op:\/\/.*/\1/p'); do
     ref=$(printenv "$name")
     case "$ref" in op://*) ;; *) continue ;; esac
-    value=$(remote read --no-newline "$ref" </dev/null) || die "op run: could not resolve \$$name"
+    # The sentinel keeps trailing newlines, which command substitution would strip.
+    value=$(remote read --no-newline "$ref" </dev/null && printf x) || die "op run: could not resolve \$$name"
+    value=${value%x}
     export "$name=$value"
+    masks="$masks $name"
   done
-  exec "$@"
+  [ $masking = 0 ] || [ -z "$masks" ] && exec "$@"
+  # Masked like the real CLI: every resolved value (each line of a multiline one) becomes <concealed by 1Password> in
+  # the command's stdout and stderr. The values reach the masker through its environment, never argv or a file.
+  local status
+  set -o pipefail
+  OPFWD_MASK_NAMES="$masks" "$@" 2> >(OPFWD_MASK_NAMES="$masks" mask >&2) | OPFWD_MASK_NAMES="$masks" mask
+  status=$?
+  wait
+  exit $status
+}
+
+mask() {
+  /usr/bin/env python3 -c '
+import os, sys
+vals = set()
+for n in os.environ.get("OPFWD_MASK_NAMES", "").split():
+    v = os.environ.get(n, "")
+    vals.add(v)
+    vals.update(v.splitlines())
+vals = sorted((v.encode() for v in vals if len(v) >= 3), key=len, reverse=True)
+out = sys.stdout.buffer
+for line in sys.stdin.buffer:
+    for v in vals:
+        line = line.replace(v, b"<concealed by 1Password>")
+    out.write(line); out.flush()
+'
 }
 
 [ $# -gt 0 ] || { remote --help; exit $?; }

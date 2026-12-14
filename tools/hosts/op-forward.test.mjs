@@ -18,7 +18,9 @@ function rig() {
   writeFileSync(fakeOp, `#!/bin/bash
 printf '%s\\n' "$@" > "${root}/argv"
 case "$1" in
-  read) case "$*" in *missing*) echo "[ERROR] no such item" >&2; exit 1 ;; esac; printf 'SECRET:%s' "\${@: -1}" ;;
+  read) case "$*" in *missing*) echo "[ERROR] no such item" >&2; exit 1 ;; esac
+    case "$*" in *multi*) printf 'line1\nline2\n' ;; *) printf 'SECRET:%s' "\${@: -1}" ;; esac
+    case " $* " in *" -n "*|*" --no-newline "*) ;; *) printf '\n' ;; esac ;;
   inject) printf 'INJECTED:'; cat ;;
   whoami) echo "op-router" ;;
   *) echo "other:$*" ;;
@@ -46,6 +48,7 @@ test('read to stdout forwards the exact argv, quotes and spaces included', () =>
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, `SECRET:${ref}`);
   assert.deepEqual(argv(), ['read', '--no-newline', ref]);
+  assert.equal(run(['read', ref]).stdout, `SECRET:${ref}\n`);
 });
 
 test('read --out-file writes the value here at 0600, prints the path, and never forwards the local flags', () => {
@@ -57,6 +60,15 @@ test('read --out-file writes the value here at 0600, prints the path, and never 
   assert.equal(readFileSync(out, 'utf8'), 'SECRET:op://V/i/f');
   assert.equal(statSync(out).mode & 0o777, 0o600);
   assert.deepEqual(argv(), ['read', '-n', 'op://V/i/f']);
+});
+
+test('read --out-file without -n still writes the exact bytes (no appended newline)', () => {
+  const { root, run, argv } = rig();
+  const out = join(root, 'cert');
+  const r = run(['read', '--out-file', out, 'op://V/i/multi']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(out, 'utf8'), 'line1\nline2\n');
+  assert.deepEqual(argv(), ['read', '--no-newline', 'op://V/i/multi']);
 });
 
 test('read --out-file refuses an existing file without --force, replaces it with --force and honours --file-mode', () => {
@@ -100,6 +112,20 @@ test('run resolves op:// values from the environment and --env-file remotely, th
   assert.equal(r.stdout, 'SECRET:op://V/env/f|SECRET:op://V/file/f|plain|as-is');
 });
 
+test('run keeps trailing newlines and masks resolved values in stdout and stderr unless --no-masking', () => {
+  const { run } = rig();
+  const cmd = ['bash', '-c', 'printf "[%s]" "$K"; echo "err $K" >&2'];
+  const masked = run(['run', '--', ...cmd], { env: { K: 'op://V/i/multi' } });
+  assert.equal(masked.status, 0, masked.stderr);
+  assert.doesNotMatch(masked.stdout + masked.stderr, /line1|line2/);
+  assert.match(masked.stdout, /concealed/);
+  assert.match(masked.stderr, /^err .*concealed/);
+  const plain = run(['run', '--no-masking', '--', ...cmd], { env: { K: 'op://V/i/multi' } });
+  assert.equal(plain.stdout, '[line1\nline2\n]');
+  const failing = run(['run', '--', 'bash', '-c', 'exit 7'], { env: { K: 'op://V/i/f' } });
+  assert.equal(failing.status, 7);
+});
+
 test('other commands are forwarded verbatim with stdin, to the configured host with BatchMode', () => {
   const { root, run, argv } = rig();
   const r = run(['item', 'get', 'App Store Connect', '--format', 'json']);
@@ -114,7 +140,8 @@ test('other commands are forwarded verbatim with stdin, to the configured host w
 test('an unreachable host fails with 255 and says where DeLoSecrets lives; there is no 1Password fallback', () => {
   const { root, run } = rig();
   writeFileSync(join(root, 'unreachable'), '');
-  const r = run(['read', 'op://V/i/f']);
+  assert.equal(run(['read', 'op://V/i/f']).status, 255);
+  const r = run(['read', '-o', join(root, 'x'), 'op://V/i/f']);
   assert.equal(r.status, 255);
   assert.match(r.stderr, /could not reach op-router on testhost/);
   assert.doesNotMatch(readFileSync(shim, 'utf8'), /^[^#]*\/usr\/local\/bin\/op/m);
