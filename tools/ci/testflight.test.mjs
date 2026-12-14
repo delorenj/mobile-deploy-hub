@@ -127,6 +127,56 @@ test('a run (real or dry) whose required iOS lane would not run is refused at th
   }
 });
 
+test('gate dry and real refusals match for excluded targets and unavailable required lanes', async () => {
+  const cases = [
+    { name: 'store app excludes iOS', policyText: JSON.stringify(releasedPolicy), flags: ['--platform', 'android'], reason: /^HUB_GATE_REFUSED testflight: / },
+    { name: 'strict excludes iOS', flags: ['--platform', 'android'], reason: /^HUB_GATE_REFUSED platform: / },
+    { name: 'strict excludes Android', flags: ['--platform', 'ios'], reason: /^HUB_GATE_REFUSED platform: / },
+    { name: 'required lane offline', tailscale: offline, reason: /^HUB_GATE_REFUSED lane_unavailable: the Mac is offline/ },
+    { name: 'required lane metered', tailscale: metered, latest: heavyLatest, reason: /^HUB_GATE_REFUSED lane_unavailable: the Mac is on a metered link/ },
+    { name: 'required iPad without store offline', app: manifest({ store: false }), tailscale: offline, reason: /^HUB_GATE_REFUSED lane_unavailable: the Mac is offline/ },
+    { name: 'TestFlight alone offline', policyText: JSON.stringify({ ...releasedPolicy, completion: { ...releasedPolicy.completion, lane_unavailable: 'refuse' } }), tailscale: offline, reason: /^HUB_GATE_REFUSED lane_unavailable: the Mac is offline/ },
+  ];
+  for (const { name, app, policyText, flags = [], tailscale = home, latest = null, reason } of cases) {
+    const messages = [];
+    for (const mode of [[], real]) {
+      const f = await fixture({ app, policyText });
+      try {
+        await assert.rejects(f.run([...mode, ...flags], { tailscale, latest }), error => {
+          assert.match(error.message, reason, name);
+          messages.push(error.message);
+          return true;
+        });
+        assert.deepEqual(f.writes, [], `${name}: no write probe`);
+        assert.deepEqual(f.outputs(), {}, `${name}: no outputs`);
+        assert.equal(f.receipt().outcome, 'failure');
+        assert.equal(f.receipt().reason, messages.at(-1));
+      } finally { await f.cleanup(); }
+    }
+    assert.equal(messages[0], messages[1], name);
+  }
+});
+
+test('valid platform selections and available or optional lanes remain allowed in dry and real runs', async () => {
+  const cases = [
+    { name: 'store iOS', flags: ['--platform', 'ios'] },
+    { name: 'store both', flags: ['--platform', 'both'] },
+    { name: 'non-store Android', app: manifest({ store: false }), flags: ['--platform', 'android'] },
+    { name: 'metered override', flags: ['--metered', 'allow'], tailscale: metered, latest: heavyLatest },
+    { name: 'optional offline lane', tailscale: offline },
+  ];
+  for (const { name, app, flags = [], tailscale = home, latest = null } of cases) {
+    for (const mode of [[], real]) {
+      const f = await fixture({ app, policyText: JSON.stringify(releasedPolicy) });
+      try {
+        const result = await f.run([...mode, ...flags], { tailscale, latest });
+        assert.equal(f.receipt().outcome, 'success', name);
+        assert.equal(result.ios_lane, flags.includes('android') ? 'skip-platform' : tailscale === offline ? 'skip-offline' : 'run', name);
+      } finally { await f.cleanup(); }
+    }
+  }
+});
+
 test('strict platform narrowing refuses before any probe or plan, dry or real; compatibility still permits it', async () => {
   for (const platform of ['android', 'ios']) for (const mode of [real, []]) {
     const f = await fixture();
