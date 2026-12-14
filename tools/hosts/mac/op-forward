@@ -1,0 +1,150 @@
+#!/bin/bash
+# op-forward: the `op` that the Mac's GitHub runners see (MOBI-104).
+#
+# 1Password is frozen (since 2026-11-28) and DeLoSecrets lives in OpenBao on big-chungus, served there by op-router
+# (~/.local/bin/op). The Mac never had op-router: its runners called /usr/local/bin/op, the real 1Password CLI, through
+# a service account that shares a 1000-requests-per-24h ACCOUNT limit. Once that was spent, every iOS preflight failed
+# with "Too many requests", and because an ios.store app owes TestFlight on every deploy, no app the hub ships could
+# deploy at all (GIB 0.0.217 -> nothing for ~40 h on 2026-12-13/14).
+#
+# This forwards every `op` call to op-router on big-chungus over ssh, using the ssh key the runners already use (no
+# new credential, no OpenBao port on the network, no token on the Mac). The forwarded process sees exactly the argv
+# the caller passed and the caller's stdin; stdout, stderr and the exit status come back unchanged.
+#
+# Flags that name a LOCAL file are handled here, because the remote side cannot see the Mac's disk:
+#   op read [--out-file|-o FILE] [--force|-f] [--file-mode MODE]   value fetched remotely, file written here (0600)
+#   op inject [--in-file|-i FILE] [--out-file|-o FILE] [--force|-f] [--file-mode MODE]
+#   op document get ... [--out-file|-o FILE] [--force|-f] [--file-mode MODE]
+#   op run [--env-file FILE]... [--no-masking] -- CMD...                 op:// values in the env resolved remotely,
+#                                                                        then CMD runs here (no output masking)
+# Everything else (read to stdout, item get/list/create/edit, whoami, ...) is forwarded verbatim.
+#
+# Never falls back to /usr/local/bin/op: 1Password is frozen, and a silent fallback is how the quota was spent.
+#
+# Environment (all optional):
+#   OP_FORWARD_HOST   ssh destination (default big-chungus.burro-salmon.ts.net: the tailnet name works at home and away)
+#   OP_FORWARD_OP     op on that host (default ~/.local/bin/op, the op-router wrapper)
+#   OP_FORWARD_SSH    ssh binary (default ssh; tests point it at a fake)
+#
+# bash 3.2 (macOS /bin/bash): no associative arrays, no ${var,,}, no mapfile.
+set -u
+
+host=${OP_FORWARD_HOST:-big-chungus.burro-salmon.ts.net}
+remote_op=${OP_FORWARD_OP:-'~/.local/bin/op'}
+ssh_bin=${OP_FORWARD_SSH:-ssh}
+
+die() { echo "op-forward: $*" >&2; exit 1; }
+
+# One argument as a single-quoted word for the remote POSIX shell (bash or zsh).
+quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+# Runs the remote op with the given args; stdin, stdout, stderr and the status pass through.
+remote() {
+  local cmd="$remote_op" a
+  for a in "$@"; do cmd="$cmd $(quote "$a")"; done
+  "$ssh_bin" -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+    -o LogLevel=ERROR "$host" "$cmd"
+  local rc=$?
+  [ $rc -eq 255 ] && echo "op-forward: could not reach op-router on $host over ssh (exit 255); DeLoSecrets is served from big-chungus's OpenBao, check the tailnet and that host" >&2
+  return $rc
+}
+
+# Writes stdin to $1 with mode $2, refusing to replace an existing file unless $3 is 1. Atomic: temp file, then mv.
+write_file() {
+  local file=$1 mode=$2 force=$3 dir tmp
+  [ -e "$file" ] && [ "$force" != 1 ] && die "$file already exists (use --force to overwrite)"
+  dir=$(dirname "$file")
+  [ -d "$dir" ] || mkdir -p "$dir" || die "cannot create $dir"
+  tmp=$(mktemp "$dir/.op-forward.XXXXXX") || die "cannot write in $dir"
+  chmod 600 "$tmp"
+  if ! cat > "$tmp"; then rm -f "$tmp"; die "cannot write $file"; fi
+  chmod "$mode" "$tmp" 2>/dev/null || { rm -f "$tmp"; die "bad --file-mode $mode"; }
+  mv -f "$tmp" "$file" || { rm -f "$tmp"; die "cannot write $file"; }
+}
+
+# read / inject / document get: pull the local-file flags out, forward the rest, write the output here.
+with_local_files() {
+  local out="" in="" force=0 mode=0600 a
+  local -a rest=()
+  while [ $# -gt 0 ]; do
+    a=$1
+    case "$a" in
+      -o|--out-file) [ $# -ge 2 ] || die "$a needs a value"; out=$2; shift 2; continue ;;
+      --out-file=*) out=${a#--out-file=} ;;
+      -i|--in-file) [ $# -ge 2 ] || die "$a needs a value"; in=$2; shift 2; continue ;;
+      --in-file=*) in=${a#--in-file=} ;;
+      -f|--force) force=1 ;;
+      --file-mode) [ $# -ge 2 ] || die "$a needs a value"; mode=$2; shift 2; continue ;;
+      --file-mode=*) mode=${a#--file-mode=} ;;
+      --) rest+=("$@"); break ;;
+      *) rest+=("$a") ;;
+    esac
+    shift
+  done
+  if [ -n "$in" ]; then
+    [ -r "$in" ] || die "cannot read $in"
+    exec 0<"$in"
+  fi
+  if [ -z "$out" ]; then
+    remote ${rest[@]+"${rest[@]}"}
+    return $?
+  fi
+  local tmpout rc
+  tmpout=$(mktemp "${TMPDIR:-/tmp}/op-forward.XXXXXX") || die "no temp file"
+  chmod 600 "$tmpout"
+  remote ${rest[@]+"${rest[@]}"} > "$tmpout"
+  rc=$?
+  if [ $rc -ne 0 ]; then rm -f "$tmpout"; return $rc; fi
+  write_file "$out" "$mode" "$force" < "$tmpout"
+  rm -f "$tmpout"
+  # The real CLI prints the path it wrote.
+  printf '%s\n' "$out"
+}
+
+# op run: resolve every op:// value (the environment, then each --env-file in order) remotely, then exec CMD here.
+run_local() {
+  local a line key val
+  local -a envfiles=()
+  while [ $# -gt 0 ]; do
+    a=$1
+    case "$a" in
+      --) shift; break ;;
+      --env-file) [ $# -ge 2 ] || die "--env-file needs a value"; envfiles+=("$2"); shift 2; continue ;;
+      --env-file=*) envfiles+=("${a#--env-file=}") ;;
+      --no-masking) ;;
+      -*) ;;  # --account and friends mean nothing here
+      *) break ;;
+    esac
+    shift
+  done
+  [ $# -gt 0 ] || die "op run: no command given (op run [flags] -- CMD...)"
+  local f
+  for f in ${envfiles[@]+"${envfiles[@]}"}; do
+    [ -r "$f" ] || die "cannot read env file $f"
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in ''|'#'*) continue ;; esac
+      line=${line#export }
+      key=${line%%=*}
+      [ "$key" = "$line" ] && continue
+      val=${line#*=}
+      case "$val" in \"*\") val=${val#\"}; val=${val%\"} ;; \'*\') val=${val#\'}; val=${val%\'} ;; esac
+      export "$key=$val"
+    done < "$f"
+  done
+  local name ref value
+  for name in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=op:\/\/.*/\1/p'); do
+    ref=$(printenv "$name")
+    case "$ref" in op://*) ;; *) continue ;; esac
+    value=$(remote read --no-newline "$ref" </dev/null) || die "op run: could not resolve \$$name"
+    export "$name=$value"
+  done
+  exec "$@"
+}
+
+[ $# -gt 0 ] || { remote --help; exit $?; }
+case "$1" in
+  read|inject) with_local_files "$@"; exit $? ;;
+  document) if [ "${2:-}" = get ]; then with_local_files "$@"; exit $?; fi ;;
+  run) shift; run_local "$@" ;;
+esac
+remote "$@"

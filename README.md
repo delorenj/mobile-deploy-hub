@@ -259,7 +259,7 @@ Device APKs, their checksums, receipts and release notes, and an Android-only ap
 ## Use it from an app
 
 1. Hub Actions access is `user` (set once: `gh api -X PUT repos/delorenj/mobile-deploy-hub/actions/permissions/access -f access_level=user`).
-2. Register a Linux runner on big-chungus (started through `runsvc-op.sh`, so jobs have `OP_SERVICE_ACCOUNT_TOKEN`) and a macOS runner on the Mac (LaunchAgent through `~/actions-runner/runsvc-op.sh`, which reads the service-account token from the login keychain; never a file).
+2. Register a Linux runner on big-chungus (started through `runsvc-op.sh`, so jobs have `OP_SERVICE_ACCOUNT_TOKEN`) and a macOS runner on the Mac (LaunchAgent through `~/actions-runner/<runner>/runsvc-op.sh`). Then run `mise run hosts:op-forward`: since MOBI-104 (2026-12-14) every Mac runner's `op` is `tools/hosts/mac/op-forward`, which forwards each call over ssh to op-router on big-chungus (DeLoSecrets in OpenBao). The real 1Password CLI on the Mac is never used: 1Password is frozen, and its service-account quota (1000 requests/24h for the whole account) is what blocked every iOS deploy on 2026-12-13.
 3. Copy [`templates/deploy.yml`](templates/deploy.yml) to `.github/workflows/deploy.yml` (only comment lines may differ: the gate hashes the normalized file), write `tools/ci/mobile-deploy.json` (below) and the shared `mise run deploy` task, which fetches [`tools/deploy.mjs`](tools/deploy.mjs) from this repo at the ref `deploy.yml` pins (`v1`) and runs it.
 4. One hub release adds the app to `apps` in `tools/ci/policy.json`.
 
