@@ -286,7 +286,7 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
       app_receipt: built.appReceipt,
     }), env);
   }
-  await writeReceipt(out, buildReceipt({ lane: 'android', config, env, version: config.version, androidCode: config.androidCode, artifacts, signer, notes, delivery, staged, quickdrop, ...(track.receipt.contention ? { contention: track.receipt.contention } : {}), ...(track.receipt.play ? { play: track.receipt.play } : {}), ...(editions.length > 0 ? { editions: editions.map(({ edition, package: pkg, staged: copy, public: open }) => ({ edition, package: pkg, staged: copy, public: open })) } : {}) }), env);
+  await writeReceipt(out, buildReceipt({ lane: 'android', config, env, version: config.version, androidCode: config.androidCode, artifacts, signer, notes, delivery, staged, quickdrop, ...(releaseRecovery ? { release_recovery: { attempt: String(releaseRecovery.attempt), receipt_sha256: releaseRecovery.receiptDigest } } : {}), ...(track.receipt.contention ? { contention: track.receipt.contention } : {}), ...(track.receipt.play ? { play: track.receipt.play } : {}), ...(editions.length > 0 ? { editions: editions.map(({ edition, package: pkg, staged: copy, public: open }) => ({ edition, package: pkg, staged: copy, public: open })) } : {}) }), env);
   return { out, artifact: apk, sha256, signer, delivery, staged, quickdrop, editions };
 }
 

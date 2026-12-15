@@ -77,25 +77,35 @@ export async function recoverRelease({ config, env, manifest, policy, invoke = (
   let bytes = null, priorDir = null;
   const attachedReceipt = assets.get(receiptName);
   if (attachedReceipt && !/^sha256:[0-9a-f]{64}$/.test(attachedReceipt.digest ?? '')) throw new Error('HUB_RELEASE_RECOVERY_REFUSED unverifiable Android receipt');
+  const name = basename(manifest.android.artifact);
   const matches = [];
   for (const directory of [...candidates, ...(attachedReceipt ? ['android-out'] : [])]) {
     let candidate;
-    try { candidate = await readFile(join(evidenceRoot, directory, receiptName)); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
-    if (!attachedReceipt || `sha256:${digest(candidate)}` === attachedReceipt.digest) matches.push({ bytes: candidate, directory });
+    try { candidate = await readFile(join(evidenceRoot, directory, receiptName)); } catch (error) { if (error.code === 'ENOENT' && directory === 'android-out') continue; throw new Error('HUB_RELEASE_RECOVERY_REFUSED missing earlier Android receipt'); }
+    if (attachedReceipt && `sha256:${digest(candidate)}` !== attachedReceipt.digest) continue;
+    let parsed;
+    try { parsed = JSON.parse(candidate); } catch { throw new Error('HUB_RELEASE_RECOVERY_REFUSED invalid Android receipt'); }
+    const attempt = id(String(parsed.run_attempt));
+    if (directory.startsWith('release-recovery-') && directory !== `release-recovery-${attempt}`) throw new Error('HUB_RELEASE_RECOVERY_REFUSED receipt artifact attempt mismatch');
+    if (parsed.schema !== 1 || parsed.lane !== 'android' || parsed.outcome !== 'success' || parsed.dry_run !== false || parsed.hub_ref !== plan.hub_ref || parsed.policy !== plan.policy || parsed.repo !== repo || id(String(parsed.run_id)) !== env.GITHUB_RUN_ID || !attempt || Number(attempt) >= Number(env.GITHUB_RUN_ATTEMPT) || parsed.dispatch_sha !== env.GITHUB_SHA || parsed.sha !== config.buildSha || parsed.version !== config.version || id(String(parsed.android_code)) !== String(config.androidCode)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED Android receipt is not this earlier run and plan');
+    const entries = Array.isArray(parsed.artifacts) ? parsed.artifacts.filter(item => item?.name === name) : [];
+    if (entries.length !== 1 || !sha(entries[0].sha256)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED missing APK receipt digest');
+    matches.push({ bytes: candidate, directory, receipt: parsed, attempt, apkDigest: entries[0].sha256 });
   }
-  if (!matches.length || matches.some(item => digest(item.bytes) !== digest(matches[0].bytes))) throw new Error('HUB_RELEASE_RECOVERY_REFUSED missing or ambiguous earlier Android receipt');
-  bytes = matches[0].bytes; priorDir = matches[0].directory;
-  let receipt;
-  try { receipt = JSON.parse(bytes); } catch { throw new Error('HUB_RELEASE_RECOVERY_REFUSED invalid Android receipt'); }
-  const attempt = id(String(receipt.run_attempt));
-  if (priorDir.startsWith('release-recovery-') && priorDir !== `release-recovery-${attempt}`) throw new Error('HUB_RELEASE_RECOVERY_REFUSED receipt artifact attempt mismatch');
-  if (receipt.schema !== 1 || receipt.lane !== 'android' || receipt.outcome !== 'success' || receipt.dry_run !== false || receipt.hub_ref !== plan.hub_ref || receipt.policy !== plan.policy || receipt.repo !== repo || id(String(receipt.run_id)) !== env.GITHUB_RUN_ID || !attempt || Number(attempt) >= Number(env.GITHUB_RUN_ATTEMPT) || receipt.dispatch_sha !== env.GITHUB_SHA || receipt.sha !== config.buildSha || receipt.version !== config.version || id(String(receipt.android_code)) !== String(config.androidCode)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED Android receipt is not this earlier run and plan');
+  if (!matches.length || matches.some(item => item.apkDigest !== matches[0].apkDigest)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED missing or conflicting earlier Android receipt');
+  // Attempts retain fresh delivery outcomes, but publication always uses the earliest proven bytes.
+  matches.sort((a, b) => Number(a.attempt) - Number(b.attempt));
+  if (!attachedReceipt) {
+    const original = matches[0];
+    if (original.receipt.release_recovery || matches.slice(1).some(item => item.receipt.release_recovery?.attempt !== original.attempt || item.receipt.release_recovery?.receipt_sha256 !== digest(original.bytes))) throw new Error('HUB_RELEASE_RECOVERY_REFUSED missing or conflicting original recovery chain');
+  }
+  ({ bytes, directory: priorDir } = matches[0]);
+  const { receipt, attempt } = matches[0];
   if (assets.has(receiptName)) {
     const remoteReceipt = await remote(receiptName, join(root, receiptName));
     if (await sha256File(remoteReceipt) !== digest(bytes)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED receipt differs from Release');
   }
   await writeFile(join(root, receiptName), bytes);
-  const name = basename(manifest.android.artifact);
   const entries = Array.isArray(receipt.artifacts) ? receipt.artifacts.filter(item => item?.name === name) : [];
   if (entries.length !== 1 || !sha(entries[0].sha256)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED missing APK receipt digest');
   const apk = await remote(name, join(root, name));
@@ -144,5 +154,5 @@ export async function recoverRelease({ config, env, manifest, policy, invoke = (
       await writeFile(target, appBytes);
     }
   }
-  return { directory: root, receipt, state, attempt: Number(attempt), candidate: 'release' };
+  return { directory: root, receipt, state, attempt: Number(attempt), receiptDigest: digest(bytes), candidate: 'release' };
 }

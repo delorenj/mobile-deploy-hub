@@ -1065,7 +1065,38 @@ test('interrupted receipt upload resumes only verified missing assets without re
     await quiet(() => android(host.configure('android', args), { env: rerun, home: f.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false }) }));
     assert.deepEqual(await readFile(join(f.out, 'android/App.apk')), original);
     assert.deepEqual(readJson(stateFile).assets.map(a => a.name), ['App.apk'], 'android does not report a partial publication complete');
-    await quiet(() => release(host.configure('release', args), { env: rerun, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
+    const thirdEvidence = join(f.out, 'recovery-777-3');
+    await cp(prior, join(thirdEvidence, 'release-recovery-1'), { recursive: true });
+    await mkdir(join(thirdEvidence, 'release-recovery-2'), { recursive: true });
+    const secondReceiptFile = join(thirdEvidence, 'release-recovery-2/hub-receipt-android.json');
+    const secondReceipt = await readFile(join(f.out, 'android/hub-receipt-android.json'));
+    await writeFile(secondReceiptFile, secondReceipt);
+    assert.notDeepEqual(secondReceipt, originalReceipt);
+    await assert.rejects(quiet(() => release(host.configure('release', args), { env: { ...rerun, GH_FAIL_UPLOAD: 'hub-receipt-android.json' }, fetchImpl: noLatest, s3Factory: async () => host.s3 })), /HUB_RELEASE_UPLOAD_FAILED/);
+    assert.deepEqual(readJson(stateFile).assets.map(a => a.name), ['App.apk']);
+    const third = { ...rerun, GITHUB_RUN_ATTEMPT: '3', APK_SALT: 'third-rebuild' };
+    const secondParsed = JSON.parse(secondReceipt);
+    for (const mutate of [
+      r => { r.artifacts.find(item => item.name === 'App.apk').sha256 = 'f'.repeat(64); },
+      r => { r.policy = 'f'.repeat(64); },
+      r => { r.run_attempt = '1'; },
+      r => { r.outcome = 'failure'; },
+      r => { r.release_recovery.receipt_sha256 = 'f'.repeat(64); },
+      r => { delete r.release_recovery; },
+    ]) {
+      const forged = structuredClone(secondParsed); mutate(forged);
+      await writeFile(secondReceiptFile, JSON.stringify(forged));
+      await assert.rejects(quiet(() => android(host.configure('android', args), { env: third, home: f.root, smoke: async () => {} })), /HUB_RELEASE_RECOVERY_REFUSED/);
+    }
+    await writeFile(secondReceiptFile, secondReceipt);
+    await rm(join(thirdEvidence, 'release-recovery-1'), { recursive: true });
+    await assert.rejects(quiet(() => android(host.configure('android', args), { env: third, home: f.root, smoke: async () => {} })), /HUB_RELEASE_RECOVERY_REFUSED/);
+    await cp(prior, join(thirdEvidence, 'release-recovery-1'), { recursive: true });
+    await quiet(() => android(host.configure('android', args), { env: third, home: f.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false }) }));
+    assert.deepEqual(await readFile(join(f.out, 'android/App.apk')), original);
+    const uploadsBefore = host.calls('gh.log').split('\n').filter(line => line.startsWith('gh release upload ')).length;
+    await quiet(() => release(host.configure('release', args), { env: third, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
+    assert.equal(host.calls('gh.log').split('\n').filter(line => line.startsWith('gh release upload ')).length, uploadsBefore + 1);
     assert.deepEqual(readJson(stateFile).assets.map(a => a.name), ['App.apk', 'hub-receipt-android.json']);
     assert.equal(readJson(stateFile).assets[1].digest, `sha256:${createHash('sha256').update(originalReceipt).digest('hex')}`);
     assert.doesNotMatch(host.calls('gh.log'), /--clobber/);
