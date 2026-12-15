@@ -87,7 +87,11 @@ export async function recoverRelease({ config, env, manifest, policy, invoke = (
     try { parsed = JSON.parse(candidate); } catch { throw new Error('HUB_RELEASE_RECOVERY_REFUSED invalid Android receipt'); }
     const attempt = id(String(parsed.run_attempt));
     if (directory.startsWith('release-recovery-') && directory !== `release-recovery-${attempt}`) throw new Error('HUB_RELEASE_RECOVERY_REFUSED receipt artifact attempt mismatch');
-    if (parsed.schema !== 1 || parsed.lane !== 'android' || parsed.outcome !== 'success' || parsed.dry_run !== false || parsed.hub_ref !== plan.hub_ref || parsed.policy !== plan.policy || parsed.repo !== repo || id(String(parsed.run_id)) !== env.GITHUB_RUN_ID || !attempt || Number(attempt) >= Number(env.GITHUB_RUN_ATTEMPT) || parsed.dispatch_sha !== env.GITHUB_SHA || parsed.sha !== config.buildSha || parsed.version !== config.version || id(String(parsed.android_code)) !== String(config.androidCode)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED Android receipt is not this earlier run and plan');
+    if (parsed.schema !== 1 || parsed.lane !== 'android' || parsed.outcome !== 'success' || parsed.dry_run !== false || parsed.hub_ref !== plan.hub_ref || parsed.policy !== plan.policy || parsed.repo !== repo || id(String(parsed.run_id)) !== env.GITHUB_RUN_ID || !attempt || Number(attempt) < Number(plan.run_attempt) || Number(attempt) >= Number(env.GITHUB_RUN_ATTEMPT) || parsed.dispatch_sha !== env.GITHUB_SHA || parsed.sha !== config.buildSha || parsed.version !== config.version || id(String(parsed.android_code)) !== String(config.androidCode)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED Android receipt is not this earlier run and plan');
+    if (parsed.release_recovery !== undefined) {
+      const origin = id(String(parsed.release_recovery?.attempt));
+      if (!origin || Number(origin) < Number(plan.run_attempt) || Number(origin) >= Number(attempt) || !sha(parsed.release_recovery?.receipt_sha256)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED invalid recovery chronology');
+    }
     const entries = Array.isArray(parsed.artifacts) ? parsed.artifacts.filter(item => item?.name === name) : [];
     if (entries.length !== 1 || !sha(entries[0].sha256)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED missing APK receipt digest');
     matches.push({ bytes: candidate, directory, receipt: parsed, attempt, apkDigest: entries[0].sha256 });
