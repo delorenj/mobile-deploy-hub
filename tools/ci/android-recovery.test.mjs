@@ -117,6 +117,33 @@ test('write retries are bounded for 5xx; nontransient and uncertain failures rec
   } finally { await f.cleanup(); }
 });
 
+test('timed-out Release uploads reconcile landed bytes and retry only after absence is confirmed', async () => {
+  const f = await fixture();
+  try {
+    const file = join(f.root, 'App.apk'); await writeFile(file, 'planned APK');
+    const digest = `sha256:${digestOf(Buffer.from('planned APK')).sha256}`;
+    for (const mode of ['landed', 'not-landed', 'conflict', 'unverifiable']) {
+      let uploads = 0, views = 0;
+      const invoke = args => {
+        if (ref(args)) return refReply;
+        if (args[0] === 'api') {
+          views++;
+          if (mode === 'unverifiable' && views > 1) return { status: 1, stderr: 'HTTP 403' };
+          const assets = uploads && mode === 'landed' ? [{ name: 'App.apk', digest }]
+            : uploads && mode === 'conflict' ? [{ name: 'App.apk', digest: `sha256:${'f'.repeat(64)}` }] : [];
+          return { status: 0, stdout: JSON.stringify(releaseState('x', assets)) };
+        }
+        uploads++;
+        return { status: null, error: Object.assign(new Error('spawnSync gh timed out'), { code: 'ETIMEDOUT' }) };
+      };
+      const run = reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [file], invoke, sleep: async () => {} });
+      if (mode === 'landed') await run;
+      else await assert.rejects(run, mode === 'not-landed' ? /HUB_RELEASE_UPLOAD_FAILED.*retry exhausted/ : mode === 'conflict' ? /HUB_RELEASE_ASSET_CONFLICT/ : /HUB_RELEASE_VIEW_FAILED/);
+      assert.equal(uploads, mode === 'not-landed' ? 4 : 1, mode);
+    }
+  } finally { await f.cleanup(); }
+});
+
 test('Release rejects incompatible publication metadata and tag targets before writes; peels annotated tags', async () => {
   const sha = 'a'.repeat(40), annotation = 'b'.repeat(40), f = await fixture();
   try {

@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { basename } from 'node:path';
 import { sha256File } from './receipt.mjs';
 
-const transient = text => /\bHTTP\s+5\d\d\b/i.test(text);
+const transient = text => /\bHTTP\s+5\d\d\b|\bETIMEDOUT\b/i.test(text);
 const missing = text => /\bHTTP\s+404\b/i.test(text);
 const sleepDefault = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -17,7 +17,7 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
   }
   const execute = args => {
     const result = invoke(args);
-    return { ok: !result.error && result.status === 0, text: `${result.stderr ?? ''}\n${result.stdout ?? ''}\n${result.error?.message ?? ''}`.trim(), stdout: result.stdout ?? '' };
+    return { ok: !result.error && result.status === 0, text: `${result.stderr ?? ''}\n${result.stdout ?? ''}\n${result.error?.code ?? ''} ${result.error?.message ?? ''}`.trim(), stdout: result.stdout ?? '' };
   };
   const view = async () => {
     for (let attempt = 0; attempt < 4; attempt++) {
