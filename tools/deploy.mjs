@@ -139,7 +139,7 @@ export const transientDispatchError = error =>
 // Dispatch, then the runs it started (newer than `after`, on `sha`), polling every `pollMs` for at most `timeoutMs`.
 // `onSent` runs once the dispatch was accepted. Retries are for dry dispatches only (see above), so a run recovered
 // after a failed attempt must be a dry one: a REAL run on the same sha is someone else's and is never adopted.
-export async function dispatchRun({ gh, args, listRuns, after, sha, sleep, log, pollMs, timeoutMs, prefix = 'DEPLOY', retries = 0, settleMs = Math.min(30_000, timeoutMs), onSent = () => {} }) {
+export async function dispatchRun({ gh, args, listRuns, after, sha, sleep, log, pollMs, timeoutMs, prefix = 'DEPLOY', retries = 0, settleMs = Math.min(30_000, timeoutMs), onSending = () => {}, onSent = () => {} }) {
   const poll = async ms => {
     let started = [];
     for (let tries = Math.max(1, Math.ceil(ms / Math.max(pollMs, 1))); tries > 0 && started.length === 0; tries -= 1) {
@@ -158,6 +158,7 @@ export async function dispatchRun({ gh, args, listRuns, after, sha, sleep, log, 
     return started;
   };
   for (let attempt = 1; ; attempt += 1) {
+    onSending();
     try {
       gh(args);
     } catch (error) {
@@ -513,7 +514,7 @@ function receiptsIn(dir, found = {}) {
 // The one command (TOWE-76). Exit statuses: shipExit. Nothing here prompts: running ship is the consent to recover a red
 // last real run with `gh run rerun --failed`, so an agent without a terminal gets the same behaviour as a person.
 export async function ship(options, {
-  gh, git, sleep = ms => new Promise(done => setTimeout(done, ms)), log = console.log, now = Date.now, timeoutMs = 120_000, pollMs = 3000, watch = {},
+  gh, git, sleep = ms => new Promise(done => setTimeout(done, ms)), log = console.log, now = Date.now, timeoutMs = 120_000, pollMs = 3000, watch = {}, onRealSending = () => {},
   scratch = () => mkdtempSync(join(tmpdir(), 'hub-ship-')),
 }) {
   const repo = options.repo || gh(['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner']).trim();
@@ -600,8 +601,9 @@ export async function ship(options, {
       }
       let before = 1;
       try { before = Number(JSON.parse(gh(['api', `repos/${repo}/actions/runs/${id}`, '--jq', '{status,conclusion,run_attempt}'])).run_attempt) || 1; } catch { /* the rerun still happens */ }
-      gh(['run', 'rerun', String(id), ...R, '--failed']);
+      onRealSending();
       state.realDispatched = true;
+      gh(['run', 'rerun', String(id), ...R, '--failed']);
       log(`SHIP_RERUN ${repo} run ${id} failed jobs re-run (${attempt}/${policy.reruns}; same version ${current.version ?? '?'}, same commit)`);
       // Wait for GitHub to start the new attempt, so the watch does not read the old attempt's verdict.
       let restarted = false;
@@ -625,6 +627,9 @@ export async function ship(options, {
   const busy = before.filter(run => /\bREAL\b/.test(run.displayTitle ?? '') && run.status !== 'completed').sort((a, b) => b.databaseId - a.databaseId)[0];
   if (busy) return finish('BUSY', `SHIP_BUSY ${repo}: real run ${busy.databaseId} is ${busy.status} (${busy.url}); ship again when it ends: ${finishByHand(busy.databaseId, R)}`);
   const last = lastRealRun(before);
+  if (options.expectRecoveryId !== undefined && (last?.databaseId !== options.expectRecoveryId || last.status !== 'completed' || last.conclusion === 'success')) {
+    return finish('MOVED', `SHIP_MOVED ${repo}: expected red run ${options.expectRecoveryId} is no longer the last completed red run; nothing was dispatched`);
+  }
   if (last && last.status === 'completed' && last.conclusion !== 'success') {
     const ageDays = (now() - Date.parse(last.createdAt ?? '')) / 86_400_000;
     if (String(last.databaseId) === options.abandon) {
@@ -643,6 +648,8 @@ export async function ship(options, {
       log(`SHIP_NOTE ${repo} run ${last.databaseId} is red before its bump (nothing was spent); this ship is a new version`);
     }
   }
+
+  if (options.expectRecoveryId !== undefined) return finish('MOVED', `SHIP_MOVED ${repo}: run ${options.expectRecoveryId} no longer has a recoverable spent version; nothing was dispatched`);
 
   // A Mac that GitHub shows offline makes the gate skip the iPad lane; with lane_unavailable: refuse there is no point
   // in a dry run that would only prove it.
@@ -670,7 +677,7 @@ export async function ship(options, {
     const started = await dispatchRun({
       gh, listRuns, after, sha, sleep, log, pollMs, timeoutMs, prefix: 'SHIP', retries: dryRun ? dispatchRetries : 0,
       args: dispatchArguments({ workflow: options.workflow, dryRun, bump: options.bump, platform: 'both', testflight: false, play: false, dryHandoff: dryRun, metered: options.metered, repo }),
-      onSent: () => { if (!dryRun) state.realDispatched = true; },
+      onSending: () => { if (!dryRun) { onRealSending(); state.realDispatched = true; } },
     });
     if (started.length === 0) throw new Error(`no new ${options.workflow} run on ${short(sha)} appeared within ${Math.round(timeoutMs / 1000)}s of the ${dryRun ? 'dry' : 'real'} dispatch (did main move?); look at the Actions tab`);
     if (started.length > 1) throw new Error(`more than one new run started (${started.map(run => run.url).join(', ')}); another dispatch raced this one`);
