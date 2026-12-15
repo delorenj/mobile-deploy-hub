@@ -1,31 +1,92 @@
-// MOBI-95: the hub keeps the current build and nothing older. The owner, 2026-12-12: "There is absolutely no reason to
-// keep copies of builds. My disk space is extremely limited and the number of times I have needed an old build is zero."
-//
-// Per-run folders (the Mac's Xcode handoff, big-chungus staging) live at <root>/<owner>-<repo>/<run id>/. One rule for
-// both, so "Re-run failed jobs" keeps working and a queued sibling never loses its input (ios and android have no
-// concurrency group, AD-21: several runs of one repo can wait in the device Queue at once):
-//   - a lane that reads a run folder marks it used as it starts (`touchRunFolder`), a rerun included;
-//   - a lane removes its own folder as the last thing it does, only once it has succeeded (`dropRunFolder`);
-//   - a lane that fails keeps its own folder, so a rerun of the failed job finds it;
-//   - at the start of a lane, this repo's other folders are judged by their GitHub run (`pruneRunFolders`): a run that
-//     is queued or in progress stays whatever its age; a run that succeeded goes; a run that failed or was cancelled
-//     stays for 48 hours after it ended (its "Re-run failed jobs" window, from the run's updated_at);
-//   - another app's folder, or one whose run cannot be read, goes only when nothing has used or written it for 30 days.
-//     GitHub refuses to re-run a workflow run older than 30 days, and a run is never newer than its folder's last
-//     write, so such a folder can belong to no live or revivable run: no race with a starting rerun, no guess at when
-//     a run ended. Each app's own lanes clear its own finished runs long before that.
-//   A rerun of a failure more than 48 h after it ended runs the whole deploy again, and the missing-input error says so.
+// Handoff retention never deletes a mutable numeric run folder during startup. Only a directory atomically retired
+// by its own successful consumer is eligible for host-wide cleanup. Linux staging retains its separate legacy rule.
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, rmSync, utimesSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 export const rerunWindowMs = 48 * 60 * 60_000;
-export const maxRunFolderAgeMs = 30 * 24 * 60 * 60_000; // unknown state: GitHub's own re-run limit
+export const maxRunFolderAgeMs = 30 * 24 * 60 * 60_000; // legacy test fixture age; never proof of safety
 const safe = /^[A-Za-z0-9._-]+$/;
+
+// Refuse symlinks in any existing component, including the configured root itself.
+function realDirectory(path) {
+  const absolute = resolve(path);
+  if (!isAbsolute(absolute)) throw new Error('retention root must be absolute');
+  const parts = [];
+  for (let p = absolute; p !== dirname(p); p = dirname(p)) parts.push(p);
+  parts.push(parse(absolute).root);
+  for (const part of parts.reverse()) {
+    let stat;
+    try { stat = lstatSync(part); } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+    if (!stat.isDirectory()) throw new Error(`retention refuses symlink or non-directory: ${part}`);
+  }
+  return true;
+}
+
+export const retiredAgeMs = 24 * 60 * 60_000;
+const terminalMarker = '.hub-handoff-terminal.json';
+const terminalName = /^\.retired-(\d+)-(\d+)-([a-f0-9-]{36})$/;
+
+// Rename first: any producer recreating <run> publishes to a different inode, never the retired directory.
+// A crash between rename and marker leaves an unmarked generation retained, not guessed safe.
+export function retireHandoffFolder(root, env = process.env, log = () => {}) {
+  const self = runFolderOf(env);
+  const attempt = String(env.GITHUB_RUN_ATTEMPT ?? '');
+  if (!self || !/^[1-9]\d*$/.test(attempt) || !realDirectory(root)) return false;
+  const parent = join(root, self.repo);
+  const current = join(parent, self.run);
+  if (!realDirectory(parent) || !realDirectory(current)) return false;
+  const id = randomUUID();
+  const retired = join(parent, `.retired-${self.run}-${attempt}-${id}`);
+  renameSync(current, retired);
+  writeFileSync(join(retired, terminalMarker), JSON.stringify({ schema: 1, repo: self.full, run: self.run, attempt, id, retired_at: Date.now() }), { flag: 'wx' });
+  log(`HUB_RETENTION retired ${self.repo}/${self.run} attempt=${attempt}`);
+  return true;
+}
+
+// A validated terminal name and marker identify only retired generations, never a live numeric path.
+export function pruneHandoffFolders({ root, apps, now = Date.now(), log = () => {}, remove = rmSync }) {
+  const removed = [];
+  if (!realDirectory(root)) return removed;
+  const byFolder = new Map();
+  for (const full of apps) {
+    const identity = runFolderOf({ GITHUB_REPOSITORY: full, GITHUB_RUN_ID: '1' });
+    if (!identity || identity.full !== full) continue;
+    const values = byFolder.get(identity.repo) ?? [];
+    values.push(full); byFolder.set(identity.repo, values);
+  }
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const matches = byFolder.get(entry.name);
+    if (!entry.isDirectory() || matches?.length !== 1) continue;
+    const parent = join(root, entry.name);
+    try {
+      if (!realDirectory(parent)) continue;
+      for (const dir of readdirSync(parent, { withFileTypes: true })) {
+        const match = terminalName.exec(dir.name);
+        if (!dir.isDirectory() || !match) continue;
+        const path = join(parent, dir.name);
+        try {
+          if (!realDirectory(path)) continue;
+          const markerPath = join(path, terminalMarker);
+          if (!lstatSync(markerPath).isFile()) continue;
+          const marker = JSON.parse(readFileSync(markerPath, 'utf8'));
+          if (marker.schema !== 1 || marker.repo !== matches[0] || marker.run !== match[1] || marker.attempt !== match[2] || marker.id !== match[3] || !Number.isSafeInteger(marker.retired_at) || now - marker.retired_at < retiredAgeMs) continue;
+          remove(path, { recursive: true, force: true });
+          removed.push(`${entry.name}/${dir.name}`);
+          log(`HUB_RETENTION removed retired ${entry.name}/${dir.name}`);
+        } catch (error) { if (error.code !== 'ENOENT') log(`::warning::handoff retention ${entry.name}/${dir.name}: ${error.message}`); }
+      }
+    } catch (error) { if (error.code !== 'ENOENT') log(`::warning::handoff retention ${entry.name}: ${error.message}`); }
+  }
+  return removed;
+}
 
 // `<owner>-<repo>` and the run id of this job, or null outside Actions.
 export function runFolderOf(env = process.env) {
-  const [owner, repo] = String(env.GITHUB_REPOSITORY ?? '').split('/');
+  const components = String(env.GITHUB_REPOSITORY ?? '').split('/');
+  if (components.length !== 2) return null;
+  const [owner, repo] = components;
   const run = String(env.GITHUB_RUN_ID ?? '');
   if (!safe.test(owner ?? '') || !safe.test(repo ?? '') || !/^\d+$/.test(run)) return null;
   return { repo: `${owner}-${repo}`, run, full: `${owner}/${repo}` };
@@ -74,13 +135,9 @@ export function pruneRunFolders({ root, env = process.env, now = Date.now(), sta
       const state = own ? stateOf(self.full, run) : null;
       if (state && state.status !== 'completed') continue; // queued, waiting or in progress: a sibling still needs it
       if (state?.conclusion === 'success') { drop(repo.name, run, 'run succeeded'); continue; }
-      if (state && Number.isFinite(state.endedMs)) {
-        if (now - state.endedMs > rerunWindowMs) drop(repo.name, run, `run ${state.conclusion ?? 'completed'} over 48 h ago`);
-        continue;
-      }
-      let idle;
-      try { idle = now - newestWriteMs(join(root, repo.name, run)); } catch { continue; }
-      if (idle > maxRunFolderAgeMs) drop(repo.name, run, 'state unknown, unused for 30 days');
+      // Age and an unreadable run cannot establish that a queued or recoverable job is safe to delete.
+      // Failed runs remain available for GitHub's supported rerun period; absent authoritative expiry,
+      // retain them rather than guessing. Other repositories require their own readable authority.
     }
   }
   return removed;
@@ -90,8 +147,9 @@ export function pruneRunFolders({ root, env = process.env, now = Date.now(), sta
 export function touchRunFolder(root, env = process.env) {
   const self = runFolderOf(env);
   if (!self) return false;
-  const path = join(root, self.repo, self.run);
-  if (!existsSync(path)) return false;
+  const repository = join(root, self.repo);
+  const path = join(repository, self.run);
+  if (!realDirectory(root) || !realDirectory(repository) || !realDirectory(path)) return false;
   const now = new Date();
   utimesSync(path, now, now);
   return true;
@@ -101,8 +159,9 @@ export function touchRunFolder(root, env = process.env) {
 export function dropRunFolder(root, env = process.env, log = () => {}) {
   const self = runFolderOf(env);
   if (!self) return false;
-  const path = join(root, self.repo, self.run);
-  if (!existsSync(path)) return false;
+  const repository = join(root, self.repo);
+  const path = join(repository, self.run);
+  if (!realDirectory(root) || !realDirectory(repository) || !realDirectory(path)) return false;
   rmSync(path, { recursive: true, force: true });
   log(`HUB_RETENTION removed ${self.repo}/${self.run} (this run's lane succeeded)`);
   return true;

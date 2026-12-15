@@ -192,14 +192,14 @@ export async function receiveHandoff({ names, expected, archives = [], base, int
     const archive = modes[name];
     if (archive?.mode === 'tree') {
       const tree = join(folder, `${stemOf(name)}.tree`);
-      if (!existsSync(tree)) throw new Error(`${stemOf(name)}.tree did not arrive in ~/${base}/${handoffFolder(env)} on this Mac; the ios-export job sends it from big-chungus (a failed run keeps its folder for 48 h after it ended, MOBI-95; later, rerun the whole deploy, not only the failed job)`);
+      if (!existsSync(tree)) throw new Error(`${stemOf(name)}.tree did not arrive in ~/${base}/${handoffFolder(env)} on this Mac; the ios-export job sends it from big-chungus (a failed run keeps its handoff for rerun; if it is missing, rerun the whole deploy)`);
       const digest = await treeDigest(tree);
       if (digest.sha256 !== archive.tree_sha256) throw new Error(`the ${stemOf(name)} tree on the Mac has tree_sha256 ${digest.sha256}, the ios-export receipt says ${archive.tree_sha256}`);
       runner('tar', ['-czf', target, '-C', tree, '.'], { env, timeout: 10 * 60_000, label: `tar -c ${name}` });
       continue;
     }
     const source = join(folder, name);
-    if (!existsSync(source)) throw new Error(`${name} did not arrive in ~/${base}/${handoffFolder(env)} on this Mac; the ios-export job sends it over ssh from big-chungus (a failed run keeps its folder for 48 h after it ended, MOBI-95; later, rerun the whole deploy, not only the failed job)`);
+    if (!existsSync(source)) throw new Error(`${name} did not arrive in ~/${base}/${handoffFolder(env)} on this Mac; the ios-export job sends it over ssh from big-chungus (a failed run keeps its handoff for rerun; if it is missing, rerun the whole deploy)`);
     const digest = await sha256File(source);
     if (!expected[name]) throw new Error(`no checksum for ${name} in the ios-export receipt`);
     if (digest !== expected[name]) throw new Error(`${name} on the Mac has sha256 ${digest}, the ios-export receipt says ${expected[name]}`);

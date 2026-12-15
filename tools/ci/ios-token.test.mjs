@@ -155,6 +155,18 @@ for (const [name, prior] of histories) test(`real ios dry-run retry accepts read
   assert.equal(logs.join('\n').includes(marker), false);
 });
 
+test('real ios lane keeps handoff when receipt is missing and a retry can use it', async t => {
+  const f = dryFixture(t);
+  const handoff = join(f.dir, 'Library/Caches/mobile-deploy-hub/handoff/owner-app/123');
+  mkdirSync(handoff, { recursive: true });
+  writeFileSync(join(handoff, 'private.tgz'), 'fixture');
+  const config = { ...parseConfig(['ios', '--manifest', 'manifest.json', '--out', f.config.out, '--version', '9.9.9', '--dry-handoff', 'true'], f.env), cwd: f.dir };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(ios(config, { env: f.env, home: f.dir, log: line => f.logs.push(line) }), /ios-export\.json is missing/);
+    assert.equal(readFileSync(join(handoff, 'private.tgz'), 'utf8'), 'fixture');
+  }
+});
+
 // Story 2.6 (AD-7): the run's Reservation of the Mac ends with the ios lane's last mac-ios hold, and only when the lane ended well.
 test('the ios lane releases the run\'s Reservation of mac-ios inside its hold when it ends well, and a lane that fails keeps it for the rerun', async t => {
   const f = dryFixture(t);
