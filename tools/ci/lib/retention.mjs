@@ -49,53 +49,10 @@ export function retireHandoffFolder(root, env = process.env, log = () => {}) {
   return true;
 }
 
-// Each eligible deletion requires an authoritative expired terminal run.
-export function pruneHandoffFolders({ root, apps, env = process.env, now = Date.now(), stateOf = (full, run) => githubRunState(full, run, env, spawnSync, { handoff: true }), log = () => {}, remove = rmSync }) {
-  const removed = [];
-  if (!realDirectory(root)) return removed;
-  const byFolder = new Map();
-  for (const full of apps) {
-    const identity = runFolderOf({ GITHUB_REPOSITORY: full, GITHUB_RUN_ID: '1' });
-    if (!identity || identity.full !== full) continue;
-    const values = byFolder.get(identity.repo) ?? [];
-    values.push(full); byFolder.set(identity.repo, values);
-  }
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    const matches = byFolder.get(entry.name);
-    if (!entry.isDirectory() || matches?.length !== 1) continue;
-    const parent = join(root, entry.name);
-    try {
-      if (!realDirectory(parent)) continue;
-      for (const dir of readdirSync(parent, { withFileTypes: true })) {
-        const match = terminalName.exec(dir.name);
-        const run = match?.[1] ?? (/^\d+$/.test(dir.name) ? dir.name : null);
-        if (!dir.isDirectory() || !run) continue;
-        const path = join(parent, dir.name);
-        try {
-          if (!realDirectory(path)) continue;
-          const self = runFolderOf(env);
-          if (self?.repo === entry.name && self.run === run) continue;
-          if (match) {
-            const markerPath = join(path, terminalMarker);
-            if (!lstatSync(markerPath).isFile()) continue;
-            const marker = JSON.parse(readFileSync(markerPath, 'utf8'));
-            if (marker.schema !== 1 || marker.repo !== matches[0] || marker.run !== run || marker.attempt !== match[2] || marker.id !== match[3] || !Number.isSafeInteger(marker.retired_at)) continue;
-          }
-          const state = stateOf(matches[0], run);
-          if (!state) { log(`::warning::handoff retention ${entry.name}/${dir.name}: run state unavailable; retained`); continue; }
-          if (state.status !== 'completed' || typeof state.conclusion !== 'string' || !state.conclusion || !Number.isFinite(state.createdMs) || !Number.isFinite(state.endedMs) || now - state.createdMs < handoffExpiryMs || now - state.endedMs < handoffQuietMs || now - newestWriteMs(path) < handoffQuietMs) continue;
-          // Recheck at the deletion boundary. A 31-day-old run can have an attempt queued since before expiry.
-          const confirmed = stateOf(matches[0], run);
-          if (!confirmed || confirmed.status !== 'completed' || confirmed.conclusion !== state.conclusion || confirmed.createdMs !== state.createdMs || confirmed.endedMs !== state.endedMs) continue;
-          if (now - newestWriteMs(path) < handoffQuietMs) continue;
-          remove(path, { recursive: true, force: true });
-          removed.push(`${entry.name}/${dir.name}`);
-          log(`HUB_RETENTION removed expired ${entry.name}/${dir.name}`);
-        } catch (error) { if (error.code !== 'ENOENT') log(`::warning::handoff retention ${entry.name}/${dir.name}: ${error.message}`); }
-      }
-    } catch (error) { if (error.code !== 'ENOENT') log(`::warning::handoff retention ${entry.name}: ${error.message}`); }
-  }
-  return removed;
+// Until producers and sweepers share Mac-local exclusion, fail closed even for old runs.
+export function pruneHandoffFolders({ root, log = () => {} }) {
+  if (realDirectory(root)) log('::warning::handoff retention suspended: producer exclusion is not established');
+  return [];
 }
 
 // `<owner>-<repo>` and the run id of this job, or null outside Actions.
