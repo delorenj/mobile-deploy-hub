@@ -6,8 +6,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseConfig } from './lib/config.mjs';
@@ -254,6 +255,64 @@ async function appHost({ manifest = twoEditions() } = {}) {
   const staging = join(root, '.cache/mobile-deploy-hub/staging/delorenj-example-app/777/android');
   return { root, app, out, env, state, remote, configure, outputs, adbCalls, s3, staging, cleanup: () => rm(root, { recursive: true, force: true }) };
 }
+
+test('edition recovery retains optional app receipts and refuses altered evidence', async () => {
+  for (const present of [true, false]) {
+    const manifest = twoEditions({ beta: { receipt: 'artifacts/Beta.json', export: `${betaExport}${present ? ` && node -e "require('fs').writeFileSync('artifacts/Beta.json',JSON.stringify({version:'0.2.2',version_code:5}))"` : ''}` } });
+    const h = await appHost({ manifest });
+    try {
+      const first = { ...h.env, HUB_REF: 'v1.2.98', GH_TOKEN: 'fake' };
+      const planned = await quiet(() => plan(h.configure('plan', ['--dry-run', 'false']), { env: first, home: h.root, fetchImpl: notFound, s3Factory: async () => h.s3 }));
+      git(h.app, ['checkout', '-q', planned.build_sha], h.env);
+      const args = ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha];
+      await quiet(() => android(h.configure('android', args), { env: first, home: h.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false }) }));
+      const editionFile = join(h.out, 'android/hub-receipt-android-edition-beta.json');
+      const proof = readJson(editionFile);
+      assert.equal(Boolean(proof.app_receipt), present);
+      await quiet(() => release(h.configure('release', args), { env: first, fetchImpl: notFound, s3Factory: async () => h.s3 }));
+      await mkdir(join(h.out, 'receipts/plan'), { recursive: true });
+      await cp(join(h.out, 'plan/hub-receipt-plan.json'), join(h.out, 'receipts/plan/hub-receipt-plan.json'));
+      const prior = join(h.out, 'recovery-777-2/release-recovery-1');
+      await mkdir(prior, { recursive: true });
+      await cp(join(h.out, 'android/hub-receipt-android.json'), join(prior, 'hub-receipt-android.json'));
+      await cp(editionFile, join(prior, 'hub-receipt-android-edition-beta.json'));
+      if (present) {
+        await mkdir(join(prior, 'editions/beta'), { recursive: true });
+        await cp(join(h.out, 'android/editions/beta/Beta.json'), join(prior, 'editions/beta/Beta.json'));
+      }
+      const saved = join(prior, 'editions/beta/Beta.json');
+      const rerun = { ...first, GITHUB_RUN_ATTEMPT: '2', APK_SALT: 'different' };
+      const statePath = join(h.root, 'gh-release-state.json');
+      const state = readJson(statePath);
+      const asset = state.assets.find(item => item.name === 'hub-receipt-android-edition-beta.json');
+      const originalProof = readFileSync(join(prior, asset.name));
+      for (const change of [{ policy: '0'.repeat(64) }, { hub_ref: 'v0.0.1' }]) {
+        const forged = Buffer.from(JSON.stringify({ ...JSON.parse(originalProof), ...change }));
+        const changed = structuredClone(state);
+        changed.assets.find(item => item.name === asset.name).digest = `sha256:${createHash('sha256').update(forged).digest('hex')}`;
+        await writeFile(join(prior, asset.name), forged);
+        await writeFile(join(h.root, `gh-asset-${asset.id}`), forged);
+        await writeFile(statePath, JSON.stringify(changed));
+        await assert.rejects(quiet(() => android(h.configure('android', args), { env: rerun, home: h.root, smoke: async () => {} })), /HUB_RELEASE_RECOVERY_REFUSED/);
+      }
+      await writeFile(join(prior, asset.name), originalProof);
+      await writeFile(join(h.root, `gh-asset-${asset.id}`), originalProof);
+      await writeFile(statePath, JSON.stringify(state));
+      if (present) {
+        const bytes = readFileSync(saved);
+        await writeFile(saved, '{}');
+        await assert.rejects(quiet(() => android(h.configure('android', args), { env: rerun, home: h.root, smoke: async () => {} })), /HUB_RELEASE_RECOVERY_REFUSED/);
+        await rm(saved);
+        await assert.rejects(quiet(() => android(h.configure('android', args), { env: rerun, home: h.root, smoke: async () => {} })), /HUB_RELEASE_RECOVERY_REFUSED/);
+        await writeFile(saved, bytes);
+      }
+      await rm(join(h.out, 'android/editions'), { recursive: true });
+      await quiet(() => android(h.configure('android', args), { env: rerun, home: h.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false }) }));
+      assert.equal(existsSync(join(h.out, 'android/editions/beta/Beta.json')), present);
+      await quiet(() => release(h.configure('release', args), { env: rerun, fetchImpl: notFound, s3Factory: async () => h.s3 }));
+    } finally { await h.cleanup(); }
+  }
+});
 
 test('colliding editions fail the plan before it spends a version: nothing committed, tagged or pushed', async () => {
   const bad = twoEditions();

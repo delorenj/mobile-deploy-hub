@@ -151,11 +151,15 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
       const destination = join(out, 'editions', editionName, fileName);
       await mkdir(join(out, 'editions', editionName), { recursive: true });
       await copyFile(source, destination);
+      let appReceipt = null;
       if (editionSpec.receipt) {
         const priorReceipt = join(recovered.directory, 'editions', editionName, basename(editionSpec.receipt));
-        if (!exists(priorReceipt)) throw new Error(`HUB_PLAY_RECOVERY_REFUSED missing edition ${editionName} app receipt`);
-        await checkAppReceipt(priorReceipt, config, editionSpec.receipt);
-        await copyFile(priorReceipt, join(out, 'editions', editionName, basename(editionSpec.receipt)));
+        if (!exists(priorReceipt) && recovered.candidate !== 'release') throw new Error(`HUB_PLAY_RECOVERY_REFUSED missing edition ${editionName} app receipt`);
+        if (exists(priorReceipt)) {
+          await checkAppReceipt(priorReceipt, config, editionSpec.receipt);
+          await copyFile(priorReceipt, join(out, 'editions', editionName, basename(editionSpec.receipt)));
+          appReceipt = { name: basename(editionSpec.receipt), sha256: await sha256File(priorReceipt) };
+        }
       }
       const signer = verifySigner({ apk: destination, expected: editionSpec.signer_sha256, env, home }).signer_sha256;
       const identity = apkIdentity({ apk: destination, env, home });
@@ -163,7 +167,7 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
       const sha256 = await sha256File(destination), bytes = statSync(destination).size;
       const stage = join(stageDir, 'editions', editionName);
       mkdirSync(stage, { recursive: true }); copyFileSync(destination, join(stage, fileName));
-      editions.push({ edition: editionName, package: editionSpec.package, apk: destination, sha256, signer, bytes, staged: { name: fileName, bytes, sha256 }, public: Boolean(editionSpec.public) });
+      editions.push({ edition: editionName, package: editionSpec.package, apk: destination, sha256, signer, bytes, staged: { name: fileName, bytes, sha256 }, public: Boolean(editionSpec.public), appReceipt });
     }
   }
   if (editions.length > 0) track.receipt.editions = editions.map(({ edition, package: pkg, staged: copy }) => ({ edition, package: pkg, staged: copy }));
@@ -279,6 +283,7 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
       artifacts: [{ name: built.staged.name, sha256: built.sha256 }], signer: built.signer,
       notes: [`edition ${built.edition} (${built.package}): built and verified; never installed on a device${built.public ? '; deliver publishes it if the policy allows' : '; private (Release only)'}`],
       edition: { name: built.edition, package: built.package, device: false, public: built.public }, staged: built.staged,
+      app_receipt: built.appReceipt,
     }), env);
   }
   await writeReceipt(out, buildReceipt({ lane: 'android', config, env, version: config.version, androidCode: config.androidCode, artifacts, signer, notes, delivery, staged, quickdrop, ...(track.receipt.contention ? { contention: track.receipt.contention } : {}), ...(track.receipt.play ? { play: track.receipt.play } : {}), ...(editions.length > 0 ? { editions: editions.map(({ edition, package: pkg, staged: copy, public: open }) => ({ edition, package: pkg, staged: copy, public: open })) } : {}) }), env);
@@ -308,16 +313,19 @@ async function buildEdition(config, manifest, { name, spec }, { env, home, hooks
   const identity = apkIdentity({ apk, env, home });
   if (identity.package !== spec.package) throw fault(`the APK is ${identity.package}, the manifest pins ${spec.package}`);
   if (identity.versionName !== config.version || String(identity.versionCode) !== config.androidCode) throw fault(`the APK carries ${identity.versionName} (${identity.versionCode}) but the plan says ${config.version} (${config.androidCode}); the bump did not reach the export`);
+  let appReceipt = null;
   if (spec.receipt && exists(join(config.cwd, spec.receipt))) {
     await checkAppReceipt(join(config.cwd, spec.receipt), config, `${where}.receipt`);
-    await copyFile(join(config.cwd, spec.receipt), join(dir, basename(spec.receipt)));
+    const savedReceipt = join(dir, basename(spec.receipt));
+    await copyFile(join(config.cwd, spec.receipt), savedReceipt);
+    appReceipt = { name: basename(spec.receipt), sha256: await sha256File(savedReceipt) };
   }
   const { size: bytes } = statSync(apk);
   const stage = join(stageDir, 'editions', name);
   mkdirSync(stage, { recursive: true });
   copyFileSync(apk, join(stage, apkFile));
   log(`HUB_EDITION_BUILT ${name} ${spec.package} ${config.version} (${config.androidCode}) sha256=${sha256} bytes=${bytes} signer=${signer}; staged, never installed`);
-  return { edition: name, package: spec.package, apk, sha256, signer, bytes, staged: { name: apkFile, bytes, sha256 }, public: Boolean(spec.public) };
+  return { edition: name, package: spec.package, apk, sha256, signer, bytes, staged: { name: apkFile, bytes, sha256 }, public: Boolean(spec.public), appReceipt };
 }
 
 export async function android(config, { env = process.env, home = homedir(), log = console.log, quickdropLink = null, policyFile, lockOptions = {}, smoke = launchSmoke } = {}) {
@@ -549,6 +557,9 @@ async function releaseLane(config, { env, fetchImpl, s3Factory }) {
     assets = [...retained, ...assets.filter(asset => bundleNames.has(basename(asset)))];
   }
   if (priorRelease) {
+    let current;
+    try { current = JSON.parse(await readFile(join(out, 'hub-receipt-android.json'), 'utf8')); } catch { throw new Error('HUB_RELEASE_RECOVERY_REFUSED missing current Android outcome'); }
+    if (current.outcome !== 'success' || String(current.run_id) !== String(env.GITHUB_RUN_ID) || String(current.run_attempt) !== String(env.GITHUB_RUN_ATTEMPT) || current.repo !== repo || current.sha !== config.buildSha || current.version !== config.version || String(current.android_code) !== String(config.androidCode)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED current Android outcome is not successful for this attempt');
     const currentApk = join(out, basename(spec.artifact));
     const priorApk = join(priorRelease.directory, basename(spec.artifact));
     if (await sha256File(currentApk) !== await sha256File(priorApk)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED staged APK differs from the published original');
