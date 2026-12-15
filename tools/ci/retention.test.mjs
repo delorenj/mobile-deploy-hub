@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dropRunFolder, maxRunFolderAgeMs, pruneHandoffFolders, pruneRunFolders, rerunWindowMs, retireHandoffFolder, retiredAgeMs, touchRunFolder } from './lib/retention.mjs';
+import { dropRunFolder, githubRunState, handoffExpiryMs, maxRunFolderAgeMs, pruneHandoffFolders, pruneRunFolders, rerunWindowMs, retireHandoffFolder, touchRunFolder } from './lib/retention.mjs';
 import { pruneStaging } from './commands/common.mjs';
 import { keepInOutbox } from './commands/ios.mjs';
 
@@ -131,8 +131,10 @@ test('retired generations from multiple apps prune independently of live rerun p
     writeFileSync(join(root, 'own-app/50/new-export'), 'new');
     const apps = ['own/app', 'other/app'];
     assert.deepEqual(pruneHandoffFolders({ root, apps }), []);
-    const removed = pruneHandoffFolders({ root, apps, now: Date.now() + retiredAgeMs + 1000 });
-    assert.equal(removed.length, 2);
+    const now = Date.now() + handoffExpiryMs + 1000;
+    const stateOf = (_, run) => run === '49' ? null : ({ status: 'completed', conclusion: 'success', createdMs: now - handoffExpiryMs - 1000, endedMs: now - 5 * 60 * 60_000 });
+    const removed = pruneHandoffFolders({ root, apps, env, now, stateOf });
+    assert.equal(removed.length, 1);
     assert.equal(readFileSync(join(root, 'own-app/50/new-export'), 'utf8'), 'new');
     assert.ok(existsSync(join(root, 'own-app/49/export/build.tgz')));
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -144,7 +146,9 @@ test('retired sweep rejects ambiguous identity and root symlink; logs per-entry 
     retireHandoffFolder(root, { ...env, GITHUB_RUN_ATTEMPT: '1' });
     retireHandoffFolder(root, { GITHUB_REPOSITORY: 'other/app', GITHUB_RUN_ID: '7', GITHUB_RUN_ATTEMPT: '1' });
     const logs = [];
-    const result = pruneHandoffFolders({ root, apps: ['own/app', 'own-app/extra', 'other/app'], now: Date.now() + retiredAgeMs + 1000, log: text => logs.push(text), remove: path => { if (path.includes('other-app')) throw new Error('injected denial'); rmSync(path, { recursive: true }); } });
+    const now = Date.now() + handoffExpiryMs + 1000;
+    const stateOf = () => ({ status: 'completed', conclusion: 'failure', createdMs: now - handoffExpiryMs - 1000, endedMs: now - 5 * 60 * 60_000 });
+    const result = pruneHandoffFolders({ root, apps: ['own/app', 'own-app/extra', 'other/app'], now, stateOf, log: text => logs.push(text), remove: path => { if (path.includes('other-app')) throw new Error('injected denial'); rmSync(path, { recursive: true }); } });
     assert.equal(result.length, 1);
     assert.ok(logs.some(text => text.includes('injected denial')));
     const link = `${root}-link`;
@@ -160,16 +164,51 @@ test('retired sweep retains colliding policy identity', () => {
   const root = tree(['a-b-c/50']);
   try {
     retireHandoffFolder(root, { GITHUB_REPOSITORY: 'a-b/c', GITHUB_RUN_ID: '50', GITHUB_RUN_ATTEMPT: '1' });
-    assert.deepEqual(pruneHandoffFolders({ root, apps: ['a-b/c', 'a/b-c'], now: Date.now() + retiredAgeMs + 1000 }), []);
+    assert.deepEqual(pruneHandoffFolders({ root, apps: ['a-b/c', 'a/b-c'], now: Date.now() + handoffExpiryMs + 1000 }), []);
     assert.equal(readdirSync(join(root, 'a-b-c')).length, 1);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('the ios lane drops its handoff only on success, and prunes before it starts', () => {
+test('GitHub identity, workflow and token failures fail closed', () => {
+  const run = { id: 7, repository: { full_name: 'other/app' }, path: '.github/workflows/deploy.yml', event: 'workflow_dispatch', status: 'completed', conclusion: 'failure', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-02T00:00:00Z' };
+  const invoke = value => () => ({ status: 0, stdout: JSON.stringify(value) });
+  const state = (value, id = '7') => githubRunState('other/app', id, { GH_TOKEN: 'fixture' }, invoke(value), { handoff: true });
+  assert.equal(githubRunState('other/app', '7', {}, invoke(run)), null);
+  assert.equal(state({ ...run, id: 8 }), null);
+  assert.equal(state({ ...run, repository: { full_name: 'wrong/app' } }), null);
+  assert.equal(state({ ...run, path: '.github/workflows/other.yml' }), null);
+  assert.equal(githubRunState('other/app', '7', { GH_TOKEN: 'fixture' }, () => ({ status: 1 }), { handoff: true }), null);
+  assert.equal(state(run).createdMs, Date.parse(run.created_at));
+});
+
+test('cross-app expired terminal folders go; active, unknown and recoverable runs stay', () => {
+  const root = tree(['own-app/50', 'other-app/1', 'other-app/2', 'other-app/3', 'other-app/4', 'other-app/5']);
+  try {
+    const now = Date.now() + handoffExpiryMs + 1000;
+    const terminal = { status: 'completed', conclusion: 'failure', createdMs: now - handoffExpiryMs - 1000, endedMs: now - 5 * 60 * 60_000 };
+    const states = { 1: terminal, 2: { ...terminal, status: 'queued' }, 3: { ...terminal, status: 'in_progress' }, 4: null, 5: { ...terminal, createdMs: now - handoffExpiryMs + 1000 } };
+    const removed = pruneHandoffFolders({ root, apps: ['own/app', 'other/app'], env, now, stateOf: (_, run) => states[run] ?? null });
+    assert.deepEqual(removed, ['other-app/1']);
+    assert.deepEqual(left(root), ['other-app/2', 'other-app/3', 'other-app/4', 'other-app/5', 'own-app/50']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a run that becomes queued during the scan is retained', () => {
+  const root = tree(['other-app/7']);
+  try {
+    const now = Date.now() + handoffExpiryMs + 1000;
+    const terminal = { status: 'completed', conclusion: 'failure', createdMs: now - handoffExpiryMs - 1000, endedMs: now - 5 * 60 * 60_000 };
+    let calls = 0;
+    assert.deepEqual(pruneHandoffFolders({ root, apps: ['other/app'], now, stateOf: () => ++calls === 1 ? terminal : { ...terminal, status: 'queued' } }), []);
+    assert.equal(calls, 2);
+    assert.ok(existsSync(join(root, 'other-app/7/export/build.tgz')));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the ios lane retains its handoff for job-level reruns and prunes before it starts', () => {
   const source = readFileSync(new URL('./commands/ios.mjs', import.meta.url), 'utf8');
   assert.match(source, /pruneHandoffFolders\(\{ root: join\(home, devices\.mac\.handoff_dir\)/);
-  assert.match(source, /retireHandoffFolder\(join\(home, devices\.mac\.handoff_dir\), env, log\)/);
-  assert.doesNotMatch(source, /finally \{[^}]*handoff_dir/, 'a failed run keeps its handoff for Re-run failed jobs');
+  assert.doesNotMatch(source, /retireHandoffFolder\(|dropRunFolder\(/);
 });
 
 test('deliver drops its staging only as its last step, after the receipt and the edition verdict', () => {
