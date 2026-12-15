@@ -161,7 +161,7 @@ test('real Release refuses missing plan before gh and recovered plan supplies ma
   writeFileSync(join(f.out, 'android/App.apk'), 'fixture APK bytes');
   writeFileSync(join(f.out, 'android/hub-receipt-android.json'), '{}');
   const capture = join(f.root, 'gh.jsonl');
-  const env = { ...f.env, PATH: `${bin}:${f.env.PATH}`, GH_TOKEN: 'fixture-only', GH_CAPTURE: capture, GH_FIXTURE_SHA: f.config.buildSha };
+  const env = { ...f.env, GITHUB_RUN_ATTEMPT: '1', PATH: `${bin}:${f.env.PATH}`, GH_TOKEN: 'fixture-only', GH_CAPTURE: capture, GH_FIXTURE_SHA: f.config.buildSha };
   await assert.rejects(release(f.config, { env, fetchImpl: f.fetchImpl }), /plan receipt.*missing/);
   assert.doesNotMatch(readFileSync(capture, 'utf8'), /"create"/);
   writeFileSync(join(f.out, 'receipts/hub-receipt-plan.json'), JSON.stringify({ lane: 'plan', version: '0.2.2', sha, release_notes: note() }));
@@ -197,7 +197,7 @@ test('real Release rejects a same-version pointer with a conflicting revision be
   mkdirSync(join(f.out, 'android'), { recursive: true });
   writeFileSync(join(f.out, 'android/App.apk'), 'fixture APK bytes');
   writeFileSync(join(f.out, 'android/hub-receipt-android.json'), '{}');
-  await assert.rejects(release(f.config, { env: { ...f.env, GH_TOKEN: 'fixture-only', GH_CAPTURE: capture, PATH: `${bin}:${f.env.PATH}` }, fetchImpl: f.fetchImpl }), /different revision/);
+  await assert.rejects(release(f.config, { env: { ...f.env, GITHUB_RUN_ATTEMPT: '1', GH_TOKEN: 'fixture-only', GH_CAPTURE: capture, PATH: `${bin}:${f.env.PATH}` }, fetchImpl: f.fetchImpl }), /different revision/);
   assert.doesNotMatch(readFileSync(capture, 'utf8'), /release create/);
 });
 

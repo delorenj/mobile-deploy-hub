@@ -299,11 +299,17 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.build_sha }}
           persist-credentials: false
-      - name: Restore earlier Play commit evidence
-        if: ${{ github.run_attempt > 1 && !inputs.dry_run && needs.plan.outputs.play_lane == 'true' }}
+      - name: Restore original plan evidence
+        if: ${{ github.run_attempt > 1 && !inputs.dry_run }}
         uses: actions/download-artifact@v4
         with:
-          pattern: '{play-recovery-*,play-bundle,android-out}'
+          name: plan-out
+          path: ${{ runner.temp }}/hub-out/receipts/plan
+      - name: Restore earlier run evidence
+        if: ${{ github.run_attempt > 1 && !inputs.dry_run }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: '{release-recovery-*,play-recovery-*,play-bundle,android-out}'
           path: ${{ runner.temp }}/hub-out/recovery-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Build, check, stage, Quickdrop, install on the S26 (or pending)
         uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.98
@@ -319,6 +325,7 @@ jobs:
           android_code: ${{ needs.plan.outputs.android_code }}
           build_sha: ${{ needs.plan.outputs.build_sha }}
           bump_patch: ${{ needs.plan.outputs.bump_patch }}
+          github_token: ${{ github.token }}
       # A dry run authenticates too. Plan already proved Play access before the bump (MOBI-70(b)); this token is the
       # upload's own, and only the real upload below writes to Play.
       - name: Authenticate to Google Cloud (keyless)
@@ -359,6 +366,14 @@ jobs:
         with:
           name: plan-out
           path: ${{ runner.temp }}/hub-out/receipts/plan
+      - name: Retain Android receipt before Release
+        if: ${{ !inputs.dry_run && needs.plan.outputs.release_lane == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-recovery-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/hub-out/android/*.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Publish the APK to a private Release
         id: release
         if: ${{ !inputs.dry_run && needs.plan.outputs.release_lane == 'true' }}

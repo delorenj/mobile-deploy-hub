@@ -1023,6 +1023,73 @@ test('Re-run failed jobs finishes a deploy: same build verified without reinstal
   } finally { await f.cleanup(); }
 });
 
+test('same-run Android rerun recovers published original before nonreproducible build and does not republish', async () => {
+  const f = await gitFixture();
+  try {
+    const host = await laneHost(f);
+    const planned = await quiet(() => plan(host.configure('plan', ['--dry-run', 'false']), { env: host.env, home: f.root, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
+    git(f.app, ['checkout', '-q', planned.build_sha], f.env);
+    const args = ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha];
+    const first = { ...host.env, GH_TOKEN: 'fake' };
+    await quiet(() => android(host.configure('android', args), { env: first, home: f.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false, reason: 'test' }) }));
+    const original = await readFile(join(f.out, 'android/App.apk'));
+    await quiet(() => release(host.configure('release', args), { env: first, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
+    const uploads = host.calls('gh.log').split('\n').filter(line => line.startsWith('gh release upload ')).length;
+    const prior = join(f.out, 'recovery-777-2/android-out');
+    await mkdir(join(f.out, 'receipts/plan'), { recursive: true });
+    await cp(join(f.out, 'plan/hub-receipt-plan.json'), join(f.out, 'receipts/plan/hub-receipt-plan.json'));
+    await mkdir(prior, { recursive: true });
+    await cp(join(f.out, 'android/hub-receipt-android.json'), join(prior, 'hub-receipt-android.json'));
+    const rerun = { ...first, GITHUB_RUN_ATTEMPT: '2', APK_SALT: 'different-rebuild' };
+    await quiet(() => android(host.configure('android', args), { env: rerun, home: f.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false, reason: 'test' }) }));
+    assert.deepEqual(await readFile(join(f.out, 'android/App.apk')), original);
+    assert.deepEqual(await readFile(join(host.state, 'installed.apk')), original);
+    await quiet(() => release(host.configure('release', args), { env: rerun, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
+    assert.equal(host.calls('gh.log').split('\n').filter(line => line.startsWith('gh release upload ')).length, uploads);
+    const priorFile = join(prior, 'hub-receipt-android.json');
+    const receiptBytes = await readFile(priorFile);
+    const receipt = JSON.parse(receiptBytes);
+    const stateFile = join(f.root, 'gh-release-state.json');
+    const state = JSON.parse(await readFile(stateFile, 'utf8'));
+    for (const mutation of [
+      s => { s.draft = true; },
+      s => { s.body += '\nchanged'; },
+      s => { s.assets.find(a => a.name === 'App.apk').digest = `sha256:${'f'.repeat(64)}`; },
+      s => { s.assets = s.assets.filter(a => a.name !== 'App.apk'); },
+      s => { s.assets = s.assets.filter(a => a.name !== 'hub-receipt-android.json'); },
+      s => { s.assets.push({ ...s.assets[0] }); },
+      s => { s.assets.push({ name: 'unrelated', id: 999, state: 'uploaded', digest: `sha256:${'a'.repeat(64)}` }); },
+    ]) {
+      const changed = structuredClone(state); mutation(changed);
+      await writeFile(stateFile, JSON.stringify(changed));
+      await assert.rejects(quiet(() => android(host.configure('android', args), { env: rerun, home: f.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false, reason: 'test' }) })), /HUB_RELEASE_RECOVERY_REFUSED/);
+    }
+    await writeFile(stateFile, JSON.stringify(state));
+    for (const [key, value] of [['run_id', '999'], ['run_attempt', '2'], ['dispatch_sha', 'b'.repeat(40)], ['sha', 'c'.repeat(40)], ['version', '0.2.3'], ['android_code', '6'], ['outcome', 'failure']]) {
+      const forged = Buffer.from(JSON.stringify({ ...receipt, [key]: value }));
+      const changed = structuredClone(state);
+      const asset = changed.assets.find(a => a.name === 'hub-receipt-android.json');
+      asset.digest = `sha256:${createHash('sha256').update(forged).digest('hex')}`;
+      await writeFile(priorFile, forged);
+      await writeFile(join(f.root, `gh-asset-${asset.id}`), forged);
+      await writeFile(stateFile, JSON.stringify(changed));
+      await assert.rejects(quiet(() => android(host.configure('android', args), { env: rerun, home: f.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false, reason: 'test' }) })), /HUB_RELEASE_RECOVERY_REFUSED/);
+    }
+    await writeFile(stateFile, JSON.stringify(state));
+    await writeFile(join(f.root, `gh-asset-${state.assets.find(a => a.name === 'hub-receipt-android.json').id}`), receiptBytes);
+    await writeFile(priorFile, receiptBytes);
+    const thirdRoot = join(f.out, 'recovery-777-3');
+    await cp(prior, join(thirdRoot, 'release-recovery-1'), { recursive: true });
+    await mkdir(join(thirdRoot, 'android-out'), { recursive: true });
+    await cp(join(f.out, 'android/hub-receipt-android.json'), join(thirdRoot, 'android-out/hub-receipt-android.json'));
+    const third = { ...rerun, GITHUB_RUN_ATTEMPT: '3', APK_SALT: 'third-rebuild' };
+    await quiet(() => android(host.configure('android', args), { env: third, home: f.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false, reason: 'test' }) }));
+    assert.deepEqual(await readFile(join(f.out, 'android/App.apk')), original);
+    await quiet(() => release(host.configure('release', args), { env: third, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
+    assert.equal(host.calls('gh.log').split('\n').filter(line => line.startsWith('gh release upload ')).length, uploads);
+  } finally { await f.cleanup(); }
+});
+
 test('same-run recovery reuses committed AAB and original partial Release assets across real Android and Play commands', async () => {
   const base = v3Manifest();
   base.android.bundle = 'mkdir -p artifacts && cp "$BUNDLE_SOURCE" artifacts/App.aab && printf x >> "$BUNDLE_CALLS"';

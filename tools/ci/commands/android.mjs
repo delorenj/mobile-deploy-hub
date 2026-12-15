@@ -24,6 +24,7 @@ import { launchSmoke } from '../lib/launch-smoke.mjs';
 import { hook, run } from '../lib/exec.mjs';
 import { reconcileRelease } from '../lib/github-release.mjs';
 import { recoverPlay, stageRecoveredPlay, retainedReleaseAssets } from '../lib/play-recovery.mjs';
+import { recoverRelease } from '../lib/release-recovery.mjs';
 import { exportGodot } from '../lib/godot.mjs';
 import { apkName, busyReason } from '../lib/latest.mjs';
 import { holdsOf, releaseReservation, withLock } from '../lib/lock.mjs';
@@ -60,7 +61,10 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
   applyBump(config, env);
   const hooks = hookEnvironment(config, env, { HUB_TEAM: devices.apple.team });
   const target = config.play ? playTargetOf(policy.apps[env.GITHUB_REPOSITORY ?? ''], spec.package) : null;
-  const recovered = target ? await recoverPlay({ config, env, manifest, target }) : null;
+  const playRecovery = target ? await recoverPlay({ config, env, manifest, target }) : null;
+  const releaseRecovery = !playRecovery && !config.dryRun && policy.delivery.release && Number(env.GITHUB_RUN_ATTEMPT || 1) > 1 ? await recoverRelease({ config: { ...config, releaseTag: tagOf(app, config.version) }, env, manifest, policy }) : null;
+  const recovered = playRecovery ?? releaseRecovery;
+  if (config.play && releaseRecovery) throw new Error('HUB_RELEASE_RECOVERY_REFUSED Play commit evidence is missing');
   const editionsDeclared = editionsOf(manifest);
   let retained = null;
   if (recovered) {
@@ -492,6 +496,8 @@ async function releaseLane(config, { env, fetchImpl, s3Factory }) {
   // sha256; both are re-read from disk so a stale or tampered copy fails here, not silently.
   const playReceiptFile = join(out, 'hub-receipt-android-play.json');
   const playReceipt = JSON.parse(await readFile(playReceiptFile, 'utf8').catch(() => 'null'));
+  const priorRelease = !playReceipt && env.GH_TOKEN ? await recoverRelease({ config: { ...config, releaseTag: tagOf(loadPolicy().policy.apps[repo], config.version) }, env, manifest, policy: loadPolicy().policy }) : null;
+  if (priorRelease && !deviceOpen) throw new Error('HUB_RELEASE_RECOVERY_REFUSED device artifact is not permitted on Release');
   let playBundle = null;
   let playBundleHeld = false;
   let playBundleNote = '';
@@ -542,6 +548,12 @@ async function releaseLane(config, { env, fetchImpl, s3Factory }) {
     const retained = await retainedReleaseAssets(recovery, config, env, deviceAssets, spec.receipt ? basename(spec.receipt) : null);
     assets = [...retained, ...assets.filter(asset => bundleNames.has(basename(asset)))];
   }
+  if (priorRelease) {
+    const currentApk = join(out, basename(spec.artifact));
+    const priorApk = join(priorRelease.directory, basename(spec.artifact));
+    if (await sha256File(currentApk) !== await sha256File(priorApk)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED staged APK differs from the published original');
+    assets = await retainedReleaseAssets(priorRelease, config, env, assets, spec.receipt ? basename(spec.receipt) : null);
+  }
   const names = assets.map(asset => basename(asset));
   const clash = names.find((name, index) => names.indexOf(name) !== index);
   if (clash) throw new Error(`two Release assets are both named ${clash}; rename the app's artifact or receipt`);
@@ -572,6 +584,7 @@ async function releaseLane(config, { env, fetchImpl, s3Factory }) {
   // MOBI-17: the Release text is read by anyone who can see the repo's Releases; a private page's URL would only answer 403.
   const pageLine = accessFor(policy, manifest.project.slug).pageOpen ? `\nBuild page: https://s3.delo.sh/builds/${manifest.project.slug}/index.html` : '';
   const notes = `${canonical ? `${notesText(canonical)}${buildLine}` : `No author-written release notes were supplied for this build.\nCommit ${sha}; run ${env.GITHUB_RUN_ID ?? 'local'}.`}${playBundleNote}${pageLine}`;
+  if (priorRelease && priorRelease.state.body !== notes) throw new Error('HUB_RELEASE_RECOVERY_REFUSED original Release notes differ from planned notes');
   const { updated } = await reconcileRelease({ tag, repo, sha, title: `Android ${config.version}`, notes, assets, env, cwd: config.cwd });
   console.log(`${updated ? 'HUB_RELEASE_UPDATED' : 'HUB_RELEASED'} ${tag} ${repo}: remote assets verified`);
   await setOutputs({ play_bundle_release: playBundle ? 'true' : '' }, env);
