@@ -130,11 +130,32 @@ test('Release upload timeout scales with asset size while reads remain short', a
       if (args[0] === 'api') return { status: 0, stdout: JSON.stringify(releaseState('x')) };
       return { status: 1, stderr: 'HTTP 403' };
     };
+    const small = join(f.root, 'small.apk');
+    await writeFile(small, 'small');
+    await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [small], invoke, sleep: async () => {} }), /HUB_RELEASE_UPLOAD_FAILED/);
     await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [file], invoke, sleep: async () => {} }), /HUB_RELEASE_UPLOAD_FAILED/);
-    const upload = calls.find(call => call.args[0] === 'release');
-    assert.equal(upload.timeout, 896_994);
-    assert.ok(calls.filter(call => call.args[0] === 'api').every(call => call.timeout === 60_000));
+    const uploads = calls.filter(call => call.args[0] === 'release' && call.args[1] === 'upload');
+    assert.deepEqual(uploads.map(call => call.args[3]), [small, file]);
+    assert.deepEqual(uploads.map(call => call.timeout), [600_001, 896_994]);
+    const reads = calls.filter(call => call.args[0] === 'api');
+    assert.ok(reads.length >= 4);
+    assert.ok(reads.every(call => call.timeout === 60_000));
   } finally { await f.cleanup(); }
+});
+
+test('Release read timeouts remain bounded failures', async () => {
+  for (const phase of ['tag', 'release']) {
+    const calls = [];
+    const invoke = (args, options) => {
+      calls.push({ args, ...options });
+      if (phase === 'release' && ref(args)) return refReply;
+      return { status: null, error: Object.assign(new Error('spawnSync gh timed out'), { code: 'ETIMEDOUT' }) };
+    };
+    await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [], invoke, sleep: async () => {} }), phase === 'tag' ? /HUB_RELEASE_VERIFY_FAILED.*retry exhausted/ : /HUB_RELEASE_VIEW_FAILED.*retry exhausted/);
+    const timedOut = calls.filter(call => phase === 'tag' || !ref(call.args));
+    assert.equal(timedOut.length, 4);
+    assert.ok(calls.every(call => call.args[0] === 'api' && call.timeout === 60_000));
+  }
 });
 
 test('timed-out Release uploads reconcile landed bytes and retry only after absence is confirmed', async () => {
