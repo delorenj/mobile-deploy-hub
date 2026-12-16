@@ -166,6 +166,21 @@ test('a Release upload stops while the job can still read back, and refuses when
   } finally { await f.cleanup(); }
 });
 
+test('Release read timeouts remain bounded failures', async () => {
+  for (const phase of ['tag', 'release']) {
+    const calls = [];
+    const invoke = (args, options) => {
+      calls.push({ args, ...options });
+      if (phase === 'release' && ref(args)) return refReply;
+      return { status: null, error: Object.assign(new Error('spawnSync gh timed out'), { code: 'ETIMEDOUT' }) };
+    };
+    await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [], invoke, sleep: async () => {} }), phase === 'tag' ? /HUB_RELEASE_VERIFY_FAILED.*retry exhausted/ : /HUB_RELEASE_VIEW_FAILED.*retry exhausted/);
+    const timedOut = calls.filter(call => phase === 'tag' || !ref(call.args));
+    assert.equal(timedOut.length, 4);
+    assert.ok(calls.every(call => call.args[0] === 'api' && call.timeout === 60_000));
+  }
+});
+
 test('timed-out Release uploads reconcile landed bytes and retry only after absence is confirmed', async () => {
   const f = await fixture();
   try {
