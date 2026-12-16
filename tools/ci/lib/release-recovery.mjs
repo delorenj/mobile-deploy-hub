@@ -2,7 +2,7 @@
 // A Release without this evidence is not authority to rebuild over or adopt somebody else's version.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { openSync, closeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { editionApkName, editionLane } from './editions.mjs';
@@ -15,7 +15,7 @@ const id = value => typeof value === 'string' && /^[1-9]\d*$/.test(value) && Num
 const sha = value => /^[0-9a-f]{64}$/.test(value ?? '');
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
-export async function recoverRelease({ config, env, manifest, policy, invoke = (args, output) => {
+export async function recoverRelease({ config, env, manifest, policy, staging = null, invoke = (args, output) => {
   const fd = output ? openSync(output, 'w', 0o600) : null;
   try { return spawnSync('gh', args, { cwd: config.cwd, env, encoding: 'utf8', timeout: 60_000, maxBuffer: 8 * 1024 * 1024, ...(fd === null ? {} : { stdio: ['ignore', fd, 'pipe'] }) }); }
   finally { if (fd !== null) closeSync(fd); }
@@ -76,6 +76,7 @@ export async function recoverRelease({ config, env, manifest, policy, invoke = (
   const candidates = dirs.filter(entry => entry.isDirectory() && /^release-recovery-[1-9]\d*$/.test(entry.name)).map(entry => entry.name);
   let bytes = null, priorDir = null;
   const attachedReceipt = assets.get(receiptName);
+  if (attachedReceipt && !assets.has(basename(manifest.android.artifact))) throw new Error('HUB_RELEASE_RECOVERY_REFUSED Android receipt exists but its APK is absent');
   if (attachedReceipt && !/^sha256:[0-9a-f]{64}$/.test(attachedReceipt.digest ?? '')) throw new Error('HUB_RELEASE_RECOVERY_REFUSED unverifiable Android receipt');
   const name = basename(manifest.android.artifact);
   const matches = [];
@@ -112,7 +113,21 @@ export async function recoverRelease({ config, env, manifest, policy, invoke = (
   await writeFile(join(root, receiptName), bytes);
   const entries = Array.isArray(receipt.artifacts) ? receipt.artifacts.filter(item => item?.name === name) : [];
   if (entries.length !== 1 || !sha(entries[0].sha256)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED missing APK receipt digest');
-  const apk = await remote(name, join(root, name));
+  const restore = async (name, destination, sources, expected) => {
+    if (assets.has(name)) return remote(name, destination);
+    for (const source of sources.filter(Boolean)) {
+      try {
+        await mkdir(dirname(destination), { recursive: true });
+        await copyFile(source, destination);
+        if (await sha256File(destination) === expected) return destination;
+        throw new Error('digest mismatch');
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw new Error(`HUB_RELEASE_RECOVERY_REFUSED original ${name} does not match earlier evidence (${error.message})`);
+      }
+    }
+    throw new Error(`HUB_RELEASE_RECOVERY_REFUSED missing ${name}; original same-run artifact is unavailable or expired`);
+  };
+  const apk = await restore(name, join(root, name), [join(evidenceRoot, priorDir, name), staging?.apk], entries[0].sha256);
   if (await sha256File(apk) !== entries[0].sha256) throw new Error('HUB_RELEASE_RECOVERY_REFUSED APK differs from earlier run');
   const snapshot = plannedNotes(plan, null, { current: config.version, commit: config.buildSha });
   const page = accessFor(policy, manifest.project.slug).pageOpen ? `\nBuild page: https://s3.delo.sh/builds/${manifest.project.slug}/index.html` : '';
@@ -147,7 +162,7 @@ export async function recoverRelease({ config, env, manifest, policy, invoke = (
     const item = proof.artifacts?.filter(x => x.name === file) ?? [];
     if (proof.schema !== 1 || proof.lane !== editionLane(edition) || proof.outcome !== 'success' || proof.dry_run !== false || proof.hub_ref !== plan.hub_ref || proof.policy !== plan.policy || proof.repo !== repo || String(proof.run_id) !== env.GITHUB_RUN_ID || String(proof.run_attempt) !== attempt || proof.dispatch_sha !== env.GITHUB_SHA || proof.sha !== config.buildSha || proof.version !== config.version || String(proof.android_code) !== String(config.androidCode) || item.length !== 1 || !sha(item[0].sha256)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED unrelated edition receipt');
     const dest = join(root, 'editions', edition, file);
-    if (await sha256File(await remote(file, dest)) !== item[0].sha256) throw new Error('HUB_RELEASE_RECOVERY_REFUSED edition APK digest mismatch');
+    if (await sha256File(await restore(file, dest, [join(evidenceRoot, priorDir, 'editions', edition, file), staging?.editions?.[edition]], item[0].sha256)) !== item[0].sha256) throw new Error('HUB_RELEASE_RECOVERY_REFUSED edition APK digest mismatch');
     if (proof.app_receipt === undefined && spec.receipt) throw new Error('HUB_RELEASE_RECOVERY_REFUSED legacy edition app receipt presence unknown');
     if (proof.app_receipt !== null && proof.app_receipt !== undefined) {
       if (!spec.receipt || proof.app_receipt.name !== basename(spec.receipt) || !sha(proof.app_receipt.sha256)) throw new Error('HUB_RELEASE_RECOVERY_REFUSED invalid edition app receipt proof');

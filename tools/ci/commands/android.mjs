@@ -44,6 +44,15 @@ import { applyBump, checkAppReceipt, exists, guarded, policyBanner, readPlanRece
 // Away is the code findPhone attaches, never its wording: the message names the reason (absent, unauthorized, offline).
 const notOnAdb = error => error?.code === 'HUB_PHONE_AWAY';
 
+function recoveryStaging(config, manifest, env, home, app) {
+  const devices = devicesForApp(loadDevices(env), app);
+  const root = join(stagingDir(env, devices, home), 'android');
+  return {
+    apk: join(root, apkName(manifest.project.slug, config.version, config.androidCode)),
+    editions: Object.fromEntries(editionsOf(manifest).map(({ name }) => [name, join(root, 'editions', name, editionApkName(manifest.project.slug, name, config.version, config.androidCode))])),
+  };
+}
+
 async function androidLane(config, manifest, { env, home, track, policy, log, quickdropLink, lockOptions, smoke }) {
   const spec = manifest.android ?? (() => { throw new Error('the manifest has no android section'); })();
   const app = policy.apps[env.GITHUB_REPOSITORY ?? ''] ?? null;
@@ -62,7 +71,7 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
   const hooks = hookEnvironment(config, env, { HUB_TEAM: devices.apple.team });
   const target = config.play ? playTargetOf(policy.apps[env.GITHUB_REPOSITORY ?? ''], spec.package) : null;
   const playRecovery = target ? await recoverPlay({ config, env, manifest, target }) : null;
-  const releaseRecovery = !playRecovery && !config.dryRun && policy.delivery.release && Number(env.GITHUB_RUN_ATTEMPT || 1) > 1 ? await recoverRelease({ config: { ...config, releaseTag: tagOf(app, config.version) }, env, manifest, policy }) : null;
+  const releaseRecovery = !playRecovery && !config.dryRun && policy.delivery.release && Number(env.GITHUB_RUN_ATTEMPT || 1) > 1 ? await recoverRelease({ config: { ...config, releaseTag: tagOf(app, config.version) }, env, manifest, policy, staging: recoveryStaging(config, manifest, env, home, app) }) : null;
   const recovered = playRecovery ?? releaseRecovery;
   if (config.play && releaseRecovery) throw new Error('HUB_RELEASE_RECOVERY_REFUSED Play commit evidence is missing');
   const editionsDeclared = editionsOf(manifest);
@@ -473,17 +482,17 @@ export function releaseArguments({ tag, repo, sha, title, notes, assets, verifyT
 // fetchImpl reaches the build directory (the saved release notes), like plan, deliver and announce: the one read here
 // that a test must be able to answer, since an un-injected read gets whatever the live bucket says (403 for a private
 // object since MOBI-17, ECONNREFUSED on a host with no MinIO).
-export function release(config, { env = process.env, fetchImpl = fetch, s3Factory = null } = {}) {
+export function release(config, { env = process.env, home = homedir(), fetchImpl = fetch, s3Factory = null } = {}) {
   return guarded('android-release', join(config.out, 'android'), config, env, async track => {
     track.stage = 'deliver';
-    const done = await releaseLane(config, { env, fetchImpl, s3Factory });
+    const done = await releaseLane(config, { env, home, fetchImpl, s3Factory });
     const playBundle = done.play_bundle ? { ...done.play_bundle, tag: done.tag } : undefined;
     await writeReceipt(join(config.out, 'android'), buildReceipt({ lane: 'android-release', config, env, version: config.version, androidCode: config.androidCode, notes: [`${done.updated ? 'updated' : 'published'} the private Release ${done.tag}${playBundle ? `; the exact uploaded Play bundle ${playBundle.name} rides it` : ''}`], ...(playBundle ? { play_bundle: playBundle } : {}) }), env);
     return done;
   });
 }
 
-async function releaseLane(config, { env, fetchImpl, s3Factory }) {
+async function releaseLane(config, { env, home, fetchImpl, s3Factory }) {
   if (config.dryRun) throw new Error('refusing to publish a release on a dry run');
   const manifest = await loadManifest(config.cwd, config.manifest);
   if (!semver.test(config.version)) throw new Error('release needs the plan version');
@@ -504,7 +513,8 @@ async function releaseLane(config, { env, fetchImpl, s3Factory }) {
   // sha256; both are re-read from disk so a stale or tampered copy fails here, not silently.
   const playReceiptFile = join(out, 'hub-receipt-android-play.json');
   const playReceipt = JSON.parse(await readFile(playReceiptFile, 'utf8').catch(() => 'null'));
-  const priorRelease = !playReceipt && env.GH_TOKEN ? await recoverRelease({ config: { ...config, releaseTag: tagOf(loadPolicy().policy.apps[repo], config.version) }, env, manifest, policy: loadPolicy().policy }) : null;
+  const releasePolicy = loadPolicy().policy;
+  const priorRelease = !playReceipt && env.GH_TOKEN ? await recoverRelease({ config: { ...config, releaseTag: tagOf(releasePolicy.apps[repo], config.version) }, env, manifest, policy: releasePolicy, staging: recoveryStaging(config, manifest, env, home, releasePolicy.apps[repo]) }) : null;
   if (priorRelease && !deviceOpen) throw new Error('HUB_RELEASE_RECOVERY_REFUSED device artifact is not permitted on Release');
   let playBundle = null;
   let playBundleHeld = false;

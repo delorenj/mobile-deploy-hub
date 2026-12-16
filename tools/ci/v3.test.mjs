@@ -1023,6 +1023,39 @@ test('Re-run failed jobs finishes a deploy: same build verified without reinstal
   } finally { await f.cleanup(); }
 });
 
+test('missing APK upload resumes the same-run artifact for multiple repositories', async () => {
+  for (const repo of ['delorenj/example-app', 'delorenj/another-app']) {
+    const f = await gitFixture();
+    try {
+      const host = await laneHost(f);
+      const first = { ...host.env, GITHUB_REPOSITORY: repo, HUB_REF: 'v1.2.98', GH_TOKEN: 'fake' };
+      const planned = await quiet(() => plan(host.configure('plan', ['--dry-run', 'false']), { env: first, home: f.root, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
+      git(f.app, ['checkout', '-q', planned.build_sha], f.env);
+      const args = ['--dry-run', 'false', '--version', '0.2.2', '--android-code', '5', '--build-sha', planned.build_sha];
+      await quiet(() => android(host.configure('android', args), { env: first, home: f.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false }) }));
+      const original = await readFile(join(f.out, 'android/App.apk'));
+      await mkdir(join(f.out, 'receipts/plan'), { recursive: true });
+      await cp(join(f.out, 'plan/hub-receipt-plan.json'), join(f.out, 'receipts/plan/hub-receipt-plan.json'));
+      const prior = join(f.out, 'recovery-777-2/release-recovery-1');
+      await mkdir(prior, { recursive: true });
+      await cp(join(f.out, 'android/hub-receipt-android.json'), join(prior, 'hub-receipt-android.json'));
+      await cp(join(f.out, 'android/App.apk'), join(prior, 'App.apk'));
+      await assert.rejects(quiet(() => release(host.configure('release', args), { env: { ...first, GH_FAIL_UPLOAD: 'App.apk' }, home: f.root, fetchImpl: noLatest, s3Factory: async () => host.s3 })), /HUB_RELEASE_UPLOAD_FAILED/);
+      const state = join(f.root, 'gh-release-state.json');
+      assert.deepEqual(readJson(state).assets, []);
+      const second = { ...first, GITHUB_RUN_ATTEMPT: '2', APK_SALT: 'different' };
+      await writeFile(join(prior, 'App.apk'), 'conflict');
+      await assert.rejects(quiet(() => android(host.configure('android', args), { env: second, home: f.root, smoke: async () => {} })), /HUB_RELEASE_RECOVERY_REFUSED/);
+      await writeFile(join(prior, 'App.apk'), original);
+      await quiet(() => android(host.configure('android', args), { env: second, home: f.root, smoke: async () => {}, quickdropLink: async () => ({ onLan: false }) }));
+      assert.deepEqual(await readFile(join(f.out, 'android/App.apk')), original);
+      await quiet(() => release(host.configure('release', args), { env: second, home: f.root, fetchImpl: noLatest, s3Factory: async () => host.s3 }));
+      assert.deepEqual(readJson(state).assets.map(x => x.name), ['App.apk', 'hub-receipt-android.json']);
+      assert.doesNotMatch(host.calls('gh.log'), /--clobber/);
+    } finally { await f.cleanup(); }
+  }
+});
+
 test('interrupted receipt upload resumes only verified missing assets without rebuilding', async () => {
   const f = await gitFixture();
   try {
