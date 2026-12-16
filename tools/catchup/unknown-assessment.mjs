@@ -71,7 +71,7 @@ export async function unknownAssessment(ctx, r, provenance, { assess = false, la
     need(latest && !latestProblems(latest, r.slug, ctx.settings.publicRoot, app).length, 'pointer unavailable or invalid');
     const b = latest.android;
     need(compatible(b), 'pointer binding or state differs');
-    const record = { schema: 1, outcome: 'unknown', smoke_verified: false, original_run_preserved: true, recovery_id: journal.id, request: r, journal_sha256: jhash, historical: { origin: journal.origin ?? null, result: journal.result, started_at: journal.started_at ?? null, readback: rb, provenance: journal.provenance ?? null, observed_block: journal.observed_block ?? null, failed_block: null }, pointer_observation_at_assessment: { source: `${r.slug}/latest.json`, document_sha256_canonical_json: hash(canonical(latest)), android: b }, assessor_provenance: provenance };
+    const record = { schema: 2, outcome: 'unknown', smoke_verified: false, original_run_preserved: true, recovery_id: journal.id, request: r, journal_sha256: jhash, historical: { origin: journal.origin ?? null, result: journal.result, started_at: journal.started_at ?? null, readback: rb, provenance: journal.provenance ?? null, observed_block: journal.observed_block ?? null, failed_block: null }, pointer_observation_at_assessment: { source: `${r.slug}/latest.json`, document_sha256_canonical_json: hash(canonical(latest)), android: b, document: latest }, assessor_provenance: provenance };
     const latestAgain = await ctx.store.latest(r.slug, { fresh: true });
     need(same(latestAgain, latest) && hash(regular(journalPath)) === jhash, 'source changed');
     if (!assess) return { ...record, advisory: true };
@@ -82,9 +82,16 @@ export async function unknownAssessment(ctx, r, provenance, { assess = false, la
       const raw = regular(final); let saved;
       try { saved = JSON.parse(raw); } catch { need(false, 'assessment JSON invalid'); }
       need(object(saved), 'assessment shape invalid');
-      const { assessor_provenance: _prior, pointer_observation_at_assessment: observation, ...s } = saved;
-      const { assessor_provenance: _now, pointer_observation_at_assessment: _current, ...n } = record;
-      need(same(s, n) && provenanceValid(_prior, true) && keys(observation, ['source', 'document_sha256_canonical_json', 'android']) && observation.source === `${r.slug}/latest.json` && hex(observation.document_sha256_canonical_json) && compatible(observation.android), 'assessment conflicts');
+      const { assessor_provenance: _prior, pointer_observation_at_assessment: observation, schema, ...s } = saved;
+      const { assessor_provenance: _now, pointer_observation_at_assessment: _current, schema: _schema, ...n } = record;
+      need(same(s, n) && provenanceValid(_prior, true) && observation?.source === `${r.slug}/latest.json` && hex(observation.document_sha256_canonical_json), 'assessment conflicts');
+      if (schema === 1) {
+        // Schema 1 lacks the document: only the exact currently read document can verify its saved digest and block.
+        need(keys(observation, ['source', 'document_sha256_canonical_json', 'android']) && observation.document_sha256_canonical_json === hash(canonical(latest)) && same(observation.android, latest.android), 'legacy assessment observation unverifiable');
+      } else {
+        need(schema === 2 && keys(observation, ['source', 'document_sha256_canonical_json', 'android', 'document']) && object(observation.document), 'assessment observation invalid');
+        need(hash(canonical(observation.document)) === observation.document_sha256_canonical_json && same(observation.android, observation.document.android) && !latestProblems(observation.document, r.slug, ctx.settings.publicRoot, app).length && compatible(observation.android), 'assessment observation invalid');
+      }
       syncDir(dir); return { record: saved, path: final, sha256: hash(raw), created: false };
     };
     try { return existing(); } catch (e) { if (e.code !== 'ENOENT') throw e; }
