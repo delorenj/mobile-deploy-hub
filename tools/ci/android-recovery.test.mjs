@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm, readFile, cp } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, readFile, cp, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hermetic, makeBundle } from './test-fixtures.mjs';
@@ -114,6 +114,26 @@ test('write retries are bounded for 5xx; nontransient and uncertain failures rec
     };
     await reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: '', notes: '', assets: [assetPath], invoke, sleep: async () => {} });
     assert.equal(writes, 2, 'timed-out writes reconciled, never replayed');
+  } finally { await f.cleanup(); }
+});
+
+test('Release upload timeout scales with asset size while reads remain short', async () => {
+  const f = await fixture();
+  try {
+    const file = join(f.root, 'App.apk');
+    await writeFile(file, '');
+    await truncate(file, 296_993_150);
+    const calls = [];
+    const invoke = (args, options) => {
+      calls.push({ args, ...options });
+      if (ref(args)) return refReply;
+      if (args[0] === 'api') return { status: 0, stdout: JSON.stringify(releaseState('x')) };
+      return { status: 1, stderr: 'HTTP 403' };
+    };
+    await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [file], invoke, sleep: async () => {} }), /HUB_RELEASE_UPLOAD_FAILED/);
+    const upload = calls.find(call => call.args[0] === 'release');
+    assert.equal(upload.timeout, 896_994);
+    assert.ok(calls.filter(call => call.args[0] === 'api').every(call => call.timeout === 60_000));
   } finally { await f.cleanup(); }
 });
 

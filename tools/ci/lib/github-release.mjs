@@ -1,22 +1,26 @@
 // Reconcile private Release writes without replacing existing assets. Every write is followed by a read,
 // including failures: a timeout or rejected response does not prove the remote write did not land.
 import { spawnSync } from 'node:child_process';
+import { stat } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { sha256File } from './receipt.mjs';
 
 const transient = text => /\bHTTP\s+5\d\d\b|\bETIMEDOUT\b/i.test(text);
 const missing = text => /\bHTTP\s+404\b/i.test(text);
 const sleepDefault = ms => new Promise(resolve => setTimeout(resolve, ms));
+const READ_TIMEOUT = 60_000;
+// Cap each attempt below the Android job's 45-minute limit; earlier steps and retries also consume that budget.
+const uploadTimeout = bytes => Math.min(30 * 60_000, 10 * 60_000 + Math.ceil(bytes / 1_000_000 * 1_000));
 
-export async function reconcileRelease({ tag, repo, sha, title, notes, assets, env, cwd, sleep = sleepDefault, invoke = args => spawnSync('gh', args, { cwd, env, encoding: 'utf8', timeout: 60_000, maxBuffer: 8 * 1024 * 1024 }) }) {
+export async function reconcileRelease({ tag, repo, sha, title, notes, assets, env, cwd, sleep = sleepDefault, invoke = (args, { timeout }) => spawnSync('gh', args, { cwd, env, encoding: 'utf8', timeout, maxBuffer: 8 * 1024 * 1024 }) }) {
   const expected = new Map();
   for (const file of assets) {
     const name = basename(file);
     if (expected.has(name)) throw new Error(`HUB_RELEASE_REFUSED ${tag}: duplicate local asset ${name}`);
-    expected.set(name, { file, digest: `sha256:${await sha256File(file)}` });
+    expected.set(name, { file, digest: `sha256:${await sha256File(file)}`, timeout: uploadTimeout((await stat(file)).size) });
   }
-  const execute = args => {
-    const result = invoke(args);
+  const execute = (args, timeout = READ_TIMEOUT) => {
+    const result = invoke(args, { timeout });
     return { ok: !result.error && result.status === 0, text: `${result.stderr ?? ''}\n${result.stdout ?? ''}\n${result.error?.code ?? ''} ${result.error?.message ?? ''}`.trim(), stdout: result.stdout ?? '' };
   };
   const view = async () => {
@@ -85,7 +89,7 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
   for (const [name, item] of expected) {
     for (let attempt = 0; attempt < 4; attempt++) {
       if (check(state).has(name)) break;
-      const result = execute(['release', 'upload', tag, item.file, '--repo', repo]);
+      const result = execute(['release', 'upload', tag, item.file, '--repo', repo], item.timeout);
       state = await view();
       if (!state) throw new Error(`HUB_RELEASE_REFUSED ${tag}: Release disappeared`);
       if (check(state).has(name)) break;
