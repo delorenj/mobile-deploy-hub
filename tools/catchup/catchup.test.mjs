@@ -339,6 +339,8 @@ test('MOBI-102 actual scheduled exit 255 after intent stays unknown and is asses
     assert.equal(journal.result, 'scheduled-smoke-started'); assert.equal(launches, 1);
     const modules = Object.fromEntries(['tools/catchup/catchup.mjs', 'tools/catchup/recovery-provenance.mjs', 'tools/catchup/unknown-assessment.mjs', ...['adb', 'android', 'android-target', 'devices', 'exec', 'latest', 'launch-smoke', 'lock', 'pause', 'policy', 'target-refusal'].map(n => `tools/ci/lib/${n}.mjs`)].map(n => [n, 'a'.repeat(64)]));
     const provenance = { tag: 'v1.2.99', commit, root: '/fixture/releases/v1.2.99', modules };
+    const newer = latestDoc({ android: androidBlock({ version: '0.2.3', code: 5 }) });
+    host.s3.put(`${slug}/latest.json`, newer);
     const beforeWrites = host.s3.writer.writes.length;
     const a = await unknownAssessment(host.ctx, journal.request, provenance, { assess: true, latestProblems });
     const b = await unknownAssessment(host.ctx, journal.request, provenance, { assess: true, latestProblems });

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { lockDir } from '../ci/lib/lock.mjs';
+import { compareRelease, validateAndroid } from '../ci/lib/latest.mjs';
 
 export const fields = ['slug', 'repo', 'version', 'code', 'key', 'sha256', 'bytes', 'signer_sha256', 'commit', 'run_id', 'attempt', 'target', 'serial', 'port', 'user'];
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -57,13 +58,22 @@ export async function unknownAssessment(ctx, r, provenance, { assess = false, la
     need(scheduled ? keys(journal, ['schema', 'id', 'request', 'origin', 'observed_block', 'result', 'readback', 'kind'], ['started_at', 'provenance']) && journal.origin === 'scheduled' && ['installed', 'confirmed'].includes(journal.kind) && object(journal.observed_block) && (!journal.provenance || historicalProvenance(journal.provenance)) && (!journal.started_at || Number.isFinite(Date.parse(journal.started_at))) : keys(journal, ['schema', 'id', 'request', 'provenance', 'result', 'readback', 'started_at']) && historicalProvenance(journal.provenance) && typeof journal.started_at === 'string' && Number.isFinite(Date.parse(journal.started_at)), 'journal origin invalid');
     const rb = journal.readback;
     need(keys(rb, ['package', 'version', 'code', 'sha256', 'signer_sha256', 'user', 'base', 'generation']) && rb.package === app.android.package && rb.version === r.version && rb.code === r.code && rb.sha256 === r.sha256 && rb.signer_sha256 === r.signer_sha256 && rb.user === r.user && typeof rb.base === 'string' && /^\/.*\/base\.apk$/.test(rb.base) && typeof rb.generation === 'string' && /^\d+:\d+:\d+:.+:.+$/.test(rb.generation), 'historical readback mismatch');
+    const bound = b => b && b.package === rb.package && b.version === r.version && b.code === r.code && b.key === r.key && b.sha256 === r.sha256 && b.bytes === r.bytes && b.signer_sha256 === r.signer_sha256 && b.commit === r.commit && b.run?.repo === r.repo && b.run?.id === r.run_id && b.run?.attempt === r.attempt && !b.device?.event_pending;
+    if (scheduled) {
+      try { validateAndroid('android', journal.observed_block, ctx.settings.publicRoot); } catch { need(false, 'historical block invalid'); }
+      need(bound(journal.observed_block), 'historical block binding differs');
+    }
+    const compatible = b => {
+      if (!b || b.package !== rb.package || b.signer_sha256 !== r.signer_sha256 || !Number.isSafeInteger(b.code) || b.code < 1 || typeof b.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(b.version)) return false;
+      return compareRelease('android', b, r) > 0 || bound(b) && (scheduled ? same(b, journal.observed_block) : b.device?.status === 'failed');
+    };
     const latest = await ctx.store.latest(r.slug, { fresh: true });
     need(latest && !latestProblems(latest, r.slug, ctx.settings.publicRoot, app).length, 'pointer unavailable or invalid');
     const b = latest.android;
-    need(b && b.package === rb.package && b.version === r.version && b.code === r.code && b.key === r.key && b.sha256 === r.sha256 && b.bytes === r.bytes && b.signer_sha256 === r.signer_sha256 && b.commit === r.commit && b.run?.repo === r.repo && b.run?.id === r.run_id && b.run?.attempt === r.attempt && !b.device?.event_pending, 'pointer binding differs');
-    need(scheduled ? same(b, journal.observed_block) : b.device.status === 'failed', 'pointer state differs');
+    need(compatible(b), 'pointer binding or state differs');
     const record = { schema: 1, outcome: 'unknown', smoke_verified: false, original_run_preserved: true, recovery_id: journal.id, request: r, journal_sha256: jhash, historical: { origin: journal.origin ?? null, result: journal.result, started_at: journal.started_at ?? null, readback: rb, provenance: journal.provenance ?? null, observed_block: journal.observed_block ?? null, failed_block: null }, pointer_observation_at_assessment: { source: `${r.slug}/latest.json`, document_sha256_canonical_json: hash(canonical(latest)), android: b }, assessor_provenance: provenance };
-    need(hash(regular(journalPath)) === jhash && same(await ctx.store.latest(r.slug, { fresh: true }), latest), 'source changed');
+    const latestAgain = await ctx.store.latest(r.slug, { fresh: true });
+    need(same(latestAgain, latest) && hash(regular(journalPath)) === jhash, 'source changed');
     if (!assess) return { ...record, advisory: true };
     const dir = join(lockDir(ctx.env), 'recovery-assessments', slot(r));
     privateDir(dirname(dir)); privateDir(dir); syncDir(dirname(dir)); syncDir(dirname(dirname(dir)));
@@ -72,8 +82,9 @@ export async function unknownAssessment(ctx, r, provenance, { assess = false, la
       const raw = regular(final); let saved;
       try { saved = JSON.parse(raw); } catch { need(false, 'assessment JSON invalid'); }
       need(object(saved), 'assessment shape invalid');
-      const { assessor_provenance: _prior, ...s } = saved; const { assessor_provenance: _now, ...n } = record;
-      need(same(s, n) && provenanceValid(_prior, true), 'assessment conflicts');
+      const { assessor_provenance: _prior, pointer_observation_at_assessment: observation, ...s } = saved;
+      const { assessor_provenance: _now, pointer_observation_at_assessment: _current, ...n } = record;
+      need(same(s, n) && provenanceValid(_prior, true) && keys(observation, ['source', 'document_sha256_canonical_json', 'android']) && observation.source === `${r.slug}/latest.json` && hex(observation.document_sha256_canonical_json) && compatible(observation.android), 'assessment conflicts');
       syncDir(dir); return { record: saved, path: final, sha256: hash(raw), created: false };
     };
     try { return existing(); } catch (e) { if (e.code !== 'ENOENT') throw e; }

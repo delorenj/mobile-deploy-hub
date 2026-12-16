@@ -16,7 +16,7 @@ function fixture(t, scheduled = false) {
   const root = mkdtempSync(join(tmpdir(), 'mobi102-')); t.after(() => rmSync(root, { recursive: true, force: true }));
   const env = { HUB_LOCK_DIR: join(root, 'locks') };
   const r = { slug: 'example', repo: 'x/example', version: '1.2.3', code: 4, key: 'example/1.2.3/example-1.2.3-4.apk', sha256: 'a'.repeat(64), bytes: 77, signer_sha256: 'b'.repeat(64), commit: 'c'.repeat(40), run_id: '123', attempt: 1, target: 'res-example', serial: 'emulator-5554', port: 5037, user: 10 };
-  const block = { package: 'x.example', version: r.version, code: r.code, key: r.key, bytes: r.bytes, sha256: r.sha256, signer_sha256: r.signer_sha256, commit: r.commit, run: { repo: r.repo, id: r.run_id, attempt: r.attempt }, device: { status: scheduled ? 'pending' : 'failed' } };
+  const block = { package: 'x.example', version: r.version, code: r.code, key: r.key, url: `https://example.test/${r.key}`, bytes: r.bytes, sha256: r.sha256, signer_sha256: r.signer_sha256, commit: r.commit, quickdrop: null, correlation: '00000000-0000-4000-8000-000000000000', run: { repo: r.repo, id: r.run_id, attempt: r.attempt, url: null }, device: { name: 'fixture', model: 'fixture', status: scheduled ? 'pending' : 'failed', since: '2026-12-13T07:15:40Z', by: null, reason: null, failures: 0 } };
   let latest = { android: block };
   const moduleNames = ['tools/catchup/catchup.mjs', 'tools/catchup/recovery-provenance.mjs', ...['adb', 'android', 'android-target', 'devices', 'exec', 'latest', 'launch-smoke', 'lock', 'pause', 'policy', 'target-refusal'].map(n => `tools/ci/lib/${n}.mjs`)];
   const modules = Object.fromEntries(moduleNames.map(n => [n, 'e'.repeat(64)]));
@@ -29,6 +29,59 @@ function fixture(t, scheduled = false) {
   return { ctx, r, path, journal, provenance, setLatest: x => { latest = x; } };
 }
 const assess = f => unknownAssessment(f.ctx, f.r, f.provenance, { assess: true, latestProblems: () => [] });
+const advanced = (block, version = '1.2.4', code = 5) => ({ ...structuredClone(block), version, code, key: `example/${version}/example-${version}-${code}.apk`, device: { status: 'pending' } });
+
+test('advanced pointers preserve the first observation and historical proof, including scheduled transactions', async t => {
+  for (const scheduled of [false, true]) {
+    const f = fixture(t, scheduled), before = readFileSync(f.path), old = (await f.ctx.store.latest()).android;
+    const newer = advanced(old); f.setLatest({ android: newer });
+    const first = await assess(f);
+    assert.equal(first.created, true); assert.equal(first.record.outcome, 'unknown'); assert.equal(first.record.smoke_verified, false);
+    assert.deepEqual(first.record.pointer_observation_at_assessment.android, newer);
+    assert.equal(first.record.historical.failed_block, null);
+    assert.deepEqual(first.record.historical.observed_block, scheduled ? old : null);
+    f.setLatest({ android: advanced(old, '1.2.5', 6) });
+    const again = await assess(f); assert.equal(again.created, false); assert.equal(again.sha256, first.sha256);
+    assert.deepEqual(again.record, first.record); assert.deepEqual(readFileSync(f.path), before);
+  }
+});
+
+test('an assessment made at the original pointer survives a later advancement', async t => {
+  const f = fixture(t), old = (await f.ctx.store.latest()).android;
+  const first = await assess(f);
+  f.setLatest({ android: advanced(old) });
+  const again = await assess(f);
+  assert.equal(again.created, false); assert.equal(again.sha256, first.sha256);
+  assert.deepEqual(again.record.pointer_observation_at_assessment.android, old);
+});
+
+test('incompatible current pointers and malformed scheduled historical binding refuse', async t => {
+  const f = fixture(t), old = (await f.ctx.store.latest()).android;
+  for (const b of [null, { ...old, code: 3 }, { ...old, sha256: '9'.repeat(64) }, { ...old, device: { status: 'installed' } }, { ...advanced(old), package: 'wrong' }, { ...advanced(old), signer_sha256: '0'.repeat(64) }, { ...advanced(old), version: 'bad' }]) {
+    f.setLatest({ android: b }); await assert.rejects(assess(f), /pointer binding or state differs/);
+  }
+  f.setLatest({ android: advanced(old) });
+  await assert.rejects(unknownAssessment(f.ctx, f.r, f.provenance, { assess: true, latestProblems: () => ['invalid'] }), /pointer unavailable or invalid/);
+  const s = fixture(t, true); s.journal.observed_block.run.id = '999'; writeFileSync(s.path, JSON.stringify(s.journal));
+  s.setLatest({ android: advanced(old) }); await assert.rejects(assess(s), /historical block binding differs/);
+  s.journal.observed_block.run.id = s.r.run_id; s.journal.observed_block.device.status = 'bogus'; writeFileSync(s.path, JSON.stringify(s.journal));
+  await assert.rejects(assess(s), /historical block invalid/);
+});
+
+test('source changes during assessment refuse without publishing', async t => {
+  for (const changed of ['pointer', 'journal']) {
+    const f = fixture(t), old = (await f.ctx.store.latest()).android; let reads = 0;
+    f.ctx.store.latest = async () => {
+      if (++reads === 2) {
+        if (changed === 'journal') writeFileSync(f.path, JSON.stringify({ ...f.journal, result: 'verified' }));
+        else return { android: advanced(old, '1.2.5', 6) };
+      }
+      return { android: advanced(old) };
+    };
+    await assert.rejects(assess(f), /source changed/);
+    assert.throws(() => readFileSync(join(f.ctx.env.HUB_LOCK_DIR, 'recovery-assessments', sha(JSON.stringify([f.r.target, f.r.slug])), `${sha(readFileSync(f.path))}.json`)), { code: 'ENOENT' });
+  }
+});
 
 test('manual unknown assessment is durable, identical on repeat and never modifies journal', async t => {
   const f = fixture(t), before = readFileSync(f.path);
@@ -42,7 +95,7 @@ test('scheduled producer shape accepts absent provenance and rejects changed poi
   const f = fixture(t, true), before = readFileSync(f.path);
   const got = await assess(f); assert.equal(got.record.historical.provenance, null);
   f.setLatest({ android: { ...f.journal.observed_block, device: { status: 'installed' } } });
-  await assert.rejects(assess(f), /pointer state differs/);
+  await assert.rejects(assess(f), /pointer binding or state differs/);
   assert.deepEqual(readFileSync(f.path), before);
 });
 
@@ -58,6 +111,7 @@ for (const stage of ['temp-created', 'temp-written', 'temp-fsynced', 'linked', '
     const f = fixture(t), before = readFileSync(f.path);
     const mod = new URL('./unknown-assessment.mjs', import.meta.url).href;
     const lock = new URL('../ci/lib/lock.mjs', import.meta.url).href;
+    f.setLatest({ android: advanced((await f.ctx.store.latest()).android) });
     const data = JSON.stringify({ r: f.r, provenance: f.provenance, settings: f.ctx.settings, devices: f.ctx.devices, latest: await f.ctx.store.latest(), root: f.ctx.env.HUB_LOCK_DIR, stage });
     const source = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
       const d=JSON.parse(process.argv[1]); let tempFd=null, linked=false;
@@ -109,7 +163,7 @@ test('two independent processes share one durable assessment and restart', async
   const mod = new URL('./unknown-assessment.mjs', import.meta.url).href;
   const lock = new URL('../ci/lib/lock.mjs', import.meta.url).href;
   const settings = f.ctx.settings, devices = f.ctx.devices;
-  const latest = await f.ctx.store.latest();
+  const latest = { android: advanced((await f.ctx.store.latest()).android) };
   const data = JSON.stringify({ r: f.r, provenance: f.provenance, settings, devices, latest, root: f.ctx.env.HUB_LOCK_DIR });
   const source = `import {unknownAssessment} from ${JSON.stringify(mod)}; import {withLock} from ${JSON.stringify(lock)};
     const d=JSON.parse(process.argv[1]); const env={HUB_LOCK_DIR:d.root};

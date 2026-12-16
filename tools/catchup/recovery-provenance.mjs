@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const fixed = '73762096b4e195817bf3275c025ac4663e3a532b';
 // The successor's dispatch hook is reviewed along with this change; changes require an explicit re-review and pin update.
 const reviewed = Object.freeze({
-  'tools/catchup/unknown-assessment.mjs': '230fef647b5498de6218129db52825f5eab8bdd49a91ac0608b2aa71bbead790',
+  'tools/catchup/unknown-assessment.mjs': 'd38b645a77ed68fdb23386c11dd56735a1d8a9ae30d01438adf05528d23cd416',
   'tools/ci/lib/adb.mjs': '2486291ad641bdebebdeddd01b5d66fa06d1d19bbfa86e4708bc3bca86f52ed4',
   'tools/ci/lib/launch-smoke.mjs': '917260473f8bbf633543710d2485bd2fdb6f047e35790df2888f137a58c772e8',
   'tools/ci/lib/android.mjs': '9076b0bfd24a792a7a12d23d45a4430d3cc30e65f7433e4a4184899cf8cd9105',
