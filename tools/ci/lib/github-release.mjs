@@ -4,15 +4,30 @@ import { spawnSync } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { sha256File } from './receipt.mjs';
+import { jobStart, jobTimeoutMs } from './deadline.mjs';
 
 const transient = text => /\bHTTP\s+5\d\d\b|\bETIMEDOUT\b/i.test(text);
 const missing = text => /\bHTTP\s+404\b/i.test(text);
 const sleepDefault = ms => new Promise(resolve => setTimeout(resolve, ms));
 const READ_TIMEOUT = 60_000;
-// Cap each attempt below the Android job's 45-minute limit; earlier steps and retries also consume that budget.
-const uploadTimeout = bytes => Math.min(30 * 60_000, 10 * 60_000 + Math.ceil(bytes / 1_000_000 * 1_000));
+// Time kept back at the end of the job for the readback after a timed-out upload and for the receipts (MOBI-112).
+export const RELEASE_RESERVE_MS = 4 * 60_000;
+// An upload gets 10 minutes plus the asset's size at 1 MB/s, at most 30 minutes (MOBI-112: a 297 MB APK never fit in 60 s).
+export const uploadTimeout = bytes => Math.min(30 * 60_000, 10 * 60_000 + Math.ceil(bytes / 1_000_000 * 1_000));
+// The end of this job as ms, or null outside a job with HUB_JOB_TIMEOUT_MINUTES (a person at a shell has no job clock).
+const jobEndDefault = env => {
+  const timeout = jobTimeoutMs(env ?? process.env);
+  return timeout === null ? null : jobStart() + timeout;
+};
 
-export async function reconcileRelease({ tag, repo, sha, title, notes, assets, env, cwd, sleep = sleepDefault, invoke = (args, { timeout }) => spawnSync('gh', args, { cwd, env, encoding: 'utf8', timeout, maxBuffer: 8 * 1024 * 1024 }) }) {
+export async function reconcileRelease({ tag, repo, sha, title, notes, assets, env, cwd, sleep = sleepDefault, now = Date.now, jobEnd = jobEndDefault(env), invoke = (args, { timeout }) => spawnSync('gh', args, { cwd, env, encoding: 'utf8', timeout, maxBuffer: 8 * 1024 * 1024 }) }) {
+  // Each attempt also stops while the job can still read back and report: GitHub kills the job at its timeout with no reason.
+  const attemptTimeout = wanted => {
+    if (!Number.isFinite(jobEnd)) return wanted;
+    const left = jobEnd - RELEASE_RESERVE_MS - now();
+    if (left < READ_TIMEOUT) throw new Error(`HUB_RELEASE_UPLOAD_FAILED ${tag}: the job has ${Math.max(0, Math.round((jobEnd - now()) / 1000))} s left, too little to upload and read back (a rerun finishes it)`);
+    return Math.min(wanted, left);
+  };
   const expected = new Map();
   for (const file of assets) {
     const name = basename(file);
@@ -89,7 +104,7 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
   for (const [name, item] of expected) {
     for (let attempt = 0; attempt < 4; attempt++) {
       if (check(state).has(name)) break;
-      const result = execute(['release', 'upload', tag, item.file, '--repo', repo], item.timeout);
+      const result = execute(['release', 'upload', tag, item.file, '--repo', repo], attemptTimeout(item.timeout));
       state = await view();
       if (!state) throw new Error(`HUB_RELEASE_REFUSED ${tag}: Release disappeared`);
       if (check(state).has(name)) break;

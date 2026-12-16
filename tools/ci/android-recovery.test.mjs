@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { hermetic, makeBundle } from './test-fixtures.mjs';
 import { digestOf } from './lib/play.mjs';
 import { recoverPlay, stageRecoveredPlay } from './lib/play-recovery.mjs';
-import { reconcileRelease } from './lib/github-release.mjs';
+import { reconcileRelease, uploadTimeout, RELEASE_RESERVE_MS } from './lib/github-release.mjs';
 hermetic();
 
 async function fixture() {
@@ -130,10 +130,39 @@ test('Release upload timeout scales with asset size while reads remain short', a
       if (args[0] === 'api') return { status: 0, stdout: JSON.stringify(releaseState('x')) };
       return { status: 1, stderr: 'HTTP 403' };
     };
-    await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [file], invoke, sleep: async () => {} }), /HUB_RELEASE_UPLOAD_FAILED/);
+    await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [file], invoke, jobEnd: null, sleep: async () => {} }), /HUB_RELEASE_UPLOAD_FAILED/);
     const upload = calls.find(call => call.args[0] === 'release');
     assert.equal(upload.timeout, 896_994);
     assert.ok(calls.filter(call => call.args[0] === 'api').every(call => call.timeout === 60_000));
+  } finally { await f.cleanup(); }
+});
+
+test('a Release upload stops while the job can still read back, and refuses when the job is nearly out of time', async () => {
+  const f = await fixture();
+  try {
+    const file = join(f.root, 'App.apk');
+    await writeFile(file, '');
+    await truncate(file, 296_993_150);
+    const run = async left => {
+      const calls = [];
+      const invoke = (args, options) => {
+        calls.push({ args, ...options });
+        if (ref(args)) return refReply;
+        if (args[0] === 'api') return { status: 0, stdout: JSON.stringify(releaseState('x')) };
+        return { status: 1, stderr: 'HTTP 403' };
+      };
+      const error = await reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [file], invoke, now: () => 1_000_000, jobEnd: 1_000_000 + left, sleep: async () => {} }).catch(e => e);
+      return { error, uploads: calls.filter(call => call.args[0] === 'release') };
+    };
+    // Ten minutes left: the attempt gets what remains after the readback reserve, not its own 15 minutes.
+    const roomy = await run(10 * 60_000);
+    assert.match(String(roomy.error), /HUB_RELEASE_UPLOAD_FAILED/);
+    assert.equal(roomy.uploads[0].timeout, 10 * 60_000 - RELEASE_RESERVE_MS);
+    // Under a minute beyond the reserve: no upload starts, and the error says a rerun finishes it.
+    const late = await run(RELEASE_RESERVE_MS + 30_000);
+    assert.equal(late.uploads.length, 0);
+    assert.match(String(late.error), /too little to upload and read back/);
+    assert.equal(uploadTimeout(296_993_150), 896_994);
   } finally { await f.cleanup(); }
 });
 
