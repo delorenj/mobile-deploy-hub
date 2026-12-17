@@ -781,6 +781,56 @@ test('MOBI-101: queued catch-up refuses a pointer moved by a competing writer', 
   } finally { releaseLease(resource, held.lease_id, { env: f.env }); if (pass) await pass; }
 });
 
+test('MOBI-118 release and catch-up both fence a changed-binding unknown predecessor', async t => {
+  for (const predecessor of ['unknown', 'other-app', 'absent']) {
+    const { f, ctx, latest, block } = catchupFixture(t);
+    ctx.settings.apps = ctx.settings.apps.filter(app => app.slug === candidate.slug);
+    let smokes = 0;
+    ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); smokes++; };
+    ctx.store = { latest: async () => structuredClone(latest), inflight: async () => null, url: () => block.url };
+    const slug = predecessor === 'other-app' ? 'other-app' : candidate.slug;
+    const r = { slug, repo, version: '0.2.10', code: 12, key: `${slug}/0.2.10/${slug}-0.2.10-12.apk`, sha256: 'a'.repeat(64), bytes: 42, signer_sha256: signer, commit: 'b'.repeat(40), run_id: '42', attempt: 1, target: resource, serial: target.serial, port: target.adb_port, user: target.user };
+    const fields = ['slug', 'repo', 'version', 'code', 'key', 'sha256', 'bytes', 'signer_sha256', 'commit', 'run_id', 'attempt', 'target', 'serial', 'port', 'user'];
+    const id = createHash('sha256').update(JSON.stringify(fields.map(key => r[key]))).digest('hex');
+    const slot = createHash('sha256').update(JSON.stringify([resource, slug])).digest('hex');
+    const path = join(f.env.HUB_LOCK_DIR, 'recovery', `${slot}.json`);
+    const bytes = JSON.stringify({ schema: 1, id, request: r, result: 'smoke-started' });
+    if (predecessor !== 'absent') { mkdirSync(join(f.env.HUB_LOCK_DIR, 'recovery'), { recursive: true }); f.put(path, bytes); }
+    const run = () => android(laneConfig(f), { env: f.env, home: f.root, policyFile: f.policyPath, smoke: async () => { smokes++; }, log() {} });
+    if (predecessor === 'unknown') {
+      await assert.rejects(run(), /smoke outcome unknown/);
+      assert.equal(f.calls().filter(call => call.args.includes('install')).length, 0);
+      await androidPass(ctx);
+      assert.equal(f.calls().filter(call => call.args.includes('install')).length, 0);
+      assert.equal(smokes, 0);
+      assert.equal(readFileSync(path, 'utf8'), bytes);
+      const next = { ...r, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, commit: block.commit, run_id: String(block.run.id), attempt: block.run.attempt };
+      latest.android.device = { ...latest.android.device, status: 'failed', reason: 'fixture' };
+      await assert.rejects(recoverAndroid(ctx, next, { tag: 'v1.2.98', commit: 'a'.repeat(40), modules: {} }), /changed binding/);
+      assert.equal(readFileSync(path, 'utf8'), bytes);
+    } else {
+      const lane = await run();
+      assert.equal(lane.delivery.status, 'installed');
+      assert.equal(f.calls().filter(call => call.args.includes('install')).length, 1);
+      assert.equal(smokes, 1);
+      const other = catchupFixture(t);
+      other.ctx.settings.apps = other.ctx.settings.apps.filter(app => app.slug === candidate.slug);
+      other.ctx.store = { latest: async () => structuredClone(other.latest), inflight: async () => null, url: () => other.block.url };
+      let caughtSmokes = 0;
+      other.ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); caughtSmokes++; };
+      if (predecessor === 'other-app') {
+        const otherPath = join(other.f.env.HUB_LOCK_DIR, 'recovery', `${slot}.json`);
+        mkdirSync(join(other.f.env.HUB_LOCK_DIR, 'recovery'), { recursive: true });
+        other.f.put(otherPath, bytes);
+      }
+      const result = await androidPass(other.ctx);
+      assert.equal(result.results[0].kind, 'installed');
+      assert.equal(other.f.calls().filter(call => call.args.includes('install')).length, 1);
+      assert.equal(caughtSmokes, 1);
+    }
+  }
+});
+
 test('MOBI-101: recovery advances past a terminal predecessor but not an unknown one', async t => {
   for (const unknown of [false, true]) {
     const { f, ctx, latest, block } = catchupFixture(t); f.install(13, '0.2.11');

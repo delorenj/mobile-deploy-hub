@@ -537,7 +537,7 @@ function validTransaction(ctx, journal, slug, target) {
 }
 
 // Call only with the app's S3 lock held, which also serializes intent creation.
-function assertNoUnknownSmoke(ctx, slug, extraTarget = null) {
+export function assertNoUnknownSmoke(ctx, slug, extraTarget = null) {
   const targets = new Set([lockOf('android', appOf(ctx, slug)), extraTarget].filter(Boolean));
   for (const target of targets) {
     const journal = readRecovery(recoveryFile(ctx, { target, slug }));

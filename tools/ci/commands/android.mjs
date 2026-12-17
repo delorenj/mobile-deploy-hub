@@ -39,6 +39,8 @@ import { buildReceipt, setOutputs, sha256File, writeReceipt } from '../lib/recei
 import { notesKey, notesText, plannedNotes, assertNotesRevision } from '../lib/release-notes.mjs';
 import { jobWriter, readObject } from '../lib/s3.mjs';
 import { latestKey, parseLatest } from '../lib/latest.mjs';
+import { dedicatedPhones } from '../lib/qa-phones.mjs';
+import { assertNoUnknownSmoke } from '../../catchup/catchup.mjs';
 import { applyBump, checkAppReceipt, exists, guarded, policyBanner, readPlanReceipt, readReceipts, requirePlan, semver, stagingDir } from './common.mjs';
 
 // Away is the code findPhone attaches, never its wording: the message names the reason (absent, unauthorized, offline).
@@ -192,6 +194,12 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
   try {
     await withLock(lock, async () => {
       entered = true;
+      await withLock(`s3-${manifest.project.slug}`, async () => {
+      if (!config.dryRun) {
+        const declared = loadDevices(env);
+        const ctx = { env, devices: declared, settings: { apps: [{ ...app, repo: env.GITHUB_REPOSITORY }] }, qaPhones: () => dedicatedPhones({ devices: declared, env, home }) };
+        assertNoUnknownSmoke(ctx, manifest.project.slug);
+      }
       const adb = targetAdb({ env, home, devices });
       let id;
       try {
@@ -255,6 +263,7 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
       Object.assign(delivery, { verified: true, status: 'installed', reason: null });
       notes.push(`installed on ${label} over ${was}; readback ${config.version} (${planned}), base.apk sha256 matches`);
       log(`${marker}_INSTALLED ${config.version} (${planned}) over ${was}, sha256 verified`);
+      }, { env, timeoutMs: 120_000, pollMs: 250, log });
     }, { env, timeoutMs: 20 * 60_000, endsReservation: true, timeoutReason: 'delivery-pending', ...lockOptions });
   } catch (error) {
     if (entered || error?.code !== 'HUB_LOCK_TIMEOUT') throw error;
