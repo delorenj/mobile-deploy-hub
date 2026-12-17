@@ -187,6 +187,59 @@ test('Release read timeouts remain bounded failures', async () => {
   }
 });
 
+test('Release post-upload reads and final tag verification preserve the failure-receipt reserve', async () => {
+  const f = await fixture();
+  try {
+    const file = join(f.root, 'App.apk'); await writeFile(file, 'planned APK');
+    const digest = `sha256:${digestOf(Buffer.from('planned APK')).sha256}`;
+    for (const phase of ['readback', 'tag']) {
+      let clock = 1_000_000, uploads = 0, refs = 0, views = 0;
+      const end = clock + 10 * 60_000, calls = [], sleeps = [];
+      const invoke = (args, { timeout }) => {
+        calls.push({ args, timeout, at: clock });
+        if (args[0] === 'release') {
+          uploads++; clock += timeout;
+          return { status: null, error: Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }) };
+        }
+        if (ref(args)) {
+          refs++;
+          if (phase === 'tag' && refs > 1) { clock += timeout; return { status: null, error: { code: 'ETIMEDOUT' } }; }
+          return refReply;
+        }
+        views++;
+        if (phase === 'readback' && views > 1) { clock += timeout; return { status: null, error: { code: 'ETIMEDOUT' } }; }
+        return { status: 0, stdout: JSON.stringify(releaseState('x', uploads ? [{ name: 'App.apk', digest }] : [])) };
+      };
+      await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [file], invoke, now: () => clock, jobEnd: end, sleep: async ms => { sleeps.push(ms); clock += ms; } }), phase === 'readback' ? /HUB_RELEASE_VIEW_FAILED/ : /HUB_RELEASE_VERIFY_FAILED/);
+      assert.equal(uploads, 1);
+      assert.equal(calls.find(call => call.args[1] === 'upload').timeout, 10 * 60_000 - RELEASE_RESERVE_MS);
+      assert.ok(clock <= end - 60_000, `${phase}: must leave a minute for receipts`);
+      assert.ok(calls.filter(call => call.args[0] === 'api').every(call => call.timeout <= 60_000));
+      assert.ok(calls.some(call => call.args[0] === 'api' && call.timeout < 60_000), `${phase}: final read uses remaining budget`);
+      assert.deepEqual(sleeps, [500, 1000]);
+    }
+  } finally { await f.cleanup(); }
+});
+
+test('Release succeeds after an ambiguous upload within the shared deadline', async () => {
+  const f = await fixture();
+  try {
+    const file = join(f.root, 'App.apk'); await writeFile(file, 'planned APK');
+    const digest = `sha256:${digestOf(Buffer.from('planned APK')).sha256}`;
+    let clock = 1_000_000, uploads = 0, refs = 0;
+    const end = clock + 10 * 60_000;
+    const invoke = (args, { timeout }) => {
+      if (ref(args)) { refs++; assert.equal(timeout, 60_000); return refReply; }
+      if (args[0] === 'api') return { status: 0, stdout: JSON.stringify(releaseState('x', uploads ? [{ name: 'App.apk', digest }] : [])) };
+      uploads++; clock += timeout;
+      return { status: null, error: { code: 'ETIMEDOUT' } };
+    };
+    assert.deepEqual(await reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [file], invoke, now: () => clock, jobEnd: end }), { updated: true });
+    assert.equal(uploads, 1); assert.equal(refs, 2);
+    assert.equal(end - clock, RELEASE_RESERVE_MS);
+  } finally { await f.cleanup(); }
+});
+
 test('timed-out Release uploads reconcile landed bytes and retry only after absence is confirmed', async () => {
   const f = await fixture();
   try {

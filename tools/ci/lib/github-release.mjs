@@ -12,6 +12,8 @@ const sleepDefault = ms => new Promise(resolve => setTimeout(resolve, ms));
 const READ_TIMEOUT = 60_000;
 // Time kept back at the end of the job for the readback after a timed-out upload and for the receipts (MOBI-112).
 export const RELEASE_RESERVE_MS = 4 * 60_000;
+// Within the upload reserve, leave a separate minute for failure receipts and job cleanup.
+export const RELEASE_RECEIPT_RESERVE_MS = 60_000;
 // An upload gets 10 minutes plus the asset's size at 1 MB/s, at most 30 minutes (MOBI-112: a 297 MB APK never fit in 60 s).
 export const uploadTimeout = bytes => Math.min(30 * 60_000, 10 * 60_000 + Math.ceil(bytes / 1_000_000 * 1_000));
 // The end of this job as ms, or null outside a job with HUB_JOB_TIMEOUT_MINUTES (a person at a shell has no job clock).
@@ -34,8 +36,18 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
     if (expected.has(name)) throw new Error(`HUB_RELEASE_REFUSED ${tag}: duplicate local asset ${name}`);
     expected.set(name, { file, digest: `sha256:${await sha256File(file)}`, timeout: uploadTimeout((await stat(file)).size) });
   }
-  const execute = (args, timeout = READ_TIMEOUT) => {
-    const result = invoke(args, { timeout });
+  const remaining = () => Number.isFinite(jobEnd) ? Math.floor(jobEnd - RELEASE_RECEIPT_RESERVE_MS - now()) : Infinity;
+  const boundedTimeout = (wanted, failure) => {
+    const left = remaining();
+    if (left < 1) throw new Error(`${failure} ${tag}: Release deadline reached; time reserved for failure receipts`);
+    return Math.min(wanted, left);
+  };
+  const wait = async (ms, failure) => {
+    if (remaining() <= ms) throw new Error(`${failure} ${tag}: Release deadline reached; time reserved for failure receipts`);
+    await sleep(ms);
+  };
+  const execute = (args, timeout = READ_TIMEOUT, failure = 'HUB_RELEASE_VIEW_FAILED') => {
+    const result = invoke(args, { timeout: boundedTimeout(timeout, failure) });
     return { ok: !result.error && result.status === 0, text: `${result.stderr ?? ''}\n${result.stdout ?? ''}\n${result.error?.code ?? ''} ${result.error?.message ?? ''}`.trim(), stdout: result.stdout ?? '' };
   };
   const view = async () => {
@@ -50,17 +62,17 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
       }
       if (missing(result.text)) return null;
       if (!transient(result.text) || attempt === 3) throw new Error(`HUB_RELEASE_VIEW_FAILED ${tag}: ${result.text}${attempt === 3 && transient(result.text) ? ' (retry exhausted)' : ''}`);
-      await sleep(500 * 2 ** attempt);
+      await wait(500 * 2 ** attempt, 'HUB_RELEASE_VIEW_FAILED');
     }
   };
   const readApi = async endpoint => {
     for (let attempt = 0; attempt < 4; attempt++) {
-      const result = execute(['api', endpoint]);
+      const result = execute(['api', endpoint], READ_TIMEOUT, 'HUB_RELEASE_VERIFY_FAILED');
       if (result.ok) {
         try { return JSON.parse(result.stdout); } catch { throw new Error(`HUB_RELEASE_REFUSED ${tag}: unreadable GitHub state`); }
       }
       if (!transient(result.text) || attempt === 3) throw new Error(`HUB_RELEASE_VERIFY_FAILED ${tag}: ${result.text}${attempt === 3 && transient(result.text) ? ' (retry exhausted)' : ''}`);
-      await sleep(500 * 2 ** attempt);
+      await wait(500 * 2 ** attempt, 'HUB_RELEASE_VERIFY_FAILED');
     }
   };
   const verifyTag = async () => {
@@ -94,22 +106,22 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
   if (state) check(state);
   if (!state) {
     for (let attempt = 0; attempt < 4; attempt++) {
-      const result = execute(['release', 'create', tag, '--repo', repo, '--target', sha, '--title', title, '--notes', notes, '--verify-tag']);
+      const result = execute(['release', 'create', tag, '--repo', repo, '--target', sha, '--title', title, '--notes', notes, '--verify-tag'], READ_TIMEOUT, 'HUB_RELEASE_CREATE_FAILED');
       state = await view();
       if (state) break;
       if (result.ok || !transient(result.text) || attempt === 3) throw new Error(`HUB_RELEASE_CREATE_FAILED ${tag}: ${result.text || 'created Release not visible'}${attempt === 3 && transient(result.text) ? ' (retry exhausted)' : ''}`);
-      await sleep(500 * 2 ** attempt);
+      await wait(500 * 2 ** attempt, 'HUB_RELEASE_CREATE_FAILED');
     }
   }
   for (const [name, item] of expected) {
     for (let attempt = 0; attempt < 4; attempt++) {
       if (check(state).has(name)) break;
-      const result = execute(['release', 'upload', tag, item.file, '--repo', repo], attemptTimeout(item.timeout));
+      const result = execute(['release', 'upload', tag, item.file, '--repo', repo], attemptTimeout(item.timeout), 'HUB_RELEASE_UPLOAD_FAILED');
       state = await view();
       if (!state) throw new Error(`HUB_RELEASE_REFUSED ${tag}: Release disappeared`);
       if (check(state).has(name)) break;
       if (result.ok || !transient(result.text) || attempt === 3) throw new Error(`HUB_RELEASE_UPLOAD_FAILED ${tag} ${name}: ${result.text || 'uploaded asset not visible'}${attempt === 3 && transient(result.text) ? ' (retry exhausted)' : ''}`);
-      await sleep(500 * 2 ** attempt);
+      await wait(500 * 2 ** attempt, 'HUB_RELEASE_UPLOAD_FAILED');
     }
   }
   check(state);
