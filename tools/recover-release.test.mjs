@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, writeFile, readFile, cp, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { recover } from './recover-release.mjs';
@@ -45,7 +45,7 @@ test('Release-only front door joins real-shaped evidence, refuses contradictions
       return JSON.stringify(value);
     };
     let calls = 0;
-    const reconcile = async options => { calls++; assert.equal(options.dryRun, true); assert.equal(options.strictAssets, true); assert.equal(options.stopOnUnknownCreate, true); assert.deepEqual(options.assets.map(p => basename(p)), ['app.apk', 'hub-receipt-android.json', bundleName, `${bundleName}.sha256`]); return { missing: ['app.apk'] }; };
+    const reconcile = async options => { calls++; assert.equal(options.dryRun, true); assert.equal(options.strictAssets, true); assert.equal(options.stopOnUnknownCreate, true); assert.equal(options.stopOnUnknownUpload, true); assert.deepEqual(options.assets.map(p => basename(p)), ['app.apk', 'hub-receipt-android.json', bundleName, `${bundleName}.sha256`]); return { missing: ['app.apk'] }; };
     const opts = { gh, reconcile, root, readNotes: async () => JSON.stringify(notes), log: () => {} };
     const result = await recover({ repo, runId: '42' }, opts); assert.equal(result.tag, 'v0.0.232'); assert.equal(calls, 1);
     const baselineAndroid = { ...android };
@@ -70,6 +70,32 @@ test('Release-only front door joins real-shaped evidence, refuses contradictions
     const integrated = { ...opts, fenceRoot: join(root, 'success-fences'), reconcile: options => reconcileRelease({ ...options, invoke, sleep: async () => {} }) };
     await recover({ repo, runId: '42', dryRun: false }, integrated); assert.equal(creates, 2); assert.equal(uploads, 4);
     await recover({ repo, runId: '42', dryRun: false }, integrated); assert.equal(creates, 2); assert.equal(uploads, 4);
+    for (const [kind, failure] of [['timeout', { status: null, error: { code: 'ETIMEDOUT' } }], ['server', { status: 1, stderr: 'HTTP 503' }], ['invisible-success', { status: 0 }]]) {
+      releaseState.assets = []; let attempts = 0;
+      const fenceRoot = join(root, `upload-fence-${kind}`);
+      const uncertainInvoke = args => {
+        if (args[0] === 'release' && args[1] === 'upload') { attempts++; return failure; }
+        return invoke(args);
+      };
+      const uncertain = { ...opts, fenceRoot, reconcile: options => reconcileRelease({ ...options, invoke: uncertainInvoke, sleep: async () => {} }) };
+      await assert.rejects(recover({ repo, runId: '42', dryRun: false }, uncertain), /HUB_RELEASE_UPLOAD_UNKNOWN/);
+      assert.equal(attempts, 1);
+      const fences = await readdir(fenceRoot); assert.equal(fences.length, 1);
+      assert.equal(JSON.parse(await readFile(join(fenceRoot, fences[0]), 'utf8')).tag, 'v0.0.232');
+      await assert.rejects(recover({ repo, runId: '42', dryRun: false }, uncertain), /previous or concurrent recovery is fenced/);
+      assert.equal(attempts, 1);
+    }
+    releaseState.assets = []; let observedAttempts = 0;
+    const observedInvoke = args => {
+      if (args[0] === 'release' && args[1] === 'upload' && observedAttempts++ === 0) {
+        const file = args[3]; releaseState.assets.push({ name: basename(file), digest: `sha256:${hash(readFileSync(file))}` });
+        return { status: null, error: { code: 'ETIMEDOUT' } };
+      }
+      return invoke(args);
+    };
+    const observedRoot = join(root, 'observed-fence');
+    await recover({ repo, runId: '42', dryRun: false }, { ...opts, fenceRoot: observedRoot, reconcile: options => reconcileRelease({ ...options, invoke: observedInvoke, sleep: async () => {} }) });
+    assert.equal(observedAttempts, 4); assert.deepEqual(await readdir(observedRoot), []);
     await assert.rejects(recover({ repo, runId: '42' }, { ...opts, readNotes: async () => null }), /canonical versioned release notes missing/);
     const fenceRoot = join(root, 'fences');
     const liveOpts = { ...opts, fenceRoot, reconcile: async () => { throw Error('ambiguous create'); } };

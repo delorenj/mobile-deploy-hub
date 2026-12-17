@@ -114,7 +114,7 @@ export async function recover({ repo, runId, dryRun = true }, { gh, policyInfo =
       await fence.writeFile(JSON.stringify({ repo, runId: String(runId), tag, sha: buildSha, created_at: new Date().toISOString() }));
       await fence.sync(); await fence.close();
     }
-    const result = await reconcile({ tag, repo, sha: buildSha, title: `Android ${version}`, notes, assets, dryRun, strictAssets: true, stopOnUnknownCreate: true });
+    const result = await reconcile({ tag, repo, sha: buildSha, title: `Android ${version}`, notes, assets, dryRun, strictAssets: true, stopOnUnknownCreate: true, stopOnUnknownUpload: true });
     if (!dryRun) await rm(fenceFile);
     const summary = { dryRun, repo, runId: String(runId), tag, sha: buildSha, assets: assets.map(file => basename(file)), result };
     log(JSON.stringify(summary)); return summary;

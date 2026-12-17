@@ -25,7 +25,7 @@ const jobEndDefault = env => {
 // The 403 GitHub gives a job token that lacks a permission the request needs (here, workflows for a --target create).
 const integrationRefused = text => /HTTP 403/.test(text) && /Resource not accessible by integration/i.test(text);
 
-export async function reconcileRelease({ tag, repo, sha, title, notes, assets, env, cwd, dryRun = false, strictAssets = false, stopOnUnknownCreate = false, sleep = sleepDefault, now = Date.now, jobEnd = jobEndDefault(env), invoke = (args, { timeout }) => spawnSync('gh', args, { cwd, env, encoding: 'utf8', timeout, maxBuffer: 8 * 1024 * 1024 }) }) {
+export async function reconcileRelease({ tag, repo, sha, title, notes, assets, env, cwd, dryRun = false, strictAssets = false, stopOnUnknownCreate = false, stopOnUnknownUpload = false, sleep = sleepDefault, now = Date.now, jobEnd = jobEndDefault(env), invoke = (args, { timeout }) => spawnSync('gh', args, { cwd, env, encoding: 'utf8', timeout, maxBuffer: 8 * 1024 * 1024 }) }) {
   // Each attempt also stops while the job can still read back and report: GitHub kills the job at its timeout with no reason.
   const attemptTimeout = wanted => {
     if (!Number.isFinite(jobEnd)) return wanted;
@@ -143,6 +143,7 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
       state = await view();
       if (!state) throw new Error(`HUB_RELEASE_REFUSED ${tag}: Release disappeared`);
       if (check(state).has(name)) break;
+      if (stopOnUnknownUpload && (result.ok || transient(result.text))) throw new Error(`HUB_RELEASE_UPLOAD_UNKNOWN ${tag} ${name}: upload outcome is uncertain; inspect remote state before any retry`);
       if (result.ok || !transient(result.text) || attempt === 3) throw new Error(`HUB_RELEASE_UPLOAD_FAILED ${tag} ${name}: ${result.text || 'uploaded asset not visible'}${attempt === 3 && transient(result.text) ? ' (retry exhausted)' : ''}`);
       await wait(500 * 2 ** attempt, 'HUB_RELEASE_UPLOAD_FAILED');
     }
