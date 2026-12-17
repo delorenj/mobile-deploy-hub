@@ -781,6 +781,33 @@ test('MOBI-101: queued catch-up refuses a pointer moved by a competing writer', 
   } finally { releaseLease(resource, held.lease_id, { env: f.env }); if (pass) await pass; }
 });
 
+test('MOBI-118 dry release completes and releases the target while the app lock is held', async t => {
+  const f = fixture(t); f.install();
+  let release, entered;
+  const ready = new Promise(resolve => { entered = resolve; });
+  const held = withLock(`s3-${candidate.slug}`, () => new Promise(done => { release = done; entered(); }), { env: f.env, log() {} });
+  await ready;
+  const config = f.config('android', ['--dry-run', 'true', '--version', '0.2.11', '--android-code', '13', '--build-sha', f.env.GITHUB_SHA]);
+  let smokes = 0, timer;
+  const lane = android(config, { env: f.env, home: f.root, policyFile: f.policyPath, log() {}, smoke: async () => { smokes++; } });
+  try {
+    const result = await Promise.race([lane, new Promise((_, reject) => { timer = setTimeout(() => reject(Error('dry lane waited for app lock')), 30000); })]);
+    assert.equal(result.delivery.status, 'pending');
+    assert.match(result.delivery.reason, /dry run/);
+    assert.ok(readOwner(join(f.env.HUB_LOCK_DIR, `s3-${candidate.slug}.lock`)), 'app lock remains held');
+    let targetAcquired = false;
+    await withLock(resource, async () => { targetAcquired = true; }, { env: f.env, timeoutMs: 5000, pollMs: 10, log() {} });
+    assert.equal(targetAcquired, true);
+    assert.equal(smokes, 0);
+    assert.ok(!f.calls().some(call => call.args.includes('install')));
+  } finally {
+    clearTimeout(timer);
+    release();
+    await held;
+    await lane.catch(() => {});
+  }
+});
+
 test('MOBI-118 release and catch-up both fence a changed-binding unknown predecessor', async t => {
   for (const predecessor of ['unknown', 'other-app', 'absent']) {
     const { f, ctx, latest, block } = catchupFixture(t);
