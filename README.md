@@ -55,6 +55,19 @@ Nothing has to be at home first: the `gate` job reads the Mac's link (home, mete
 - **iPad away:** Install on iPad in the notification (or Install on the build page in Safari), then Install in the iPadOS prompt.
 - **Back home:** nothing. The catch-up installs or confirms each pending build and sends one notification per device; it waits while the app is on screen.
 
+### Release-only Android recovery
+
+For a completed deploy whose original Release is missing or incomplete, the hub can reconcile the original artifacts without a bump, rebuild, Play upload or device operation. Run from big-chungus with `gh` authenticated for the private app repository, the hub build-bucket reader credentials available through the normal vault router, and an installed reviewed hub release containing this command:
+
+```sh
+node ~/.local/share/mobile-deploy-hub/current/tools/recover-release.mjs OWNER/REPO RUN_ID
+node ~/.local/share/mobile-deploy-hub/current/tools/recover-release.mjs OWNER/REPO RUN_ID --apply
+```
+
+The first command is read-only and is the default. It downloads retained workflow artifacts, checks the original caller, policy digest, plan, release/Play receipts, exact APK/AAB bytes, tag and canonical versioned notes, and reports missing Release assets. `--apply` repeats every check before invoking the shared Release reconciler. It preserves matching assets, refuses extra or conflicting assets and does not intentionally create, move or delete a tag. GitHub's tag verification and Release creation are separate requests; an independent concurrent tag deletion can still cause GitHub to recreate it. Detected tag drift stops publication, but cannot undo a Release already created.
+
+The current command requires a private repository, one original `plan-out` and `release-recovery-<plan attempt>` artifact, a matching original `play-recovery-<plan attempt>` when Play was used, an unchanged policy digest, and saved versioned notes. Multi-edition manifests are refused, not partially recovered. The account performing `--apply` must be the same host user for all recoveries: a per-repository/tag fence under `~/.local/state/mobile-deploy-hub/release-recovery/` prevents a repeated local write after an error or interruption. A fence is not a distributed GitHub lock. If it remains, stop and inspect the original process, current tag, Release metadata and all asset digests before disposition; do not delete it to force a retry. The original run remains failed; this command only reconciles its Release.
+
 ### Android launch smoke
 
 A live Android install or matching-bytes confirmation is not `installed` until the shared deploy/catch-up check has resolved and launched the policy package on the selected device, ADB server and foreground Android user, observed the same process for eight seconds without a new attributable AndroidRuntime fatal exception, and restored the previously foreground activity with readback. Launch must report `Status: ok` and the selected activity and PID must be observable; missing attribution is a verification failure. Each ADB call has a two-second bound; the smoke has a 30-second budget including restoration. The check never switches or unlocks users, clears logcat or app data, uninstalls, or downgrades. Matching-byte catch-up defers when the app is in use. A multi-user QA phone retains proof tied to the release, installed APK generation, and each user's installed state, raw `firstInstallTime` and CE data inode as each allowed user naturally becomes foreground, without switching users or spending retries while waiting. Replacement, reinstall or a changed per-user generation invalidates earlier proofs. Missing or unsupported Android package check-in data, unreadable generation or changed bytes refuses verification. Watch mode does not launch; dry runs do not install or smoke.

@@ -25,7 +25,7 @@ const jobEndDefault = env => {
 // The 403 GitHub gives a job token that lacks a permission the request needs (here, workflows for a --target create).
 const integrationRefused = text => /HTTP 403/.test(text) && /Resource not accessible by integration/i.test(text);
 
-export async function reconcileRelease({ tag, repo, sha, title, notes, assets, env, cwd, sleep = sleepDefault, now = Date.now, jobEnd = jobEndDefault(env), invoke = (args, { timeout }) => spawnSync('gh', args, { cwd, env, encoding: 'utf8', timeout, maxBuffer: 8 * 1024 * 1024 }) }) {
+export async function reconcileRelease({ tag, repo, sha, title, notes, assets, env, cwd, dryRun = false, strictAssets = false, stopOnUnknownCreate = false, sleep = sleepDefault, now = Date.now, jobEnd = jobEndDefault(env), invoke = (args, { timeout }) => spawnSync('gh', args, { cwd, env, encoding: 'utf8', timeout, maxBuffer: 8 * 1024 * 1024 }) }) {
   // Each attempt also stops while the job can still read back and report: GitHub kills the job at its timeout with no reason.
   const attemptTimeout = wanted => {
     if (!Number.isFinite(jobEnd)) return wanted;
@@ -99,6 +99,7 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
       if (!asset || typeof asset.name !== 'string' || seen.has(asset.name)) throw new Error(`HUB_RELEASE_REFUSED ${tag}: invalid or duplicate asset`);
       seen.add(asset.name);
       const want = expected.get(asset.name);
+      if (strictAssets && !want) throw new Error(`HUB_RELEASE_REFUSED ${tag}: unexpected asset ${asset.name}`);
       if (want && asset.digest !== want.digest) throw new Error(`HUB_RELEASE_ASSET_CONFLICT ${tag} ${asset.name}: remote digest ${asset.digest ?? '(missing)'} does not match ${want.digest}`);
     }
     return seen;
@@ -107,6 +108,10 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
   let state = await view();
   const updated = state !== null;
   if (state) check(state);
+  if (dryRun) {
+    await verifyTag();
+    return { updated, dryRun: true, missing: [...expected.keys()].filter(name => !state?.assets.some(asset => asset.name === name)) };
+  }
   if (!state) {
     // --target binds the new Release to the planned commit atomically. GitHub refuses it to a job token with 403
     // "Resource not accessible by integration" once main has changed a workflow file since that commit (MOBI-115:
@@ -121,10 +126,11 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
         // gh's --verify-tag is a separate read before its create, not a server-side precondition: a tag deleted in
         // between would be recreated at the default branch. Check again before a single asset rides it. The window
         // left (that read to this create) is not closed: the refusal below then names a Release that needs removing.
-        if (!target) await verifyTag();
+        if (stopOnUnknownCreate || !target) await verifyTag();
         break;
       }
       if (target && !result.ok && integrationRefused(result.text)) { target = false; attempt--; continue; }
+      if (stopOnUnknownCreate && (result.ok || transient(result.text))) throw new Error(`HUB_RELEASE_CREATE_UNKNOWN ${tag}: create outcome is uncertain; inspect remote state before any retry`);
       if (result.ok || !transient(result.text) || attempt === 3) throw new Error(`HUB_RELEASE_CREATE_FAILED ${tag}: ${result.text || 'created Release not visible'}${attempt === 3 && transient(result.text) ? ' (retry exhausted)' : ''}`);
       await wait(500 * 2 ** attempt, 'HUB_RELEASE_CREATE_FAILED');
     }
@@ -132,6 +138,7 @@ export async function reconcileRelease({ tag, repo, sha, title, notes, assets, e
   for (const [name, item] of expected) {
     for (let attempt = 0; attempt < 4; attempt++) {
       if (check(state).has(name)) break;
+      if (stopOnUnknownCreate) await verifyTag();
       const result = execute(['release', 'upload', tag, item.file, '--repo', repo], attemptTimeout(item.timeout), 'HUB_RELEASE_UPLOAD_FAILED');
       state = await view();
       if (!state) throw new Error(`HUB_RELEASE_REFUSED ${tag}: Release disappeared`);
