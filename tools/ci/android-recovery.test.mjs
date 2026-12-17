@@ -85,6 +85,55 @@ test('Release reconciles uncertain create and upload and refuses conflicting byt
   } finally { await f.cleanup(); }
 });
 
+// MOBI-115: GIB v0.0.232's create named --target <release commit> after main had changed a workflow file, and GitHub
+// answered a job token 403 "Resource not accessible by integration" (X-Accepted-Github-Permissions: contents=write;
+// contents=write,workflows=write). Only that refusal falls back to naming the verified existing tag alone.
+const integration403 = { status: 1, stderr: 'HTTP 403: Resource not accessible by integration (https://api.github.com/repos/o/r/releases)' };
+test('a workflows-permission 403 on a --target create falls back to the verified tag alone', async () => {
+  const f = await fixture();
+  try {
+    const path = join(f.root, 'asset'); await writeFile(path, 'one'); const digest = `sha256:${digestOf(Buffer.from('one')).sha256}`;
+    let exists = false, asset = false;
+    const calls = [];
+    const invoke = args => {
+      calls.push(ref(args) ? 'verify' : args[0] === 'api' ? 'view' : args[1] === 'create' ? (args.includes('--target') ? 'create-target' : 'create-tag') : 'upload');
+      if (ref(args)) return refReply;
+      if (args[0] === 'api') return exists ? { status: 0, stdout: JSON.stringify(releaseState('x', asset ? [{ name: 'asset', digest }] : [])) } : { status: 1, stderr: 'HTTP 404' };
+      if (args[1] === 'create') {
+        assert.ok(args.includes('--verify-tag'));
+        if (args.includes('--target')) { assert.equal(args[args.indexOf('--target') + 1], 'a'.repeat(40)); return integration403; }
+        exists = true; return { status: 0, stdout: '' };
+      }
+      asset = true; return { status: 0, stdout: '' };
+    };
+    await reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [path], invoke, sleep: async () => {} });
+    assert.deepEqual(calls.slice(0, 7), ['verify', 'view', 'create-target', 'view', 'verify', 'create-tag', 'view']);
+    assert.equal(calls[7], 'verify', 'the tag is checked again before any asset rides the tag-only Release');
+    assert.equal(calls.filter(c => c.startsWith('create')).length, 2);
+    // Any other 403 is still final after one write.
+    let writes = 0;
+    const plain = args => { if (ref(args)) return refReply; if (args[0] === 'api') return { status: 1, stderr: 'HTTP 404' }; writes++; return { status: 1, stderr: 'HTTP 403: Forbidden' }; };
+    await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [path], invoke: plain, sleep: async () => {} }), /HUB_RELEASE_CREATE_FAILED[\s\S]*Forbidden/);
+    assert.equal(writes, 1);
+  } finally { await f.cleanup(); }
+});
+
+test('a tag that moves under a tag-only create is refused before any asset is uploaded', async () => {
+  const f = await fixture();
+  try {
+    const path = join(f.root, 'asset'); await writeFile(path, 'one');
+    let exists = false, uploads = 0, moved = false;
+    const invoke = args => {
+      if (ref(args)) return { status: 0, stdout: JSON.stringify({ object: { type: 'commit', sha: (moved ? 'b' : 'a').repeat(40) } }) };
+      if (args[0] === 'api') return exists ? { status: 0, stdout: JSON.stringify(releaseState('x')) } : { status: 1, stderr: 'HTTP 404' };
+      if (args[1] === 'create') { if (args.includes('--target')) return integration403; exists = true; moved = true; return { status: 0, stdout: '' }; }
+      uploads++; return { status: 0, stdout: '' };
+    };
+    await assert.rejects(reconcileRelease({ tag: 'v1', repo: 'o/r', sha: 'a'.repeat(40), title: 'x', notes: '', assets: [path], invoke, sleep: async () => {} }), /HUB_RELEASE_REFUSED v1: tag commit differs from plan/);
+    assert.equal(uploads, 0);
+  } finally { await f.cleanup(); }
+});
+
 test('write retries are bounded for 5xx; nontransient and uncertain failures reconcile without duplicate writes', async () => {
   const f = await fixture();
   try {
