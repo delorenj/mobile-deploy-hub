@@ -1,0 +1,91 @@
+// Immutable compressed exports used to reconstruct a run after the Mac discards its handoff.
+import { randomUUID } from 'node:crypto';
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, parse, resolve } from 'node:path';
+import { handoffFolder } from './handoff.mjs';
+import { sha256File } from './receipt.mjs';
+
+const fileName = /^(?!manifest\.json$)[A-Za-z0-9][A-Za-z0-9._-]*$/;
+function identity(env, config, files) {
+  const folder = handoffFolder(env);
+  if (!Array.isArray(files) || files.length === 0 || new Set(files).size !== files.length || files.some(name => !fileName.test(name))) throw new Error('bad recovery file name');
+  if (!/^[a-f0-9]{40,64}$/i.test(config.buildSha ?? '') || !/^[a-f0-9]{40,64}$/i.test(env.GITHUB_SHA ?? '') || !/^v\d+\.\d+\.\d+$/.test(env.HUB_REF ?? '') || !config.version) throw new Error('bad recovery identity');
+  return { schema: 1, repo: env.GITHUB_REPOSITORY, run: String(env.GITHUB_RUN_ID), dispatch_sha: env.GITHUB_SHA, build_sha: config.buildSha, hub_ref: env.HUB_REF, version: config.version, dry_run: config.dryRun, testflight: config.testflight, names: [...files].sort(), folder };
+}
+function realDir(path) {
+  const paths = [];
+  for (let current = resolve(path); current !== dirname(current); current = dirname(current)) paths.push(current);
+  paths.push(parse(resolve(path)).root);
+  for (const part of paths.reverse()) {
+    const info = lstatSync(part);
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error(`recovery refuses non-directory ${part}`);
+  }
+}
+// The caller must supply the independently transported hub ios-export receipt; a manifest
+// stored beside the bytes is not an authority for them. This module is not yet wired into
+// the producer or consumer and cannot by itself establish receipt provenance.
+function receiptDigests(receipt, id) {
+  if (!receipt || receipt.lane !== 'ios-export' || receipt.outcome !== 'success' ||
+      receipt.repo !== id.repo || String(receipt.run_id) !== id.run ||
+      receipt.dispatch_sha !== id.dispatch_sha || receipt.sha !== id.build_sha ||
+      receipt.hub_ref !== id.hub_ref || receipt.version !== id.version ||
+      receipt.dry_run !== id.dry_run || !Array.isArray(receipt.artifacts)) {
+    throw new Error('recovery export receipt identity conflict');
+  }
+  const digests = new Map();
+  for (const item of receipt.artifacts) {
+    if (!item || typeof item.name !== 'string' || !/^[a-f0-9]{64}$/.test(item.sha256 ?? '') || digests.has(item.name)) throw new Error('recovery export receipt artifacts invalid');
+    digests.set(item.name, item.sha256);
+  }
+  if (id.names.some(name => !digests.has(name))) throw new Error('recovery export receipt missing artifact');
+  return digests;
+}
+
+export async function readRecovery({ root, env, config, files, receipt }) {
+  const id = identity(env, config, files);
+  const digests = receiptDigests(receipt, id);
+  const [repo, run] = id.folder.split('/');
+  realDir(root); realDir(join(root, repo));
+  const dir = join(root, repo, run); realDir(dir);
+  const marker = join(dir, 'manifest.json');
+  if (!lstatSync(marker).isFile()) throw new Error('recovery manifest is not a regular file');
+  const record = JSON.parse(readFileSync(marker, 'utf8'));
+  if (JSON.stringify(record.identity) !== JSON.stringify(id)) throw new Error('recovery identity conflict');
+  if (!Array.isArray(record.files) || record.files.length !== id.names.length) throw new Error('recovery manifest invalid');
+  for (const [i, name] of id.names.entries()) {
+    const item = record.files[i]; const path = join(dir, name);
+    if (item?.name !== name || item.sha256 !== digests.get(name) || !lstatSync(path).isFile() || await sha256File(path) !== item.sha256) throw new Error(`recovery digest mismatch: ${name}`);
+  }
+  return record;
+}
+export async function saveRecovery({ root, env, config, out, files, receipt }) {
+  const id = identity(env, config, files);
+  const digests = receiptDigests(receipt, id);
+  mkdirSync(root, { recursive: true }); realDir(root);
+  const [repo, run] = id.folder.split('/'); const parent = join(root, repo);
+  mkdirSync(parent, { recursive: true }); realDir(parent);
+  const destination = join(parent, run); const temp = join(parent, `.incoming-${run}-${randomUUID()}`);
+  mkdirSync(temp);
+  try {
+    const entries = [];
+    for (const name of id.names) {
+      const source = join(out, name);
+      if (!lstatSync(source).isFile()) throw new Error(`recovery source not a regular file: ${name}`);
+      const sha256 = await sha256File(source);
+      if (sha256 !== digests.get(name)) throw new Error(`recovery source digest mismatch: ${name}`);
+      copyFileSync(source, join(temp, name));
+      if (await sha256File(join(temp, name)) !== sha256) throw new Error(`recovery digest changed: ${name}`);
+      entries.push({ name, sha256 });
+    }
+    const record = { identity: id, files: entries };
+    writeFileSync(join(temp, 'manifest.json'), JSON.stringify(record), { flag: 'wx', mode: 0o600 });
+    try { renameSync(temp, destination); }
+    catch (error) {
+      if (!['EEXIST', 'ENOTEMPTY'].includes(error.code)) throw error;
+      const existing = await readRecovery({ root, env, config, files, receipt });
+      if (JSON.stringify(existing) !== JSON.stringify(record)) throw new Error('recovery content conflict');
+      return existing;
+    }
+    return record;
+  } finally { rmSync(temp, { recursive: true, force: true }); }
+}

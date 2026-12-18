@@ -1,5 +1,5 @@
-// Handoff retention never deletes a mutable numeric run folder during startup. Only a directory atomically retired
-// by its own successful consumer is eligible for host-wide cleanup. Linux staging retains its separate legacy rule.
+// Handoff retention uses GitHub's run identity and terminal state; age alone never proves safety.
+// Linux staging retains its separate rule.
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
@@ -25,6 +25,10 @@ function realDirectory(path) {
 }
 
 export const retiredAgeMs = 24 * 60 * 60_000;
+// GitHub allows a rerun for 30 days from the initial run. Add a day of clock margin.
+export const handoffExpiryMs = 31 * 24 * 60 * 60_000;
+// Legacy producers do not take a handoff lock. A terminal run and a quiet tree are both required.
+export const handoffQuietMs = 4 * 60 * 60_000;
 const terminalMarker = '.hub-handoff-terminal.json';
 const terminalName = /^\.retired-(\d+)-(\d+)-([a-f0-9-]{36})$/;
 
@@ -45,41 +49,10 @@ export function retireHandoffFolder(root, env = process.env, log = () => {}) {
   return true;
 }
 
-// A validated terminal name and marker identify only retired generations, never a live numeric path.
-export function pruneHandoffFolders({ root, apps, now = Date.now(), log = () => {}, remove = rmSync }) {
-  const removed = [];
-  if (!realDirectory(root)) return removed;
-  const byFolder = new Map();
-  for (const full of apps) {
-    const identity = runFolderOf({ GITHUB_REPOSITORY: full, GITHUB_RUN_ID: '1' });
-    if (!identity || identity.full !== full) continue;
-    const values = byFolder.get(identity.repo) ?? [];
-    values.push(full); byFolder.set(identity.repo, values);
-  }
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    const matches = byFolder.get(entry.name);
-    if (!entry.isDirectory() || matches?.length !== 1) continue;
-    const parent = join(root, entry.name);
-    try {
-      if (!realDirectory(parent)) continue;
-      for (const dir of readdirSync(parent, { withFileTypes: true })) {
-        const match = terminalName.exec(dir.name);
-        if (!dir.isDirectory() || !match) continue;
-        const path = join(parent, dir.name);
-        try {
-          if (!realDirectory(path)) continue;
-          const markerPath = join(path, terminalMarker);
-          if (!lstatSync(markerPath).isFile()) continue;
-          const marker = JSON.parse(readFileSync(markerPath, 'utf8'));
-          if (marker.schema !== 1 || marker.repo !== matches[0] || marker.run !== match[1] || marker.attempt !== match[2] || marker.id !== match[3] || !Number.isSafeInteger(marker.retired_at) || now - marker.retired_at < retiredAgeMs) continue;
-          remove(path, { recursive: true, force: true });
-          removed.push(`${entry.name}/${dir.name}`);
-          log(`HUB_RETENTION removed retired ${entry.name}/${dir.name}`);
-        } catch (error) { if (error.code !== 'ENOENT') log(`::warning::handoff retention ${entry.name}/${dir.name}: ${error.message}`); }
-      }
-    } catch (error) { if (error.code !== 'ENOENT') log(`::warning::handoff retention ${entry.name}: ${error.message}`); }
-  }
-  return removed;
+// Until producers and sweepers share Mac-local exclusion, fail closed even for old runs.
+export function pruneHandoffFolders({ root, log = () => {} }) {
+  if (realDirectory(root)) log('::warning::handoff retention suspended: producer exclusion is not established');
+  return [];
 }
 
 // `<owner>-<repo>` and the run id of this job, or null outside Actions.
@@ -93,9 +66,9 @@ export function runFolderOf(env = process.env) {
 }
 
 // A run's state from GitHub: { status, conclusion, endedMs } or null when it cannot be read (no token, 404, network).
-export function githubRunState(full, run, env = process.env, invoke = spawnSync) {
+export function githubRunState(full, run, env = process.env, invoke = spawnSync, { handoff = false } = {}) {
   if (!env.GH_TOKEN && !env.GITHUB_TOKEN) return null;
-  const result = invoke('gh', ['api', `repos/${full}/actions/runs/${run}`, '--jq', '{status: .status, conclusion: .conclusion, updated_at: .updated_at}'], {
+  const result = invoke('gh', ['api', `repos/${full}/actions/runs/${run}`], {
     env: { ...env, GH_TOKEN: env.GH_TOKEN || env.GITHUB_TOKEN }, encoding: 'utf8', timeout: 30_000,
   });
   if (result.error || result.status !== 0) return null;
@@ -103,7 +76,9 @@ export function githubRunState(full, run, env = process.env, invoke = spawnSync)
     const parsed = JSON.parse(result.stdout);
     if (typeof parsed?.status !== 'string') return null;
     const ended = Date.parse(parsed.updated_at ?? '');
-    return { status: parsed.status, conclusion: parsed.conclusion ?? null, endedMs: Number.isFinite(ended) ? ended : null };
+    const created = Date.parse(parsed.created_at ?? '');
+    if (handoff && (String(parsed.id) !== String(run) || parsed.repository?.full_name !== full || parsed.path !== '.github/workflows/deploy.yml' || parsed.event !== 'workflow_dispatch')) return null;
+    return { status: parsed.status, conclusion: parsed.conclusion ?? null, endedMs: Number.isFinite(ended) ? ended : null, createdMs: Number.isFinite(created) ? created : null };
   } catch { return null; }
 }
 
@@ -111,7 +86,7 @@ export function githubRunState(full, run, env = process.env, invoke = spawnSync)
 export function newestWriteMs(path) {
   let newest = lstatSync(path).mtimeMs;
   for (const name of readdirSync(path, { recursive: true })) {
-    try { newest = Math.max(newest, lstatSync(join(path, String(name))).mtimeMs); } catch { /* removed meanwhile */ }
+    try { newest = Math.max(newest, lstatSync(join(path, String(name))).mtimeMs); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
   return newest;
 }
