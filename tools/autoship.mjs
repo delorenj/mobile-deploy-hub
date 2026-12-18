@@ -68,16 +68,19 @@ export async function reconcile(repo, app, deps) {
       }
       return say('FAILED', detail);
     };
+    if (book.unknown) return fail('unknown-outcome', `a prior ${book.unknown.state ?? 'ship'} request may have been accepted; inspect Actions and the autoship receipt before another automatic request`);
     const last = lastRealRun(runs);
     const tooSoon = () => Boolean(last) && (!Number.isFinite(Date.parse(last.createdAt)) || now() - Date.parse(last.createdAt) < cfg.min_interval_minutes * 60_000);
-    // `undo` takes back the receipt written before ship when ship dispatched nothing (main moved, a run appeared, the Mac
-    // blocked it, or it threw before any real dispatch), so a receipt only ever stands for a run that may exist.
+    // A receipt is written before entering ship. Remove it only when ship proves it never
+    // reached a real transport boundary; a lost response is not proof of non-dispatch.
     const shipNow = async (state, options, detail, undo = () => {}) => {
       if (plan) return say(state, detail);
       log(`AUTOSHIP_${state} ${repo} ${detail}: shipping`);
-      let result;
-      try { result = await shipApp({ repo, ...options }); } catch (error) { undo(); throw error; }
-      if (['MOVED', 'BUSY', 'BLOCKED'].includes(result.verdict)) undo();
+      let result, sending = false;
+      const onRealSending = () => { record({ unknown: { state, at: stamp() } }); sending = true; };
+      try { result = await shipApp({ repo, reruns: 0, ...options, onRealSending }); } catch (error) { if (!sending) undo(); throw error; }
+      if (!sending) undo();
+      else if (result.verdict !== 'UNKNOWN') record({ unknown: null });
       return say(state, `${detail}: ship ${result.verdict}${result.run ? ` (run ${result.run.databaseId})` : ''}`);
     };
     const without = (key, field) => () => {
@@ -110,7 +113,7 @@ export async function reconcile(repo, app, deps) {
         if (completion.bumped) {
           if (book.recovered?.[last.databaseId]) return fail(`red-${last.databaseId}`, `real run ${last.databaseId} (${completion.version ?? '?'}) is still red after its one automatic rerun; finish it with gh run rerun ${last.databaseId} --repo ${repo} --failed, or ship past it with mise run ship --abandon ${last.databaseId}`);
           record({ recovered: { ...(book.recovered ?? {}), [last.databaseId]: stamp() } });
-          return shipNow('RECOVER', { reruns: 1 }, `real run ${last.databaseId} spent ${completion.version ?? 'its version'} and is red: one same-version rerun`, without('recovered', String(last.databaseId)));
+          return shipNow('RECOVER', { reruns: 1, expectRecoveryId: last.databaseId }, `real run ${last.databaseId} spent ${completion.version ?? 'its version'} and is red: one same-version rerun`, without('recovered', String(last.databaseId)));
         }
         // Red before its bump: nothing was spent. The same commit would fail the same way, so only a new one ships.
         if (last.headSha === sha) return fail(`red-${last.databaseId}`, `real run ${last.databaseId} on main ${short(sha)} is red before its bump; a new commit on main ships again, or a person does (${last.url})`);
@@ -263,7 +266,7 @@ export function inspectRemote(repo, app, sha, gh = realGh) {
 const stateDir = () => join(homedir(), '.local', 'state', 'mobile-deploy-hub', 'autoship');
 export const fileReceipts = (dir = stateDir()) => ({
   read(slug) {
-    try { return JSON.parse(readFileSync(join(dir, `${slug}.json`), 'utf8')); } catch { return {}; }
+    try { return JSON.parse(readFileSync(join(dir, `${slug}.json`), 'utf8')); } catch (error) { if (error.code === 'ENOENT') return {}; throw error; }
   },
   write(slug, value) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -291,7 +294,7 @@ export const realDeps = ({ plan, log = console.log }) => ({
   },
   inspect: async (repo, app, sha) => inspectRemote(repo, app, sha),
   macState: async repo => macRunnerState(realGh, repo),
-  ship: options => ship({ ...parseArguments(['ship', '--repo', options.repo, '--metered', 'allow', '--preflight', 'false']), ...options }, { gh: realGh, git: quietGit, log, watch: { capMs: 150 * 60_000 } }),
+  ship: ({ onRealSending, ...options }) => ship({ ...parseArguments(['ship', '--repo', options.repo, '--metered', 'allow', '--preflight', 'false']), ...options }, { gh: realGh, git: quietGit, log, onRealSending, watch: { capMs: 150 * 60_000 } }),
   receipts: fileReceipts(),
   alert: ntfy,
   lock: (slug, fn) => withLock(`autoship-${slug}`, fn, { kind: 'hub-job', timeoutMs: 0 }),

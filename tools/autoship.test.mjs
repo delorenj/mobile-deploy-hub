@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileReceipts, owedBuilds, qualifying, reconcile } from './autoship.mjs';
@@ -25,7 +25,7 @@ function world({ runs = [], completions = {}, main = S, commits = [], mac = 'onl
     mainSha: async () => { state.mainReads++; return main; },
     inspect: async (_repo, _app, sha) => { assert.equal(sha, main, 'inspection is bound to the main that was read'); return commits; },
     macState: async () => ({ state: mac }),
-    ship: async options => { state.shipped.push(options); if (shipThrows) throw shipThrows; return { verdict, run: { databaseId: 99 } }; },
+    ship: async ({ onRealSending, ...options }) => { state.shipped.push(options); if (shipThrows) throw shipThrows; if (!['MOVED', 'BUSY', 'BLOCKED'].includes(verdict)) onRealSending(); return { verdict, run: { databaseId: 99 } }; },
     receipts: { read: () => structuredClone(state.book), write: (_slug, value) => { state.book = structuredClone(value); } },
     alert: message => state.alerts.push(message),
     lock: (_slug, fn) => fn(),
@@ -57,7 +57,7 @@ test('a red real run that spent its version gets exactly one rerun through ship,
   const red = run({ conclusion: 'failure', createdAt: '2026-12-10T11:00:00Z' });
   const w = world({ runs: [red], completions: { 4: { verdict: 'RED', version: '1.0.9', bumped: true, owed: [] } }, commits: [commit] });
   assert.equal(await w.go(), 'RECOVER');
-  assert.deepEqual(w.state.shipped, [{ repo, reruns: 1 }]);
+  assert.deepEqual(w.state.shipped, [{ repo, reruns: 1, expectRecoveryId: 4 }]);
   assert.ok(w.state.book.recovered['4']);
   assert.equal(await w.go(), 'FAILED');
   assert.equal(await w.go(), 'FAILED');
@@ -91,7 +91,7 @@ test('a green run that skipped TestFlight is OWED while the Mac is offline and R
 
   const back = world({ runs: [run()], completions: { 4: owesTestflight }, mac: 'online' });
   assert.equal(await back.go(), 'REDELIVER');
-  assert.deepEqual(back.state.shipped, [{ repo, expectSha: S }]);
+  assert.deepEqual(back.state.shipped, [{ repo, reruns: 0, expectSha: S }]);
   assert.equal(back.state.book.redelivered.from, 4);
 
   // The redelivery (run 5) went out and still owes TestFlight: alert, do not burn another version.
@@ -116,7 +116,7 @@ test('landed changes: quiet window, rate limit, then one dispatch bound to the i
   assert.equal(await world({ runs: [run({ createdAt: '2026-12-10T11:30:00Z' })], completions: done, commits: [commit] }).go(), 'RATE_LIMITED');
   const w = world({ runs: [run()], completions: done, commits: [commit] });
   assert.equal(await w.go(), 'DISPATCH');
-  assert.deepEqual(w.state.shipped, [{ repo, expectSha: S }]);
+  assert.deepEqual(w.state.shipped, [{ repo, reruns: 0, expectSha: S }]);
   assert.equal(w.state.book.dispatched.sha, S);
   // The same commit is never dispatched twice, even if its run is not visible yet.
   assert.equal(await w.go(), 'FAILED');
@@ -151,6 +151,8 @@ test('file receipts round-trip atomically and read empty when absent', () => {
     receipts.write('x', { dispatched: { sha: S } });
     assert.deepEqual(receipts.read('x'), { dispatched: { sha: S } });
     assert.equal(JSON.parse(readFileSync(join(dir, 'x.json'), 'utf8')).dispatched.sha, S);
+    writeFileSync(join(dir, 'x.json'), '{broken');
+    assert.throws(() => receipts.read('x'), SyntaxError);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -195,10 +197,20 @@ test('a receipt stands only for a run that may exist: ship dispatching nothing (
   assert.equal(kept.state.book.dispatched.sha, S, 'a run may be in flight: the receipt stays');
 });
 
+test('a thrown error after transport entry keeps the durable unknown fence', async () => {
+  const w = world({ runs: [run()], completions: { 4: complete }, commits: [commit] });
+  let sends = 0;
+  w.deps.ship = async ({ onRealSending }) => { onRealSending(); sends++; throw new Error('lost after send'); };
+  await assert.rejects(w.go(), /lost after send/);
+  assert.ok(w.state.book.unknown);
+  assert.equal(await w.go(), 'FAILED');
+  assert.equal(sends, 1);
+});
+
 test('a red run that spent its version and aged past the rerun window is never up to date: one new version, then an alert', async () => {
   const aged = run({ conclusion: 'failure', createdAt: '2026-12-01T09:00:00Z' });
   const w = world({ runs: [aged], completions: { 4: { verdict: 'RED', version: '1.0.8', bumped: true, owed: [] } } });
   assert.equal(await w.go(), 'REDELIVER');
-  assert.deepEqual(w.state.shipped, [{ repo, expectSha: S }]);
+  assert.deepEqual(w.state.shipped, [{ repo, reruns: 0, expectSha: S }]);
   assert.equal(w.state.book.redelivered.from, 4);
 });
