@@ -37,7 +37,7 @@ function fixture(responses, fn) {
   }
 }
 function responses({ history = comparison(), pages = [[{ filename: 'src/a.js', status: 'modified' }]] } = {}) {
-  const data = { [`repos/${repo}`]: { id: 2325298 }, [`repos/${repo}/tags?per_page=100`]: [{ name: 'v1.0.0' }], [`repos/${repo}/compare/v1.0.0...${sha}?per_page=100`]: history };
+  const data = { [`repos/${repo}`]: { id: 2325298 }, [`repos/${repo}/tags?per_page=100`]: [{ name: 'v1.0.0' }], [`repos/${repo}/compare/v1.0.0...${sha}?per_page=100&page=1`]: history };
   const expanded = pages.map(files => Array.isArray(files) ? files.map(file => ({ additions: 0, deletions: 0, changes: 0, ...file })) : files);
   const additions = expanded.flat().reduce((n, file) => n + (file?.additions ?? 0), 0);
   const deletions = expanded.flat().reduce((n, file) => n + (file?.deletions ?? 0), 0);
@@ -201,6 +201,94 @@ test('large message bodies are dropped, oversized first lines refuse rather than
   const oversized = 'x'.repeat(3_000_000);
   fixture(responses({ history: { ...comparison(), commits: [entry(body)] } }), () => assert.equal(inspectRemote(repo, app, sha)[0].message, 'feat: code'));
   fixture(responses({ history: { ...comparison(), commits: [entry(oversized)] } }), () => assert.throws(() => inspectRemote(repo, app, sha), /oversized/));
+});
+
+// The injected gh is an in-memory transport: inspectRemote still makes and validates every request.
+function comparisonTransport(count, mutate = () => {}) {
+  const entries = Array.from({ length: count }, (_, i) => ({ ...entry('docs: update'), sha: (i + 1).toString(16).padStart(40, '0') }));
+  if (count) entries[count - 1] = { ...entries[count - 1], sha };
+  const pages = Array.from({ length: Math.max(1, Math.ceil(count / 100)) }, (_, i) => ({
+    ...comparison(), total_commits: count, status: count ? 'ahead' : 'identical',
+    base_commit: { sha: count ? 'b'.repeat(40) : sha }, merge_base_commit: { sha: count ? 'b'.repeat(40) : sha },
+    commits: entries.slice(i * 100, (i + 1) * 100),
+  }));
+  mutate(pages);
+  const calls = [];
+  const gh = args => {
+    calls.push(args[1]);
+    if (args[1] === `repos/${repo}/tags?per_page=100`) return JSON.stringify([{ name: 'v1.0.0' }]);
+    const compare = new RegExp(`^repos/${repo}/compare/v1\\.0\\.0\\.\\.\\.${sha}\\?per_page=100&page=(\\d+)$`).exec(args[1]);
+    if (compare) {
+      const value = pages[Number(compare[1]) - 1];
+      if (!value) throw new Error('missing comparison page');
+      // Model gh's requested projection, including first-line clipping.
+      const projected = structuredClone(value);
+      if (Array.isArray(projected.commits)) for (const commit of projected.commits) {
+        if (typeof commit?.commit?.message === 'string') {
+          const first = commit.commit.message.split('\n')[0];
+          commit.commit.message = { first: [...first].slice(0, 1024).join(''), length: [...first].length };
+        }
+      }
+      return JSON.stringify(projected);
+    }
+    const detail = new RegExp(`^repos/${repo}/commits/([0-9a-f]{40})\\?per_page=100&page=1$`).exec(args[1]);
+    if (detail) return `HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n${JSON.stringify({ sha: detail[1], stats: { total: 0, additions: 0, deletions: 0 }, files: [{ filename: detail[1] === sha ? 'src/head.js' : 'docs/a.md', status: 'modified', additions: 0, deletions: 0, changes: 0 }] })}`;
+    throw new Error(`unexpected endpoint ${args[1]}`);
+  };
+  return { gh, calls };
+}
+
+test('comparison pages include 108 commits and exactly-full terminal pages', () => {
+  for (const count of [100, 108, 200]) {
+    const { gh, calls } = comparisonTransport(count);
+    const commits = inspectRemote(repo, app, sha, gh);
+    assert.equal(commits.length, count);
+    assert.deepEqual(commits.at(-1).files, ['src/head.js']);
+    assert.deepEqual(calls.filter(path => path.includes('/compare/')).map(path => Number(new URL(`https://api.github.com/${path}`).searchParams.get('page'))), Array.from({ length: Math.ceil(count / 100) }, (_, i) => i + 1));
+  }
+});
+
+test('real gh projection across comparison pages preserves every commit', () => {
+  const entries = Array.from({ length: 108 }, (_, i) => ({ ...entry(), sha: i === 107 ? sha : (i + 1).toString(16).padStart(40, '0') }));
+  const data = responses({ history: { ...comparison(), total_commits: 108, commits: entries.slice(0, 100) } });
+  data[`repos/${repo}/compare/v1.0.0...${sha}?per_page=100&page=2`] = { ...comparison(), total_commits: 108, commits: entries.slice(100) };
+  for (const commit of entries) data[`repos/${repo}/commits/${commit.sha}?per_page=100&page=1`] = { body: { sha: commit.sha, stats: { total: 0, additions: 0, deletions: 0 }, files: [] } };
+  fixture(data, () => assert.equal(inspectRemote(repo, app, sha).length, 108));
+});
+
+test('comparison page evidence fails closed before any automatic ship', async () => {
+  const corruptions = [
+    pages => { pages.pop(); },
+    pages => { pages[0].commits.pop(); },
+    pages => { pages[1].commits.pop(); },
+    pages => { pages[1].commits[0] = pages[0].commits[0]; },
+    pages => { pages[1].commits[7].sha = 'c'.repeat(40); },
+    pages => { pages[1].commits[0].sha = 'invalid'; },
+    pages => { pages[1].commits[0].sha = 'b'.repeat(40); },
+    pages => { pages[1].status = 'identical'; },
+    pages => { pages[1].total_commits = 109; },
+    pages => { pages[1].base_commit.sha = 'c'.repeat(40); },
+    pages => { pages[1].merge_base_commit.sha = 'c'.repeat(40); },
+    pages => { pages[1].commits = null; },
+    pages => { pages[0].base_commit.sha = sha; pages[0].merge_base_commit.sha = sha; },
+  ];
+  for (const corrupt of corruptions) {
+    const { gh } = comparisonTransport(108, corrupt);
+    let ships = 0;
+    const deps = { listRuns: async () => [], mainSha: async () => sha, inspect: async () => inspectRemote(repo, app, sha, gh), receipts: { read: () => ({}), write: () => {} }, lock: (_, f) => f(), ship: async () => { ships++; }, now: () => Date.parse('2026-12-10T12:00:00Z'), log: () => {} };
+    await assert.rejects(reconcile(repo, app, deps));
+    assert.equal(ships, 0);
+  }
+});
+
+test('multipage inspection retains eligibility and duplicate-dispatch fence', async () => {
+  for (const [book, expected] of [[{}, 'DISPATCH'], [{ dispatched: { sha } }, 'FAILED']]) {
+    const { gh } = comparisonTransport(108);
+    let ships = 0;
+    const deps = { listRuns: async () => [], mainSha: async () => sha, inspect: async () => inspectRemote(repo, app, sha, gh), receipts: { read: () => book, write: () => {} }, lock: (_, f) => f(), ship: async options => { ships++; assert.equal(options.expectSha, sha); return { verdict: 'COMPLETE' }; }, now: () => Date.parse('2026-12-10T12:00:00Z'), log: () => {} };
+    assert.equal(await reconcile(repo, app, deps), expected);
+    assert.equal(ships, expected === 'DISPATCH' ? 1 : 0);
+  }
 });
 
 test('actual inspection drives docs, release, source and duplicate decisions without real dispatch', async () => {

@@ -205,20 +205,33 @@ export function inspectRemote(repo, app, sha, gh = realGh) {
   });
   let comparison;
   for (const tag of releases) {
-    const found = apiJson(`repos/${repo}/compare/${encodeURIComponent(tag.name)}...${sha}?per_page=100`, '{status,total_commits,base_commit: {sha: .base_commit.sha},merge_base_commit: {sha: .merge_base_commit.sha},commits: (if (.commits | type) == "array" then [.commits[] | {sha,commit: {message: (if (.commit.message | type) == "string" then ((.commit.message | split("\\n")[0]) as $line | {first: $line[0:1024], length: ($line | length)}) else null end),committer: {date: .commit.committer.date}}}] else .commits end)}', gh);
+    const path = `repos/${repo}/compare/${encodeURIComponent(tag.name)}...${sha}?per_page=100`;
+    const projection = '{status,total_commits,base_commit: {sha: .base_commit.sha},merge_base_commit: {sha: .merge_base_commit.sha},commits: (if (.commits | type) == "array" then [.commits[] | {sha,commit: {message: (if (.commit.message | type) == "string" then ((.commit.message | split("\\n")[0]) as $line | {first: $line[0:1024], length: ($line | length)}) else null end),committer: {date: .commit.committer.date}}}] else .commits end)}';
+    const found = apiJson(`${path}&page=1`, projection, gh);
     if (!found || !['ahead', 'identical', 'behind', 'diverged'].includes(found.status) || !shaPattern.test(found.base_commit?.sha ?? '') || !shaPattern.test(found.merge_base_commit?.sha ?? '')) throw new Error(`${repo}: malformed comparison`);
     if (['ahead', 'identical'].includes(found.status)) {
-      if (found.base_commit.sha !== found.merge_base_commit.sha || (found.status === 'identical' && found.base_commit.sha !== sha)) throw new Error(`${repo}: inconsistent comparison identity`);
-      comparison = found; break;
+      if (found.base_commit.sha !== found.merge_base_commit.sha || (found.status === 'identical' ? found.base_commit.sha !== sha : found.base_commit.sha === sha)) throw new Error(`${repo}: inconsistent comparison identity`);
+      if (!Number.isSafeInteger(found.total_commits) || found.total_commits < 0 || (found.status === 'identical') !== (found.total_commits === 0)) throw new Error(`${repo}: incomplete history`);
+      const commits = [];
+      for (let page = 1; ; page++) {
+        const part = page === 1 ? found : apiJson(`${path}&page=${page}`, projection, gh);
+        if (!part || part.status !== found.status || part.total_commits !== found.total_commits || part.base_commit?.sha !== found.base_commit.sha || part.merge_base_commit?.sha !== found.merge_base_commit.sha || !Array.isArray(part.commits) || part.commits.length !== Math.min(100, found.total_commits - commits.length)) throw new Error(`${repo}: incomplete or inconsistent history`);
+        commits.push(...part.commits);
+        if (commits.length === found.total_commits) break;
+      }
+      comparison = { ...found, commits }; break;
     }
   }
   if (!comparison) throw new Error(`${repo}: no release tag reachable from ${short(sha)} in the newest 100 tags`);
-  if (!Number.isSafeInteger(comparison.total_commits) || comparison.total_commits < 0 || !Array.isArray(comparison.commits) || comparison.total_commits !== comparison.commits.length || (comparison.status === 'identical') !== (comparison.total_commits === 0) || (comparison.total_commits > 0 && !comparison.commits.some(commit => commit?.sha === sha))) throw new Error(`${repo}: incomplete history`);
+  if (comparison.total_commits > 0 && !comparison.commits.some(commit => commit?.sha === sha)) throw new Error(`${repo}: incomplete history`);
   const seen = new Set();
-  return comparison.commits.map(commit => {
+  for (const commit of comparison.commits) {
     const message = commit?.commit?.message;
-    if (!shaPattern.test(commit?.sha ?? '') || seen.has(commit.sha) || typeof message?.first !== 'string' || !Number.isSafeInteger(message.length) || message.length < 1 || message.length > 1024 || [...message.first].length !== message.length || !githubDate(commit.commit?.committer?.date)) throw new Error(`${repo}: malformed or oversized commit history`);
+    if (!shaPattern.test(commit?.sha ?? '') || seen.has(commit.sha) || commit.sha === comparison.base_commit.sha || typeof message?.first !== 'string' || !Number.isSafeInteger(message.length) || message.length < 1 || message.length > 1024 || [...message.first].length !== message.length || !githubDate(commit.commit?.committer?.date)) throw new Error(`${repo}: malformed or oversized commit history`);
     seen.add(commit.sha);
+  }
+  return comparison.commits.map(commit => {
+    const message = commit.commit.message;
     const files = [], names = new Set(), totals = { additions: 0, deletions: 0 };
     let stats, repoId, lastPage;
     // GitHub paginates commit files, up to 3,000. A continuation beyond page 30 is refused.
