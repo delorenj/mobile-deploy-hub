@@ -206,16 +206,16 @@ export function inspectRemote(repo, app, sha, gh = realGh) {
   let comparison;
   for (const tag of releases) {
     const path = `repos/${repo}/compare/${encodeURIComponent(tag.name)}...${sha}?per_page=100`;
-    const projection = '{status,total_commits,base_commit: {sha: .base_commit.sha},merge_base_commit: {sha: .merge_base_commit.sha},commits: (if (.commits | type) == "array" then [.commits[] | {sha,commit: {message: (if (.commit.message | type) == "string" then ((.commit.message | split("\\n")[0]) as $line | {first: $line[0:1024], length: ($line | length)}) else null end),committer: {date: .commit.committer.date}}}] else .commits end)}';
+    const projection = '{status,ahead_by,behind_by,total_commits,base_commit: {sha: .base_commit.sha},merge_base_commit: {sha: .merge_base_commit.sha},commits: (if (.commits | type) == "array" then [.commits[] | {sha,commit: {message: (if (.commit.message | type) == "string" then ((.commit.message | split("\\n")[0]) as $line | {first: $line[0:1024], length: ($line | length)}) else null end),committer: {date: .commit.committer.date}}}] else .commits end)}';
     const found = apiJson(`${path}&page=1`, projection, gh);
     if (!found || !['ahead', 'identical', 'behind', 'diverged'].includes(found.status) || !shaPattern.test(found.base_commit?.sha ?? '') || !shaPattern.test(found.merge_base_commit?.sha ?? '')) throw new Error(`${repo}: malformed comparison`);
+    if (![found.ahead_by, found.behind_by, found.total_commits].every(n => Number.isSafeInteger(n) && n >= 0) || found.total_commits !== found.ahead_by || (found.status === 'ahead' && !(found.ahead_by > 0 && found.behind_by === 0)) || (found.status === 'identical' && !(found.ahead_by === 0 && found.behind_by === 0)) || (found.status === 'behind' && !(found.ahead_by === 0 && found.behind_by > 0)) || (found.status === 'diverged' && !(found.ahead_by > 0 && found.behind_by > 0))) throw new Error(`${repo}: inconsistent comparison counts`);
     if (['ahead', 'identical'].includes(found.status)) {
       if (found.base_commit.sha !== found.merge_base_commit.sha || (found.status === 'identical' ? found.base_commit.sha !== sha : found.base_commit.sha === sha)) throw new Error(`${repo}: inconsistent comparison identity`);
-      if (!Number.isSafeInteger(found.total_commits) || found.total_commits < 0 || (found.status === 'identical') !== (found.total_commits === 0)) throw new Error(`${repo}: incomplete history`);
       const commits = [];
       for (let page = 1; ; page++) {
         const part = page === 1 ? found : apiJson(`${path}&page=${page}`, projection, gh);
-        if (!part || part.status !== found.status || part.total_commits !== found.total_commits || part.base_commit?.sha !== found.base_commit.sha || part.merge_base_commit?.sha !== found.merge_base_commit.sha || !Array.isArray(part.commits) || part.commits.length !== Math.min(100, found.total_commits - commits.length)) throw new Error(`${repo}: incomplete or inconsistent history`);
+        if (!part || part.status !== found.status || part.ahead_by !== found.ahead_by || part.behind_by !== found.behind_by || part.total_commits !== found.total_commits || part.base_commit?.sha !== found.base_commit.sha || part.merge_base_commit?.sha !== found.merge_base_commit.sha || !Array.isArray(part.commits) || part.commits.length !== Math.min(100, found.total_commits - commits.length)) throw new Error(`${repo}: incomplete or inconsistent history`);
         commits.push(...part.commits);
         if (commits.length === found.total_commits) break;
       }

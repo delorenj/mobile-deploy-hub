@@ -10,7 +10,7 @@ const repo = 'example/app', sha = 'a'.repeat(40), commitSha = sha;
 const app = { slug: 'app', auto_ship: { enabled: true, quiet_minutes: 20, min_interval_minutes: 60 } };
 const date = '2026-12-10T10:00:00Z';
 const entry = (message = 'feat: code') => ({ sha: commitSha, commit: { message, committer: { date } } });
-const comparison = () => ({ status: 'ahead', total_commits: 1, base_commit: { sha: 'b'.repeat(40) }, merge_base_commit: { sha: 'b'.repeat(40) }, commits: [entry()] });
+const comparison = () => ({ status: 'ahead', ahead_by: 1, behind_by: 0, total_commits: 1, base_commit: { sha: 'b'.repeat(40) }, merge_base_commit: { sha: 'b'.repeat(40) }, commits: [entry()] });
 
 // The subprocess is a fixture, not a GitHub client. It applies the exact requested --jq before emitting stdout.
 function fixture(responses, fn) {
@@ -183,7 +183,7 @@ test('HTTP continuation, stable stats and per-file totals prove file evidence', 
 });
 
 test('identical comparisons prove requested identity and invalid dates fail closed', () => {
-  const same = { status: 'identical', total_commits: 0, commits: [], base_commit: { sha }, merge_base_commit: { sha } };
+  const same = { status: 'identical', ahead_by: 0, behind_by: 0, total_commits: 0, commits: [], base_commit: { sha }, merge_base_commit: { sha } };
   fixture(responses({ history: same }), () => assert.deepEqual(inspectRemote(repo, app, sha), []));
   for (const history of [
     { ...same, base_commit: { sha: 'b'.repeat(40) }, merge_base_commit: { sha: 'b'.repeat(40) } },
@@ -208,7 +208,7 @@ function comparisonTransport(count, mutate = () => {}) {
   const entries = Array.from({ length: count }, (_, i) => ({ ...entry('docs: update'), sha: (i + 1).toString(16).padStart(40, '0') }));
   if (count) entries[count - 1] = { ...entries[count - 1], sha };
   const pages = Array.from({ length: Math.max(1, Math.ceil(count / 100)) }, (_, i) => ({
-    ...comparison(), total_commits: count, status: count ? 'ahead' : 'identical',
+    ...comparison(), ahead_by: count, total_commits: count, status: count ? 'ahead' : 'identical',
     base_commit: { sha: count ? 'b'.repeat(40) : sha }, merge_base_commit: { sha: count ? 'b'.repeat(40) : sha },
     commits: entries.slice(i * 100, (i + 1) * 100),
   }));
@@ -250,10 +250,67 @@ test('comparison pages include 108 commits and exactly-full terminal pages', () 
 
 test('real gh projection across comparison pages preserves every commit', () => {
   const entries = Array.from({ length: 108 }, (_, i) => ({ ...entry(), sha: i === 107 ? sha : (i + 1).toString(16).padStart(40, '0') }));
-  const data = responses({ history: { ...comparison(), total_commits: 108, commits: entries.slice(0, 100) } });
-  data[`repos/${repo}/compare/v1.0.0...${sha}?per_page=100&page=2`] = { ...comparison(), total_commits: 108, commits: entries.slice(100) };
+  const data = responses({ history: { ...comparison(), ahead_by: 108, total_commits: 108, commits: entries.slice(0, 100) } });
+  data[`repos/${repo}/compare/v1.0.0...${sha}?per_page=100&page=2`] = { ...comparison(), ahead_by: 108, total_commits: 108, commits: entries.slice(100) };
   for (const commit of entries) data[`repos/${repo}/commits/${commit.sha}?per_page=100&page=1`] = { body: { sha: commit.sha, stats: { total: 0, additions: 0, deletions: 0 }, files: [] } };
   fixture(data, () => assert.equal(inspectRemote(repo, app, sha).length, 108));
+});
+
+test('projected comparison counts refuse contradictions before eligibility or ship', async () => {
+  const entries = Array.from({ length: 108 }, (_, i) => ({ ...entry(), sha: i === 107 ? sha : (i + 1).toString(16).padStart(40, '0') }));
+  const first = `repos/${repo}/compare/v1.0.0...${sha}?per_page=100&page=1`;
+  const second = `repos/${repo}/compare/v1.0.0...${sha}?per_page=100&page=2`;
+  const good = () => ({
+    ...responses({ history: { ...comparison(), ahead_by: 108, total_commits: 108, commits: entries.slice(0, 100) } }),
+    [second]: { ...comparison(), ahead_by: 108, total_commits: 108, commits: entries.slice(100) },
+  });
+  const corruptions = [
+    data => { data[first].ahead_by = 109; data[second].ahead_by = 109; },
+    data => { data[second].ahead_by = 109; },
+    data => { data[first].behind_by = 1; data[second].behind_by = 1; },
+    data => { data[second].behind_by = 1; },
+    ...['ahead_by', 'behind_by', 'total_commits'].flatMap(field => [
+      data => { delete data[first][field]; },
+      data => { data[first][field] = '0'; },
+      data => { data[first][field] = -1; },
+      data => { data[first][field] = 0.5; },
+      data => { data[first][field] = Number.MAX_SAFE_INTEGER + 1; },
+      data => { delete data[second][field]; },
+    ]),
+    data => { data[first].status = 'identical'; },
+    data => { data[first].status = 'behind'; },
+    data => { data[first].status = 'diverged'; },
+  ];
+  for (const corrupt of corruptions) {
+    const data = good();
+    corrupt(data);
+    let ships = 0, details = 0;
+    await fixture(data, async () => {
+      const deps = { listRuns: async () => [], mainSha: async () => sha, inspect: async () => inspectRemote(repo, app, sha, args => { if (args[1].includes('/commits/')) details++; return realGh(args); }), receipts: { read: () => ({}), write: () => {} }, lock: (_, f) => f(), ship: async () => { ships++; }, now: () => Date.parse('2026-12-10T12:00:00Z'), log: () => {} };
+      await assert.rejects(reconcile(repo, app, deps), /comparison counts|inconsistent history/);
+    });
+    assert.equal(ships, 0);
+    assert.equal(details, 0);
+  }
+});
+
+test('valid behind and diverged newer tags are skipped; contradictory metadata refuses fallback', () => {
+  const data = responses();
+  data[`repos/${repo}/tags?per_page=100`] = [{ name: 'v1.0.0' }, { name: 'v2.0.0' }, { name: 'v3.0.0' }];
+  const behind = `repos/${repo}/compare/v3.0.0...${sha}?per_page=100&page=1`;
+  const diverged = `repos/${repo}/compare/v2.0.0...${sha}?per_page=100&page=1`;
+  data[behind] = { ...comparison(), status: 'behind', ahead_by: 0, behind_by: 2, total_commits: 0, commits: [] };
+  data[diverged] = { ...comparison(), status: 'diverged', ahead_by: 1, behind_by: 2, total_commits: 1 };
+  fixture(data, () => assert.equal(inspectRemote(repo, app, sha).length, 1));
+  for (const [key, field, value] of [[behind, 'behind_by', 0], [behind, 'ahead_by', 1], [diverged, 'behind_by', 0], [diverged, 'ahead_by', 0], [diverged, 'total_commits', 0]]) {
+    const bad = structuredClone(data);
+    bad[key][field] = value;
+    fixture(bad, () => assert.throws(() => inspectRemote(repo, app, sha), /inconsistent comparison counts/));
+  }
+  const identical = { status: 'identical', ahead_by: 0, behind_by: 0, total_commits: 0, commits: [], base_commit: { sha }, merge_base_commit: { sha } };
+  for (const change of [{ behind_by: 1 }, { ahead_by: 1, total_commits: 1 }, { total_commits: 1 }]) {
+    fixture(responses({ history: { ...identical, ...change } }), () => assert.throws(() => inspectRemote(repo, app, sha), /inconsistent comparison counts/));
+  }
 });
 
 test('comparison page evidence fails closed before any automatic ship', async () => {
