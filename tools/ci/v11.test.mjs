@@ -637,7 +637,7 @@ test('the front door: no iPad proof ledger, --metered passes through, and the tr
   assert.throws(() => parseArguments(['train', '--repo', 'delorenj/gruvato']), /drop --repo/);
 });
 
-const completionReaderFixture = (_gh, repo, id) => ({ schema: 1, repo, run: { id: String(id), attempt: 1 }, verdict: 'COMPLETE', dry_run: true, bumped: true, summary: 'verified', required: [], targets: [], owed: [], failure: null });
+const completionReaderFixture = (_gh, repo, id) => ({ schema: 1, repo, run: { id: String(id), attempt: 1 }, verdict: 'COMPLETE', platform: 'both', dry_run: true, bumped: true, summary: 'verified', required: [], targets: [], owed: [], failure: null });
 
 test('a red last real run earns an offer of the rerun, never a refusal; an offline Mac and an away S26 earn notes', async () => {
   const { gh, calls } = fakeGh({ red: true });

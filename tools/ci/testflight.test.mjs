@@ -287,7 +287,8 @@ test('only the gate reads inputs.testflight; every downstream job reads the gate
   const code = workflow.split('\n').filter(line => !/^\s*#/.test(line)).join('\n');
   const jobs = code.slice(code.indexOf('\njobs:\n')).split(/\n {2}(?=[\w-]+:\n)/).slice(1);
   const byName = Object.fromEntries(jobs.map(body => [body.split(':')[0], body]));
-  assert.equal((code.match(/\$\{\{ inputs\.testflight \}\}/g) ?? []).length, 1, 'the caller opt-in reaches only the gate');
+  assert.equal((code.match(/\$\{\{ inputs\.testflight \}\}/g) ?? []).length, 2, 'the opt-in reaches gate and its authenticated context marker only');
+  assert.match(byName.gate, /name: 'HUB-CONTEXT-1:.*\$\{\{ inputs\.testflight \}\}/);
   for (const name of ['preflight-ios', 'plan', 'ios-export', 'ios', 'announce']) assert.match(byName[name], /\n {10}testflight: \$\{\{ needs\.gate\.outputs\.testflight \}\}\n/, name);
   assert.match(byName.gate, /\n {10}testflight: \$\{\{ inputs\.testflight \}\}\n/, 'the gate receives the caller opt-in');
   assert.match(byName.gate, /\n {6}testflight: \$\{\{ steps\.hub\.outputs\.testflight \}\}\n {6}store_preflight: \$\{\{ steps\.hub\.outputs\.store_preflight \}\}\n/);

@@ -336,13 +336,13 @@ export function remoteTag(name, run = git) {
 
 // Workflow success alone is not proof when the release enables required targets. Derive
 // the expected set independently of completion-out, from policy and the dispatched manifest.
-export function validateReleaseCompletion(proof, { policy, repo, manifest, run }) {
+export function validateReleaseCompletion(proof, { policy, repo, manifest, run, allowEmpty = false }) {
   const fail = why => { throw new Error(`release completion-out: ${why}`); };
   const app = policy.apps[repo];
   if (!app || manifest?.project?.slug !== app.slug || app.lanes.some(lane => !manifest[lane])) fail('manifest does not match the policy app');
   const required = requiredTargets(policy, app, { store: Boolean(manifest.ios?.store) });
   const expected = Object.entries(required).filter(([, owes]) => owes).map(([name]) => ({ android: 'S26', ios: 'iPad', testflight: 'TestFlight' }[name]));
-  if (expected.length === 0) fail('strict completion selected no targets');
+  if (expected.length === 0 && !allowEmpty) fail('strict completion selected no targets');
   if (!proof || proof.schema !== 1 || proof.verdict !== 'COMPLETE') fail('a schema 1 COMPLETE verdict is required');
   if (proof.repo !== repo || proof.slug !== app.slug) fail('wrong repository or slug');
   if (!run?.databaseId || String(proof.run?.id) !== String(run.databaseId)) fail('wrong run');
@@ -352,6 +352,8 @@ export function validateReleaseCompletion(proof, { policy, repo, manifest, run }
   if (!/^\d+\.\d+\.\d+$/.test(proof.version ?? '')) fail('missing planned version');
   if ((required.android && !['both', 'android'].includes(proof.platform)) || ((required.ios || required.testflight) && (!['both', 'ios'].includes(proof.platform) || proof.ios_lane !== 'run'))) fail('a required lane was excluded or skipped');
   if (!Array.isArray(proof.required) || !Array.isArray(proof.targets)) fail('missing required targets');
+  const platform = { S26: 'android', iPad: 'ios', TestFlight: 'testflight' };
+  if (proof.required.length !== expected.length || proof.targets.length !== expected.length || new Set(proof.required).size !== expected.length || new Set(proof.targets.map(target => target?.target)).size !== expected.length || proof.targets.some(target => !expected.includes(target?.target) || target.platform !== platform[target.target])) fail('required target set differs from policy');
   for (const name of expected) {
     const targets = proof.targets.filter(target => target?.target === name);
     const platform = { S26: 'android', iPad: 'ios', TestFlight: 'testflight' }[name];
@@ -377,8 +379,7 @@ export async function releaseDryRun({ policy, repo, hubRef }, {
     const manifest = parseManifest(gh(['api', '-H', 'Accept: application/vnd.github.raw', `repos/${repo}/contents/${policy.callers.manifest}?ref=${run.headSha}`]));
     const proof = completionReader(gh, repo, run.databaseId, scratch);
     if (!proof) throw new Error('release completion-out: authenticated evidence unavailable');
-    if (strictCompletion(policy)) validateReleaseCompletion(proof, { policy, repo, manifest, run });
-    else if (proof.schema !== 1 || proof.verdict !== 'COMPLETE' || proof.repo !== repo || String(proof.run?.id) !== String(run.databaseId) || proof.commit !== run.headSha || proof.dry_run !== true || proof.bumped !== false) throw new Error('release completion-out: invalid dry-run evidence');
+    validateReleaseCompletion(proof, { policy, repo, manifest, run, allowEmpty: !strictCompletion(policy) });
     log(`RELEASE_COMPLETION ${repo} run ${run.databaseId}: required targets checked`);
     return result;
   } catch (error) {

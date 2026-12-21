@@ -7,6 +7,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { completionOf, testflightDelivery, testflightOf } from './lib/completion.mjs';
+import { validateCompletionContext, validateExternalContent } from './external-content.mjs';
 import { deploymentEvent } from './lib/announce.mjs';
 import { loadDevices } from './lib/devices.mjs';
 import { parseConfig } from './lib/config.mjs';
@@ -264,6 +265,8 @@ test('announce writes completion-out: a real store run with TestFlight assigned 
     const c = await f.completion();
     assert.deepEqual([c.verdict, c.version, c.bumped, c.commit, c.run.id], ['COMPLETE', '0.3.20', true, 'b'.repeat(40), '41500000000']);
     assert.deepEqual(c.targets.map(t => [t.target, t.status]), [['S26', 'installed'], ['iPad', 'pending'], ['TestFlight', 'assigned']]);
+    validateExternalContent(c, 'announce');
+    validateCompletionContext(c, { expected: ['S26', 'iPad', 'TestFlight'], platform: 'both', dry_run: false, ios_lane: 'run', strict: true });
   } finally { await f.cleanup(); }
 });
 
@@ -285,6 +288,8 @@ test('announce derives strict targets even when the gate selected none or the la
       assert.equal(c.verdict, iosLane === 'run' ? 'COMPLETE' : 'INCOMPLETE');
       assert.equal(c.targets.length, 3);
       assert.equal(c.bumped, false);
+      validateExternalContent(c, 'announce');
+      validateCompletionContext(c, { expected: ['S26', 'iPad', 'TestFlight'], platform: 'both', dry_run: true, ios_lane: iosLane, strict: true });
     } finally { await f.cleanup(); }
   }
 });
@@ -309,6 +314,8 @@ test('announce writes completion-out red for 0.3.19\'s shape, and rewrites it re
     assert.deepEqual(event.data.deliveries.map(d => [d.device, d.status]), [['S26', 'pending'], ['iPad', 'pending'], ['TestFlight', 'failed']]);
     const c = await f.completion();
     assert.equal(c.verdict, 'RED');
+    validateExternalContent(c, 'announce');
+    validateCompletionContext(c, { expected: ['S26', 'iPad', 'TestFlight'], platform: 'both', dry_run: false, ios_lane: 'run', strict: true });
     assert.deepEqual(c.owed.map(o => o.command), ['gh run rerun 41500000000 --repo delorenj/tower-of-lost-things --failed']);
   } finally { await f.cleanup(); }
   const g = await announceFixture({ receipts: [gateReceipt, planReceipt('0.3.20', 25), { lane: 'android', outcome: 'success', delivery: { status: 'installed', verified: true, build: '25' } }, { lane: 'ios', outcome: 'success', delivery: { status: 'installed', verified: true, build: '25' }, store: { status: 'assigned', build: '25' } }], needs: allGreen, latest: latestFor('0.3.20', 25, { android: 'installed', ios: 'installed' }) });

@@ -11,7 +11,7 @@ import { isEntry } from './lib/entry.mjs';
 import { deriveExternalExpected, externalTicket } from './external-handoff.mjs';
 import { consumeReceipts } from './workflow-handoff.mjs';
 import { consumeBinary } from './binary-handoff.mjs';
-import { validateExternalContent } from './external-content.mjs';
+import { validateCompletionContext, validateExternalContent } from './external-content.mjs';
 
 const fail = why => { throw Error(`external reader: ${why}`); };
 const names = { announce: 'completion.json', 'play-listing': 'hub-receipt-play-listing.json', 'play-readback': 'hub-receipt-play-readback.json' };
@@ -41,7 +41,7 @@ export async function classifyRun({ repo, run, getJson, getText }) {
 
 export async function readEvidence({ repo, run, attempt, job, getJson, getText, store, directory }) {
   if (!names[job] || !Number.isSafeInteger(attempt) || attempt < 1) fail('invalid evidence request');
-  const expected = await deriveExternalExpected({ repo, run: String(run), attempt, job, getJson, getText });
+  const expected = await deriveExternalExpected({ repo, run: String(run), attempt, job, getJson, getText, includeCompletion: job === 'announce' });
   const ticket = await externalTicket({ repo, run: String(run), attempt, job, expected, getJson });
   let playPackage;
   if (job !== 'announce') {
@@ -66,6 +66,7 @@ export async function readEvidence({ repo, run, attempt, job, getJson, getText, 
           (id.version === 'preplan-failure' ? receipt.verdict !== 'RED' : receipt.version !== id.version || receipt.commit !== id.build_sha)) fail('completion identity mismatch');
     } else if (receipt.lane !== id.lane || receipt.repo !== id.repo || String(receipt.run_id) !== id.run || Number(receipt.run_attempt) !== id.attempt || receipt.dispatch_sha !== id.dispatch_sha || receipt.hub_ref !== id.hub_ref || receipt.policy !== id.policy_sha256 || !['success', 'failure'].includes(receipt.outcome)) fail('receipt identity mismatch');
     validateExternalContent(receipt, job);
+    if (job === 'announce') validateCompletionContext(receipt, expected.completionContext);
     if (job !== 'announce' && receipt.outcome === 'success' && (job === 'play-listing' ? receipt.play_listing.package : receipt.play.package) !== playPackage) fail('Play package does not match pinned policy');
     const entry = files.find(f => f.name === 'binary-handoff.json');
     if (job === 'play-readback' && receipt.outcome === 'success') {

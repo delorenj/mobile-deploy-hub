@@ -610,7 +610,7 @@ test('the reusable workflow is hardened: no hosted runners, no shell interpolati
   assert.match(workflow, /^on:\n {2}workflow_call:/m);
   assert.doesNotMatch(workflow, /ubuntu-|macos-|windows-/, 'private repos must not use billed hosted runners');
   const runLines = [...workflow.matchAll(/^\s*run:\s*(.+)$/gm)].map(m => m[1]);
-  assert.equal(runLines.length, 48);
+  assert.equal(runLines.length, 49);
   assert.ok(runLines.every(line => line === "':'"), 'metadata steps are fixed no-ops, never interpolated shell');
   assert.doesNotMatch(workflow, /github\.job|pull_request_target|secrets\./);
   assert.doesNotMatch(workflow, /client_payload|repository_dispatch/);

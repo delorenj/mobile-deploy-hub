@@ -11,6 +11,7 @@ import { markerChunks } from './external-handoff.mjs';
 import { runReader, classifyRun } from './external-reader.mjs';
 import { externalEvidence, readCompletion } from '../deploy.mjs';
 import { completionOf } from './lib/completion.mjs';
+import { validateExternalContent, validateCompletionContext } from './external-content.mjs';
 import { publishReceipts } from './workflow-handoff.mjs';
 import { fetchExternal } from '../read-external.mjs';
 import { EventEmitter } from 'node:events';
@@ -19,15 +20,19 @@ import { loadPolicy } from './lib/policy.mjs';
 hermetic();
 const hash = x => createHash('sha256').update(x).digest('hex');
 const repo = 'owner/app', run = '123', dispatch = 'a'.repeat(40), build = 'b'.repeat(40), hub = 'c'.repeat(40), workflowSha = 'd'.repeat(40);
-async function fixture(t, job = 'announce') {
+async function fixture(t, job = 'announce', hasStore = false) {
   const root = await mkdtemp(join(tmpdir(), 'reader-')); t.after(() => rm(root, { recursive: true, force: true }));
-  const caller = 'accepted caller', policy = JSON.stringify({ callers: { workflow: '.github/workflows/deploy.yml', accept: [callerHash(caller)] }, apps: { [repo]: { android: { package: 'io.example.app' } } } });
-  const workflow = 'jobs:\n  x:\n    steps:\n      - uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.3\n      - name: ${{ steps.hub.outputs.evidence_01 }}\n';
+  const caller = 'accepted caller', policyObject = structuredClone(loadPolicy().policy);
+  policyObject.callers.accept = [callerHash(caller)];
+  policyObject.apps[repo] = { slug: 'example-app', lanes: hasStore ? ['android', 'ios'] : ['android'], android: { package: 'io.example.app', signer_sha256: 'a'.repeat(64) }, ...(hasStore ? { ios: { bundle: 'io.example.app' } } : {}) };
+  const policy = JSON.stringify(policyObject);
+  const manifest = JSON.stringify({ schema: 2, project: { slug: 'example-app', name: 'Example App' }, version: { read: 'true', bump: 'true' }, android: { package: 'io.example.app', signer_sha256: 'a'.repeat(64), export: 'true', artifact: 'a.apk' }, ...(hasStore ? { ios: { bundle: 'io.example.app', device: 'true', device_artifact: 'a.ipa', store: { bundle: 'io.example.app', build: 'true', artifact: 'store.ipa', upload: 'true', assign: 'true', signer_sha1: 'A'.repeat(40) } } } : {}) });
+  const workflow = 'jobs:\n  x:\n    steps:\n      - uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.3\n      - name: ${{ steps.hub.outputs.evidence_01 }}\n      - name: HUB-CONTEXT-1:${{ inputs.platform }}:${{ inputs.dry_run }}:${{ inputs.testflight }}:${{ inputs.android_channel }}:${{ steps.hub.outputs.ios_lane }}\n';
   const id = { repo, run, attempt: 1, handoff: job === 'announce' ? 'completion-out' : job, dispatch_sha: dispatch, build_sha: job === 'announce' ? build : dispatch, hub_ref: 'v1.2.3', hub_sha: hub, policy_sha256: hash(policy), lane: job, version: job === 'announce' ? '1.2.3' : 'nonbuild' };
   const input = join(root, 'input'); await mkdir(input);
   const files = new Map(), store = { async create(k, v) { files.set(k, Buffer.from(v)); }, async read(k) { if (!files.has(k)) throw Error('missing'); return files.get(k); } };
   let receipt;
-  if (job === 'announce') receipt = completionOf({ policy: loadPolicy().policy, repo, run: { id: run, attempt: 1 }, version: id.version, commit: build });
+  if (job === 'announce') receipt = completionOf({ policy: policyObject, repo, run: { id: run, attempt: 1 }, version: id.version, commit: build, store: hasStore, dryRun: hasStore, testflight: hasStore ? { status: 'checked', reason: 'dry run' } : null });
   else receipt = { schema: 1, repo, run_id: run, run_attempt: 1, dispatch_sha: dispatch, hub_ref: id.hub_ref, policy: id.policy_sha256, lane: job, outcome: 'success', ...(job === 'play-listing' ? { play_listing: { package: 'io.example.app', locale: 'en-US', committed: false, changed: false, edit: 'E1', images: {}, text: [], verified: null } } : { play: { package: 'io.example.app', versionCode: 4, committed: false, edit_deleted: true, edit: 'E1' }, bundle: { sha256: 'a'.repeat(64) } }) };
   let bytes;
   if (job === 'play-readback') { bytes = Buffer.alloc(17 * 1024 * 1024 + 1, 42); receipt.universal_apk = { name: 'app-universal.apk', bytes: bytes.length, sha256: hash(bytes), package: 'io.example.app', versionCode: 4 }; await writeFile(join(input, receipt.universal_apk.name), bytes); }
@@ -38,10 +43,41 @@ async function fixture(t, job = 'announce') {
   const planId = { ...id, handoff: 'plan-out', lane: 'plan', build_sha: build, version: '1.2.3' };
   const plan = { ...producer, id: 1, name: 'deploy / plan', steps: steps(markerChunks({ identity: planId, sha256: 'e'.repeat(64) })) };
   const info = { id: 123, run_attempt: 1, repository: { full_name: repo }, event: 'workflow_dispatch', path: '.github/workflows/deploy.yml', head_sha: dispatch, status: 'completed', referenced_workflows: [{ path: 'delorenj/mobile-deploy-hub/.github/workflows/mobile-deploy.yml@v1', sha: workflowSha }] };
-  const getJson = async path => path.includes('/commits/') ? { sha: hub } : path.includes('/jobs?') ? { total_count: 2, jobs: [plan, producer] } : info;
-  const getText = async path => path.includes('mobile-deploy.yml?') ? workflow : path.includes('policy.json?') ? policy : caller;
+  const gate = { ...producer, id: 3, name: 'deploy / gate', steps: [{ name: `HUB-CONTEXT-1:both:${hasStore}:false:device:run`, status: 'completed', conclusion: 'success' }] };
+  const getJson = async path => path.includes('/commits/') ? { sha: hub } : path.includes('/jobs?') ? { total_count: 3, jobs: [gate, plan, producer] } : info;
+  const getText = async path => path.includes('mobile-deploy.yml?') ? workflow : path.includes('policy.json?') ? policy : path.includes('mobile-deploy.json?') ? manifest : caller;
   return { root, input, id, store, files, receipt, bytes, info, producer, getJson, getText, request: { repo, run, job } };
 }
+test('policy and dispatch manifest prevent erased TestFlight requirements', async t => {
+  const f = await fixture(t, 'announce', true);
+  assert.deepEqual(f.receipt.required, ['TestFlight']);
+  assert.deepEqual((await runReader(f.request, f)).receipt, f.receipt);
+  const path = join(f.input, 'completion.json');
+  for (const mutate of [r => { r.required = []; r.targets = []; }, r => { r.required = []; }, r => { r.targets = []; }, r => { r.targets.push(structuredClone(r.targets[0])); }, r => { r.required.push('S26'); }, r => { r.targets[0].platform = 'android'; }, r => { r.platform = 'ios'; }, r => { r.ios_lane = 'skip-offline'; }, r => { r.dry_run = false; }, r => { r.version = '9.9.9'; }]) {
+    const receipt = structuredClone(f.receipt); mutate(receipt); await writeFile(path, JSON.stringify(receipt));
+    const ticket = await publishReceipts({ identity: f.id, files: [path], store: f.store });
+    f.producer.steps = markerChunks(ticket).map(name => ({ name, status: 'completed', conclusion: 'success' }));
+    await assert.rejects(runReader(f.request, f), /invalid receipt content|identity mismatch/);
+  }
+});
+test('legitimate completion verdicts match independently derived targets', () => {
+  const policy = structuredClone(loadPolicy().policy);
+  policy.apps[repo] = { slug: 'example-app', lanes: ['android', 'ios'] };
+  const base = { policy, repo, run: { id: run, attempt: 1 }, version: '1.2.3', commit: build };
+  const scenarios = [
+    [completionOf({ ...base, store: true, dryRun: true, testflight: { status: 'checked', reason: 'checked' } }), ['TestFlight']],
+    [completionOf({ ...base, store: true, testflight: { status: 'assigned', reason: 'assigned', build: '1' } }), ['TestFlight']],
+    [completionOf({ ...base, store: true, dryRun: true, testflight: null }), ['TestFlight']],
+    [completionOf({ ...base, store: false, dryRun: true }), []],
+    [completionOf({ ...base, store: true, dryRun: true, failure: { job: 'gate', stage: 'policy', reason: 'refused' } }), ['TestFlight']],
+  ];
+  assert.deepEqual(scenarios.map(([r]) => r.verdict), ['COMPLETE', 'COMPLETE', 'INCOMPLETE', 'COMPLETE', 'RED']);
+  for (const [r, expected] of scenarios) {
+    validateExternalContent(r, 'announce');
+    validateCompletionContext(r, { expected, platform: r.platform, dry_run: r.dry_run, ios_lane: r.ios_lane, strict: false });
+    if (r.verdict !== 'COMPLETE') assert.throws(() => validateCompletionContext({ ...r, verdict: 'COMPLETE', failure: null, owed: [] }, { expected, platform: r.platform, dry_run: r.dry_run, ios_lane: r.ios_lane, strict: false }));
+  }
+});
 test('real reader joins producer metadata and authenticates announce and listing', async t => {
   for (const job of ['announce', 'play-listing']) { const f = await fixture(t, job); const result = await runReader(f.request, f); assert.deepEqual(result.receipt, f.receipt); }
 });

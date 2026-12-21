@@ -4,6 +4,8 @@ import { handoffIdentity } from './lib/private-handoff.mjs';
 import { consumeReceipts } from './workflow-handoff.mjs';
 import { callerHash } from './lib/caller.mjs';
 import { createHash } from 'node:crypto';
+import { parsePolicy, requiredTargets, strictCompletion } from './lib/policy.mjs';
+import { parseManifest } from './lib/manifest.mjs';
 
 const fail = why => { throw new Error(`external handoff: ${why}`); };
 const repoPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -56,7 +58,7 @@ function ticketFromSteps(steps) {
 // the exact raw file bytes decoded as UTF-8 (not a working-tree checkout).
 // The plan's own authenticated job markers provide the independent build
 // binding; an announce ticket is never allowed to assert its own expected build.
-export async function deriveExternalExpected({ repo, run, attempt, job, getJson, getText }) {
+export async function deriveExternalExpected({ repo, run, attempt, job, getJson, getText, includeCompletion = false }) {
   if (!repoPattern.test(repo ?? '') || !runPattern.test(String(run ?? '')) || !Number.isSafeInteger(attempt) || attempt < 1 ||
       !['announce', 'play-listing', 'play-readback'].includes(job) || typeof getJson !== 'function' || typeof getText !== 'function') fail('invalid request');
   const base = `repos/${repo}/actions/runs/${run}`;
@@ -83,7 +85,7 @@ export async function deriveExternalExpected({ repo, run, attempt, job, getJson,
   if (typeof caller !== 'string' || Buffer.byteLength(caller) > 1024 * 1024 ||
       policy?.callers?.workflow !== '.github/workflows/deploy.yml' || !Array.isArray(policy?.callers?.accept) ||
       !policy.callers.accept.includes(callerHash(caller))) fail('caller not accepted at dispatch');
-  let build = info.head_sha, version = 'nonbuild';
+  let build = info.head_sha, version = 'nonbuild', completionContext;
   if (job === 'announce') {
     let all = [], total;
     for (let page = 1; page <= 100; page++) {
@@ -96,6 +98,26 @@ export async function deriveExternalExpected({ repo, run, attempt, job, getJson,
     }
     if (all.length !== total || new Set(all.map(x => x?.id)).size !== all.length ||
         all.some(x => !Number.isSafeInteger(x?.id) || x.id < 1)) fail('invalid jobs');
+    if (includeCompletion) {
+      if ((workflow.match(/HUB-CONTEXT-1:/g) ?? []).length !== 1 || !workflow.includes("HUB-CONTEXT-1:${{ inputs.platform }}:${{ inputs.dry_run }}:${{ inputs.testflight }}:${{ inputs.android_channel }}:${{ steps.hub.outputs.ios_lane }}")) fail('workflow lacks trusted gate context');
+      const gates = all.filter(x => x.name === 'deploy / gate');
+      if (gates.length !== 1) fail('gate job missing or duplicated');
+      const gate = gates[0];
+      if (String(gate.run_id) !== String(run) || !Number.isSafeInteger(gate.run_attempt) || gate.run_attempt < 1 || gate.run_attempt > attempt || gate.head_sha !== info.head_sha || gate.status !== 'completed' || !['success', 'failure', 'cancelled'].includes(gate.conclusion) || !Array.isArray(gate.steps)) fail('gate identity mismatch');
+      const markers = gate.steps.filter(s => typeof s.name === 'string' && s.name.startsWith('HUB-CONTEXT-1:'));
+      if (markers.length !== 1 || markers[0].status !== 'completed' || markers[0].conclusion !== 'success') fail('gate context missing or incomplete');
+      const match = /^HUB-CONTEXT-1:(both|android|ios):(true|false):(true|false):([A-Za-z0-9_-]{1,32}):(run|skip-offline|skip-metered|skip-lost|skip-platform|)$/.exec(markers[0].name);
+      if (!match) fail('invalid gate context');
+      const [, platform, dry, requested, channel, iosLane] = match;
+      const verifiedPolicy = parsePolicy(policyText), app = verifiedPolicy.apps[repo];
+      const manifestText = await getText(`repos/${repo}/contents/${verifiedPolicy.callers.manifest}?ref=${info.head_sha}`);
+      if (typeof manifestText !== 'string' || Buffer.byteLength(manifestText) > 1024 * 1024) fail('invalid manifest source');
+      const manifest = parseManifest(manifestText);
+      if (!app || manifest.project.slug !== app.slug || app.lanes.some(lane => !manifest[lane])) fail('manifest policy mismatch');
+      const required = requiredTargets(verifiedPolicy, app, { store: Boolean(manifest.ios?.store) });
+      if (verifiedPolicy.completion.required.testflight === 'never' && requested === 'true' && app.lanes.includes('ios') && platform !== 'android' && iosLane === 'run') required.testflight = true;
+      completionContext = { platform, dry_run: dry === 'true', channel, ios_lane: iosLane, strict: strictCompletion(verifiedPolicy), expected: Object.entries(required).filter(([, v]) => v).map(([k]) => ({ android: 'S26', ios: 'iPad', testflight: 'TestFlight' }[k])) };
+    }
     const plans = all.filter(x => x.name === 'deploy / plan');
     if (plans.length !== 1) fail('plan job missing or duplicated');
     const plan = plans[0];
@@ -113,9 +135,11 @@ export async function deriveExternalExpected({ repo, run, attempt, job, getJson,
       version = 'preplan-failure';
     }
   }
-  return { repo, run: String(run), currentAttempt: attempt, handoff: job === 'announce' ? 'completion-out' : job,
+  const result = { repo, run: String(run), currentAttempt: attempt, handoff: job === 'announce' ? 'completion-out' : job,
     dispatch_sha: info.head_sha, build_sha: build, hub_ref: hubRef, hub_sha: commit.sha,
     policy_sha256: policyDigest, lane: job, version, workflow_sha: workflowSha };
+  if (includeCompletion && job === 'announce') Object.defineProperty(result, 'completionContext', { value: completionContext });
+  return result;
 }
 
 // getJson must use authenticated GitHub GETs. Caller separately supplies the

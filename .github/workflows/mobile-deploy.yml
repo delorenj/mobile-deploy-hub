@@ -155,6 +155,9 @@ jobs:
           linux_runner: ${{ inputs.linux_runner }}
           mac_runner: ${{ inputs.mac_runner }}
           github_token: ${{ github.token }}
+      - name: 'HUB-CONTEXT-1:${{ inputs.platform }}:${{ inputs.dry_run }}:${{ inputs.testflight }}:${{ inputs.android_channel }}:${{ steps.hub.outputs.ios_lane }}'
+        if: ${{ always() }}
+        run: ':'
 
   # No artifact upload: the bundle id comes from the gate and the receipt goes back as a job output. Only a store app
   # that declares ios.store.preflight checks its tree out (depth 1, the dispatched commit, in the workspace the ios job

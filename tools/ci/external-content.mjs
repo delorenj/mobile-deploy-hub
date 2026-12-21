@@ -6,6 +6,24 @@ const text = x => typeof x === 'string' && x.length > 0 && x.length <= 4096;
 const sha = x => typeof x === 'string' && /^[a-f0-9]{64}$/.test(x);
 const pkg = x => typeof x === 'string' && /^(?:[A-Za-z][A-Za-z0-9_]*\.)+[A-Za-z][A-Za-z0-9_]*$/.test(x) && x.length <= 255;
 const fail = () => { throw Error('external evidence: invalid receipt content'); };
+export function validateCompletionContext(r, context) {
+  if (!context || !Array.isArray(context.expected) || r.platform !== context.platform || r.dry_run !== context.dry_run || (context.ios_lane && r.ios_lane !== context.ios_lane && !(context.ios_lane === 'run' && r.ios_lane === 'skip-lost'))) fail();
+  const expected = context.expected, names = r.targets.map(t => t.target);
+  const same = actual => actual.length === expected.length && new Set(actual).size === actual.length && expected.every(x => actual.includes(x));
+  if (!same(r.required) || !same(names)) fail();
+  const platforms = { S26: 'android', iPad: 'ios', TestFlight: 'testflight' };
+  if (r.targets.some(t => t.platform !== platforms[t.target])) fail();
+  const satisfied = t => context.dry_run ? t.status === 'checked' : t.status === 'installed' || t.status === 'assigned' || (t.status === 'pending' && t.durable === true);
+  const ids = new Set(r.owed.map(x => x.target));
+  if (ids.size !== r.owed.length || r.targets.some(t => !satisfied(t) && !ids.has(t.target)) || r.targets.some(t => satisfied(t) && ids.has(t.target))) fail();
+  const verdict = r.failure || r.targets.some(t => t.status === 'failed') ? 'RED' : context.strict && !expected.length || !r.targets.every(satisfied) ? 'INCOMPLETE' : 'COMPLETE';
+  if (r.verdict !== verdict) fail();
+  if (verdict === 'COMPLETE' && context.strict && context.dry_run) for (const t of r.targets) {
+    const p = t.proof;
+    if (!obj(p) || !sha(p.sha256) || !/^[1-9]\d*$/.test(String(p.build ?? '')) || !text(p.signer) || (t.target !== 'S26' && !p.profile) || (t.target === 'TestFlight' && (t.build !== p.build || !text(p.version)))) fail();
+  }
+  return r;
+}
 export function validateExternalContent(r, lane) {
   if (!obj(r) || r.schema !== 1) fail();
   if (lane === 'announce') {

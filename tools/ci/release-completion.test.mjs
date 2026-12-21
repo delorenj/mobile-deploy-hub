@@ -78,7 +78,7 @@ test('strict release rejects green artifacts omitting TestFlight from required o
     proof[field] = proof[field].filter(item => (typeof item === 'string' ? item : item.target) !== 'TestFlight');
     const { result } = await exercise({ proof });
     assert.equal(result.status, 1);
-    assert.match(result.error, /TestFlight was not required and checked exactly once/);
+    assert.match(result.error, /required target set differs from policy/);
   }
 });
 
