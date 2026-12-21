@@ -210,8 +210,12 @@ export function inspectRemote(repo, app, sha, gh = realGh) {
     const found = apiJson(`${path}&page=1`, projection, gh);
     if (!found || !['ahead', 'identical', 'behind', 'diverged'].includes(found.status) || !shaPattern.test(found.base_commit?.sha ?? '') || !shaPattern.test(found.merge_base_commit?.sha ?? '')) throw new Error(`${repo}: malformed comparison`);
     if (![found.ahead_by, found.behind_by, found.total_commits].every(n => Number.isSafeInteger(n) && n >= 0) || found.total_commits !== found.ahead_by || (found.status === 'ahead' && !(found.ahead_by > 0 && found.behind_by === 0)) || (found.status === 'identical' && !(found.ahead_by === 0 && found.behind_by === 0)) || (found.status === 'behind' && !(found.ahead_by === 0 && found.behind_by > 0)) || (found.status === 'diverged' && !(found.ahead_by > 0 && found.behind_by > 0))) throw new Error(`${repo}: inconsistent comparison counts`);
+    const base = found.base_commit.sha, merge = found.merge_base_commit.sha;
+    if ((found.status === 'ahead' && (base !== merge || base === sha))
+      || (found.status === 'identical' && (base !== sha || merge !== sha))
+      || (found.status === 'behind' && (base === sha || merge !== sha))
+      || (found.status === 'diverged' && (base === sha || merge === base || merge === sha))) throw new Error(`${repo}: inconsistent comparison identity`);
     if (['ahead', 'identical'].includes(found.status)) {
-      if (found.base_commit.sha !== found.merge_base_commit.sha || (found.status === 'identical' ? found.base_commit.sha !== sha : found.base_commit.sha === sha)) throw new Error(`${repo}: inconsistent comparison identity`);
       const commits = [];
       for (let page = 1; ; page++) {
         const part = page === 1 ? found : apiJson(`${path}&page=${page}`, projection, gh);

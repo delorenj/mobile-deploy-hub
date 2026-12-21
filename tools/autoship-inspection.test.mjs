@@ -299,8 +299,8 @@ test('valid behind and diverged newer tags are skipped; contradictory metadata r
   data[`repos/${repo}/tags?per_page=100`] = [{ name: 'v1.0.0' }, { name: 'v2.0.0' }, { name: 'v3.0.0' }];
   const behind = `repos/${repo}/compare/v3.0.0...${sha}?per_page=100&page=1`;
   const diverged = `repos/${repo}/compare/v2.0.0...${sha}?per_page=100&page=1`;
-  data[behind] = { ...comparison(), status: 'behind', ahead_by: 0, behind_by: 2, total_commits: 0, commits: [] };
-  data[diverged] = { ...comparison(), status: 'diverged', ahead_by: 1, behind_by: 2, total_commits: 1 };
+  data[behind] = { ...comparison(), status: 'behind', ahead_by: 0, behind_by: 2, total_commits: 0, merge_base_commit: { sha }, commits: [] };
+  data[diverged] = { ...comparison(), status: 'diverged', ahead_by: 1, behind_by: 2, total_commits: 1, merge_base_commit: { sha: 'c'.repeat(40) } };
   fixture(data, () => assert.equal(inspectRemote(repo, app, sha).length, 1));
   for (const [key, field, value] of [[behind, 'behind_by', 0], [behind, 'ahead_by', 1], [diverged, 'behind_by', 0], [diverged, 'ahead_by', 0], [diverged, 'total_commits', 0]]) {
     const bad = structuredClone(data);
@@ -310,6 +310,36 @@ test('valid behind and diverged newer tags are skipped; contradictory metadata r
   const identical = { status: 'identical', ahead_by: 0, behind_by: 0, total_commits: 0, commits: [], base_commit: { sha }, merge_base_commit: { sha } };
   for (const change of [{ behind_by: 1 }, { ahead_by: 1, total_commits: 1 }, { total_commits: 1 }]) {
     fixture(responses({ history: { ...identical, ...change } }), () => assert.throws(() => inspectRemote(repo, app, sha), /inconsistent comparison counts/));
+  }
+});
+
+test('skipped tag identities refuse before fallback and fake ship; valid unreachable tags fall back', async () => {
+  const base = 'b'.repeat(40), merge = 'c'.repeat(40);
+  const cases = [
+    ['behind', base, base, false], ['behind', base, merge, false], ['behind', sha, sha, false],
+    ['diverged', base, base, false], ['diverged', base, sha, false],
+    ['diverged', sha, merge, false], ['diverged', sha, sha, false],
+    ['behind', base, sha, true], ['diverged', base, merge, true],
+  ];
+  for (const [status, baseSha, mergeSha, valid] of cases) {
+    const data = responses();
+    data[`repos/${repo}/tags?per_page=100`] = [{ name: 'v2.0.0' }, { name: 'v1.0.0' }];
+    data[`repos/${repo}/compare/v2.0.0...${sha}?per_page=100&page=1`] = {
+      ...comparison(), status, ahead_by: status === 'behind' ? 0 : 1, behind_by: 1,
+      total_commits: status === 'behind' ? 0 : 1,
+      base_commit: { sha: baseSha }, merge_base_commit: { sha: mergeSha },
+      commits: status === 'behind' ? [] : [entry()],
+    };
+    let ships = 0;
+    const calls = [];
+    await fixture(data, async () => {
+      const deps = { listRuns: async () => [], mainSha: async () => sha, inspect: async () => inspectRemote(repo, app, sha, args => { calls.push(args[1]); return realGh(args); }), receipts: { read: () => ({}), write: () => {} }, lock: (_, f) => f(), ship: async options => { ships++; assert.equal(options.expectSha, sha); return { verdict: 'COMPLETE' }; }, now: () => Date.parse('2026-12-10T12:00:00Z'), log: () => {} };
+      if (valid) assert.equal(await reconcile(repo, app, deps), 'DISPATCH');
+      else await assert.rejects(reconcile(repo, app, deps), /inconsistent comparison identity/);
+    });
+    assert.equal(ships, valid ? 1 : 0, `${status} base=${baseSha} merge=${mergeSha}`);
+    assert.equal(calls.some(path => path.includes('/compare/v1.0.0')), valid);
+    assert.equal(calls.some(path => path.includes('/commits/')), valid);
   }
 });
 
