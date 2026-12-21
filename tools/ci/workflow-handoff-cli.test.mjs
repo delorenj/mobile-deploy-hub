@@ -47,6 +47,40 @@ test('no early android publishing; final handoff and absent failure evidence', a
   await main('consume', job(f, 'announce', { HUB_NEEDS: JSON.stringify({ gate: { result: 'failure', outputs: {} } }) }), deps);
   assert.match(await readFile(f.env.GITHUB_OUTPUT, 'utf8'), /handoff_missing=\["gate"\]/);
 });
+test('Android handoff excludes app-owned receipts without weakening the hub namespace', async t => {
+  for (const dryRun of [true, false]) for (const hasAppReceipt of [true, false]) {
+    const f = await fixture(t), deps = { store: f.store, resolveHubSha: resolveHub };
+    f.env.GITHUB_REPOSITORY = 'delorenj/earshot';
+    for (const lane of ['android', 'android-play', 'android-release', 'android-edition-beta']) {
+      await receipt(f, 'android', `hub-receipt-${lane}.json`, { lane, dry_run: dryRun });
+    }
+    const app = join(f.root, 'hub-out/android/app-release.apk.json'), data = '{"version":"1.0.0","app_owned":true}\n';
+    if (hasAppReceipt) await writeFile(app, data);
+    const publisher = job(f, 'android', { HUB_COMMAND: 'handoff-publish', HUB_BUILD_SHA: build, HUB_VERSION: '1.0.0' });
+    await writeFile(join(f.root, 'hub-out/android/hub-receipt-fake.json'), '{"lane":"plan"}');
+    await assert.rejects(main('publish', publisher, deps), /unexpected android file/);
+    assert.equal(f.objects.size, 0);
+    await rm(join(f.root, 'hub-out/android/hub-receipt-fake.json'));
+    await main('publish', publisher, deps); const ticket = await output(f);
+    if (hasAppReceipt) assert.equal(await readFile(app, 'utf8'), data);
+    const { readPrivateHandoff } = await import('./lib/private-handoff.mjs');
+    const object = JSON.parse(await readPrivateHandoff({ identity: ticket.identity, expectedDigest: ticket.sha256, store: f.store }));
+    assert.deepEqual(object.files.map(x => x.name).sort(), ['hub-receipt-android-edition-beta.json', 'hub-receipt-android-play.json', 'hub-receipt-android-release.json', 'hub-receipt-android.json'].sort());
+    const announce = job(f, 'announce', { HUB_BUILD_SHA: build, HUB_VERSION: '1.0.0', HUB_NEEDS: JSON.stringify({ android: need(ticket) }) });
+    await main('consume', announce, deps);
+    const lines = (await readFile(f.env.GITHUB_OUTPUT, 'utf8')).trim().split('\n');
+    assert.equal(lines.findLast(x => x.startsWith('handoff_missing=')), 'handoff_missing=[]');
+    const dir = lines.findLast(x => x.startsWith('handoff_dir=')).slice(12);
+    assert.equal(readReceipts(dir).android.dry_run, dryRun);
+    assert.equal(readReceipts(dir)['android-edition-beta'].lane, 'android-edition-beta');
+    await assert.rejects(readFile(join(dir, 'android-out', 'app-release.apk.json')), { code: 'ENOENT' });
+    const fake = join(f.root, 'hub-receipt-plan.json'); await writeFile(fake, JSON.stringify({ lane: 'plan' }));
+    const forged = await publishReceipts({ identity: { ...ticket.identity, attempt: 2 }, files: [join(f.root, 'hub-out/android/hub-receipt-android.json'), fake], store: f.store });
+    await main('consume', { ...announce, GITHUB_RUN_ATTEMPT: '2', HUB_NEEDS: JSON.stringify({ android: need(forged) }) }, deps);
+    assert.equal((await readFile(f.env.GITHUB_OUTPUT, 'utf8')).trim().split('\n').findLast(x => x.startsWith('handoff_missing=')), 'handoff_missing=["android"]');
+  }
+});
+
 test('producer schema blocks lane injection and consumer rejects a malicious authenticated bundle before real reader', async t => {
   const f = await fixture(t), deps = { store: f.store, resolveHubSha: resolveHub };
   await receipt(f, 'plan', 'hub-receipt-plan.json', { lane: 'plan', version: '1.0.0', sha: build });

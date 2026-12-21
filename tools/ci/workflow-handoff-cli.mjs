@@ -67,13 +67,14 @@ function ticketOf(needs, job) {
   try { return JSON.parse(needs[job]?.outputs?.handoff); } catch { fail(`missing producer handoff: ${job}`); }
 }
 
+function androidReceiptNames(repo) {
+  return new Set(['android', 'android-play', 'android-release', ...Object.keys(loadPolicy().policy.apps[repo]?.android?.editions ?? {}).map(name => `android-edition-${name}`)].map(lane => `hub-receipt-${lane}.json`));
+}
 async function typedFiles(key, files, identity, env, { publish = false } = {}) {
   const map = new Map(files.map(file => [file.name, file.data]));
   const parse = name => { try { const x = JSON.parse(map.get(name)); if (!x || typeof x !== 'object' || Array.isArray(x)) throw Error(); return x; } catch { fail(`invalid receipt JSON: ${name}`); } };
   const allowed = new Set([specs[key].required]);
-  if (key === 'android') {
-    for (const lane of ['android-play', 'android-release', ...Object.keys(loadPolicy().policy.apps[identity.repo]?.android?.editions ?? {}).map(name => `android-edition-${name}`)]) allowed.add(`hub-receipt-${lane}.json`);
-  }
+  if (key === 'android') for (const name of androidReceiptNames(identity.repo)) allowed.add(name);
   if (key === 'ios') allowed.add('testflight-upload.json');
   const main = parse(specs[key].required);
   if (key === 'ios-export') {
@@ -176,7 +177,15 @@ export async function main(mode, env = process.env, deps = {}) {
   if (producing) {
     const spec = specs[producing]; if (!spec) fail('unsupported producer');
     const identity = identityFor(spec, env, needs, hubSha, policySha, true), dir = join(out, spec.source);
-    let names; try { names = (await readdir(dir)).filter(name => name.endsWith('.json') && (!spec.only || spec.only.includes(name))); } catch { fail(`missing ${producing} receipt directory`); }
+    let entries; try { entries = await readdir(dir); } catch { fail(`missing ${producing} receipt directory`); }
+    let names;
+    if (producing === 'android') {
+      // App receipts share this directory but are not part of the hub handoff.
+      const allowed = androidReceiptNames(identity.repo);
+      const unknown = entries.find(name => name.startsWith('hub-receipt-') && !allowed.has(name));
+      if (unknown) fail(`unexpected android file: ${unknown}`);
+      names = entries.filter(name => allowed.has(name));
+    } else names = entries.filter(name => name.endsWith('.json') && (!spec.only || spec.only.includes(name)));
     if (!names.includes(spec.required)) fail(`missing ${producing} receipt`);
     const ticket = await publishReceipts({ identity, files: names.map(name => join(dir, name)), store, validate: (files, id) => typedFiles(producing, files, id, env, { publish: true }) });
     await setOutputs({ handoff: JSON.stringify(ticket) }, env);
