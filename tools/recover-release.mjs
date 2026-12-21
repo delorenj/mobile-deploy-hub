@@ -42,6 +42,7 @@ export async function recover({ repo, runId, dryRun = true }, { gh, policyInfo =
   if (!Array.isArray(listed.artifacts) || listed.total_count > listed.artifacts.length) fail('incomplete artifact list');
   const getArtifact = async (name, directory) => {
     const matches = listed.artifacts.filter(a => a.name === name);
+    if (name === 'plan-out' && matches.length === 0) fail('original plan-out artifact unavailable; private handoff recovery requires the original producer job output with its authenticated identity and digest, which this command cannot retrieve. Preserve all evidence and use a reviewed recovery path; do not infer an attempt from storage or substitute an unverified artifact');
     if (matches.length !== 1 || matches[0].expired || String(matches[0].workflow_run?.id) !== String(runId) || matches[0].workflow_run?.head_sha !== run.head_sha || matches[0].workflow_run?.repository_id !== run.repository.id || matches[0].workflow_run?.head_repository_id !== run.repository.id) fail(`missing, ambiguous or unrelated artifact ${name}`);
     await mkdir(directory, { recursive: true });
     gh(['run', 'download', String(runId), '--repo', repo, '--name', name, '--dir', directory]);
