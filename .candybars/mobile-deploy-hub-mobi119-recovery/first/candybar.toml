@@ -1,0 +1,11 @@
+[candybar]
+name = "mobile-deploy-hub-mobi119-recovery-first"
+description = "MOBI-119 first bounded same-run recovery window"
+schedule = "0 7 21 12 *"
+timezone = "UTC"
+enabled = false
+
+[candybar.runner]
+kind = "exec"
+argv = ["/usr/bin/bash", "-c", '''now=$(/usr/bin/date -u +%Y-%m-%dT%H) || exit 1; [ "$now" = "2026-12-21T07" ] || exit 0; exec /home/delorenj/.local/bin/bb emit --strict --ack --print-ids --kind command --type bloodbank.agent.invocation.start --source hermes://agent/mobile-deploy-hub-pm --producer hermes-agent:mobile-deploy-hub-pm --service mobi119-recovery --actor-type agent_cli --actor-id mobile-deploy-hub-pm --correlation 8faa2c9d-a9c8-4ce4-8795-4913e57a6d66 --command-id ce656df7-5325-4711-bd86-1bd774bad613 --data '{"target_agent_id":"mobile-deploy-hub-pm","prompt":"First 07:00Z MOBI-119 recovery window. Read and follow /home/delorenj/code/mobile-deploy-hub/.candybars/mobile-deploy-hub-mobi119-recovery/PROMPT.md.","context":{"window":"first"}}' ''']
+timeout_s = 120
