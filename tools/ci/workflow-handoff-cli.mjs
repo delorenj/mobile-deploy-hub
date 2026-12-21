@@ -1,0 +1,141 @@
+// Trusted Actions adapter: provenance comes from job outputs, never the store.
+import { spawn } from 'node:child_process';
+import { mkdtemp, readFile, readdir, rm, mkdir, rename, lstat } from 'node:fs/promises';
+import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createPrivateHandoffStore, handoffIdentity } from './lib/private-handoff.mjs';
+import { writerCredentials } from './lib/s3.mjs';
+import { loadPolicy } from './lib/policy.mjs';
+import { setOutputs } from './lib/receipt.mjs';
+import { publishReceipts, consumeReceipts } from './workflow-handoff.mjs';
+const fail = message => { throw Error(`workflow handoff adapter: ${message}`); };
+const specs = Object.freeze({
+  gate: { handoff: 'gate-out', lane: 'gate', source: 'gate', required: 'hub-receipt-gate.json' },
+  plan: { handoff: 'plan-out', lane: 'plan', source: 'plan', required: 'hub-receipt-plan.json' },
+  'ios-export': { handoff: 'ios-receipt', lane: 'ios-export', source: 'ios', required: 'hub-receipt-ios-export.json' },
+  android: { handoff: 'android-out', lane: 'android', source: 'android', required: 'hub-receipt-android.json' },
+  ios: { handoff: 'ios-out', lane: 'ios', source: 'ios', required: 'hub-receipt-ios.json', only: ['hub-receipt-ios.json', 'testflight-upload.json'] },
+  'deliver-android': { handoff: 'deliver-android-out', lane: 'deliver-android', source: 'deliver', required: 'hub-receipt-deliver-android.json' },
+  'deliver-ios': { handoff: 'deliver-ios-out', lane: 'deliver-ios', source: 'deliver', required: 'hub-receipt-deliver-ios.json' },
+});
+export async function resolveHubSha(ref, token, fetchImpl = fetch) {
+  if (!/^v\d+\.\d+\.\d+$/.test(ref || '') || !token) fail('released action ref and GitHub token required');
+  const response = await fetchImpl(`https://api.github.com/repos/delorenj/mobile-deploy-hub/commits/${ref}`, { headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'user-agent': 'mobile-deploy-hub-handoff' }, redirect: 'error', signal: AbortSignal.timeout(30000) });
+  if (response.status !== 200) fail('hub tag resolution failed');
+  const data = await response.json();
+  if (!/^[0-9a-f]{40}$/.test(data?.sha || '')) fail('hub tag commit invalid');
+  return data.sha;
+}
+function needsOf(env) {
+  let needs; try { needs = JSON.parse(env.HUB_NEEDS || '{}'); } catch { fail('invalid needs JSON'); }
+  if (!needs || typeof needs !== 'object' || Array.isArray(needs)) fail('invalid needs');
+  return needs;
+}
+function jobFor(env) {
+  const command = env.HUB_COMMAND;
+  const job = command === 'deliver' ? `deliver-${env.HUB_SCOPE}` : command === 'handoff-publish' ? 'android' : ['release', 'play'].includes(command) ? 'android' : command;
+  if (env.HUB_EXPECTED_JOB !== job || env.GITHUB_JOB !== job) fail('command/job mismatch');
+  return job;
+}
+function identityFor(spec, env, needs, hubSha, policySha, publish) {
+  let build = env.HUB_BUILD_SHA, version = env.HUB_VERSION;
+  if (spec.lane === 'gate') { build = env.GITHUB_SHA; version = 'preplan'; }
+  else if (publish && spec.lane === 'plan') { build = env.HUB_PUBLISHED_BUILD_SHA; version = env.HUB_PUBLISHED_VERSION; }
+  else {
+    const plan = needs.plan?.outputs;
+    if (plan?.build_sha && build && plan.build_sha !== build) fail('plan build mismatch');
+    if (plan?.version && version && plan.version !== version) fail('plan version mismatch');
+    build = plan?.build_sha || build; version = plan?.version || version;
+  }
+  return handoffIdentity({ repo: env.GITHUB_REPOSITORY, run: env.GITHUB_RUN_ID, attempt: Number(env.GITHUB_RUN_ATTEMPT), handoff: spec.handoff, dispatch_sha: env.GITHUB_SHA, build_sha: build, hub_ref: env.HUB_REF, hub_sha: hubSha, policy_sha256: policySha, lane: spec.lane, version });
+}
+function consumption(command, job, needs) {
+  if (command === 'plan') return ['gate'];
+  if (command === 'android' || command === 'release') return ['plan'];
+  if (command === 'ios') return ['plan', ...(needs['ios-export']?.result === 'success' ? ['ios-export'] : [])];
+  if (job === 'deliver-android') return ['gate', 'plan', 'android'];
+  if (job === 'deliver-ios') return ['gate', 'plan', ...(needs['ios-export']?.result === 'success' ? ['ios-export'] : []), 'ios'];
+  if (job === 'announce') return Object.keys(specs).filter(key => needs[key]?.result === 'success' || needs[key]?.result === 'failure');
+  return [];
+}
+function ticketOf(needs, job) {
+  if (!['success', 'failure'].includes(needs[job]?.result)) fail(`missing producer status: ${job}`);
+  try { return JSON.parse(needs[job]?.outputs?.handoff); } catch { fail(`missing producer handoff: ${job}`); }
+}
+// Fixed remote program: only storage operations, never hooks or Actions claims.
+const remoteProgram = `const fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path'),url=require('node:url');(async()=>{let chunks=[],n=0;for await(const c of process.stdin){n+=c.length;if(n>27000000)throw Error('request too large');chunks.push(c)}const r=JSON.parse(Buffer.concat(chunks));const root=await fs.mkdtemp(path.join(os.tmpdir(),'hub-handoff-rpc-'));try{for(const [name,data] of Object.entries(r.sources)){if(!/^tools\\/ci\\/(?:lib\\/[a-zA-Z0-9._-]+\\.mjs|policy\\.json)$/.test(name))throw Error('bad source');const p=path.join(root,name);await fs.mkdir(path.dirname(p),{recursive:true});await fs.writeFile(p,Buffer.from(data,'base64'),{flag:'wx',mode:0o600})}const p=await import(url.pathToFileURL(path.join(root,'tools/ci/lib/private-handoff.mjs'))),s=await import(url.pathToFileURL(path.join(root,'tools/ci/lib/s3.mjs')));const store=p.createPrivateHandoffStore({credentials:await s.writerCredentials()});if(r.op==='create'){await store.create(r.key,Buffer.from(r.bytes,'base64'));process.stdout.write(JSON.stringify({ok:true}))}else if(r.op==='read'){const b=await store.read(r.key);if(b.length>17000000)throw Error('object too large');process.stdout.write(JSON.stringify({bytes:b.toString('base64')}))}else throw Error('bad operation')}finally{await fs.rm(root,{recursive:true,force:true})}})().catch(()=>{process.stderr.write('remote handoff storage failed; write outcome may be unknown\\n');process.exitCode=1})`;
+async function remoteSources() {
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const pending = ['tools/ci/lib/private-handoff.mjs', 'tools/ci/lib/s3.mjs'], sources = {};
+  while (pending.length) {
+    const name = pending.pop(); if (sources[name]) continue;
+    if (!/^tools\/ci\/lib\/[A-Za-z0-9._-]+\.mjs$/.test(name)) fail('unsupported SSH module dependency');
+    const bytes = await readFile(join(root, name)); sources[name] = bytes.toString('base64');
+    for (const match of bytes.toString('utf8').matchAll(/(?:from\s*|import\s*\()\s*['"](\.[^'"]+)['"]/g)) pending.push(relative(root, resolve(root, dirname(name), match[1])));
+  }
+  sources['tools/ci/policy.json'] = (await readFile(join(root, 'tools/ci/policy.json'))).toString('base64');
+  return sources;
+}
+export async function sshRequest(request, { spawnImpl = spawn, sources = null } = {}) {
+  const payload = Buffer.from(JSON.stringify({ ...request, sources: sources || await remoteSources() }));
+  if (payload.length > 27000000) fail('SSH request too large');
+  return new Promise((resolvePromise, reject) => {
+    const child = spawnImpl('ssh', ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', 'big-chungus', 'node', '-e', `'${remoteProgram.replaceAll("'", "'\\''")}'`], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const chunks = []; let size = 0, settled = false;
+    const done = (error, value) => { if (settled) return; settled = true; clearTimeout(timer); error ? reject(error) : resolvePromise(value); };
+    const timer = setTimeout(() => { child.kill('SIGKILL'); done(Error('SSH handoff timeout; write outcome may be unknown')); }, 31 * 60_000);
+    child.on('error', () => done(Error('SSH handoff could not start')));
+    child.stdout.on('data', chunk => { size += chunk.length; if (size > 24000000) { child.kill('SIGKILL'); done(Error('SSH handoff response too large')); } else chunks.push(chunk); });
+    child.stderr.resume(); child.stdin.on('error', () => {});
+    child.on('close', code => { if (code !== 0) return done(Error('SSH handoff failed; write outcome may be unknown')); try { done(null, JSON.parse(Buffer.concat(chunks))); } catch { done(Error('invalid SSH handoff response')); } });
+    child.stdin.end(payload);
+  });
+}
+export function sshStore(options = {}) {
+  return { async create(key, bytes) { const result = await sshRequest({ op: 'create', key, bytes: bytes.toString('base64') }, options); if (result?.ok !== true) fail('SSH create not confirmed'); },
+    async read(key) { const result = await sshRequest({ op: 'read', key }, options); if (typeof result?.bytes !== 'string' || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(result.bytes)) fail('invalid SSH bytes'); return Buffer.from(result.bytes, 'base64'); } };
+}
+async function restore({ ticket, expected, directory, store, required }) {
+  await mkdir(dirname(directory), { recursive: true });
+  const tmp = await mkdtemp(join(dirname(directory), '.handoff-verify-')), fresh = join(tmp, 'bundle');
+  try {
+    const names = await consumeReceipts({ ticket, expected, directory: fresh, store, required });
+    let exists = true;
+    try { const stat = await lstat(directory); if (!stat.isDirectory() || stat.isSymbolicLink()) fail('existing receipt directory unsafe'); } catch (error) { if (error.code === 'ENOENT') exists = false; else throw error; }
+    if (!exists) { await rename(fresh, directory); return; }
+    const existing = await readdir(directory);
+    if (existing.length !== names.length || names.some(name => !existing.includes(name))) fail('existing receipt directory differs');
+    for (const name of names) { const stat = await lstat(join(directory, name)); if (!stat.isFile() || stat.isSymbolicLink() || !(await readFile(join(directory, name))).equals(await readFile(join(fresh, name)))) fail('existing receipt differs'); }
+  } finally { await rm(tmp, { recursive: true, force: true }); }
+}
+export async function main(mode, env = process.env, deps = {}) {
+  if (!['consume', 'publish'].includes(mode)) fail('expected consume or publish');
+  const command = env.HUB_COMMAND;
+  if (!['gate', 'plan', 'android', 'release', 'play', 'ios-export', 'ios', 'deliver', 'announce', 'handoff-publish'].includes(command)) return;
+  const job = jobFor(env), needs = needsOf(env);
+  const producing = mode === 'publish' && (command === 'handoff-publish' ? 'android' : ['gate', 'plan', 'ios-export', 'ios', 'deliver'].includes(command) ? job : null);
+  const consuming = mode === 'consume' ? consumption(command, job, needs) : [];
+  if (!producing && !consuming.length) return;
+  if (env.GITHUB_ACTIONS !== 'true' || !env.RUNNER_TEMP || (!env.GITHUB_OUTPUT && producing)) fail('Actions context required');
+  const hubSha = await (deps.resolveHubSha || resolveHubSha)(env.HUB_REF, env.GH_TOKEN, deps.fetchImpl);
+  const policySha = loadPolicy().sha256;
+  const store = deps.store || (env.RUNNER_OS === 'macOS' ? sshStore() : env.RUNNER_OS === 'Linux' ? createPrivateHandoffStore({ credentials: await writerCredentials() }) : fail('unsupported runner OS'));
+  const out = join(env.RUNNER_TEMP, 'hub-out');
+  if (producing) {
+    const spec = specs[producing]; if (!spec) fail('unsupported producer');
+    const identity = identityFor(spec, env, needs, hubSha, policySha, true), dir = join(out, spec.source);
+    let names; try { names = (await readdir(dir)).filter(name => name.endsWith('.json') && (!spec.only || spec.only.includes(name))); } catch { fail(`missing ${producing} receipt directory`); }
+    if (!names.includes(spec.required)) fail(`missing ${producing} receipt`);
+    if (producing === 'plan') { const receipt = JSON.parse(await readFile(join(dir, spec.required), 'utf8')); if (receipt.sha !== identity.build_sha || receipt.version !== identity.version) fail('plan receipt disagrees with authenticated output'); }
+    const ticket = await publishReceipts({ identity, files: names.map(name => join(dir, name)), store });
+    await setOutputs({ handoff: JSON.stringify(ticket) }, env);
+  } else {
+    for (const key of consuming) {
+      const spec = specs[key], identity = identityFor(spec, env, needs, hubSha, policySha, false);
+      const { attempt, ...fields } = identity;
+      const directory = job === 'ios' && key === 'ios-export' ? join(out, 'ios') : join(out, 'receipts', key === 'plan' && job === 'android' ? 'plan' : spec.handoff);
+      await restore({ ticket: ticketOf(needs, key), expected: { ...fields, currentAttempt: attempt }, directory, store, required: [spec.required] });
+    }
+  }
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main(process.argv[2]).catch(error => { console.error(error.message); process.exitCode = 1; });
