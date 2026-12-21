@@ -150,6 +150,39 @@ test('policy edition and declared export receipts survive; extra hook JSON is re
   assert.deepEqual(await readFile(join(f.root, 'hub-out/ios/store.json')), store);
 });
 
+test('iOS failed-job rerun restores the producer attempt named by needs, never a later export', async t => {
+  const f = await fixture(t), deps = { store: f.store, resolveHubSha: resolveHub };
+  const manifest = { schema: 2, project: { slug: 'fixture', name: 'Fixture' }, version: { read: 'true', bump: 'true' }, ios: { bundle: 'x.example', export: 'true', archive: 'device.tgz', receipt: 'device.json', device: 'true', device_artifact: 'x.xcarchive' } };
+  await writeFile(join(f.root, 'manifest.json'), JSON.stringify(manifest));
+  f.env.GITHUB_WORKSPACE = f.root;
+  f.env.HUB_MANIFEST = 'manifest.json';
+  await receipt(f, 'plan', 'hub-receipt-plan.json', { lane: 'plan' });
+  await main('publish', job(f, 'plan', { HUB_PUBLISHED_BUILD_SHA: build, HUB_PUBLISHED_VERSION: '1.0.0' }), deps);
+  const plan = await output(f);
+  const bytes = Buffer.from('{"distribution":"private"}');
+  await receipt(f, 'ios', 'hub-receipt-ios-export.json', { lane: 'ios-export', marker: 'original', artifacts: [{ name: 'device.json', sha256: createHash('sha256').update(bytes).digest('hex') }] });
+  await writeFile(join(f.root, 'hub-out/ios/device.json'), bytes);
+  const exporter = job(f, 'ios-export', { HUB_BUILD_SHA: build, HUB_VERSION: '1.0.0' });
+  await main('publish', exporter, deps);
+  const original = await output(f);
+  await receipt(f, 'ios', 'hub-receipt-ios-export.json', { lane: 'ios-export', run_attempt: 2, marker: 'later', artifacts: [{ name: 'device.json', sha256: createHash('sha256').update(bytes).digest('hex') }] });
+  await main('publish', { ...exporter, GITHUB_RUN_ATTEMPT: '2' }, deps);
+  const later = await output(f);
+  assert.equal(original.identity.attempt, 1);
+  assert.equal(later.identity.attempt, 2);
+  await rm(join(f.root, 'hub-out/ios'), { recursive: true });
+  const env = job(f, 'ios', { GITHUB_RUN_ATTEMPT: '3', HUB_BUILD_SHA: build, HUB_VERSION: '1.0.0', HUB_NEEDS: JSON.stringify({ plan: need(plan, { build_sha: build, version: '1.0.0' }), 'ios-export': need(original) }) });
+  await main('consume', env, deps);
+  const restored = JSON.parse(await readFile(join(f.root, 'hub-out/ios/hub-receipt-ios-export.json')));
+  assert.equal(restored.marker, 'original');
+  assert.equal(Number(restored.run_attempt), 1);
+  await rm(join(f.root, 'hub-out/ios'), { recursive: true });
+  const corrupted = { ...original, sha256: later.sha256 };
+  await assert.rejects(main('consume', { ...env, HUB_NEEDS: JSON.stringify({ plan: need(plan, { build_sha: build, version: '1.0.0' }), 'ios-export': need(corrupted) }) }, deps), /mismatched authenticated object/);
+  await assert.rejects(readFile(join(f.root, 'hub-out/ios/hub-receipt-ios-export.json')), { code: 'ENOENT' });
+  await assert.rejects(main('consume', { ...env, GITHUB_RUN_ID: '124' }, deps), /identity differs/);
+});
+
 test('tag lookup is authenticated and fails closed', async () => {
   let call; const fake = async (...args) => { call = args; return { status: 200, json: async () => ({ sha: hubSha }) }; };
   assert.equal(await resolveHubSha('v1.2.3', 'secret', fake), hubSha);
