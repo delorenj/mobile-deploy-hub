@@ -128,6 +128,7 @@ jobs:
       testflight: ${{ steps.hub.outputs.testflight }}
       store_preflight: ${{ steps.hub.outputs.store_preflight }}
       policy: ${{ steps.hub.outputs.policy }}
+      handoff: ${{ steps.hub.outputs.handoff }}
     steps:
       # The caller file and the manifest at the dispatched commit.
       - uses: actions/checkout@v4
@@ -153,14 +154,7 @@ jobs:
           metered: ${{ inputs.metered }}
           linux_runner: ${{ inputs.linux_runner }}
           mac_runner: ${{ inputs.mac_runner }}
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
-        with:
-          name: gate-out
-          path: ${{ runner.temp }}/hub-out/gate/*.json
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: ${{ inputs.dry_run && 1 || 7 }}
+          github_token: ${{ github.token }}
 
   # No artifact upload: the bundle id comes from the gate and the receipt goes back as a job output. Only a store app
   # that declares ios.store.preflight checks its tree out (depth 1, the dispatched commit, in the workspace the ios job
@@ -198,6 +192,8 @@ jobs:
           slug: ${{ needs.gate.outputs.slug }}
           ios_store: ${{ needs.gate.outputs.ios_store }}
           mac_link: ${{ needs.gate.outputs.mac_link }}
+          needs: ${{ toJSON(needs) }}
+          github_token: ${{ github.token }}
 
   plan:
     needs: [gate, preflight-ios]
@@ -228,6 +224,7 @@ jobs:
       play_lane: ${{ steps.hub.outputs.play_lane }}
       release_lane: ${{ steps.hub.outputs.release_lane }}
       ios_lane: ${{ steps.hub.outputs.ios_lane }}
+      handoff: ${{ steps.hub.outputs.handoff }}
     steps:
       # Full history and tags: the bump is a real commit and the machine's pre-push guard refuses a shallow push.
       - uses: actions/checkout@v4
@@ -272,14 +269,7 @@ jobs:
           play_sa: ${{ inputs.play_sa }}
           play_token: ${{ steps.auth.outputs.access_token }}
           github_token: ${{ github.token }}
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
-        with:
-          name: plan-out
-          path: ${{ runner.temp }}/hub-out/plan/*.json
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: ${{ inputs.dry_run && 1 || 7 }}
+          needs: ${{ toJSON(needs) }}
 
   android:
     needs: plan
@@ -294,22 +284,18 @@ jobs:
       contents: write
       actions: read
       id-token: write
+    outputs:
+      handoff: ${{ steps.handoff.outputs.handoff }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.plan.outputs.build_sha }}
           persist-credentials: false
-      - name: Restore original plan evidence
-        if: ${{ github.run_attempt > 1 && !inputs.dry_run }}
-        uses: actions/download-artifact@v4
-        with:
-          name: plan-out
-          path: ${{ runner.temp }}/hub-out/receipts/plan
       - name: Restore earlier run evidence
         if: ${{ github.run_attempt > 1 && !inputs.dry_run }}
         uses: actions/download-artifact@v4
         with:
-          pattern: '{release-recovery-*,play-recovery-*,play-bundle,android-out}'
+          pattern: '{release-recovery-*,play-recovery-*,play-bundle}'
           path: ${{ runner.temp }}/hub-out/recovery-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Build, check, stage, Quickdrop, install on the S26 (or pending)
         uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
@@ -326,6 +312,7 @@ jobs:
           build_sha: ${{ needs.plan.outputs.build_sha }}
           bump_patch: ${{ needs.plan.outputs.bump_patch }}
           github_token: ${{ github.token }}
+          needs: ${{ toJSON(needs) }}
       # A dry run authenticates too. Plan already proved Play access before the bump (MOBI-70(b)); this token is the
       # upload's own, and only the real upload below writes to Play.
       - name: Authenticate to Google Cloud (keyless)
@@ -353,6 +340,8 @@ jobs:
           android_code: ${{ needs.plan.outputs.android_code }}
           build_sha: ${{ needs.plan.outputs.build_sha }}
           play_token: ${{ steps.auth.outputs.access_token }}
+          github_token: ${{ github.token }}
+          needs: ${{ toJSON(needs) }}
       - name: Retain committed Play evidence before Release
         if: ${{ !inputs.dry_run && steps.play.outputs.play_bundle != '' && steps.play.outputs.play_recovered != 'true' }}
         uses: actions/upload-artifact@v4
@@ -361,11 +350,6 @@ jobs:
           path: ${{ runner.temp }}/hub-out/android/
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: plan-out
-          path: ${{ runner.temp }}/hub-out/receipts/plan
       - name: Retain Android evidence before Release
         if: ${{ !inputs.dry_run && needs.plan.outputs.release_lane == 'true' }}
         uses: actions/upload-artifact@v4
@@ -391,6 +375,7 @@ jobs:
           android_code: ${{ needs.plan.outputs.android_code }}
           build_sha: ${{ needs.plan.outputs.build_sha }}
           github_token: ${{ github.token }}
+          needs: ${{ toJSON(needs) }}
       # The exact uploaded AAB and its sha256 file. The release step attached them to the app's private Release when it
       # could (play_bundle_release); an app with no release lane, or a public repo, keeps them here (30 days). The play
       # receipt says which. error: their absence with the output set is a bug to fix, not to hide.
@@ -404,16 +389,17 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 30
-      # Receipts only (staging, the Release and the build directory hold the APK). always(): a timed-out or
-      # cancelled lane still tells deliver and announce why.
-      - uses: actions/upload-artifact@v4
+      # Publish once after Android, Play and Release, including a failed lane's receipt.
+      - id: handoff
+        name: Publish Android handoff
         if: ${{ always() }}
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
         with:
-          name: android-out
-          path: ${{ runner.temp }}/hub-out/android/*.json
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: ${{ inputs.dry_run && 1 || 7 }}
+          command: handoff-publish
+          version: ${{ needs.plan.outputs.version }}
+          build_sha: ${{ needs.plan.outputs.build_sha }}
+          needs: ${{ toJSON(needs) }}
+          github_token: ${{ github.token }}
 
   ios-export:
     needs: [gate, plan]
@@ -425,12 +411,15 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+    outputs:
+      handoff: ${{ steps.hub.outputs.handoff }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.plan.outputs.build_sha }}
           persist-credentials: false
-      - name: Export the Xcode projects and hand them to the Mac as a delta
+      - id: hub
+        name: Export the Xcode projects and hand them to the Mac as a delta
         uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
         with:
           command: ios-export
@@ -444,14 +433,8 @@ jobs:
           build_sha: ${{ needs.plan.outputs.build_sha }}
           bump_patch: ${{ needs.plan.outputs.bump_patch }}
           mac_link: ${{ needs.gate.outputs.mac_link }}
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
-        with:
-          name: ios-receipt
-          path: ${{ runner.temp }}/hub-out/ios/*.json
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: ${{ inputs.dry_run && 1 || 7 }}
+          needs: ${{ toJSON(needs) }}
+          github_token: ${{ github.token }}
 
   ios:
     needs: [gate, plan, ios-export]
@@ -464,18 +447,16 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      handoff: ${{ steps.hub.outputs.handoff }}
     steps:
       # The app tree is needed here too: ios.device and the store hooks are the app's own tools.
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.plan.outputs.build_sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        if: ${{ needs.ios-export.result == 'success' }}
-        with:
-          name: ios-receipt
-          path: ${{ runner.temp }}/hub-out/ios
-      - name: Build, check, outbox, install on the iPad (or pending)
+      - id: hub
+        name: Build, check, outbox, install on the iPad (or pending)
         uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
         with:
           command: ios
@@ -492,16 +473,7 @@ jobs:
           bump_patch: ${{ needs.plan.outputs.bump_patch }}
           mac_link: ${{ needs.gate.outputs.mac_link }}
           github_token: ${{ github.token }}
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
-        with:
-          name: ios-out
-          path: |
-            ${{ runner.temp }}/hub-out/ios/hub-receipt-ios.json
-            ${{ runner.temp }}/hub-out/ios/testflight-upload.json
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: ${{ inputs.dry_run && 1 || 7 }}
+          needs: ${{ toJSON(needs) }}
 
   # The APK half of the build directory: never waits for the Mac.
   deliver-android:
@@ -515,18 +487,16 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      handoff: ${{ steps.hub.outputs.handoff }}
     steps:
       # The manifest at the commit the lanes built.
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.plan.outputs.build_sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          pattern: '{gate-out,plan-out,android-out}'
-          path: ${{ runner.temp }}/hub-out/receipts
-      - name: Publish the APK to the build directory (a dry run only checks)
+      - id: hub
+        name: Publish the APK to the build directory (a dry run only checks)
         uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
         with:
           command: deliver
@@ -540,14 +510,6 @@ jobs:
           build_sha: ${{ needs.plan.outputs.build_sha }}
           github_token: ${{ github.token }}
           needs: ${{ toJSON(needs) }}
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
-        with:
-          name: deliver-android-out
-          path: ${{ runner.temp }}/hub-out/deliver/*.json
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: ${{ inputs.dry_run && 1 || 7 }}
 
   # The IPA half: when the ios job ended, installed, pending or failed (a refused install still publishes the IPA).
   deliver-ios:
@@ -561,18 +523,16 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      handoff: ${{ steps.hub.outputs.handoff }}
     steps:
       # The manifest (and project.icon) at the commit the lanes built.
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.plan.outputs.build_sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          pattern: '{gate-out,plan-out,ios-receipt,ios-out}'
-          path: ${{ runner.temp }}/hub-out/receipts
-      - name: Publish the IPA to the build directory (a dry run only checks)
+      - id: hub
+        name: Publish the IPA to the build directory (a dry run only checks)
         uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
         with:
           command: deliver
@@ -587,14 +547,6 @@ jobs:
           mac_link: ${{ needs.gate.outputs.mac_link }}
           github_token: ${{ github.token }}
           needs: ${{ toJSON(needs) }}
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
-        with:
-          name: deliver-ios-out
-          path: ${{ runner.temp }}/hub-out/deliver/*.json
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: ${{ inputs.dry_run && 1 || 7 }}
 
   announce:
     needs: [gate, preflight-ios, plan, android, ios-export, ios, deliver-android, deliver-ios]
@@ -608,11 +560,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          pattern: '{gate-out,plan-out,android-out,ios-receipt,ios-out,deliver-android-out,deliver-ios-out}'
-          path: ${{ runner.temp }}/hub-out/receipts
       - name: One Bloodbank event (a dry run only checks it) and the completion verdict
         uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
         with:
@@ -623,6 +570,9 @@ jobs:
           dry_run: ${{ inputs.dry_run }}
           ios_lane: ${{ needs.gate.outputs.ios_lane }}
           needs: ${{ toJSON(needs) }}
+          version: ${{ needs.plan.outputs.version }}
+          build_sha: ${{ needs.plan.outputs.build_sha }}
+          github_token: ${{ github.token }}
       # The verdict `deploy.mjs ship` reads: COMPLETE, INCOMPLETE or RED, each required target and what is owed.
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}

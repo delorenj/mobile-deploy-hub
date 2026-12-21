@@ -1,6 +1,6 @@
 # Private workflow handoff seam (MOBI-122)
 
-This is an **unwired source interface**, not a replacement for the existing workflow uploads, iOS delta, recovery or releases. It holds one binary object for each `(repository, run, attempt, handoff name)`. It does not select an earlier attempt, delete, migrate, retry, deploy or publish a URL. The exact name is a producer/consumer contract, not a path supplied by an app hook.
+This source seam is wired by MOBI-123 for internal workflow receipts, but is not yet live-qualified or a replacement for the iOS delta, external readers, recovery or releases. It holds one binary object for each `(repository, run, attempt, handoff name)`. It does not select an earlier attempt, delete, migrate, retry, deploy or publish a URL. The exact name is a producer/consumer contract, not a path supplied by an app hook.
 
 ## Trust and authorization
 
@@ -35,6 +35,24 @@ const verifiedBytes = await readPrivateHandoff({ identity, expectedDigest: sha25
 `run` is a positive decimal string and `attempt` a positive safe integer. Every field is mandatory; unknown fields are refused. `handoff`, `lane`, and `version` are bounded ASCII atoms. Object payloads are buffers up to 512 MiB; the format includes bounded JSON identity, length and payload digest, and the external digest covers the complete encoded object. The consumer requires the entire expected identity, checks the independent whole-object digest first, then header, exact identity, length and content digest before returning a copy. Missing, wrong attempt, mismatched identity, corrupt data, denied requests and errors fail closed. Values are not printed by this module.
 
 `createPrivateHandoffStore` accepts `{ credentials, fetchImpl?, now?, timeoutMs? }`; it always reads the installed policy, and defaults to global fetch and a 30 minute deadline. `fetchImpl`/clock are integration-test seams: production must use the trusted network implementation and never source policy from inputs, environment or hooks. The API requires the released policy and actual caller identity to be established by the integrating workflow, and its transport to be invoked outside app hooks with credentials never exposed to them. A consumer may construct a separate store instance in a different trusted process; no shared process state is needed.
+
+## Workflow integration (MOBI-123)
+
+The composite action consumes before invoking `hub.mjs` and publishes after it. Its authenticated job output carries the producer ticket, including the independent object digest and identity, through `needs`; the object itself is not an authority for its own digest. The adapter must verify repository, run, dispatch and build revisions, released hub and policy identity, lane, version, producer attempt and digest before materializing receipts. Missing, malformed or inaccessible required handoffs fail the consuming step; no GitHub-artifact fallback is permitted.
+
+| Producer | Private handoff | Consumers |
+| --- | --- | --- |
+| gate | gate-out | preflight-ios, plan, delivery, announce |
+| plan | plan-out | android (including reruns and release), ios-export, ios, delivery, announce |
+| android, once after Play and Release | android-out | deliver-android, announce |
+| ios-export | ios-receipt | ios, deliver-ios, announce |
+| ios | ios-out | deliver-ios, announce |
+| deliver-android | deliver-android-out | announce |
+| deliver-ios | deliver-ios-out | announce |
+
+Preflight's existing authenticated receipt output remains separate. Skipped lanes have no handoff; a failure is not permission to accept a missing required ticket. A failed-job rerun may reuse a successful producer's GitHub job output from an earlier attempt. The ticket identifies that original producer attempt, and the consumer verifies that the current attempt is not earlier: it must never discover or choose arbitrary earlier objects. Android restores the verified plan before lane or Release work, not via an artifact fallback. The private Xcode delta and IPA paths are unchanged. `completion-out`, Play/readback/listing and recovery artifacts remain under MOBI-124/125 ownership, not this migration.
+
+These are source wiring and hermetic tests only. MOBI-126 must qualify real Actions outputs and failed-job reruns, authenticated SSH and MinIO behavior, policy/access and atomic create before deployment. The pinned action references change only in the normal hub release; source changes alone do not update an already pinned run.
 
 ## Downstream ownership
 

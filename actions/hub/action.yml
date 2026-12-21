@@ -87,7 +87,7 @@ inputs:
   ipad_build:
     default: ''
   needs:
-    description: toJSON(needs), deliver and announce only
+    description: toJSON(needs) for authenticated inter-job handoffs
     default: ''
   scope:
     description: deliver only, the half of the build directory it publishes (android, ios; both for a local run)
@@ -110,6 +110,9 @@ inputs:
     default: ''
 
 outputs:
+  handoff:
+    description: Authenticated private handoff ticket from this producer
+    value: ${{ steps.publish.outputs.handoff }}
   ios_lane:
     description: The gate's verdict on the iPad lane
     value: ${{ steps.hub.outputs.ios_lane }}
@@ -195,7 +198,21 @@ outputs:
 runs:
   using: composite
   steps:
+    - id: consume
+      shell: bash
+      env:
+        HUB_COMMAND: ${{ inputs.command }}
+        HUB_ACTION_PATH: ${{ github.action_path }}
+        HUB_EXPECTED_JOB: ${{ github.job }}
+        HUB_REF: ${{ github.action_ref }}
+        HUB_NEEDS: ${{ inputs.needs }}
+        HUB_BUILD_SHA: ${{ inputs.build_sha }}
+        HUB_VERSION: ${{ inputs.version }}
+        HUB_SCOPE: ${{ inputs.scope }}
+        GH_TOKEN: ${{ inputs.github_token }}
+      run: node "$HUB_ACTION_PATH/../../tools/ci/workflow-handoff-cli.mjs" consume
     - id: hub
+      if: ${{ inputs.command != 'handoff-publish' }}
       shell: bash
       env:
         HUB_TOOL: ${{ github.action_path }}/../../tools/ci/hub.mjs
@@ -239,3 +256,20 @@ runs:
         PLAY_TOKEN: ${{ inputs.play_token }}
         GH_TOKEN: ${{ inputs.github_token }}
       run: node "$HUB_TOOL" "$HUB_COMMAND"
+    - id: publish
+      if: ${{ always() }}
+      shell: bash
+      env:
+        HUB_COMMAND: ${{ inputs.command }}
+        HUB_ACTION_PATH: ${{ github.action_path }}
+        HUB_EXPECTED_JOB: ${{ github.job }}
+        HUB_REF: ${{ github.action_ref }}
+        HUB_NEEDS: ${{ inputs.needs }}
+        HUB_BUILD_SHA: ${{ inputs.build_sha }}
+        HUB_VERSION: ${{ inputs.version }}
+        HUB_SCOPE: ${{ inputs.scope }}
+        HUB_PUBLISHED_BUILD_SHA: ${{ steps.hub.outputs.build_sha }}
+        HUB_PUBLISHED_VERSION: ${{ steps.hub.outputs.version }}
+        HUB_JOB_STATUS: ${{ job.status }}
+        GH_TOKEN: ${{ inputs.github_token }}
+      run: node "$HUB_ACTION_PATH/../../tools/ci/workflow-handoff-cli.mjs" publish
