@@ -42,7 +42,7 @@ function fixture(t, { mode = 'dispatch', preFailure = false, changedRun = false 
     inspect: async () => [{ message: 'feat: change', date: '2026-12-10T09:00:00Z', files: ['src/a'] }],
     macState: async () => ({ state: 'online' }), receipts: fileReceipts(dir), lock: (_slug, f) => f(),
     now: () => now, log: () => {},
-    ship: ({ onRealSending, ...options }) => { ships++; return ship({ ...parseArguments(['ship', '--repo', repo, '--preflight', 'false']), ...options }, { gh, onRealSending, git: () => '', now: () => now, sleep: async () => {}, log: () => {}, timeoutMs: 1, pollMs: 1 }); },
+    ship: ({ onRealSending, ...options }) => { ships++; return ship({ ...parseArguments(['ship', '--repo', repo, '--preflight', 'false']), ...options }, { gh, evidenceReader: () => ({ kind: 'private', producerAttempt: 1, receipt: completion }), onRealSending, git: () => '', now: () => now, sleep: async () => {}, log: () => {}, timeoutMs: 1, pollMs: 1 }); },
   };
   return { go: () => { reads++; return reconcile(repo, app, deps); }, receipt: () => fileReceipts(dir).read(mode), requests: () => requests, ships: () => ships, reads: () => reads };
 }

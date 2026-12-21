@@ -1,0 +1,30 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
+import { fetchExternal } from '../read-external.mjs';
+import { hermetic } from './test-fixtures.mjs';
+hermetic();
+test('SSH binary stream places only fully verified >16MiB APK, rejects mismatch', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'external-stream-')); t.after(() => rm(root, { recursive: true, force: true }));
+  const data = Buffer.alloc(17 * 1024 * 1024 + 1, 7), digest = createHash('sha256').update(data).digest('hex');
+  const receipt = { repo: 'owner/app', run_id: '123', run_attempt: 1, lane: 'play-readback', outcome: 'success', universal_apk: { bytes: data.length, sha256: digest } };
+  const spawnImpl = (_cmd, args) => {
+    assert.ok(args.includes('StrictHostKeyChecking=yes'));
+    const child = new EventEmitter(); child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = () => {};
+    child.stdin.resume();
+    process.nextTick(() => { child.stderr.end(JSON.stringify({ kind: 'private', receipt, producerAttempt: 1 })); child.stdout.end(data, () => child.emit('close', 0)); });
+    return child;
+  };
+  const output = join(root, 'verified.apk');
+  assert.equal((await fetchExternal({ repo: 'owner/app', run: '123', job: 'play-readback', output }, { spawnImpl })).outcome, 'success');
+  assert.deepEqual(await readFile(output), data);
+  receipt.universal_apk.sha256 = 'a'.repeat(64);
+  const bad = join(root, 'bad.apk');
+  await assert.rejects(fetchExternal({ repo: 'owner/app', run: '123', job: 'play-readback', output: bad }, { spawnImpl }), /binary mismatch/);
+  await assert.rejects(readFile(bad), { code: 'ENOENT' });
+});

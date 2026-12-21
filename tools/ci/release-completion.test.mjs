@@ -49,6 +49,7 @@ async function exercise({ proof = proofFor(), manifest = manifestFor(), usePolic
   try {
     const result = await releaseDryRun({ policy: usePolicy, repo, hubRef: 'v1' }, {
       gh, git: () => { throw new Error('no git calls expected'); }, log: line => logs.push(line), scratch: () => root,
+      completionReader: () => { calls.push(['private-evidence']); return download === 'ok' ? proof : null; },
       deployImpl: async options => {
         assert.equal(options.dryRun, true);
         assert.equal(options.dryHandoff, true);
@@ -141,10 +142,9 @@ test('strict TestFlight dry-run requires a signed Store IPA for the exact build,
   assert.equal(testflightOf({ testflight: true, dryRun: true, policy: compatible, receipts: { ios: { store } } }).status, 'checked');
 });
 
-test('optional v1 compatibility does not download or require completion artifacts; non-green verdicts stay unchanged', async () => {
+test('optional compatibility also requires readable completion; non-green verdicts stay unchanged', async () => {
   const optional = await exercise({ usePolicy: compatible, download: 'missing' });
-  assert.equal(optional.result.status, 0);
-  assert.deepEqual(optional.calls, []);
+  assert.equal(optional.result.status, 1);
   for (const deployStatus of [1, 3]) {
     const { result, calls } = await exercise({ deployStatus });
     assert.equal(result.status, deployStatus);
@@ -152,7 +152,7 @@ test('optional v1 compatibility does not download or require completion artifact
   }
 });
 
-test('released policy keeps all seven green app dry runs without completion downloads', async () => {
+test('released policy refuses green app dry runs without completion evidence', async () => {
   const repos = Object.keys(compatible.apps);
   assert.equal(repos.length, 7);
   const seen = [];
@@ -162,7 +162,7 @@ test('released policy keeps all seven green app dry runs without completion down
       gh: () => { throw new Error('released policy must not download completion proof'); },
       log: () => {},
     });
-    assert.equal(result.status, 0, appRepo);
+    assert.equal(result.status, 1, appRepo);
   }
   assert.deepEqual(seen, repos);
 });

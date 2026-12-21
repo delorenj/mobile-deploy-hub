@@ -1,6 +1,6 @@
 # Private workflow handoff seam (MOBI-122)
 
-This source seam is wired by MOBI-123 for internal workflow receipts, but is not yet live-qualified or a replacement for the iOS delta, external readers, recovery or releases. It holds one binary object for each `(repository, run, attempt, handoff name)`. It does not select an earlier attempt, delete, migrate, retry, deploy or publish a URL. The exact name is a producer/consumer contract, not a path supplied by an app hook.
+This source seam is wired by MOBI-123 for internal workflow receipts and MOBI-124 for external evidence readers, but is not yet live-qualified or a replacement for the iOS delta or recovery. It holds one binary object for each `(repository, run, attempt, handoff name)`. It does not select an earlier attempt, delete, migrate, retry, deploy or publish a URL. The exact name is a producer/consumer contract, not a path supplied by an app hook.
 
 ## Trust and authorization
 
@@ -50,7 +50,13 @@ The composite action consumes before invoking `hub.mjs` and publishes after it. 
 | deliver-android | deliver-android-out | announce |
 | deliver-ios | deliver-ios-out | announce |
 
-Preflight's existing authenticated receipt output remains separate. Skipped lanes have no handoff; a failure is not permission to accept a missing required ticket. A failed-job rerun may reuse a successful producer's GitHub job output from an earlier attempt. The ticket identifies that original producer attempt, and the consumer verifies that the current attempt is not earlier: it must never discover or choose arbitrary earlier objects. Android restores the verified plan before lane or Release work, not via an artifact fallback. The private Xcode delta and IPA paths are unchanged. `completion-out`, Play/readback/listing and recovery artifacts remain under MOBI-124/125 ownership, not this migration.
+Preflight's existing authenticated receipt output remains separate. Skipped lanes have no handoff; a failure is not permission to accept a missing required ticket. A failed-job rerun may reuse a successful producer's GitHub job output from an earlier attempt. The ticket identifies that original producer attempt, and the consumer verifies that the current attempt is not earlier: it must never discover or choose arbitrary earlier objects. Android restores the verified plan before lane or Release work, not via an artifact fallback. The private Xcode delta and IPA paths are unchanged. Recovery artifacts remain under MOBI-125 ownership.
+
+## External evidence readers (MOBI-124)
+
+After a hub release containing the reader is installed on big-chungus, ship, autoship and release qualification read completion through its fixed, host-key-verified SSH entrypoint. The host independently authenticates the GitHub workflow and job-step ticket before reading private storage. Only a positively identified old artifact-based workflow may use legacy completion downloads; missing or invalid private evidence never triggers fallback.
+
+For a configured Play run, use `node tools/read-external.mjs owner/repo RUN play-listing` to print the verified listing receipt, or `node tools/read-external.mjs owner/repo RUN play-readback ./output.apk` for the verified receipt and APK. The APK is streamed, bounded to 512 MiB, checked against the authenticated receipt and published without overwriting an existing path. These commands require authenticated SSH to the trusted host, its installed released hub and authenticated GitHub access; they do not qualify those services or modify credentials. A failure or unavailable evidence is not a successful result.
 
 These are source wiring and hermetic tests only. MOBI-126 must qualify real Actions outputs and failed-job reruns, authenticated SSH and MinIO behavior, policy/access and atomic create before deployment. The pinned action references change only in the normal hub release; source changes alone do not update an already pinned run.
 

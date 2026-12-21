@@ -609,7 +609,9 @@ test('the reusable workflow is hardened: no hosted runners, no shell interpolati
   const workflow = await read('.github/workflows/mobile-deploy.yml');
   assert.match(workflow, /^on:\n {2}workflow_call:/m);
   assert.doesNotMatch(workflow, /ubuntu-|macos-|windows-/, 'private repos must not use billed hosted runners');
-  assert.doesNotMatch(workflow, /^\s*run:/m, 'the YAML carries no shell; hub.mjs does the work');
+  const runLines = [...workflow.matchAll(/^\s*run:\s*(.+)$/gm)].map(m => m[1]);
+  assert.equal(runLines.length, 48);
+  assert.ok(runLines.every(line => line === "':'"), 'metadata steps are fixed no-ops, never interpolated shell');
   assert.doesNotMatch(workflow, /github\.job|pull_request_target|secrets\./);
   assert.doesNotMatch(workflow, /client_payload|repository_dispatch/);
   const jobs = [...workflow.matchAll(/^ {2}([\w-]+):\n/gm)].map(match => match[1]).filter(name => !['workflow_call'].includes(name));
@@ -630,7 +632,7 @@ test('the reusable workflow is hardened: no hosted runners, no shell interpolati
   const refs = new Set([...workflow.matchAll(/uses: delorenj\/mobile-deploy-hub\/actions\/hub@(\S+)/g)].map(match => match[1]));
   assert.equal(refs.size, 1, 'one exact hub ref everywhere; mise run release flips them together');
   assert.match([...refs][0], /^v\d+\.\d+\.\d+$/, 'the inner refs are an exact tag, never v1 or main');
-  assert.match(workflow, /retention-days: \$\{\{ inputs\.dry_run && 1 \|\| 7 \}\}/);
+  assert.doesNotMatch(workflow, /name: completion-out\n\s+path:/);
   // The Mac preflight: after the gate, only when the gate runs the iPad lane, no artifact, and a checkout only for a
   // store app whose manifest declares ios.store.preflight (v1.3): every other run downloads only the hub action.
   const preflight = workflow.slice(workflow.indexOf('\n  preflight-ios:\n'), workflow.indexOf('\n  plan:\n'));
@@ -653,7 +655,7 @@ test('the reusable workflow is hardened: no hosted runners, no shell interpolati
   assert.match(workflow.slice(workflow.indexOf('\n  plan:\n'), workflow.indexOf('\n  android:\n')), /ios_lane: \$\{\{ steps\.hub\.outputs\.ios_lane \}\}/, 'the plan has the last word on the iPad lane');
   // Retained recovery artifacts remain intact; ordinary receipts use private handoffs.
   const uploads = workflow.split('uses: actions/upload-artifact@v4').slice(1).map(block => block.split(/\n {6}- |\n\n/)[0]);
-  assert.deepEqual(uploads.map(block => /name: (\S+)/.exec(block)[1]), ['play-recovery-${{', 'release-recovery-${{', 'play-bundle', 'completion-out', 'play-readback', 'play-listing']);
+  assert.deepEqual(uploads.map(block => /name: (\S+)/.exec(block)[1]), ['play-recovery-${{', 'release-recovery-${{', 'play-bundle']);
   for (const block of uploads) if (!/name: (play|release)-recovery-/.test(block)) assert.match(block, /^\s+overwrite: true$/m, block);
   assert.match(workflow, /name: release-recovery-\$\{\{ github\.run_attempt \}\}/);
   assert.match(workflow, /name: play-recovery-\$\{\{ github\.run_attempt \}\}/);
@@ -702,7 +704,8 @@ test('the reusable workflow is hardened: no hosted runners, no shell interpolati
   assert.match(workflow, /play_listing:\n\s+description: [^\n]+\n\s+type: boolean\n\s+default: false\n/);
   assert.match(workflow, /play-listing:\n\s+if: \$\{\{ inputs\.play_listing \}\}\n\s+runs-on: \[self-hosted, Linux\]\n\s+timeout-minutes: 20\n\s+permissions:\n\s+contents: read\n\s+id-token: write\n/);
   assert.match(workflow, /command: play-listing\n\s+manifest: \$\{\{ inputs\.manifest \}\}\n\s+dry_run: \$\{\{ inputs\.dry_run \}\}\n\s+play_listing: 'true'\n\s+play_token: \$\{\{ steps\.auth\.outputs\.access_token \}\}\n/);
-  assert.match(workflow, /name: play-readback\n\s+path: \$\{\{ runner\.temp \}\}\/hub-out\/play-readback\/\n\s+if-no-files-found: ignore\n\s+overwrite: true\n\s+retention-days: 3/);
+  assert.doesNotMatch(workflow, /name: play-readback\n\s+path:/);
+  assert.match(workflow, /steps\.hub\.outputs\.evidence_01/);
 });
 
 test('the composite action gives every run step a shell and reads inputs only', async () => {

@@ -86,7 +86,13 @@ function world({ main = A, runs = [], outcomes = [], runners = [{ name: 'carries
   };
   const git = args => { if (args[0] === 'pull') state.pulls += 1; return args[0] === 'rev-parse' ? 'main\n' : ''; };
   const logs = [];
-  const deps = { gh, git, log: line => logs.push(line), sleep: async ms => { clock += ms; }, now: () => clock, timeoutMs: 30_000, pollMs: 1000, watch: { capMs: 3_600_000 } };
+  const evidenceReader = (_repo, id) => {
+    const run = byId(id), proof = run?.outcome?.completion;
+    if (proof) return { kind: 'private', producerAttempt: run.run_attempt, receipt: proof };
+    if (run?.artifacts) return { kind: 'legacy' };
+    throw Error('missing private evidence');
+  };
+  const deps = { gh, git, evidenceReader, log: line => logs.push(line), sleep: async ms => { clock += ms; }, now: () => clock, timeoutMs: 30_000, pollMs: 1000, watch: { capMs: 3_600_000 } };
   const go = (flags = [], extra = {}) => ship({ ...parseArguments(['ship', '--repo', repo, ...flags]), ...extra }, deps);
   const last = () => logs.at(-1);
   return { state, logs, go, last, clock: () => clock };
@@ -131,7 +137,18 @@ test('complete: a dry run with the Mac handoff, then the real run on the same co
   assert.match(w.state.dispatched[1].args, /-f platform=both -f dry_run=false -f bump=minor .*-f dry_handoff=false/);
   assert.match(w.last(), /^SHIP_COMPLETE tower-of-lost-things 0\.3\.20 \(25\): S26 installed, iPad pending \(durable\), TestFlight assigned \(run \d+\)$/);
   assert.equal(w.state.pulls, 1);
-  assert.ok(w.state.calls.some(call => /^run download \d+ --repo delorenj\/tower-of-lost-things -n completion-out -D /.test(call)), 'the verdict comes from the run\'s completion-out');
+  assert.ok(!w.state.calls.some(call => /^run download/.test(call)), 'new receipts do not use artifact downloads');
+});
+
+test('missing private evidence never downloads artifacts or asserts an unspent version', async () => {
+  const red = world({ outcomes: [{ conclusion: 'failure' }] });
+  const result = await red.go(['--preflight', 'false']);
+  assert.equal(result.status, 1);
+  assert.match(result.line, /whether a version was spent is unknown/);
+  assert.ok(!red.state.calls.some(call => /^run download/.test(call)));
+  const green = world({ outcomes: [{ conclusion: 'success' }] });
+  assert.equal((await green.go(['--preflight', 'false'])).status, 3);
+  assert.ok(!green.state.calls.some(call => /^run download/.test(call)));
 });
 
 test('incomplete: a green real run that owes a target is SHIP_INCOMPLETE (4) with the owed command, never shipped', async () => {

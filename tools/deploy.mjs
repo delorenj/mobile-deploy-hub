@@ -474,9 +474,28 @@ function findFile(dir, name) {
   return null;
 }
 
-// A run's completion verdict (its completion-out artifact, hub v1.3), or null when it cannot be read. ship and autoship
-// both judge a run by this one read.
-export function readCompletion(gh, repo, id, scratch = () => mkdtempSync(join(tmpdir(), 'hub-ship-'))) {
+// This file is distributed alone. The fixed host entrypoint runs installed hub
+// code; request data travels on stdin, never inside a remote shell command.
+export function externalEvidence(repo, id, job = 'announce', { spawn = spawnSync } = {}) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(repo ?? '') || !/^[1-9][0-9]{0,19}$/.test(String(id ?? '')) || job !== 'announce') throw Error('invalid evidence request');
+  const child = spawn('ssh', ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', 'big-chungus', '.local/share/mise/installs/node/24/bin/node', '.local/share/mobile-deploy-hub/current/tools/ci/external-reader.mjs'], {
+    input: JSON.stringify({ repo, run: String(id), job }), encoding: 'utf8', timeout: 90_000, maxBuffer: 2 * 1024 * 1024,
+  });
+  if (child.error || child.status !== 0) throw Error('private evidence reader unavailable');
+  const value = JSON.parse(child.stdout);
+  if (value?.kind === 'legacy' && Object.keys(value).length === 1) return value;
+  const receipt = value?.receipt;
+  if (value?.kind !== 'private' || !Number.isSafeInteger(value.producerAttempt) || value.producerAttempt < 1 || receipt?.schema !== 1 || receipt.repo !== repo || String(receipt.run?.id) !== String(id) || Number(receipt.run?.attempt) !== value.producerAttempt || !['COMPLETE', 'INCOMPLETE', 'RED'].includes(receipt.verdict)) throw Error('invalid private evidence response');
+  return value;
+}
+
+// Legacy download is allowed only after the authenticated workflow source has
+// positively classified the run as legacy, never after a private read failure.
+export function readCompletion(gh, repo, id, scratch = () => mkdtempSync(join(tmpdir(), 'hub-ship-')), reader = externalEvidence) {
+  let response;
+  try { response = reader(repo, id, 'announce'); } catch { return null; }
+  if (response?.kind === 'private') return response.receipt;
+  if (response?.kind !== 'legacy') return null;
   const dir = scratch();
   try {
     gh(['run', 'download', String(id), '--repo', repo, '-n', 'completion-out', '-D', dir]);
@@ -515,7 +534,7 @@ function receiptsIn(dir, found = {}) {
 // last real run with `gh run rerun --failed`, so an agent without a terminal gets the same behaviour as a person.
 export async function ship(options, {
   gh, git, sleep = ms => new Promise(done => setTimeout(done, ms)), log = console.log, now = Date.now, timeoutMs = 120_000, pollMs = 3000, watch = {}, onRealSending = () => {},
-  scratch = () => mkdtempSync(join(tmpdir(), 'hub-ship-')),
+  scratch = () => mkdtempSync(join(tmpdir(), 'hub-ship-')), evidenceReader = externalEvidence,
 }) {
   const repo = options.repo || gh(['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner']).trim();
   const R = ['--repo', repo];
@@ -534,7 +553,7 @@ export async function ship(options, {
       return consume(dir);
     } catch { return null; } finally { rmSync(dir, { recursive: true, force: true }); }
   };
-  const completionOf = id => readCompletion(gh, repo, id, scratch);
+  const completionOf = id => readCompletion(gh, repo, id, scratch, evidenceReader);
   const state = { realDispatched: false };
 
   let workflowText = '';
@@ -551,12 +570,15 @@ export async function ship(options, {
   const inspect = id => {
     const completion = completionOf(id);
     if (completion) return { completion, bumped: completion.bumped === true, buildSha: completion.commit ?? null, version: completion.version, failure: completion.failure };
+    let source; try { source = evidenceReader(repo, id, 'announce'); } catch { return { completion: null, unknown: true }; }
+    if (source?.kind !== 'legacy') return { completion: null, unknown: true };
     let jobs = [];
-    try { jobs = JSON.parse(gh(['api', `repos/${repo}/actions/runs/${id}/jobs?per_page=100`, '--jq', '[.jobs[] | {name, conclusion}]']) || '[]'); } catch { /* the receipts may still say */ }
+    try { jobs = JSON.parse(gh(['api', `repos/${repo}/actions/runs/${id}/jobs?per_page=100`, '--jq', '[.jobs[] | {name, conclusion}]']) || '[]'); } catch { return { completion: null, unknown: true }; }
     const planJob = jobs.find(job => /(^|\/ )plan$/.test(job.name ?? ''));
     const receipts = {};
     for (const artifact of ['plan-out', 'ios-out', 'android-out', 'deliver-ios-out', 'deliver-android-out']) download(id, artifact, dir => receiptsIn(dir, receipts));
     const plan = receipts.plan;
+    if (!plan && !planJob) return { completion: null, unknown: true };
     const bumped = plan?.bump?.committed === true || (plan?.outcome !== 'failure' && planJob?.conclusion === 'success');
     const failed = ['ios', 'android', 'android-release', 'android-play', 'ios-export', 'deliver-ios', 'deliver-android', 'plan', 'gate'].map(lane => receipts[lane]).find(receipt => receipt?.outcome === 'failure');
     return { completion: null, bumped, buildSha: plan?.sha ?? null, version: plan?.version ?? null, failure: failed ? { job: failed.lane, stage: failed.stage ?? null, reason: failed.reason ?? null } : null };
@@ -564,7 +586,7 @@ export async function ship(options, {
 
   // The verdict of a finished run, from its completion-out.
   const settle = (run, completion, how = '', older = false) => {
-    if (!completion) return finish('UNKNOWN', `SHIP_UNKNOWN ${repo} run ${run.databaseId} ${run.url}: the run is green but its completion verdict could not be read (gh run download ${run.databaseId} --repo ${repo} -n completion-out)${how}`);
+    if (!completion) return finish('UNKNOWN', `SHIP_UNKNOWN ${repo} run ${run.databaseId} ${run.url}: the run is green but its authenticated completion verdict could not be read${how}`);
     if (completion.verdict === 'COMPLETE' || completion.verdict === 'INCOMPLETE') {
       if (completion.bumped) pullBump(git, options, log, 'SHIP');
       if (older) log(`SHIP_NOTE ${repo} ${completion.version ?? ''} was recovered; anything newer on main ships with the next \`mise run ship\``);
@@ -619,6 +641,7 @@ export async function ship(options, {
       if (status === unknownStatus) return finish('UNKNOWN', `SHIP_UNKNOWN ${repo} run ${id} ${run.url}: no verdict from GitHub on the rerun; finish by hand: ${finishByHand(id, R)}`);
       if (status === 0) return settle(run, completionOf(id), `, recovered by rerun ${attempt}`, older);
       current = inspect(id);
+      if (current.unknown) return finish('RED', `SHIP_RED ${repo} run ${id}: rerun failed; completion unavailable and version state is unknown`, { run });
     }
   };
 
@@ -638,6 +661,7 @@ export async function ship(options, {
       log(`SHIP_NOTE ${repo} run ${last.databaseId} is red and ${Number.isFinite(ageDays) ? `${Math.floor(ageDays)} days old` : 'of unknown age'}, past the ${rerunWindowDays}-day window of its receipts and staging; this ship is a new version`);
     } else {
       const facts = inspect(last.databaseId);
+      if (facts.unknown) return finish('UNKNOWN', `SHIP_UNKNOWN ${repo} run ${last.databaseId}: completion evidence unavailable; cannot determine whether a version was spent`);
       if (facts.bumped) {
         log(`SHIP_RECOVER ${repo} run ${last.databaseId} spent ${facts.version ?? 'its version'} and is red${facts.failure ? ` (${facts.failure.job} at ${facts.failure.stage ?? '?'}: ${facts.failure.reason ?? '-'})` : ''}: finishing that version first, no new bump`);
         try { return await recover(last, facts, { older: true }); } catch (error) {
@@ -702,7 +726,7 @@ export async function ship(options, {
       if (dry.status === unknownStatus) return finish('UNKNOWN', `SHIP_UNKNOWN ${repo} dry run ${id} ${dry.run.url}: no verdict from GitHub; no version was spent. Finish by hand: ${finishByHand(id, R)}`);
       const proof = completionOf(id);
       if (dry.status !== 0) return finish('RED', `SHIP_RED stage=dry ${repo} run ${id} ${dry.run.url}: ${proof?.failure ? `${proof.failure.job} failed at ${proof.failure.stage}: ${proof.failure.reason}` : 'the dry run is red'}; no version was spent`, { run: dry.run, completion: proof });
-      if (!proof) return finish('UNKNOWN', `SHIP_UNKNOWN ${repo} dry run ${id} ${dry.run.url}: green, but its completion verdict could not be read (gh run download ${id} --repo ${repo} -n completion-out); no version was spent`);
+      if (!proof) return finish('UNKNOWN', `SHIP_UNKNOWN ${repo} dry run ${id} ${dry.run.url}: green, but its authenticated completion verdict could not be read; no version was spent`);
       if (proof.verdict !== 'COMPLETE') {
         const owed = (proof.owed ?? []).map(item => `${item.target} ${item.status}: ${item.why} (${item.command})`).join('; ');
         return finish('BLOCKED', `SHIP_BLOCKED ${repo} dry run ${id}: a real run would leave required targets owed: ${owed || proof.summary}. No version was spent`, { run: dry.run, completion: proof });
@@ -721,6 +745,7 @@ export async function ship(options, {
     if (real.status === unknownStatus) return finish('UNKNOWN', `SHIP_UNKNOWN ${repo} real run ${id} ${real.run.url}: no verdict from GitHub, so this is neither shipped nor red; finish by hand: ${finishByHand(id, R)}`);
     if (real.status === 0) return settle(real.run, completionOf(id));
     const facts = inspect(id);
+    if (facts.unknown) return finish('RED', `SHIP_RED ${repo} real run ${id} ${real.run.url}: run failed; completion unavailable, so whether a version was spent is unknown`, { run: real.run });
     if (facts.completion?.blocked) return finish('BLOCKED', `SHIP_BLOCKED ${repo} real run ${id}: the gate refused it (${facts.failure?.reason ?? 'a required lane would not run'}). No version was spent`, { run: real.run, completion: facts.completion });
     if (!facts.bumped) return finish('RED', `SHIP_RED ${repo} real run ${id} ${real.run.url}: ${facts.failure ? `${facts.failure.job} failed at ${facts.failure.stage ?? '?'}: ${facts.failure.reason ?? '-'}` : 'it is red'}, before the bump; no version was spent`, { run: real.run, completion: facts.completion });
     log(`SHIP_RECOVER ${repo} real run ${id} spent ${facts.version ?? 'its version'} and is red: recovering it`);

@@ -36,7 +36,7 @@ import { randomUUID } from 'node:crypto';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deploy, finishByHand, parseArguments, realGh, realGit, unknownStatus } from './deploy.mjs';
+import { deploy, finishByHand, parseArguments, readCompletion, realGh, realGit, unknownStatus } from './deploy.mjs';
 import { loadPolicy, requiredTargets, strictCompletion } from './ci/lib/policy.mjs';
 import { parseManifest } from './ci/lib/manifest.mjs';
 
@@ -367,26 +367,25 @@ export function validateReleaseCompletion(proof, { policy, repo, manifest, run }
 
 export async function releaseDryRun({ policy, repo, hubRef }, {
   deployImpl = deploy, gh = realGh, git = realGit, log = console.log,
-  scratch = () => mkdtempSync(join(tmpdir(), 'hub-release-proof-')),
+  scratch = () => mkdtempSync(join(tmpdir(), 'hub-release-proof-')), completionReader = readCompletion,
 } = {}) {
   const result = await deployImpl(parseArguments(['--dry-run', 'true', '--dry-handoff', 'true', '--repo', repo, '--hub-ref', hubRef]), { gh, git, log });
-  if (result.status !== 0 || !strictCompletion(policy)) return result;
-  let dir;
+  if (result.status !== 0) return result;
   try {
     const run = result.run;
     if (!run?.databaseId || !/^[0-9a-f]{40}$/.test(run.headSha ?? '')) throw new Error('release completion-out: missing dispatched run identity');
     const manifest = parseManifest(gh(['api', '-H', 'Accept: application/vnd.github.raw', `repos/${repo}/contents/${policy.callers.manifest}?ref=${run.headSha}`]));
-    dir = scratch();
-    gh(['run', 'download', String(run.databaseId), '--repo', repo, '-n', 'completion-out', '-D', dir]);
-    const proof = JSON.parse(readFileSync(join(dir, 'completion.json'), 'utf8'));
-    validateReleaseCompletion(proof, { policy, repo, manifest, run });
+    const proof = completionReader(gh, repo, run.databaseId, scratch);
+    if (!proof) throw new Error('release completion-out: authenticated evidence unavailable');
+    if (strictCompletion(policy)) validateReleaseCompletion(proof, { policy, repo, manifest, run });
+    else if (proof.schema !== 1 || proof.verdict !== 'COMPLETE' || proof.repo !== repo || String(proof.run?.id) !== String(run.databaseId) || proof.commit !== run.headSha || proof.dry_run !== true || proof.bumped !== false) throw new Error('release completion-out: invalid dry-run evidence');
     log(`RELEASE_COMPLETION ${repo} run ${run.databaseId}: required targets checked`);
     return result;
   } catch (error) {
     const why = error.message.split('\n')[0];
     log(`RELEASE_COMPLETION_REFUSED ${repo}: ${why}`);
     return { ...result, status: 1, error: why };
-  } finally { if (dir) rmSync(dir, { recursive: true, force: true }); }
+  }
 }
 
 // The lock this process holds, for the signal handlers (null when none).
