@@ -58,6 +58,17 @@ After a hub release containing the reader is installed on big-chungus, ship, aut
 
 For a configured Play run, use `node tools/read-external.mjs owner/repo RUN play-listing` to print the verified listing receipt, or `node tools/read-external.mjs owner/repo RUN play-readback ./output.apk` for the verified receipt and APK. The APK is streamed, bounded to 512 MiB, checked against the authenticated receipt and published without overwriting an existing path. These commands require authenticated SSH to the trusted host, its installed released hub and authenticated GitHub access; they do not qualify those services or modify credentials. A failure or unavailable evidence is not a successful result.
 
+After independent review and a normal hub release/install, an operator can inspect the **existing** Tower run without starting a deployment or selecting an attempt. The fixed reader selects the latest provider attempt; run this only on a trusted host with the installed reader and authenticated GitHub access:
+
+```sh
+printf '%s\n' '{"repo":"delorenj/tower-of-lost-things","run":"50834850441","job":"announce"}' |
+  ssh -o BatchMode=yes -o StrictHostKeyChecking=yes big-chungus \
+    .local/share/mise/installs/node/24/bin/node \
+    .local/share/mobile-deploy-hub/current/tools/ci/external-reader.mjs
+```
+
+A `private` response is validated evidence, not itself an authorization to clear custody; a refusal or unavailable evidence remains unknown. The reader independently checks the retained ticket against GitHub's origin attempt and intervening attempt projections, matching execution times and exact ticket, then separately authenticates the completion producer. Contradictions, unavailable history or more than 100 carried attempts fail closed. This is inspection, not a supported command to clear an unknown receipt: preserve Tower's RECOVER fence and the Holocene journal, schedules and release custody. Reconcile only through the owning supported recovery workflow after evidence and authorization; never edit the fence, fabricate an attempt, create a new app version or blindly retry. Real provider behavior and the installed release must still be qualified; the source tests alone do not establish live success.
+
 These are source wiring and hermetic tests only. MOBI-126 must qualify real Actions outputs and failed-job reruns, authenticated SSH and MinIO behavior, policy/access and atomic create before deployment. The pinned action references change only in the normal hub release; source changes alone do not update an already pinned run.
 
 ## Downstream ownership

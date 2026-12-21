@@ -54,6 +54,57 @@ function ticketFromSteps(steps) {
   return ticket;
 }
 
+async function jobsForAttempt(base, attempt, getJson) {
+  let jobs = [], total;
+  for (let page = 1; page <= 100; page++) {
+    const result = await getJson(`${base}/attempts/${attempt}/jobs?per_page=100&page=${page}`);
+    if (!result || !Number.isSafeInteger(result.total_count) || result.total_count < 0 || !Array.isArray(result.jobs) ||
+        result.jobs.length > 100 || (total !== undefined && total !== result.total_count)) fail('invalid jobs page');
+    total = result.total_count; jobs.push(...result.jobs);
+    if (jobs.length > total || (!result.jobs.length && jobs.length !== total)) fail('incomplete jobs');
+    if (jobs.length === total) break;
+  }
+  if (jobs.length !== total || jobs.some(x => !Number.isSafeInteger(x?.id) || x.id < 1) ||
+      new Set(jobs.map(x => x.id)).size !== jobs.length) fail('invalid or duplicate jobs');
+  return jobs;
+}
+
+// GitHub can project a retained successful job with a new job id and the current
+// run_attempt. Prove the ticket against the producer attempt's own API view and
+// every intervening projection, including identical execution times and ticket.
+async function authenticateProducer({ base, repo, run, attempt, job, producer, ticket, info, getJson }) {
+  const origin = handoffIdentity(ticket.identity).attempt;
+  if (origin > attempt || attempt - origin > 100) fail('producer attempt mismatch');
+  const validJob = (entry, projection) => String(entry?.run_id) === String(run) &&
+    Number.isSafeInteger(entry.run_attempt) && entry.run_attempt >= origin && entry.run_attempt <= projection &&
+    entry.head_sha === info.head_sha && entry.status === 'completed' && Array.isArray(entry.steps);
+  if (!validJob(producer, attempt)) fail('producer identity mismatch');
+  if (origin === attempt) {
+    if (producer.run_attempt !== attempt) fail('producer attempt mismatch');
+    return;
+  }
+  const started = producer.started_at, completed = producer.completed_at;
+  if (typeof started !== 'string' || typeof completed !== 'string' || !Number.isFinite(Date.parse(started)) ||
+      !Number.isFinite(Date.parse(completed)) || Date.parse(completed) < Date.parse(started)) fail('producer execution times missing');
+  for (let n = origin; n <= attempt; n++) {
+    let entry = producer;
+    if (n !== attempt) {
+      const historic = await getJson(`${base}/attempts/${n}`);
+      if (String(historic?.id) !== String(run) || historic.run_attempt !== n || historic.repository?.full_name !== repo ||
+          historic.event !== 'workflow_dispatch' || !callerPath(historic.path) || historic.head_sha !== info.head_sha ||
+          historic.status !== 'completed' || !Array.isArray(historic.referenced_workflows) ||
+          historic.referenced_workflows.length !== 1 || !workflowRef(historic.referenced_workflows[0]) ||
+          historic.referenced_workflows[0].sha !== info.referenced_workflows[0].sha) fail('historical run identity mismatch');
+      const matches = (await jobsForAttempt(base, n, getJson)).filter(x => x.name === `deploy / ${job}`);
+      if (matches.length !== 1) fail('historical producer missing or duplicated');
+      entry = matches[0];
+    }
+    if (!validJob(entry, n) || (n === origin && entry.run_attempt !== origin) ||
+        entry.started_at !== started || entry.completed_at !== completed || entry.conclusion !== producer.conclusion ||
+        JSON.stringify(ticketFromSteps(entry.steps)) !== JSON.stringify(ticket)) fail('historical producer mismatch');
+  }
+}
+
 // getJson and getText are authenticated GitHub API reads, with getText returning
 // the exact raw file bytes decoded as UTF-8 (not a working-tree checkout).
 // The plan's own authenticated job markers provide the independent build
@@ -90,17 +141,7 @@ export async function deriveExternalExpected({ repo, run, attempt, job, getJson,
       !policy.callers.accept.includes(callerHash(caller))) fail('caller not accepted at dispatch');
   let build = info.head_sha, version = 'nonbuild', completionContext;
   if (job === 'announce') {
-    let all = [], total;
-    for (let page = 1; page <= 100; page++) {
-      const result = await getJson(`${base}/attempts/${attempt}/jobs?per_page=100&page=${page}`);
-      if (!result || !Number.isSafeInteger(result.total_count) || result.total_count < 0 || !Array.isArray(result.jobs) ||
-          result.jobs.length > 100 || (total !== undefined && total !== result.total_count)) fail('invalid jobs page');
-      total = result.total_count; all.push(...result.jobs);
-      if (all.length > total || (!result.jobs.length && all.length !== total)) fail('incomplete jobs');
-      if (all.length === total) break;
-    }
-    if (all.length !== total || new Set(all.map(x => x?.id)).size !== all.length ||
-        all.some(x => !Number.isSafeInteger(x?.id) || x.id < 1)) fail('invalid jobs');
+    const all = await jobsForAttempt(base, attempt, getJson);
     if (includeCompletion) {
       if ((workflow.match(/HUB-CONTEXT-1:/g) ?? []).length !== 1 || !workflow.includes("HUB-CONTEXT-1:${{ inputs.platform }}:${{ inputs.dry_run }}:${{ inputs.testflight }}:${{ inputs.android_channel }}:${{ steps.hub.outputs.ios_lane }}")) fail('workflow lacks trusted gate context');
       const gates = all.filter(x => x.name === 'deploy / gate');
@@ -129,10 +170,11 @@ export async function deriveExternalExpected({ repo, run, attempt, job, getJson,
         !['success', 'failure', 'skipped', 'cancelled'].includes(plan.conclusion) || !Array.isArray(plan.steps)) fail('plan job identity mismatch');
     if (plan.conclusion === 'success') {
       const planTicket = ticketFromSteps(plan.steps), planId = handoffIdentity(planTicket.identity);
-      if (planId.repo !== repo || planId.run !== String(run) || planId.attempt !== plan.run_attempt ||
+      if (planId.repo !== repo || planId.run !== String(run) ||
           planId.handoff !== 'plan-out' || planId.lane !== 'plan' || planId.dispatch_sha !== info.head_sha ||
           planId.hub_ref !== hubRef || planId.hub_sha !== commit.sha || planId.policy_sha256 !== policyDigest ||
           planId.version === 'preplan-failure' || planId.version === 'preplan') fail('plan marker identity mismatch');
+      await authenticateProducer({ base, repo, run, attempt, job: 'plan', producer: plan, ticket: planTicket, info, getJson });
       build = planId.build_sha; version = planId.version;
     } else {
       version = 'preplan-failure';
@@ -158,19 +200,7 @@ export async function externalTicket({ repo, run, attempt, job, expected, getJso
       runInfo.head_sha !== expected.dispatch_sha || runInfo.status !== 'completed') fail('run identity mismatch');
   const refs = runInfo.referenced_workflows;
   if (!Array.isArray(refs) || refs.length !== 1 || !workflowRef(refs[0]) || refs[0].sha !== expected.workflow_sha) fail('reusable workflow identity mismatch');
-  let jobs = [], total;
-  for (let page = 1; page <= 100; page++) {
-    const result = await getJson(`${base}/attempts/${attempt}/jobs?per_page=100&page=${page}`);
-    if (!result || !Number.isSafeInteger(result.total_count) || result.total_count < 0 || !Array.isArray(result.jobs) || result.jobs.length > 100) fail('invalid jobs page');
-    if (total !== undefined && total !== result.total_count) fail('jobs changed while paging');
-    total = result.total_count;
-    jobs.push(...result.jobs);
-    if (jobs.length > total || (result.jobs.length === 0 && jobs.length !== total)) fail('incomplete jobs');
-    if (jobs.length === total) break;
-  }
-  if (jobs.length !== total) fail('jobs pagination limit');
-  const ids = jobs.map(entry => entry?.id);
-  if (ids.some(id => !Number.isSafeInteger(id) || id < 1) || new Set(ids).size !== ids.length) fail('invalid or duplicate jobs');
+  const jobs = await jobsForAttempt(base, attempt, getJson);
   const matching = jobs.filter(entry => entry.name === `deploy / ${job}`);
   if (matching.length !== 1) fail('producer job missing or duplicated');
   const producer = matching[0];
@@ -178,7 +208,8 @@ export async function externalTicket({ repo, run, attempt, job, expected, getJso
   const ticket = ticketFromSteps(producer.steps);
   const { currentAttempt, workflow_sha, ...fields } = expected;
   const identity = handoffIdentity(ticket.identity);
-  if (identity.attempt !== producer.run_attempt || Object.keys(fields).length !== 10 || Object.keys(fields).some(key => identity[key] !== fields[key])) fail('ticket identity mismatch');
+  if (Object.keys(fields).length !== 10 || Object.keys(fields).some(key => identity[key] !== fields[key])) fail('ticket identity mismatch');
+  await authenticateProducer({ base, repo, run, attempt, job, producer, ticket, info: runInfo, getJson });
   return ticket;
 }
 

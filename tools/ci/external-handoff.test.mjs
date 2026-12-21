@@ -61,7 +61,7 @@ test('pagination is complete, bounded and duplicate job identities are rejected'
   f.pages.splice(0, 1, { total_count: 101, jobs: others }, { total_count: 101, jobs: [f.job] });
   assert.deepEqual(await externalTicket(f.args), f.ticket); assert.ok(f.calls.some(p => p.endsWith('&page=2')));
   f.pages[1].jobs[0] = { ...f.job, id: others[0].id }; await assert.rejects(externalTicket(f.args), /duplicate jobs/);
-  f.pages[1] = { total_count: 102, jobs: [] }; await assert.rejects(externalTicket(f.args), /changed while paging/);
+  f.pages[1] = { total_count: 102, jobs: [] }; await assert.rejects(externalTicket(f.args), /invalid jobs page/);
 });
 
 test('control-plane provenance derives pinned action, policy, accepted caller and plan build independently', async t => {
@@ -100,9 +100,10 @@ test('control-plane provenance derives pinned action, policy, accepted caller an
 test('reused original producer attempt is bound to authenticated job metadata', async t => {
   const f = await fixture(t);
   f.run.run_attempt = 3;
-  const getJson = async path => path.endsWith('/attempts/3') ? f.run : f.args.getJson(path);
+  Object.assign(f.job, { started_at: '2026-12-21T15:47:13Z', completed_at: '2026-12-21T15:47:25Z' });
+  const getJson = async path => path.endsWith('/attempts/3') ? f.run : path.endsWith('/attempts/2') ? { ...f.run, run_attempt: 2 } : f.args.getJson(path);
   const originalTicket = await externalTicket({ ...f.args, getJson, attempt: 3, expected: { ...expected, currentAttempt: 3 } });
   assert.equal(originalTicket.identity.attempt, 2);
   f.job.run_attempt = 1;
-  await assert.rejects(externalTicket({ ...f.args, getJson, attempt: 3, expected: { ...expected, currentAttempt: 3 } }), /ticket identity mismatch/);
+  await assert.rejects(externalTicket({ ...f.args, getJson, attempt: 3, expected: { ...expected, currentAttempt: 3 } }), /producer identity mismatch/);
 });

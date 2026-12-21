@@ -46,7 +46,7 @@ async function fixture(t, job = 'announce', hasStore = false) {
   const gate = { ...producer, id: 3, name: 'deploy / gate', steps: [{ name: `HUB-CONTEXT-1:both:${hasStore}:false:device:run`, status: 'completed', conclusion: 'success' }] };
   const getJson = async path => path.includes('/commits/') ? { sha: hub } : path.includes('/jobs?') ? { total_count: 3, jobs: [gate, plan, producer] } : info;
   const getText = async path => path.includes('mobile-deploy.yml?') ? workflow : path.includes('policy.json?') ? policy : path.includes('mobile-deploy.json?') ? manifest : caller;
-  return { root, input, id, store, files, receipt, bytes, info, producer, getJson, getText, request: { repo, run, job } };
+  return { root, input, id, store, files, receipt, bytes, info, plan, gate, producer, getJson, getText, request: { repo, run, job } };
 }
 test('policy and dispatch manifest prevent erased TestFlight requirements', async t => {
   const f = await fixture(t, 'announce', true);
@@ -90,6 +90,54 @@ test('reader refuses missing, denied, tampered, wrong app, run, attempt or marke
   f.producer.run_attempt = 2; await assert.rejects(runReader(f.request, f), /producer identity mismatch/); f.producer.run_attempt = 1;
   f.producer.steps = []; await assert.rejects(runReader(f.request, f), /marker missing/);
 });
+test('retained plan and fresh announce authenticate independently across reruns at the real reader', async t => {
+  const f = await fixture(t);
+  const times = { started_at: '2026-12-21T15:47:13Z', completed_at: '2026-12-21T15:47:25Z' };
+  const plan1 = { ...structuredClone(f.plan), ...times, id: 156902327172 };
+  const plan2 = { ...structuredClone(plan1), id: 156922017671, run_attempt: 2 };
+  const plan3 = { ...structuredClone(plan1), id: 156932017671, run_attempt: 3 };
+  const receipt = { ...f.receipt, run: { ...f.receipt.run, attempt: 3 } };
+  await writeFile(join(f.input, 'completion.json'), JSON.stringify(receipt));
+  const ticket = await publishReceipts({ identity: { ...f.id, attempt: 3 }, files: [join(f.input, 'completion.json')], store: f.store });
+  const completionKey = [...f.files.keys()].at(-1);
+  const announce = { ...f.producer, id: 156928614497, run_attempt: 3, steps: markerChunks(ticket).map(name => ({ name, status: 'completed', conclusion: 'success' })) };
+  const plans = [null, plan1, plan2, plan3];
+  const calls = [];
+  let latest = 3;
+  const getJson = async path => {
+    calls.push(path);
+    if (path.includes('/commits/')) return { sha: hub };
+    const n = Number(/\/attempts\/(\d+)/.exec(path)?.[1] ?? latest);
+    if (path.includes('/jobs?')) return { total_count: 3, jobs: [f.gate, plans[n], announce] };
+    return { ...structuredClone(f.info), run_attempt: n };
+  };
+  const read = () => runReader(f.request, { ...f, getJson });
+  assert.deepEqual((await read()).receipt, receipt);
+  assert.ok(calls.some(p => p.includes('/attempts/1/jobs?')));
+  assert.ok(calls.some(p => p.includes('/attempts/2/jobs?')));
+  latest = 2;
+  const receipt2 = { ...receipt, run: { ...receipt.run, attempt: 2 } };
+  await writeFile(join(f.input, 'completion.json'), JSON.stringify(receipt2));
+  const ticket2 = await publishReceipts({ identity: { ...f.id, attempt: 2 }, files: [join(f.input, 'completion.json')], store: f.store });
+  const announce3 = structuredClone(announce);
+  Object.assign(announce, { run_attempt: 2, steps: markerChunks(ticket2).map(name => ({ name, status: 'completed', conclusion: 'success' })) });
+  assert.deepEqual((await read()).receipt, receipt2);
+  latest = 3; Object.assign(announce, announce3);
+  const change = async (obj, field, value) => { const prior = obj[field]; obj[field] = value; await assert.rejects(read()); obj[field] = prior; };
+  await change(plan1, 'run_id', 999);
+  await change(plan1, 'run_attempt', 2);
+  await change(plan2, 'completed_at', '2026-12-21T15:47:26Z');
+  const original = plan2.steps;
+  const corrupt = structuredClone(f.id); Object.assign(corrupt, { attempt: 1, handoff: 'plan-out', lane: 'plan' });
+  plan2.steps = markerChunks({ identity: corrupt, sha256: 'f'.repeat(64) }).map(name => ({ name, status: 'completed', conclusion: 'success' }));
+  await assert.rejects(read(), /historical producer mismatch/); plan2.steps = original;
+  announce.run_attempt = 2; await assert.rejects(read(), /producer identity mismatch/); announce.run_attempt = 3;
+  const key = completionKey, saved = f.files.get(key); f.files.set(key, Buffer.from('bad'));
+  await assert.rejects(read(), /mismatch/); f.files.set(key, saved);
+  const badRun = async path => path.includes('/attempts/1') && !path.includes('/jobs?') ? { ...f.info, run_attempt: 1, id: 999 } : getJson(path);
+  await assert.rejects(runReader(f.request, { ...f, getJson: badRun }), /historical run identity mismatch/);
+});
+
 test('real reader verifies and streams APK exceeding receipt cap', async t => {
   const f = await fixture(t, 'play-readback'); let copied;
   const result = await runReader(f.request, { ...f, binarySink: async path => { copied = await readFile(path); } });
