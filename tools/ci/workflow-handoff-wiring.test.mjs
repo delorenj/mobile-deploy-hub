@@ -38,7 +38,9 @@ test('mandatory handoffs use job outputs and trusted action inputs, never artifa
   }
   for (const [name, job] of Object.entries(workflow.jobs)) {
     for (const step of hubs(job)) {
-      assert.equal(step.uses, 'delorenj/mobile-deploy-hub/actions/hub@v1.2.106');
+      // The release's pin commit moves every hub step to the tag being released; all of them carry one exact version.
+      assert.match(step.uses, /^delorenj\/mobile-deploy-hub\/actions\/hub@v\d+\.\d+\.\d+$/);
+      assert.equal(step.uses, hubs(workflow.jobs.gate)[0].uses);
       assert.equal(step.with.github_token, expr('github.token'), `${name}:${step.with.command}`);
       if (job.needs) assert.equal(step.with.needs, expr('toJSON(needs)'), `${name}:${step.with.command}`);
     }
