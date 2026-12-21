@@ -633,11 +633,11 @@ export async function ship(options, {
       }
       let before = 1, beforeKnown = false;
       try {
-        const prior = JSON.parse(gh(['api', `repos/${repo}/actions/runs/${id}`, '--jq', '{status,conclusion,run_attempt}']));
+        const prior = JSON.parse(gh(['api', `repos/${repo}/actions/runs/${id}`, '--jq', '{id,head_sha,status,conclusion,run_attempt}']));
         before = Number(prior.run_attempt) || 1;
-        beforeKnown = prior.status === 'completed' && prior.conclusion !== 'success' && Number.isSafeInteger(prior.run_attempt) && prior.run_attempt > 0;
+        beforeKnown = String(prior.id) === String(id) && /^[a-f0-9]{40}$/.test(prior.head_sha ?? '') && prior.head_sha === run.headSha && prior.status === 'completed' && prior.conclusion !== 'success' && Number.isSafeInteger(prior.run_attempt) && prior.run_attempt > 0;
       } catch { /* the rerun still happens, but cannot acquire an attributable binding */ }
-      onRealSending();
+      onRealSending(beforeKnown ? { kind: 'recovery', run: id, before, sha: run.headSha } : undefined);
       state.realDispatched = true;
       gh(['run', 'rerun', String(id), ...R, '--failed']);
       if (beforeKnown) onRealAccepted({ kind: 'recovery', run: id, attempt: before + 1, before });

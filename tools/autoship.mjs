@@ -80,7 +80,13 @@ export async function reconcile(repo, app, deps) {
       log(`AUTOSHIP_${state} ${repo} ${detail}: shipping`);
       let result, sending = false;
       const request = randomUUID();
-      const onRealSending = () => { record({ unknown: { state, at: stamp(), request } }); sending = true; };
+      const onRealSending = context => {
+        const current = receipts.read(app.slug);
+        const guard = state === 'RECOVER' ? { run: options.expectRecoveryId, value: current.recovered?.[options.expectRecoveryId] }
+          : state === 'REDELIVER' ? current.redelivered : current.dispatched;
+        receipts.write(app.slug, { ...current, unknown: { state, at: stamp(), request, guard, ...(context ? { target: context } : {}) } });
+        sending = true;
+      };
       const onRealAccepted = binding => {
         const current = receipts.read(app.slug);
         if (!sending || current.unknown?.request !== request) throw new Error('autoship request changed before acceptance');
@@ -177,13 +183,14 @@ export async function reconcileUnknown(repo, app, { run, attempt, apply = false,
     if (!unknown) return refused('no unknown request');
     if (apply && observed !== digest) return refused('receipt changed since inspection');
     if (typeof unknown.request !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(unknown.request) || !binding || binding.run !== run || binding.attempt !== attempt) return refused('missing or mismatched request binding');
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     if (unknown.state === 'RECOVER') {
-      // GitHub's rerun response identifies no new attempt. A concurrent manual
-      // rerun can produce the same next attempt, even after a 2xx response.
-      // Retain that evidence for diagnosis, never treat it as causation.
-      return refused('rerun response does not identify an attempt');
+      // Completion of the target does not prove an accepted request cannot start
+      // later: an independent rerun could have produced the observed attempt.
+      return refused('recovery request completion is not bound to the observed attempt');
     } else if (unknown.state === 'DISPATCH' || unknown.state === 'REDELIVER') {
-      if (binding.kind !== 'dispatch' || attempt !== 1 || !shaPattern.test(binding.sha ?? '') || (unknown.state === 'DISPATCH' && book.dispatched?.sha !== binding.sha) || (unknown.state === 'REDELIVER' && !book.redelivered)) return refused('dispatch identity mismatch');
+      const guard = unknown.state === 'DISPATCH' ? book.dispatched : book.redelivered;
+      if (binding.kind !== 'dispatch' || attempt !== 1 || !shaPattern.test(binding.sha ?? '') || !unknown.guard || !same(unknown.guard, guard) || (unknown.state === 'DISPATCH' && guard?.sha !== binding.sha) || (unknown.state === 'REDELIVER' && (!Number.isSafeInteger(guard?.from) || guard.from < 1 || typeof guard.at !== 'string' || !Number.isFinite(Date.parse(guard.at))))) return refused('dispatch identity or guard mismatch');
     } else return refused('unsupported unknown state');
     let first, second, evidence;
     try {
@@ -192,7 +199,7 @@ export async function reconcileUnknown(repo, app, { run, attempt, apply = false,
       second = await deps.runInfo(repo, run);
     } catch { return refused('provider evidence unavailable'); }
     const validRun = info => String(info?.id) === String(run) && info.repository?.full_name === repo && info.event === 'workflow_dispatch' && /^\.github\/workflows\/deploy\.yml(?:@refs\/(?:heads|tags)\/[A-Za-z0-9][A-Za-z0-9._/-]*)?$/.test(info.path ?? '') && info.status === 'completed' && ['success', 'failure'].includes(info.conclusion) && info.run_attempt === attempt && shaPattern.test(info.head_sha ?? '') && /\bREAL\b/.test(info.display_title ?? '');
-    if (!validRun(first) || !validRun(second) || JSON.stringify(first) !== JSON.stringify(second) || (binding.kind === 'dispatch' && first.head_sha !== binding.sha)) return refused('run identity changed or mismatched');
+    if (!validRun(first) || !validRun(second) || JSON.stringify(first) !== JSON.stringify(second) || first.head_sha !== binding.sha) return refused('run identity changed or mismatched');
     const proof = evidence?.receipt;
     try { validateExternalContent(proof, 'announce'); } catch { return refused('invalid completion'); }
     if (evidence?.kind !== 'private' || evidence.producerAttempt !== attempt || proof.repo !== repo || String(proof.run?.id) !== String(run) || Number(proof.run?.attempt) !== attempt || proof.dry_run !== false || proof.platform !== 'both' || (first.conclusion === 'failure' && proof.verdict !== 'RED')) return refused('completion identity mismatch');

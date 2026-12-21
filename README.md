@@ -103,7 +103,7 @@ node ~/.local/share/mobile-deploy-hub/current/tools/autoship.mjs reconcile --app
 node ~/.local/share/mobile-deploy-hub/current/tools/autoship.mjs reconcile --app OWNER/REPO --run RUN_ID --attempt ATTEMPT --apply --observed RECEIPT_DIGEST
 ```
 
-Inspection and apply use the existing per-app lock, repeat authenticated private completion checks, and refuse a changed receipt, different run or attempt, missing evidence, or contradiction. Apply retains duplicate guards and appends an auditable disposition. They do not send, bump, tag or change devices. A `REFUSED` result leaves the fence untouched: old receipts with no request binding and lost dispatch responses cannot be resolved by time correlation. GitHub's rerun response does not identify the created attempt, so even a completed recovery with matching timing currently remains fenced; this command is diagnostic for recovery, not a basis to assume which request started it. The host-local lock cannot exclude a person's separate manual deploy.
+Inspection and apply use the existing per-app lock, repeat authenticated private completion checks, and refuse a changed receipt, different run or attempt, missing evidence, or contradiction. Apply retains duplicate guards and appends an auditable disposition. They do not send, bump, tag or change devices. A `REFUSED` result leaves the fence untouched: old receipts with no request binding and lost dispatch responses cannot be resolved by time correlation. Recovery currently remains fenced even if the selected target completes: an independently initiated attempt does not prove the accepted unknown request cannot start later. The host-local lock cannot exclude a person's separate manual deploy.
 
 ## Deploy policy
 
