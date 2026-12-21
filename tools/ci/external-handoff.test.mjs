@@ -81,6 +81,16 @@ test('control-plane provenance derives pinned action, policy, accepted caller an
   assert.equal(result.workflow_sha, expected.workflow_sha); assert.equal(result.hub_sha, identity.hub_sha);
   assert.equal(result.policy_sha256, policySha); assert.equal(result.build_sha, identity.build_sha); assert.equal(result.version, identity.version);
   await assert.rejects(deriveExternalExpected({ ...args, getText: async path => path.includes('/policy.json?') ? policy : path.includes('/mobile-deploy.yml?') ? await text(path) : 'altered' }), /caller not accepted/);
+  // The real workflow names the pin pattern in a comment; comments are not steps, but a second live pin still fails.
+  const commented = async path => path.includes('/mobile-deploy.yml?') ? `# every \`delorenj/mobile-deploy-hub/actions/hub@<tag>\` pins one version\n${await text(path)}` : text(path);
+  assert.equal((await deriveExternalExpected({ ...args, getText: commented })).hub_sha, identity.hub_sha);
+  const twoPins = async path => path.includes('/mobile-deploy.yml?') ? `${await text(path)}      - uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.4\n` : text(path);
+  await assert.rejects(deriveExternalExpected({ ...args, getText: twoPins }), /ambiguous hub action pin/);
+  const real = (await import('node:fs')).readFileSync(new URL('../../.github/workflows/mobile-deploy.yml', import.meta.url), 'utf8');
+  const realPin = /actions\/hub@(v\d+\.\d+\.\d+)/.exec(real)[1];
+  const api2 = async path => path === `repos/delorenj/mobile-deploy-hub/commits/${realPin}` ? { sha: identity.hub_sha } : api(path);
+  // The shipped workflow's pin parses (the fixture's plan marker names v1.2.3, so it stops later, at the marker).
+  await assert.rejects(deriveExternalExpected({ ...args, getJson: api2, getText: async path => path.includes('/mobile-deploy.yml?') ? real : text(path) }), /plan marker identity mismatch/);
   plan.steps = []; await assert.rejects(deriveExternalExpected(args), /marker missing/);
   plan.conclusion = 'failure'; const early = await deriveExternalExpected(args);
   assert.equal(early.version, 'preplan-failure'); assert.equal(early.build_sha, identity.dispatch_sha);

@@ -6,6 +6,11 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.109
+
+- Fixed: the authenticated completion reader (`tools/ci/external-handoff.mjs`, run on big-chungus by every `mise run deploy` and by the release) refused every run as `ambiguous hub action pin`, because the workflow's header comment names the `actions/hub@<tag>` pattern in prose. Full-line comments are no longer counted, the comment no longer spells the pattern, and a test now parses the shipped workflow itself. v1.2.108's Tower dry run (50827476415) was green but read as `DEPLOY_UNKNOWN`, so that release stopped before GIB and Gruvato.
+- The release reads verdicts through the installed hub (`~/.local/share/mobile-deploy-hub/current`), which `hosts:install` moves only after the release. A change to the reader therefore reaches the release that follows it, not its own.
+
 ## v1.2.108
 
 - v1.2.107 was tagged but never live: its release dry run of Tower went red on Tower's own Xcode pin (hub-mac moved to Xcode 27.3; Tower fb4bb41d moves the pin). v1 stayed on v1.2.105. Everything below ships here.

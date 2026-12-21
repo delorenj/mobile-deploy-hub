@@ -24,7 +24,7 @@ name: Mobile Deploy
 # A store app that declares ios.store.preflight checks its tree out in preflight-ios and runs that hook before the bump.
 # announce writes the completion verdict (COMPLETE, INCOMPLETE or RED, and what is owed) to a private handoff.
 #
-# `uses:` takes no expressions, so every `delorenj/mobile-deploy-hub/actions/hub@<tag>` below names one exact hub
+# `uses:` takes no expressions, so every hub action step below pins one exact hub
 # version: a run and its reruns use one version, whatever `v1` points at later. `mise run release` flips them all in
 # one commit, tags it vX.Y.Z and moves v1.
 on:

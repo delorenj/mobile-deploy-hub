@@ -70,9 +70,12 @@ export async function deriveExternalExpected({ repo, run, attempt, job, getJson,
   const workflowSha = refs[0].sha;
   const workflow = await getText(`repos/delorenj/mobile-deploy-hub/contents/.github/workflows/mobile-deploy.yml?ref=${workflowSha}`);
   if (typeof workflow !== 'string' || Buffer.byteLength(workflow) > 1024 * 1024) fail('invalid workflow source');
-  const pins = [...workflow.matchAll(/^[ \t]*(?:-[ \t]+)?uses:[ \t]*delorenj\/mobile-deploy-hub\/actions\/hub@(v\d+\.\d+\.\d+)[ \t]*$/gm)].map(m => m[1]);
+  // A full-line YAML comment is not a step: the workflow's own header names the pin pattern in prose (v1.2.108 read
+  // every real run as 'ambiguous' because of it).
+  const code = workflow.split('\n').filter(line => !/^[ \t]*#/.test(line)).join('\n');
+  const pins = [...code.matchAll(/^[ \t]*(?:-[ \t]+)?uses:[ \t]*delorenj\/mobile-deploy-hub\/actions\/hub@(v\d+\.\d+\.\d+)[ \t]*$/gm)].map(m => m[1]);
   if (!pins.length || new Set(pins).size !== 1 ||
-      (workflow.match(/delorenj\/mobile-deploy-hub\/actions\/hub@/g) ?? []).length !== pins.length) fail('ambiguous hub action pin');
+      (code.match(/delorenj\/mobile-deploy-hub\/actions\/hub@/g) ?? []).length !== pins.length) fail('ambiguous hub action pin');
   const hubRef = pins[0];
   const commit = await getJson(`repos/delorenj/mobile-deploy-hub/commits/${hubRef}`);
   if (!sha.test(commit?.sha ?? '')) fail('invalid hub action commit');
