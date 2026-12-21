@@ -11,6 +11,7 @@ import { isEntry } from './lib/entry.mjs';
 import { deriveExternalExpected, externalTicket } from './external-handoff.mjs';
 import { consumeReceipts } from './workflow-handoff.mjs';
 import { consumeBinary } from './binary-handoff.mjs';
+import { validateExternalContent } from './external-content.mjs';
 
 const fail = why => { throw Error(`external reader: ${why}`); };
 const names = { announce: 'completion.json', 'play-listing': 'hub-receipt-play-listing.json', 'play-readback': 'hub-receipt-play-readback.json' };
@@ -42,6 +43,16 @@ export async function readEvidence({ repo, run, attempt, job, getJson, getText, 
   if (!names[job] || !Number.isSafeInteger(attempt) || attempt < 1) fail('invalid evidence request');
   const expected = await deriveExternalExpected({ repo, run: String(run), attempt, job, getJson, getText });
   const ticket = await externalTicket({ repo, run: String(run), attempt, job, expected, getJson });
+  let playPackage;
+  if (job !== 'announce') {
+    const text = await getText(`repos/delorenj/mobile-deploy-hub/contents/tools/ci/policy.json?ref=${expected.hub_sha}`);
+    const { createHash } = await import('node:crypto');
+    if (typeof text !== 'string' || createHash('sha256').update(text).digest('hex') !== expected.policy_sha256) fail('policy changed');
+    let policy; try { policy = JSON.parse(text); } catch { fail('invalid policy'); }
+    const android = policy.apps?.[repo]?.android;
+    playPackage = android?.store_package ?? android?.package;
+    if (typeof playPackage !== 'string' || !playPackage) fail('app has no pinned Play package');
+  }
   const { workflow_sha, ...fields } = expected;
   const name = names[job];
   let receipt, binary;
@@ -54,6 +65,8 @@ export async function readEvidence({ repo, run, attempt, job, getJson, getText, 
       if (receipt.repo !== id.repo || String(receipt.run?.id) !== id.run || Number(receipt.run?.attempt) !== id.attempt || !['COMPLETE', 'INCOMPLETE', 'RED'].includes(receipt.verdict) ||
           (id.version === 'preplan-failure' ? receipt.verdict !== 'RED' : receipt.version !== id.version || receipt.commit !== id.build_sha)) fail('completion identity mismatch');
     } else if (receipt.lane !== id.lane || receipt.repo !== id.repo || String(receipt.run_id) !== id.run || Number(receipt.run_attempt) !== id.attempt || receipt.dispatch_sha !== id.dispatch_sha || receipt.hub_ref !== id.hub_ref || receipt.policy !== id.policy_sha256 || !['success', 'failure'].includes(receipt.outcome)) fail('receipt identity mismatch');
+    validateExternalContent(receipt, job);
+    if (job !== 'announce' && receipt.outcome === 'success' && (job === 'play-listing' ? receipt.play_listing.package : receipt.play.package) !== playPackage) fail('Play package does not match pinned policy');
     const entry = files.find(f => f.name === 'binary-handoff.json');
     if (job === 'play-readback' && receipt.outcome === 'success') {
       if (!entry) fail('binary metadata missing');

@@ -482,7 +482,9 @@ test('the play-readback command writes its receipt with the bundle, the APK and 
     assert.equal(receipt.universal_apk.certificate_matches, false, 'Google says it re-signed with its own certificate');
     assert.deepEqual(receipt.retained, { release: 'v0.3.0', asset: 'example-app-0.3.0-4.aab', api_digest: sha256, sha256_file: 'example-app-0.3.0-4.aab.sha256', matches: true });
     assert.equal(receipt.outcome, 'success');
-    // A readback deploys nothing: the receipt says so, instead of the dispatch config's deploy defaults.
+    const { validateExternalContent } = await import('./external-content.mjs');
+    validateExternalContent(receipt, 'play-readback');
+    // A readback deploys nothing.
     assert.equal(receipt.dry_run, false, 'not a dry run: this readback really contacted Play');
     assert.equal(receipt.readback, true);
     assert.equal(receipt.channel, 'play-readback', 'not the deploy default sideload');

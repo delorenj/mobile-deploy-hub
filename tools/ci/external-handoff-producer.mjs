@@ -8,6 +8,7 @@ import { handoffIdentity } from './lib/private-handoff.mjs';
 import { publishBinary } from './binary-handoff.mjs';
 import { publishReceipts } from './workflow-handoff.mjs';
 import { markerChunks } from './external-handoff.mjs';
+import { validateExternalContent } from './external-content.mjs';
 
 const fail = reason => { throw Error(`external producer: ${reason}`); };
 const specs = Object.freeze({
@@ -33,6 +34,7 @@ function validateReceipt(data, id) {
       receipt.hub_ref !== id.hub_ref || receipt.policy !== id.policy_sha256 || !['success', 'failure'].includes(receipt.outcome)) {
     fail('lane receipt provenance mismatch');
   }
+  validateExternalContent(receipt, id.lane);
   return receipt;
 }
 

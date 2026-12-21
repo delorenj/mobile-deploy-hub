@@ -637,11 +637,13 @@ test('the front door: no iPad proof ledger, --metered passes through, and the tr
   assert.throws(() => parseArguments(['train', '--repo', 'delorenj/gruvato']), /drop --repo/);
 });
 
+const completionReaderFixture = (_gh, repo, id) => ({ schema: 1, repo, run: { id: String(id), attempt: 1 }, verdict: 'COMPLETE', dry_run: true, bumped: true, summary: 'verified', required: [], targets: [], owed: [], failure: null });
+
 test('a red last real run earns an offer of the rerun, never a refusal; an offline Mac and an away S26 earn notes', async () => {
   const { gh, calls } = fakeGh({ red: true });
   const logs = [];
   const now = () => Date.parse('2026-10-09T12:00:00Z');
-  const result = await frontDoor.deploy(parseArguments(['--dry-run', 'false', '--repo', 'delorenj/gruvato']), { gh, git: () => 'main\n', adb: args => (args[0] === 'devices' ? 'List of devices attached\n' : ''), host: 'big-chungus', prompt: null, log: line => logs.push(line), sleep: async () => {}, timeoutMs: 5000, pollMs: 1, now });
+  const result = await frontDoor.deploy(parseArguments(['--dry-run', 'false', '--repo', 'delorenj/gruvato']), { gh, completionReader: (...args) => ({ ...completionReaderFixture(...args), dry_run: false }), git: () => 'main\n', adb: args => (args[0] === 'devices' ? 'List of devices attached\n' : ''), host: 'big-chungus', prompt: null, log: line => logs.push(line), sleep: async () => {}, timeoutMs: 5000, pollMs: 1, now });
   assert.equal(result.status, 0);
   assert.ok(logs.some(line => /^DEPLOY_LAST_REAL_RED 10 failure .*gh run rerun 10 --failed/.test(line)), logs.join('\n'));
   // Past the 7-day window its receipts and staging are gone, so a rerun would publish nothing: no offer.
@@ -742,7 +744,7 @@ test('the front door and the release dry runs ride out one HTTP 500 on the dispa
     return inner(args, options);
   };
   const logs = [];
-  const result = await frontDoor.deploy(parseArguments(['--dry-run', 'true', '--repo', 'delorenj/gruvato']), { gh, git: () => 'main\n', log: line => logs.push(line), sleep: async () => {}, timeoutMs: 50, pollMs: 1 });
+  const result = await frontDoor.deploy(parseArguments(['--dry-run', 'true', '--repo', 'delorenj/gruvato']), { gh, completionReader: completionReaderFixture, git: () => 'main\n', log: line => logs.push(line), sleep: async () => {}, timeoutMs: 50, pollMs: 1 });
   assert.equal(result.status, 0, logs.join('\n'));
   assert.equal(calls.filter(call => /^workflow run deploy\.yml/.test(call)).length, 2);
   assert.ok(logs.some(line => /^DEPLOY_DISPATCH_RETRY attempt 2 of 3/.test(line)), logs.join('\n'));
@@ -763,7 +765,7 @@ test('the train dispatches Tower, then Green In Between, then Gruvato, and stops
   const { gh } = fakeGh({ conclusion: () => (seen.length === 2 ? 1 : 0) });
   const logged = [];
   const recordingGh = (args, options) => { if (args[0] === 'workflow') seen.push(args[args.indexOf('--repo') + 1]); return gh(args, options); };
-  const result = await deployTrain(parseArguments(['train']), { gh: recordingGh, git: () => 'main\n', log: line => logged.push(line), sleep: async () => {}, timeoutMs: 5000, pollMs: 1 });
+  const result = await deployTrain(parseArguments(['train']), { gh: recordingGh, completionReader: completionReaderFixture, git: () => 'main\n', log: line => logged.push(line), sleep: async () => {}, timeoutMs: 5000, pollMs: 1 });
   assert.deepEqual(seen, ['delorenj/tower-of-lost-things', 'delorenj/green-in-between']);
   assert.equal(result.stopped, 'delorenj/green-in-between');
   assert.equal(result.status, 1);

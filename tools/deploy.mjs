@@ -298,7 +298,7 @@ export const rerunWindowDays = 7;
 
 export async function deploy(options, {
   gh, git, adb = null, host = hostname(), prompt = null, cwd = process.cwd(),
-  sleep = ms => new Promise(done => setTimeout(done, ms)), log = console.log, timeoutMs = 120_000, pollMs = 3000, now = Date.now, watch = {},
+  sleep = ms => new Promise(done => setTimeout(done, ms)), log = console.log, timeoutMs = 120_000, pollMs = 3000, now = Date.now, watch = {}, completionReader = readCompletion,
 }) {
   const dispatch = dispatchArguments(options);
   if (options.print) {
@@ -309,6 +309,17 @@ export async function deploy(options, {
   const api = path => path.replace('{owner}/{repo}', options.repo || '{owner}/{repo}');
   const runs = () => JSON.parse(gh(['run', 'list', ...R, '--workflow', options.workflow, '--event', 'workflow_dispatch', '--limit', '30', '--json', listFields]) || '[]');
   const repo = options.repo || gh(['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner']).trim();
+  const settleDeploy = (status, run, kind) => {
+    if (status !== 0) { log(verdictLine(status, run.databaseId, kind, run.url, R)); return { run, status }; }
+    let proof; try { proof = completionReader(gh, repo, run.databaseId); } catch { /* inaccessible evidence is unknown */ }
+    if (!proof || proof.schema !== 1 || proof.repo !== repo || String(proof.run?.id) !== String(run.databaseId) || !Number.isSafeInteger(Number(proof.run?.attempt)) || Number(proof.run.attempt) < 1 || !['COMPLETE', 'INCOMPLETE', 'RED'].includes(proof.verdict) || proof.dry_run !== (kind === 'dry run') || typeof proof.bumped !== 'boolean' || typeof proof.summary !== 'string' || !proof.summary || !Array.isArray(proof.required) || !Array.isArray(proof.targets) || !Array.isArray(proof.owed) || (proof.verdict === 'COMPLETE' && (proof.failure !== null || proof.owed.length || proof.required.some(name => !proof.targets.some(target => target.target === name)) || proof.targets.some(target => !['installed', 'assigned', 'checked'].includes(target.status) && !(target.status === 'pending' && target.durable === true))))) {
+      log(`DEPLOY_UNKNOWN run ${run.databaseId} ${kind} ${run.url}: authenticated completion unavailable or invalid`);
+      return { run, status: unknownStatus };
+    }
+    const verdict = { COMPLETE: 0, INCOMPLETE: 4, RED: 1 }[proof.verdict];
+    log(verdict === 0 ? verdictLine(0, run.databaseId, kind, run.url, R) : `DEPLOY_${proof.verdict} run ${run.databaseId} ${kind} ${run.url}: ${proof.summary}`);
+    return { run, status: verdict, completion: proof };
+  };
 
   // The hub deploys main as GitHub has it (and bumps on its newest tip), so a local checkout elsewhere only means this
   // machine is behind or ahead: worth a note, not a stop.
@@ -362,8 +373,7 @@ export async function deploy(options, {
         log(`DEPLOY_RERUN ${last.databaseId} failed jobs re-run (same version, same commit)`);
         await sleep(pollMs);
         const status = await watchRun(gh, last.databaseId, R, { sleep, log, now, ...watch });
-        log(verdictLine(status, last.databaseId, 'rerun', last.url, R));
-        return { run: last, status, rerun: true };
+        return { ...settleDeploy(status, last, 'rerun'), rerun: true };
       }
     }
   }
@@ -377,10 +387,9 @@ export async function deploy(options, {
   const [run] = started;
   log(`DEPLOY_RUN ${run.databaseId} ${run.url}`);
   const status = await watchRun(gh, run.databaseId, R, { sleep, log, now, ...watch });
-  log(verdictLine(status, run.databaseId, options.dryRun ? 'dry run' : 'real run', run.url, R));
-
-  if (status === 0 && !options.dryRun) pullBump(git, options, log);
-  return { run, status };
+  const result = settleDeploy(status, run, options.dryRun ? 'dry run' : 'real run');
+  if (result.status === 0 && !options.dryRun && result.completion.bumped) pullBump(git, options, log);
+  return result;
 }
 
 // After a real run that bumped: the bump commit into the app's checkout (this one, or ~/code/<name> for --repo).

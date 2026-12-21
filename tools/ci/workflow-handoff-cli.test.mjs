@@ -11,6 +11,8 @@ import { hermetic } from './test-fixtures.mjs';
 import { main, resolveHubSha, sshRequest } from './workflow-handoff-cli.mjs';
 import { buildReceipt } from './lib/receipt.mjs';
 import { readReceipts } from './commands/common.mjs';
+import { completionOf } from './lib/completion.mjs';
+import { loadPolicy } from './lib/policy.mjs';
 hermetic();
 const sha = 'a'.repeat(40), hubSha = 'b'.repeat(40), build = 'c'.repeat(40);
 const resolveHub = async () => hubSha;
@@ -126,9 +128,9 @@ test('external action adapter publishes genuine lane receipts and trusted marker
     let env = job(f, lane);
     if (lane === 'announce') {
       env = { ...env, HUB_BUILD_SHA: build, HUB_VERSION: '1.0.0', HUB_NEEDS: JSON.stringify({ plan: { result: 'success', outputs: { build_sha: build, version: '1.0.0' } } }) };
-      await receipt(f, 'completion', 'completion.json', { schema: 1, repo: f.env.GITHUB_REPOSITORY, run: { id: '123', attempt: 1 }, verdict: 'RED', version: '1.0.0', commit: build });
+      await receipt(f, 'completion', 'completion.json', completionOf({ policy: loadPolicy().policy, repo: f.env.GITHUB_REPOSITORY, run: { id: '123', attempt: 1 }, version: '1.0.0', commit: build, failure: { job: 'android', stage: 'build', reason: 'failed' } }));
     } else {
-      await receipt(f, lane, `hub-receipt-${lane}.json`, { lane, sha: null, version: null, outcome: 'failure' });
+      await receipt(f, lane, `hub-receipt-${lane}.json`, { lane, sha: null, version: null, outcome: 'failure', stage: lane, reason: 'failed' });
     }
     await main('publish', env, deps);
     const ticket = await output(f), lines = (await readFile(f.env.GITHUB_OUTPUT, 'utf8')).trim().split('\n');
@@ -143,14 +145,14 @@ test('external action adapter publishes genuine lane receipts and trusted marker
   assert.equal(await readFile(f.env.GITHUB_OUTPUT, 'utf8'), '');
   await receipt(f, 'completion', 'completion.json', { schema: 1, repo: f.env.GITHUB_REPOSITORY, run: { id: '123', attempt: 1 }, verdict: 'COMPLETE', version: '1.0.0', commit: sha });
   await assert.rejects(main('publish', env, deps), /must be RED/);
-  await receipt(f, 'completion', 'completion.json', { schema: 1, repo: f.env.GITHUB_REPOSITORY, run: { id: '123', attempt: 1 }, verdict: 'RED', version: '1.0.0', commit: sha });
+  await receipt(f, 'completion', 'completion.json', completionOf({ policy: loadPolicy().policy, repo: f.env.GITHUB_REPOSITORY, run: { id: '123', attempt: 1 }, version: '1.0.0', commit: sha, failure: { job: 'plan', stage: 'plan', reason: 'failed' } }));
   await main('publish', env, deps);
   assert.equal((await output(f)).identity.version, 'preplan-failure');
 });
 
 test('listing success publishes the actual nonbuild receipt through the action adapter', async t => {
   const f = await fixture(t), lane = 'play-listing';
-  await receipt(f, lane, 'hub-receipt-play-listing.json', { lane, sha: null, version: null, outcome: 'success', play_listing: { committed: false, changed: false } });
+  await receipt(f, lane, 'hub-receipt-play-listing.json', { lane, sha: null, version: null, outcome: 'success', play_listing: { package: 'io.example.app', locale: 'en-US', committed: false, changed: false, edit: 'E1', images: {}, text: [], verified: null } });
   await main('publish', job(f, lane), { store: f.store, resolveHubSha: resolveHub });
   const ticket = await output(f), { attempt, ...fields } = ticket.identity;
   const { consumeReceipts } = await import('./workflow-handoff.mjs');
