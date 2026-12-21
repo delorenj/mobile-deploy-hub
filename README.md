@@ -93,6 +93,18 @@ The iPad catch-up now looks again. On each pass, for every app whose iOS build i
 
 It never removes the app, clears data or downgrades. This only shortens the damage: TestFlight can still replace the build between passes (5 minutes). The fix that ends the fight is a separate development bundle id (`store_bundle` in the policy, as Green In Between does): the dev build then lives beside the TestFlight app and nothing replaces anything. For Tower that changes its frozen owner identity and the saves in it, so it is the owner's call, not the hub's.
 
+### Autoship unknown-outcome inspection
+
+On the hub host, using an installed release that contains this command, inspect one opted-in app without dispatching or rerunning anything:
+
+```sh
+node ~/.local/share/mobile-deploy-hub/current/tools/autoship.mjs reconcile --app OWNER/REPO --run RUN_ID --attempt ATTEMPT
+# Only if the result is READY, explicitly apply the exact observed receipt:
+node ~/.local/share/mobile-deploy-hub/current/tools/autoship.mjs reconcile --app OWNER/REPO --run RUN_ID --attempt ATTEMPT --apply --observed RECEIPT_DIGEST
+```
+
+Inspection and apply use the existing per-app lock, repeat authenticated private completion checks, and refuse a changed receipt, different run or attempt, missing evidence, or contradiction. Apply retains duplicate guards and appends an auditable disposition. They do not send, bump, tag or change devices. A `REFUSED` result leaves the fence untouched: old receipts with no request binding and lost dispatch responses cannot be resolved by time correlation. GitHub's rerun response does not identify the created attempt, so even a completed recovery with matching timing currently remains fenced; this command is diagnostic for recovery, not a basis to assume which request started it. The host-local lock cannot exclude a person's separate manual deploy.
+
 ## Deploy policy
 
 The rules every deploy obeys live in one file in this repo: [`tools/ci/policy.json`](tools/ci/policy.json). The `gate` job reads it from the exact tag the run pins — never from a workflow input, an environment variable, an app manifest or a hook — so the front door, `gh workflow run`, the GitHub mobile app and every rerun all run the same rules. Only the hub can change a rule; apps inherit it through the `@v1` pin and never carry deploy policy of their own.

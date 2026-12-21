@@ -25,7 +25,7 @@ function world({ runs = [], completions = {}, main = S, commits = [], mac = 'onl
     mainSha: async () => { state.mainReads++; return main; },
     inspect: async (_repo, _app, sha) => { assert.equal(sha, main, 'inspection is bound to the main that was read'); return commits; },
     macState: async () => ({ state: mac }),
-    ship: async ({ onRealSending, ...options }) => { state.shipped.push(options); if (shipThrows) throw shipThrows; if (!['MOVED', 'BUSY', 'BLOCKED'].includes(verdict)) onRealSending(); return { verdict, run: { databaseId: 99 } }; },
+    ship: async ({ onRealSending, onRealAccepted, ...options }) => { state.shipped.push(options); if (shipThrows) throw shipThrows; if (!['MOVED', 'BUSY', 'BLOCKED'].includes(verdict)) onRealSending(); return { verdict, run: { databaseId: 99 } }; },
     receipts: { read: () => structuredClone(state.book), write: (_slug, value) => { state.book = structuredClone(value); } },
     alert: message => state.alerts.push(message),
     lock: (_slug, fn) => fn(),
