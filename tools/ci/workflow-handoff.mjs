@@ -1,6 +1,7 @@
 // Workflow receipt bundles: the separately authenticated job output carries the
 // identity and whole-object digest; the private store is not a provenance source.
-import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { handoffIdentity, readPrivateHandoff, writePrivateHandoff } from './lib/private-handoff.mjs';
@@ -44,16 +45,30 @@ export async function publishReceipts({ identity, files, store }) {
   const id = handoffIdentity(identity);
   if (!Array.isArray(files) || files.length === 0 || files.length > 100) fail('receipt files required');
   const seen = new Set(), entries = [];
+  let encodedBytes = 0;
   for (const path of files) {
     if (typeof path !== 'string') fail('invalid file path');
     const name = basename(path);
     if (!safeName(name) || seen.has(name)) fail('invalid or duplicate receipt name');
     seen.add(name);
-    const stat = await lstat(path);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > maxBundle) fail('regular bounded receipt required');
-    const data = await readFile(path);
-    if (data.length !== stat.size) fail('receipt changed while reading');
-    entries.push({ name, data: data.toString('base64') });
+    const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > maxBundle) fail('regular bounded receipt required');
+      encodedBytes += 4 * Math.ceil(stat.size / 3) + Buffer.byteLength(name) + 24;
+      if (encodedBytes > maxBundle) fail('bundle too large');
+      // Read at most the allowed bytes even if another process grows the file.
+      const buffer = Buffer.alloc(stat.size + 1);
+      let length = 0;
+      while (length < buffer.length) {
+        const result = await handle.read(buffer, length, buffer.length - length, length);
+        if (!result.bytesRead) break;
+        length += result.bytesRead;
+      }
+      const after = await handle.stat();
+      if (length !== stat.size || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) fail('receipt changed while reading');
+      entries.push({ name, data: buffer.subarray(0, length).toString('base64') });
+    } finally { await handle.close(); }
   }
   entries.sort((a, b) => a.name.localeCompare(b.name, 'en'));
   const bytes = Buffer.from(JSON.stringify({ schema: 1, files: entries }));

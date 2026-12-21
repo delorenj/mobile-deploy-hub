@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hermetic } from './test-fixtures.mjs';
@@ -67,9 +67,18 @@ test('missing, tampered, refused, and incomplete evidence fails without output o
 test('refuses symlinks, duplicate names, and stale destination', async t => {
   const f = await fixture(t);
   const link = join(f.root, 'link.json'); await symlink(f.path, link);
-  await assert.rejects(publishReceipts({ identity, files: [link], store: f.store }), /regular bounded/);
+  await assert.rejects(publishReceipts({ identity, files: [link], store: f.store }));
   await assert.rejects(publishReceipts({ identity, files: [f.path, f.path], store: f.store }), /duplicate/);
   const ticket = await publishReceipts({ identity, files: [f.path], store: f.store });
   const dir = join(f.root, 'existing'); await mkdir(dir);
   await assert.rejects(consumeReceipts({ ticket, expected: expected(), directory: dir, store: f.store }), /already exists/);
+});
+
+test('encoded bundle size is bounded before reading a large receipt', async t => {
+  const f = await fixture(t);
+  const large = join(f.root, 'large.json');
+  await writeFile(large, '');
+  await truncate(large, 13 * 1024 * 1024);
+  await assert.rejects(publishReceipts({ identity, files: [large], store: f.store }), /bundle too large/);
+  assert.equal(f.calls().writes, 0);
 });
