@@ -18,6 +18,7 @@
 //   ios-export     Linux half (Tower): Godot's Xcode projects, handed to the Mac as a delta
 //   ios            Mac: the app's ios.device build, export, IPA checks, outbox, install on the iPad or pending
 //   deliver        Linux: the build directory on S3 (versioned objects, manifest.plist, latest.json, pages), retention
+//   evidence-retain / evidence-restore  the android job's recovery evidence on big-chungus's disk (lib/run-evidence.mjs)
 //   announce       the event (real) or `bb-emit --check` of it (dry run), with statuses and download links
 //
 // Hooks come from the app's committed manifest and run under bash in the app root. Nothing here reads a hook, a ref
@@ -36,11 +37,22 @@ import { storeInspect } from './commands/store-inspect.mjs';
 import { checkCallerRef } from './lib/caller.mjs';
 import { parseConfig } from './lib/config.mjs';
 import { loadPolicy } from './lib/policy.mjs';
+import { restore as restoreEvidence, retain as retainEvidence } from './lib/run-evidence.mjs';
 
 import { isEntry } from './lib/entry.mjs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 export { android, announce, checkManifest, checkRun, deliver, gate, ios, iosExport, keepInOutbox, mergeLatest, newerOnDevice, plan, play, playListing, playReadback, preflightIos, release, releaseArguments, sampleEvent };
 
 export async function main(argv = process.argv.slice(2), env = process.env) {
+  // Recovery evidence lives on big-chungus (lib/run-evidence.mjs), never in GitHub artifact storage.
+  const evidence = { 'evidence-retain': true, 'evidence-restore': true };
+  if (evidence[argv[0]]) {
+    checkCallerRef({ policy: loadPolicy().policy, env });
+    const out = env.HUB_OUT || join(env.RUNNER_TEMP || tmpdir(), 'hub-out');
+    if (argv[0] === 'evidence-retain') return retainEvidence({ env, kind: env.HUB_EVIDENCE, from: join(out, 'android') });
+    return restoreEvidence({ env, into: join(out, `recovery-${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}`) });
+  }
   const config = parseConfig(argv, env);
   checkCallerRef({ policy: loadPolicy().policy, env });
   const commands = { gate, 'preflight-ios': preflightIos, plan, android, play, release, 'ios-export': iosExport, ios, deliver, announce, 'play-readback': playReadback, 'play-listing': playListing, 'store-inspect': storeInspect };

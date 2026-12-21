@@ -330,12 +330,15 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.build_sha }}
           persist-credentials: false
+      # Recovery evidence lives on big-chungus's disk (tools/ci/lib/run-evidence.mjs), never in GitHub artifact storage:
+      # the account quota filled on 2026-12-20 and stopped every app's deploy (MOBI-119).
       - name: Restore earlier run evidence
         if: ${{ github.run_attempt > 1 && !inputs.dry_run }}
-        uses: actions/download-artifact@v4
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
         with:
-          pattern: '{release-recovery-*,play-recovery-*,play-bundle}'
-          path: ${{ runner.temp }}/hub-out/recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          command: evidence-restore
+          github_token: ${{ github.token }}
+          needs: ${{ toJSON(needs) }}
       - name: Build, check, stage, Quickdrop, install on the S26 (or pending)
         uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
         with:
@@ -383,24 +386,20 @@ jobs:
           needs: ${{ toJSON(needs) }}
       - name: Retain committed Play evidence before Release
         if: ${{ !inputs.dry_run && steps.play.outputs.play_bundle != '' && steps.play.outputs.play_recovered != 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
         with:
-          name: play-recovery-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/hub-out/android/
-          if-no-files-found: error
-          retention-days: 30
+          command: evidence-retain
+          evidence: play-recovery
+          github_token: ${{ github.token }}
+          needs: ${{ toJSON(needs) }}
       - name: Retain Android evidence before Release
         if: ${{ !inputs.dry_run && needs.plan.outputs.release_lane == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
         with:
-          name: release-recovery-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/hub-out/android/*.json
-            ${{ runner.temp }}/hub-out/android/*.apk
-            ${{ runner.temp }}/hub-out/android/editions/**/*.json
-            ${{ runner.temp }}/hub-out/android/editions/**/*.apk
-          if-no-files-found: error
-          retention-days: 30
+          command: evidence-retain
+          evidence: release-recovery
+          github_token: ${{ github.token }}
+          needs: ${{ toJSON(needs) }}
       - name: Publish the APK to a private Release
         id: release
         if: ${{ !inputs.dry_run && needs.plan.outputs.release_lane == 'true' }}
@@ -416,18 +415,16 @@ jobs:
           github_token: ${{ github.token }}
           needs: ${{ toJSON(needs) }}
       # The exact uploaded AAB and its sha256 file. The release step attached them to the app's private Release when it
-      # could (play_bundle_release); an app with no release lane, or a public repo, keeps them here (30 days). The play
-      # receipt says which. error: their absence with the output set is a bug to fix, not to hide.
-      - uses: actions/upload-artifact@v4
+      # could (play_bundle_release); an app with no release lane, or a public repo, keeps them on big-chungus (14 days).
+      # The play receipt says which. Their absence with the output set fails: a bug to fix, not to hide.
+      - name: Retain the Play bundle on big-chungus
         if: ${{ !cancelled() && !inputs.dry_run && steps.play.outputs.play_bundle != '' && steps.release.outputs.play_bundle_release != 'true' }}
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
         with:
-          name: play-bundle
-          path: |
-            ${{ runner.temp }}/hub-out/android/${{ steps.play.outputs.play_bundle }}
-            ${{ runner.temp }}/hub-out/android/${{ steps.play.outputs.play_bundle }}.sha256
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
+          command: evidence-retain
+          evidence: play-bundle:${{ steps.play.outputs.play_bundle }}
+          github_token: ${{ github.token }}
+          needs: ${{ toJSON(needs) }}
       # Publish once after Android, Play and Release, including a failed lane's receipt.
       - id: handoff
         name: Publish Android handoff

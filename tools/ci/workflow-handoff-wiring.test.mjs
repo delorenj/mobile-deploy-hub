@@ -46,11 +46,11 @@ test('mandatory handoffs use job outputs and trusted action inputs, never artifa
       assert.doesNotMatch(JSON.stringify(step.with), /gate-out|plan-out|android-out|ios-receipt|ios-out|deliver-android-out|deliver-ios-out/, name);
     }
   }
-  const artifactNames = Object.values(workflow.jobs).flatMap((j) => j.steps.filter((s) => s.uses?.startsWith('actions/upload-artifact@')).map((s) => s.with.name));
-  for (const name of ['completion-out', 'play-readback', 'play-listing']) assert.ok(!artifactNames.includes(name), name);
-  assert.ok(artifactNames.includes('play-bundle'));
-  assert.ok(artifactNames.some((n) => n.startsWith('play-recovery-')));
-  assert.ok(artifactNames.some((n) => n.startsWith('release-recovery-')));
+  const artifactSteps = Object.values(workflow.jobs).flatMap((j) => j.steps.filter((s) => /^actions\/(upload|download)-artifact@/.test(s.uses ?? '')));
+  assert.deepEqual(artifactSteps, [], 'GitHub artifact storage is never used; recovery evidence stays on big-chungus');
+  const kept = workflow.jobs.android.steps.filter((s) => s.with?.command === 'evidence-retain').map((s) => s.with.evidence.split(':')[0]);
+  assert.deepEqual(kept, ['play-recovery', 'release-recovery', 'play-bundle']);
+  assert.ok(workflow.jobs.android.steps.some((s) => s.with?.command === 'evidence-restore'));
 });
 
 test('composite consumes before hub and publishes afterwards without suppressing errors', () => {
@@ -90,7 +90,7 @@ test('fixed metadata steps expose only trusted published chunks for plan and ext
 test('Android consumes plan before commands and publishes once after Play and Release', () => {
   const steps = workflow.jobs.android.steps;
   const commands = hubs(workflow.jobs.android).map((s) => s.with.command);
-  assert.deepEqual(commands, ['android', 'play', 'release', 'handoff-publish']);
+  assert.deepEqual(commands, ['evidence-restore', 'android', 'play', 'evidence-retain', 'evidence-retain', 'release', 'evidence-retain', 'handoff-publish']);
   const final = steps.findIndex((s) => s.id === 'handoff');
   assert.equal(final, steps.length - 1);
   assert.equal(steps[final].if, expr('always()'));

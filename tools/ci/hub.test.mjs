@@ -653,12 +653,10 @@ test('the reusable workflow is hardened: no hosted runners, no shell interpolati
   assert.match(workflow.slice(workflow.indexOf('\n  deliver-ios:\n'), workflow.indexOf('\n  announce:\n')), /scope: ios/);
   assert.match(workflow, /announce:\n\s+needs: \[gate, preflight-ios, plan, android, ios-export, ios, deliver-android, deliver-ios\]\n\s+if: \$\{\{ always\(\) && inputs\.play_readback == '' && !inputs\.play_listing \}\}/, 'one event per run attempt, whatever happened; a readback sends none');
   assert.match(workflow.slice(workflow.indexOf('\n  plan:\n'), workflow.indexOf('\n  android:\n')), /ios_lane: \$\{\{ steps\.hub\.outputs\.ios_lane \}\}/, 'the plan has the last word on the iPad lane');
-  // Retained recovery artifacts remain intact; ordinary receipts use private handoffs.
-  const uploads = workflow.split('uses: actions/upload-artifact@v4').slice(1).map(block => block.split(/\n {6}- |\n\n/)[0]);
-  assert.deepEqual(uploads.map(block => /name: (\S+)/.exec(block)[1]), ['play-recovery-${{', 'release-recovery-${{', 'play-bundle']);
-  for (const block of uploads) if (!/name: (play|release)-recovery-/.test(block)) assert.match(block, /^\s+overwrite: true$/m, block);
-  assert.match(workflow, /name: release-recovery-\$\{\{ github\.run_attempt \}\}/);
-  assert.match(workflow, /name: play-recovery-\$\{\{ github\.run_attempt \}\}/);
+  // Nothing goes to GitHub artifact storage (2026-12-21): recovery evidence is kept on big-chungus, receipts use private handoffs.
+  assert.doesNotMatch(workflow, /actions\/(upload|download)-artifact@/);
+  assert.deepEqual([...workflow.matchAll(/command: evidence-retain\n\s+evidence: (\S+)/g)].map(m => m[1]), ['play-recovery', 'release-recovery', 'play-bundle:${{']);
+  assert.match(workflow, /- name: Restore earlier run evidence\n\s+if: \$\{\{ github\.run_attempt > 1 && !inputs\.dry_run \}\}\n\s+uses: [^\n]+\n\s+with:\n\s+command: evidence-restore\n/);
   // The build itself never takes artifact quota: staging, the build directory and the Release hold it.
   assert.match(workflow, /command: handoff-publish/, 'Android receipts publish after Release through the private handoff');
   assert.doesNotMatch(workflow, /xcode-project|\.tgz/, 'the Xcode handoff never goes through artifacts');
@@ -695,7 +693,7 @@ test('the reusable workflow is hardened: no hosted runners, no shell interpolati
   // play_readback run (the gate and announce skip; everything else needs one of them), it authenticates the same way
   // and its receipts upload as play-readback.
   assert.match(workflow, /- name: Publish the APK to a private Release\n\s+id: release\n/);
-  assert.match(workflow, /name: play-bundle\n\s+path: \|\n\s+\$\{\{ runner\.temp \}\}\/hub-out\/android\/\$\{\{ steps\.play\.outputs\.play_bundle \}\}\n\s+\$\{\{ runner\.temp \}\}\/hub-out\/android\/\$\{\{ steps\.play\.outputs\.play_bundle \}\}\.sha256\n\s+if-no-files-found: error\n\s+overwrite: true\n\s+retention-days: 30/);
+  assert.match(workflow, /command: evidence-retain\n\s+evidence: play-bundle:\$\{\{ steps\.play\.outputs\.play_bundle \}\}\n/);
   assert.match(workflow, /play_readback:\n\s+description: [^\n]+\n\s+type: string\n\s+default: ''\n/);
   assert.match(workflow, /gate:\n\s+if: \$\{\{ inputs\.play_readback == '' && !inputs\.play_listing \}\}\n/);
   assert.match(workflow, /play-readback:\n\s+if: \$\{\{ inputs\.play_readback != '' \}\}\n\s+runs-on: \[self-hosted, Linux\]\n\s+timeout-minutes: 20\n\s+permissions:\n\s+contents: read\n\s+id-token: write\n/);

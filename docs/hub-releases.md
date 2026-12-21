@@ -6,6 +6,11 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.107
+
+- Nothing goes to GitHub artifact storage any more (MOBI-119). The account's artifact quota filled on 2026-12-20 and stopped every app's deploy at the gate. Inter-job receipts already ride the private big-chungus MinIO handoff (MOBI-122/123/124, first released here). The android job's recovery evidence (`play-recovery-N`, `release-recovery-N`, `play-bundle`) is now kept on big-chungus's disk by the new `evidence-retain` command and read back on a rerun by `evidence-restore` (`tools/ci/lib/run-evidence.mjs`, root `~/.local/state/mobile-deploy-hub/run-evidence/<owner>/<repo>/<run>/`, 14 days). The directory layout is the one download-artifact produced, so play and release recovery read it unchanged.
+- The operator tools `tools/recover-release.mjs` and `tools/ci/recovery.mjs` still read old runs' GitHub artifacts; they are for runs before this release (MOBI-125).
+
 ## v1.2.94
 
 - Fixed (MOBI-88): the Android launch smoke read the launched app's pid from `dumpsys activity top`, which asks every resumed app in every task to dump itself. On the S26 one slow app (Tailscale's activity) made that read take 5 to 10 s, past the smoke's 8 s budget, so Gruvato 0.2.65 failed its launch proof twice (run 48664690903) after it had installed and delivered; and the read's first ACTIVITY line was Tailscale's, not the launched app's. The smoke now reads the activity manager's own record of the launched activity, `dumpsys activity activities` filtered on the phone to each task's `* Hist` record and the `app=ProcessRecord{<pid>:<process>/<uid>}` under it (0.12 s on the same phone, the same pid as `pidof`). The record is matched by its exact component and Android user; any uid form is read (u0a806, a secondary user's u10s1000).
