@@ -650,15 +650,15 @@ test('the reusable workflow is hardened: no hosted runners, no shell interpolati
   assert.match(deliverAndroid, /scope: android/);
   assert.match(workflow.slice(workflow.indexOf('\n  deliver-ios:\n'), workflow.indexOf('\n  announce:\n')), /scope: ios/);
   assert.match(workflow, /announce:\n\s+needs: \[gate, preflight-ios, plan, android, ios-export, ios, deliver-android, deliver-ios\]\n\s+if: \$\{\{ always\(\) && inputs\.play_readback == '' && !inputs\.play_listing \}\}/, 'one event per run attempt, whatever happened; a readback sends none');
-  assert.match(workflow, /ios_lane: \$\{\{ steps\.hub\.outputs\.ios_lane \}\}\n\s+steps:\n\s+# Full history/, 'the plan has the last word on the iPad lane');
-  // Every upload can be redone by "Re-run failed jobs", and receipts upload even when the lane failed.
+  assert.match(workflow.slice(workflow.indexOf('\n  plan:\n'), workflow.indexOf('\n  android:\n')), /ios_lane: \$\{\{ steps\.hub\.outputs\.ios_lane \}\}/, 'the plan has the last word on the iPad lane');
+  // Retained recovery artifacts remain intact; ordinary receipts use private handoffs.
   const uploads = workflow.split('uses: actions/upload-artifact@v4').slice(1).map(block => block.split(/\n {6}- |\n\n/)[0]);
-  assert.deepEqual(uploads.map(block => /name: (\S+)/.exec(block)[1]), ['gate-out', 'plan-out', 'play-recovery-${{', 'release-recovery-${{', 'play-bundle', 'android-out', 'ios-receipt', 'ios-out', 'deliver-android-out', 'deliver-ios-out', 'completion-out', 'play-readback', 'play-listing']);
+  assert.deepEqual(uploads.map(block => /name: (\S+)/.exec(block)[1]), ['play-recovery-${{', 'release-recovery-${{', 'play-bundle', 'completion-out', 'play-readback', 'play-listing']);
   for (const block of uploads) if (!/name: (play|release)-recovery-/.test(block)) assert.match(block, /^\s+overwrite: true$/m, block);
   assert.match(workflow, /name: release-recovery-\$\{\{ github\.run_attempt \}\}/);
   assert.match(workflow, /name: play-recovery-\$\{\{ github\.run_attempt \}\}/);
   // The build itself never takes artifact quota: staging, the build directory and the Release hold it.
-  assert.match(workflow, /name: android-out\n\s+path: \$\{\{ runner\.temp \}\}\/hub-out\/android\/\*\.json\n/);
+  assert.match(workflow, /command: handoff-publish/, 'Android receipts publish after Release through the private handoff');
   assert.doesNotMatch(workflow, /xcode-project|\.tgz/, 'the Xcode handoff never goes through artifacts');
   // The deploy contract: a bump on every run (no "none"), extra stores off, dry run and strict on, metered auto.
   assert.match(workflow, /bump:\n\s+description: [^\n]+\n\s+type: string\n\s+default: patch\n/);
@@ -713,7 +713,7 @@ test('the composite action gives every run step a shell and reads inputs only', 
   assert.equal(shells, runs);
   assert.doesNotMatch(action, /\$\{\{\s*(secrets|vars)\./);
   assert.match(action, /\$\{\{ github\.action_path \}\}\/\.\.\/\.\.\/tools\/ci\/hub\.mjs/);
-  assert.doesNotMatch(action.replace(/^\s+[A-Z_]+: \$\{\{[^}]+\}\}$/gm, ''), /\$\{\{ inputs\./, 'inputs only reach the shell through env');
+  for (const line of action.split('\n').filter(line => /^\s+run:/.test(line))) assert.doesNotMatch(line, /\$\{\{/);
   assert.match(action, /run: node "\$HUB_TOOL" "\$HUB_COMMAND"/);
   assert.match(action, /^\s+HUB_REF: \$\{\{ github\.action_ref \}\}$/m, 'receipts record the ref the hub was fetched at');
   assert.match(action, /^\s+HUB_STRICT: \$\{\{ inputs\.strict \}\}$/m);

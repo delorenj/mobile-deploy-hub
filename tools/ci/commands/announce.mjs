@@ -126,10 +126,17 @@ export async function announce(config, { env = process.env, home = homedir(), fe
   const { policy } = policyBanner(log, policyFile);
   const app = policy.apps[env.GITHUB_REPOSITORY ?? ''];
   const devices = devicesForApp(loadDevices(env), app);
-  const needs = parseNeeds(env.HUB_NEEDS);
+  const workflowNeeds = parseNeeds(env.HUB_NEEDS);
+  const needs = { ...workflowNeeds };
+  let missing = [];
+  if (env.HUB_HANDOFF_MISSING) {
+    try { missing = JSON.parse(env.HUB_HANDOFF_MISSING); } catch { throw new Error('invalid handoff missing status'); }
+    if (!Array.isArray(missing) || missing.some(name => !['gate', 'plan', 'android', 'ios-export', 'ios', 'deliver-android', 'deliver-ios'].includes(name))) throw new Error('invalid handoff missing status');
+    for (const name of missing) if (needs[name]?.result === 'success') needs[name] = { ...needs[name], result: 'failure' };
+  }
   const receipts = readReceipts(env.HUB_RECEIPTS || join(config.out, 'receipts'));
   const planRefused = refusedPlan({ needs, receipt: receipts.plan, env });
-  try { releaseFinished({ env, needs, devices, planRefused, releaser, runner, log }); } catch (error) { log(`HUB_RESERVATION_RELEASE_FAILED ${firstLine(error?.message)}; the ceiling ends it`); }
+  try { releaseFinished({ env, needs: workflowNeeds, devices, planRefused, releaser, runner, log }); } catch (error) { log(`HUB_RESERVATION_RELEASE_FAILED ${firstLine(error?.message)}; the ceiling ends it`); }
   // MOBI-79: the run is over, so no later upload of this app waits for its planned code any more (lib/play-order.mjs).
   clearPlayOrder({ env, log });
   const preflight = preflightReceipt(needs);

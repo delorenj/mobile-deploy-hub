@@ -41,7 +41,7 @@ function parseBundle(bytes) {
   });
 }
 
-export async function publishReceipts({ identity, files, store }) {
+export async function publishReceipts({ identity, files, store, validate = () => {} }) {
   const id = handoffIdentity(identity);
   if (!Array.isArray(files) || files.length === 0 || files.length > 100) fail('receipt files required');
   const seen = new Set(), entries = [];
@@ -70,6 +70,7 @@ export async function publishReceipts({ identity, files, store }) {
       entries.push({ name, data: buffer.subarray(0, length).toString('base64') });
     } finally { await handle.close(); }
   }
+  await validate(entries.map(entry => ({ name: entry.name, data: Buffer.from(entry.data, 'base64') })), id);
   entries.sort((a, b) => a.name.localeCompare(b.name, 'en'));
   const bytes = Buffer.from(JSON.stringify({ schema: 1, files: entries }));
   if (bytes.length > maxBundle) fail('bundle too large');
@@ -79,12 +80,13 @@ export async function publishReceipts({ identity, files, store }) {
 
 // Restore into a new directory, so consumers cannot observe a partial bundle or
 // accidentally combine verified receipts with stale runner-temp files.
-export async function consumeReceipts({ ticket, expected, directory, store, required = [] }) {
+export async function consumeReceipts({ ticket, expected, directory, store, required = [], validate = () => {} }) {
   const verified = validateTicket(ticket, expected);
   if (typeof directory !== 'string' || !directory || !Array.isArray(required) || required.some(name => !safeName(name))) fail('invalid restore request');
   const files = parseBundle(await readPrivateHandoff({ identity: verified.identity, expectedDigest: verified.sha256, store }));
   const names = new Set(files.map(file => file.name));
   if (required.some(name => !names.has(name))) fail('required receipt missing');
+  await validate(files, verified.identity);
   const parent = dirname(directory);
   await mkdir(parent, { recursive: true });
   const staging = join(parent, `.handoff-${randomBytes(16).toString('hex')}`);

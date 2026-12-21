@@ -14,7 +14,7 @@ const workflow = readFileSync(join(root, '.github/workflows/mobile-deploy.yml'),
 const action = readFileSync(join(root, 'actions/hub/action.yml'), 'utf8');
 const caller = readFileSync(join(root, 'templates/deploy.yml'), 'utf8');
 const job = name => workflow.split(`\n  ${name}:\n`)[1]?.split(/\n  [a-z][a-z-]*:\n/)[0];
-const step = (body, name) => body.split(`      - name: ${name}\n`)[1]?.split('\n      - ')[0];
+const step = (body, name) => body.split(new RegExp(`      - (?:id: [^\\n]+\\n        )?name: ${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n`))[1]?.split('\n      - ')[0];
 
 // The called job can narrow, never enlarge, the caller's permission ceiling.
 test('reusable ios job grants Actions read, preserving its contents read and other jobs', () => {

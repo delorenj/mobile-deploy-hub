@@ -364,7 +364,7 @@ test('actual front-door parser invokes real bind/executor/strategy and rejects u
   } finally { f.cleanup(); }
 });
 
-test('future normal-lane upload intent is durable before a failed hook and does not claim Apple acceptance', () => {
+test('future normal-lane upload intent is durable before a failed hook and does not claim Apple acceptance', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hub-upload-intent-test-'));
   try {
     const path = join(dir, 'testflight-upload.json');
@@ -378,7 +378,20 @@ test('future normal-lane upload intent is durable before a failed hook and does 
     assert.deepEqual(calls, ['ios.store.upload']);
     assert.equal(store.status, 'failed'); assert.equal(store.uploaded, null);
     assert.deepEqual(JSON.parse(readFileSync(path)), { version: '1.2.3', build: '55', bundle, artifact_sha256: artifactHash });
-    assert.match(readFileSync(fileURLToPath(new URL('../../.github/workflows/mobile-deploy.yml', import.meta.url)), 'utf8'), /hub-out\/ios\/testflight-upload\.json/);
+    const { main } = await import('./workflow-handoff-cli.mjs');
+    const { buildReceipt } = await import('./lib/receipt.mjs');
+    const objects = new Map(), privateStore = { async create(key, bytes) { objects.set(key, Buffer.from(bytes)); }, async read(key) { return objects.get(key); } };
+    const output = join(dir, 'output'); writeFileSync(output, '');
+    const env = { GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', GITHUB_SHA: 'a'.repeat(40), GITHUB_JOB: 'ios', HUB_EXPECTED_JOB: 'ios', HUB_COMMAND: 'ios', HUB_REF: 'v1.2.3', HUB_NEEDS: '{}', HUB_BUILD_SHA: 'b'.repeat(40), HUB_VERSION: '1.2.3', RUNNER_TEMP: dir, GITHUB_OUTPUT: output };
+    const iosDir = join(dir, 'hub-out/ios'); mkdirSync(iosDir, { recursive: true });
+    const upload = readFileSync(path); writeFileSync(join(iosDir, 'testflight-upload.json'), upload);
+    writeFileSync(join(iosDir, 'hub-receipt-ios.json'), JSON.stringify(buildReceipt({ lane: 'ios', config: { dryRun: false, buildSha: env.HUB_BUILD_SHA }, env, version: env.HUB_VERSION, outcome: 'failure' })));
+    await main('publish', env, { store: privateStore, resolveHubSha: async () => 'c'.repeat(40) });
+    const ticket = JSON.parse(readFileSync(output, 'utf8').trim().slice('handoff='.length));
+    const { readPrivateHandoff } = await import('./lib/private-handoff.mjs');
+    const packed = JSON.parse(await readPrivateHandoff({ identity: ticket.identity, expectedDigest: ticket.sha256, store: privateStore }));
+    assert.deepEqual(Buffer.from(packed.files.find(file => file.name === 'testflight-upload.json').data, 'base64'), upload);
+    assert.equal(JSON.parse(Buffer.from(packed.files.find(file => file.name === 'hub-receipt-ios.json').data, 'base64')).outcome, 'failure');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -289,6 +289,17 @@ test('announce derives strict targets even when the gate selected none or the la
   }
 });
 
+test('missing authenticated success is RED but reservation cleanup follows actual job status', async () => {
+  const f = await announceFixture({ receipts: [gateReceipt, planReceipt('0.3.20', 25)], needs: allGreen, latest: null });
+  const released = [];
+  try {
+    const event = await f.run({ HUB_HANDOFF_MISSING: '["android"]' }, { releaser: name => { released.push(name); return { status: 'released' }; }, runner: () => 'HUB_DEVICE_RESERVATION_RELEASED' });
+    assert.equal(event.type, 'bloodbank.project.deployment.failed');
+    assert.equal((await f.completion()).verdict, 'RED');
+    assert.ok(released.length > 0, 'successful actual Android job still releases its reservation');
+  } finally { await f.cleanup(); }
+});
+
 test('announce writes completion-out red for 0.3.19\'s shape, and rewrites it red when the bus is dead', async () => {
   const receipts = [gateReceipt, planReceipt('0.3.19', 24), { lane: 'android', outcome: 'success', delivery: { status: 'pending', build: '24' } }, { lane: 'ios', outcome: 'failure', stage: 'deliver', reason: 'hook ios.store.upload failed (exit 1)', delivery: { status: 'pending', build: '24', reason: 'asleep or away' } }];
   const f = await announceFixture({ receipts, needs: { ...allGreen, ios: { result: 'failure' } }, latest: latestFor('0.3.19', 24) });
