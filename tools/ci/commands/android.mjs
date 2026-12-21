@@ -463,8 +463,8 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     await writeFile(join(config.out, 'android', digestFile), `${digest.sha256}  ${name}\n`);
     const hasRelease = Boolean(loadPolicy().policy.delivery?.release);
     const retained = hasRelease
-      ? { via: 'release', name, sha256_file: digestFile, fallback: { artifact: 'play-bundle', retention_days: 30 } }
-      : { via: 'run-artifact', artifact: 'play-bundle', retention_days: 30, reason: 'the policy runs no release lane for this app', name, sha256_file: digestFile };
+      ? { via: 'release', name, sha256_file: digestFile, fallback: { artifact: 'play-bundle', store: 'big-chungus', retention_days: 14 } }
+      : { via: 'big-chungus', artifact: 'play-bundle', store: 'big-chungus', retention_days: 14, reason: 'the policy runs no release lane for this app', name, sha256_file: digestFile };
     log(`HUB_PLAY_BUNDLE_RETAINED ${name} sha256=${digest.sha256} bytes=${digest.bytes}${hasRelease ? ' (for the private Release)' : ' (run artifact: the policy runs no release lane)'}`);
     await setOutputs({ play_bundle: name }, env);
     await writeReceipt(join(config.out, 'android'), buildReceipt({
@@ -547,12 +547,12 @@ async function releaseLane(config, { env, home, fetchImpl, s3Factory }) {
       console.log(`HUB_RELEASE_PLAY_BUNDLE ${name} sha256=${digest.sha256} bytes=${bytes}: the exact uploaded AAB rides the private Release ${repo}`);
     } else {
       playBundleHeld = true;
-      playBundleNote = `\nPlay bundle ${name} (sha256 ${digest.sha256}, ${bytes} bytes; Play's sha256 matched at upload) stays off this public Release; it is kept as the play-bundle run artifact (30 days).`;
-      console.log(`HUB_RELEASE_PLAY_BUNDLE_HELD ${repo} is not a private repository, so the retained Play bundle ${name} stays off the Release; the play-bundle run artifact keeps it (30 days)`);
+      playBundleNote = `\nPlay bundle ${name} (sha256 ${digest.sha256}, ${bytes} bytes; Play's sha256 matched at upload) stays off this public Release; it is kept on big-chungus as play-bundle (14 days).`;
+      console.log(`HUB_RELEASE_PLAY_BUNDLE_HELD ${repo} is not a private repository, so the retained Play bundle ${name} stays off the Release; big-chungus keeps it as play-bundle (14 days)`);
       // The play receipt said retained.via 'release' from the policy alone (the policy runs a release lane for every
       // app); this repository is public and the Release holds the bundle off, so rewrite the receipt to record the
       // artifact fallback truthfully before the android-out upload carries it.
-      playReceipt.play.retained = { via: 'run-artifact', artifact: 'play-bundle', retention_days: 30, reason: `${repo} is not a private repository, so the Release holds the bundle off`, name, sha256_file: digestFile };
+      playReceipt.play.retained = { via: 'big-chungus', artifact: 'play-bundle', store: 'big-chungus', retention_days: 14, reason: `${repo} is not a private repository, so the Release holds the bundle off`, name, sha256_file: digestFile };
       await writeFile(playReceiptFile, JSON.stringify(playReceipt, null, 2) + '\n');
     }
   }

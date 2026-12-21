@@ -5,7 +5,7 @@
 //     a mismatch fails before any track write or commit and the edit is deleted (HUB_PLAY_BUNDLE_MISMATCH).
 //   - the play command refuses a bundle that changed since the android lane staged it, retains the exact AAB beside its
 //     receipt, and the release lane attaches it (and its .sha256) to the app's private Release — or holds it for the
-//     play-bundle run artifact when the repo is public.
+//     play-bundle on big-chungus when the repo is public.
 //   - the play-readback command opens an edit only to read and deletes it again (never commits), downloads the
 //     Google-generated universal APK, and cross-checks the retained evidence against what Play reports.
 import test from 'node:test';
@@ -594,7 +594,7 @@ test('the release lane attaches the exact uploaded AAB and its .sha256 to the pr
   } finally { await f.cleanup(); }
 });
 
-test('a public repo holds the retained AAB off the Release: the play-bundle run artifact keeps it, the notes say so', async () => {
+test('a public repo holds the retained AAB off the Release: big-chungus keeps it as play-bundle, the notes say so', async () => {
   const { f, sha256, name, env, fetchImpl } = await releaseFixture({ ghPrivate: 'false' });
   try {
     const result = await release(f.configure('release', ['--dry-run', 'false']), { env, fetchImpl, s3Factory: async () => ({ putText() {} }) });
@@ -605,14 +605,14 @@ test('a public repo holds the retained AAB off the Release: the play-bundle run 
     assert.doesNotMatch(log, new RegExp(`/android/${name.replaceAll('.', '\\.')} `), 'the AAB itself never lands on a public Release (the notes only name its sha256)');
     const receipt = await readJson(join(f.out, 'android/hub-receipt-android-release.json'));
     assert.equal(receipt.play_bundle, undefined);
-    assert.match(log, new RegExp(`--notes [\\s\\S]*Play bundle ${name.replaceAll('.', '\\.')} \\(sha256 ${sha256}, \\d+ bytes; Play's sha256 matched at upload\\) stays off this public Release; it is kept as the play-bundle run artifact \\(30 days\\)\\.`), log);
+    assert.match(log, new RegExp(`--notes [\\s\\S]*Play bundle ${name.replaceAll('.', '\\.')} \\(sha256 ${sha256}, \\d+ bytes; Play's sha256 matched at upload\\) stays off this public Release; it is kept on big-chungus as play-bundle \\(14 days\\)\\.`), log);
     assert.match(await readFile(f.env.GITHUB_OUTPUT, 'utf8'), /^play_bundle_release=$/m, 'empty: the workflow\'s fallback uploads the play-bundle artifact');
     // H3: the play receipt said retained.via 'release' from the policy alone; the release lane rewrites it to record
     // the artifact fallback truthfully (the android-out upload follows this step, so the truthful receipt is kept).
     const playReceipt = await readJson(join(f.out, 'android/hub-receipt-android-play.json'));
-    assert.equal(playReceipt.play.retained.via, 'run-artifact', 'the bundle never rode a Release here');
+    assert.equal(playReceipt.play.retained.via, 'big-chungus', 'the bundle never rode a Release here');
     assert.equal(playReceipt.play.retained.artifact, 'play-bundle');
-    assert.equal(playReceipt.play.retained.retention_days, 30);
+    assert.equal(playReceipt.play.retained.retention_days, 14);
     assert.equal(playReceipt.play.retained.name, name);
     assert.equal(playReceipt.play.retained.sha256_file, `${name}.sha256`);
     assert.match(playReceipt.play.retained.reason, /is not a private repository, so the Release holds the bundle off/);

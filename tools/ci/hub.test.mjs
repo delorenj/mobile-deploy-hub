@@ -689,7 +689,7 @@ test('the reusable workflow is hardened: no hosted runners, no shell interpolati
   assert.match(workflow, /- name: Upload to Play\n\s+id: play\n\s+if: \$\{\{ !inputs\.dry_run && needs\.plan\.outputs\.play_lane == 'true' \}\}\n/);
   assert.match(workflow, /create_credentials_file: false\n/, 'the token never lands in a credentials file');
   // GRUV-184: the exact uploaded AAB is retained — on the app's private Release when the release step could attach it
-  // (play_bundle_release), else as the play-bundle run artifact (30 days). The readback is the only job on a
+  // (play_bundle_release), else as play-bundle on big-chungus (14 days). The readback is the only job on a
   // play_readback run (the gate and announce skip; everything else needs one of them), it authenticates the same way
   // and its receipts upload as play-readback.
   assert.match(workflow, /- name: Publish the APK to a private Release\n\s+id: release\n/);

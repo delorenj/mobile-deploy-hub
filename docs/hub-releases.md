@@ -6,7 +6,10 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
-## v1.2.107
+## v1.2.108
+
+- v1.2.107 was tagged but never live: its release dry run of Tower went red on Tower's own Xcode pin (hub-mac moved to Xcode 27.3; Tower fb4bb41d moves the pin). v1 stayed on v1.2.105. Everything below ships here.
+- The Play receipt's `play.retained` for a bundle kept off the Release says `via: big-chungus` and `retention_days: 14` (was `run-artifact`, 30), and the Release notes and `HUB_RELEASE_PLAY_BUNDLE_HELD` say so.
 
 - Nothing goes to GitHub artifact storage any more (MOBI-119). The account's artifact quota filled on 2026-12-20 and stopped every app's deploy at the gate. Inter-job receipts already ride the private big-chungus MinIO handoff (MOBI-122/123/124, first released here). The android job's recovery evidence (`play-recovery-N`, `release-recovery-N`, `play-bundle`) is now kept on big-chungus's disk by the new `evidence-retain` command and read back on a rerun by `evidence-restore` (`tools/ci/lib/run-evidence.mjs`, root `~/.local/state/mobile-deploy-hub/run-evidence/<owner>/<repo>/<run>/`, 14 days). The directory layout is the one download-artifact produced, so play and release recovery read it unchanged.
 - The operator tools `tools/recover-release.mjs` and `tools/ci/recovery.mjs` still read old runs' GitHub artifacts; they are for runs before this release (MOBI-125).
