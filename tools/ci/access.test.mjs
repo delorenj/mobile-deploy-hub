@@ -322,13 +322,16 @@ test('pages: the root index carries a device APK URL or a page link only for app
   assert.equal(JSON.stringify(data).includes('X-Amz'), false);
 });
 
-test('publishPages: nothing the hub renders for a private device edition names its APK in an anonymous object', async () => {
+test('publishPages: nothing the hub renders for a private device edition names its APK in an anonymous object', async t => {
+  const scratch = mkdtempSync(join(tmpdir(), 'hub-access-pages-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const env = { HOME: scratch, HUB_LOCK_DIR: join(scratch, 'locks'), HUB_EVENT_DIR: join(scratch, 'events') };
   const withBase = { ...policy, delivery: { ...policy.delivery, install_base: BASE } };
   for (const slug of ['shortwave', 'earshot', 'tower-of-lost-things', 'gruvato', 'navi', 'green-in-between']) {
     const captured = [];
     const s3 = createS3({ policy, credentials: keys, env: {}, runner: (command, args) => (args.includes('ls') ? { ok: true, status: 0, stdout: '', stderr: '' } : runnerCapture(captured)(command, args)) });
     const fetchImpl = async () => new Response('', { status: 404 });
-    await publishPages({ s3, policy: withBase, slug, latest: latestFor(slug), fetchImpl, credentials: keys, env: { HUB_LOCK_DIR: '/tmp/mobi17-locks' } });
+    await publishPages({ s3, policy: withBase, slug, latest: latestFor(slug), fetchImpl, credentials: keys, env });
     const written = Object.fromEntries(captured.map(item => [item.key, item.text]));
     assert.deepEqual(Object.keys(written).sort(), [`${slug}/index.html`, 'index.html', 'index.json'].sort(), slug);
     for (const [key, text] of Object.entries(written)) {
@@ -342,12 +345,15 @@ test('publishPages: nothing the hub renders for a private device edition names i
   }
 });
 
-test('the committed policy sets the tailnet install origin, and every private page links <install_base>/install/<slug>/android with it', async () => {
+test('the committed policy sets the tailnet install origin, and every private page links <install_base>/install/<slug>/android with it', async t => {
+  const scratch = mkdtempSync(join(tmpdir(), 'hub-access-pages-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const env = { HOME: scratch, HUB_LOCK_DIR: join(scratch, 'locks'), HUB_EVENT_DIR: join(scratch, 'events') };
   assert.equal(policy.delivery.install_base, 'https://big-chungus.burro-salmon.ts.net:8794');
   for (const slug of ['shortwave', 'earshot', 'tower-of-lost-things', 'gruvato', 'navi', 'green-in-between']) {
     const captured = [];
     const s3 = createS3({ policy, credentials: keys, env: {}, runner: (command, args) => (args.includes('ls') ? { ok: true, status: 0, stdout: '', stderr: '' } : runnerCapture(captured)(command, args)) });
-    await publishPages({ s3, policy, slug, latest: latestFor(slug), fetchImpl: async () => new Response('', { status: 404 }), credentials: keys, env: { HUB_LOCK_DIR: '/tmp/mobi17-locks' } });
+    await publishPages({ s3, policy, slug, latest: latestFor(slug), fetchImpl: async () => new Response('', { status: 404 }), credentials: keys, env });
     const page = captured.find(item => item.key === `${slug}/index.html`).text;
     const buttons = [...page.matchAll(/class="button" href="([^"]*)">Install APK/g)].map(match => match[1]);
     if (accessFor(policy, slug).devicePublic) assert.match(buttons[0], /\.apk$/, slug);

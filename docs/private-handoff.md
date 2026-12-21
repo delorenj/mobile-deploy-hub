@@ -1,0 +1,41 @@
+# Private workflow handoff seam (MOBI-122)
+
+This is an **unwired source interface**, not a replacement for the existing workflow uploads, iOS delta, recovery or releases. It holds one binary object for each `(repository, run, attempt, handoff name)`. It does not select an earlier attempt, delete, migrate, retry, deploy or publish a URL. The exact name is a producer/consumer contract, not a path supplied by an app hook.
+
+## Trust and authorization
+
+The implementing transport writes the existing `builds` bucket via the hub's policy-pinned **big-chungus loopback** endpoint and the existing MinIO builds-writer identity. The key starts `.private-handoffs/v1/`, outside app slugs and the current anonymous bucket resources; each operation checks the policy access model. It sends signed SigV4 GET or a signed `If-None-Match: *` PUT; MinIO authenticates and authorizes the existing writer principal. It does not grant per-repository isolation between principals: the existing writer can read and write the bucket. The security boundary is the trusted runner/host account and MinIO principal, not an app hook or a repository-specific MinIO role. Neither the object nor credentials belong in public pointers, logs, hook environment, argv, or a presigned URL. Cache control is `private, no-store`.
+
+Loopback is private to the host, not encrypted. Cross-host integration must run this API on big-chungus and use the existing authenticated, host-key-verified SSH transport to send inputs/return outputs, with an appropriately trusted runner account; never expose the loopback endpoint. This API does not itself implement SSH or authorize an arbitrary remote caller. Host filesystem, MinIO administrators and authorized writer credentials are trusted for confidentiality. Bucket permissions and credentials are unchanged. `isAnonymous` checks the released policy model, not the live bucket policy: deployment must confirm the existing effective bucket policy has not drifted and the private prefix is not anonymously readable before use. Do not change permissions to make it work.
+
+The entire object has a SHA-256 digest. **The producer's successful return digest must reach the consumer over a separately authenticated and integrity-protected channel**, bound to the same workflow job/run/attempt. A sidecar or manifest stored alongside the object is not that channel. The consumer must independently authenticate the expected identity and digest; values merely supplied by an app hook, untrusted workspace file, or the object itself do not establish provenance. Likewise the API validates identity shape and equality, but cannot attest that a caller's claims match GitHub or a released hub. Integration must authenticate GitHub run/attempt, dispatch/build revisions, resolved released hub tag and commit, policy bytes/digest, lane, version and digest from trusted workflow context/output or independently authenticated control-plane evidence before consuming. The identity schema includes all these bindings; it is not a signature of their truth. If that independent channel cannot be provided, do not use the seam for deployment.
+
+A normal conditional-create success is immutable **among conforming clients**; MinIO's general writer can still overwrite/delete objects outside this interface. Independent digest verification detects altered content, but not deletion; admin or unrestricted writer compromise is outside the immutability boundary. Verify the installed MinIO supports atomic `If-None-Match: *` PUT under contention before wiring. A refused PUT is not success even for identical bytes. A lost response has an **unknown write outcome**: do not blindly retry or infer success. No automatic recovery is implemented here.
+
+## Node API
+
+```js
+import { writerCredentials } from './lib/s3.mjs';
+import { createPrivateHandoffStore, writePrivateHandoff, readPrivateHandoff } from './lib/private-handoff.mjs';
+
+// Hub-owned code only; obtain credentials at call time, never inside a hook.
+const store = createPrivateHandoffStore({ credentials: await writerCredentials() });
+const identity = {
+  repo: 'owner/repository', run: '123456', attempt: 1, handoff: 'plan-out',
+  dispatch_sha: '<40 lowercase hex>', build_sha: '<40 lowercase hex>',
+  hub_ref: 'v1.2.3', hub_sha: '<40 lowercase hex>', policy_sha256: '<64 lowercase hex>',
+  lane: 'plan', version: '1.2.3',
+};
+const { sha256 } = await writePrivateHandoff({ identity, bytes: Buffer.from('example'), store });
+// Carry sha256 and the independently authenticated identity through the trusted
+// workflow/control-plane channel. Never obtain the expected digest from MinIO.
+const verifiedBytes = await readPrivateHandoff({ identity, expectedDigest: sha256, store });
+```
+
+`run` is a positive decimal string and `attempt` a positive safe integer. Every field is mandatory; unknown fields are refused. `handoff`, `lane`, and `version` are bounded ASCII atoms. Object payloads are buffers up to 512 MiB; the format includes bounded JSON identity, length and payload digest, and the external digest covers the complete encoded object. The consumer requires the entire expected identity, checks the independent whole-object digest first, then header, exact identity, length and content digest before returning a copy. Missing, wrong attempt, mismatched identity, corrupt data, denied requests and errors fail closed. Values are not printed by this module.
+
+`createPrivateHandoffStore` accepts `{ credentials, fetchImpl?, now?, timeoutMs? }`; it always reads the installed policy, and defaults to global fetch and a 30 minute deadline. `fetchImpl`/clock are integration-test seams: production must use the trusted network implementation and never source policy from inputs, environment or hooks. The API requires the released policy and actual caller identity to be established by the integrating workflow, and its transport to be invoked outside app hooks with credentials never exposed to them. A consumer may construct a separate store instance in a different trusted process; no shared process state is needed.
+
+## Downstream ownership
+
+MOBI-123 owns producer/consumer workflow wiring and authenticated independent digest and identity transfer, including cross-host dispatch and no fake Actions context. MOBI-124 owns external readers and their authorization. MOBI-125 owns retry/recovery, legacy custody and retention; this interface provides no implicit fallback. MOBI-126 owns end-to-end qualification, including live MinIO atomic conditional PUT and access policy, actual authenticated channel, account isolation and normal workflow behavior. The hermetic contract tests validate only this source interface, not live services or deployment.

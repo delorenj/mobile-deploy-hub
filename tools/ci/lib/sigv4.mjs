@@ -46,12 +46,13 @@ function signature({ credentials, date, request, where }) {
   return { scope, value: createHmac('sha256', signingKey(credentials.secret, day, where)).update(toSign, 'utf8').digest('hex') };
 }
 
-// Headers for an authenticated GET of `url`. `extra` are more headers to sign (the tests use AWS's own Range example).
-export function signedHeaders({ credentials, url, method = 'GET', now = new Date(), extra = {}, where = region }) {
+// Authenticated request headers. GET defaults to the empty payload; PUT callers must supply its sha256.
+export function signedHeaders({ credentials, url, method = 'GET', now = new Date(), extra = {}, where = region, payload = emptySha256 }) {
   checkCredentials(credentials);
+  if (!/^[0-9a-f]{64}$/.test(payload)) throw new Error('invalid request payload digest');
   const target = new URL(url);
-  const headers = { host: target.host, 'x-amz-content-sha256': emptySha256, 'x-amz-date': amzDate(now), ...extra };
-  const { request, signed } = canonical({ method, url: target, query: target.searchParams, headers, payload: emptySha256 });
+  const headers = { host: target.host, 'x-amz-content-sha256': payload, 'x-amz-date': amzDate(now), ...extra };
+  const { request, signed } = canonical({ method, url: target, query: target.searchParams, headers, payload });
   const { scope, value } = signature({ credentials, date: now, request, where });
   const { host: _host, ...rest } = headers;
   return { ...rest, authorization: `AWS4-HMAC-SHA256 Credential=${credentials.access}/${scope}, SignedHeaders=${signed}, Signature=${value}` };
