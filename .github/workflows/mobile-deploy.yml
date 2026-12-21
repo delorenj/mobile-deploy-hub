@@ -137,7 +137,7 @@ jobs:
           persist-credentials: false
       - id: hub
         name: Policy, caller, Mac link, S26, build directory
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: gate
           manifest: ${{ inputs.manifest }}
@@ -182,7 +182,7 @@ jobs:
           persist-credentials: false
       - id: hub
         name: Signing, profile, disk, the store preflight, the iPad
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: preflight-ios
           manifest: ${{ inputs.manifest }}
@@ -252,7 +252,7 @@ jobs:
           create_credentials_file: false
       - id: hub
         name: S26, event contract, downgrade guards, version bump
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: plan
           manifest: ${{ inputs.manifest }}
@@ -334,13 +334,13 @@ jobs:
       # the account quota filled on 2026-12-20 and stopped every app's deploy (MOBI-119).
       - name: Restore earlier run evidence
         if: ${{ github.run_attempt > 1 && !inputs.dry_run }}
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: evidence-restore
           github_token: ${{ github.token }}
           needs: ${{ toJSON(needs) }}
       - name: Build, check, stage, Quickdrop, install on the S26 (or pending)
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: android
           manifest: ${{ inputs.manifest }}
@@ -370,7 +370,7 @@ jobs:
       - name: Upload to Play
         id: play
         if: ${{ !inputs.dry_run && needs.plan.outputs.play_lane == 'true' }}
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: play
           manifest: ${{ inputs.manifest }}
@@ -386,7 +386,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
       - name: Retain committed Play evidence before Release
         if: ${{ !inputs.dry_run && steps.play.outputs.play_bundle != '' && steps.play.outputs.play_recovered != 'true' }}
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: evidence-retain
           evidence: play-recovery
@@ -394,7 +394,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
       - name: Retain Android evidence before Release
         if: ${{ !inputs.dry_run && needs.plan.outputs.release_lane == 'true' }}
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: evidence-retain
           evidence: release-recovery
@@ -403,7 +403,7 @@ jobs:
       - name: Publish the APK to a private Release
         id: release
         if: ${{ !inputs.dry_run && needs.plan.outputs.release_lane == 'true' }}
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: release
           manifest: ${{ inputs.manifest }}
@@ -419,7 +419,7 @@ jobs:
       # The play receipt says which. Their absence with the output set fails: a bug to fix, not to hide.
       - name: Retain the Play bundle on big-chungus
         if: ${{ !cancelled() && !inputs.dry_run && steps.play.outputs.play_bundle != '' && steps.release.outputs.play_bundle_release != 'true' }}
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: evidence-retain
           evidence: play-bundle:${{ steps.play.outputs.play_bundle }}
@@ -429,7 +429,7 @@ jobs:
       - id: handoff
         name: Publish Android handoff
         if: ${{ always() }}
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: handoff-publish
           version: ${{ needs.plan.outputs.version }}
@@ -456,7 +456,7 @@ jobs:
           persist-credentials: false
       - id: hub
         name: Export the Xcode projects and hand them to the Mac as a delta
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: ios-export
           manifest: ${{ inputs.manifest }}
@@ -493,7 +493,7 @@ jobs:
           persist-credentials: false
       - id: hub
         name: Build, check, outbox, install on the iPad (or pending)
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: ios
           manifest: ${{ inputs.manifest }}
@@ -533,7 +533,7 @@ jobs:
           persist-credentials: false
       - id: hub
         name: Publish the APK to the build directory (a dry run only checks)
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: deliver
           scope: android
@@ -569,7 +569,7 @@ jobs:
           persist-credentials: false
       - id: hub
         name: Publish the IPA to the build directory (a dry run only checks)
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: deliver
           scope: ios
@@ -598,7 +598,7 @@ jobs:
           persist-credentials: false
       - id: hub
         name: One Bloodbank event (a dry run only checks it) and the completion verdict
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: announce
           manifest: ${{ inputs.manifest }}
@@ -678,7 +678,7 @@ jobs:
           create_credentials_file: false
       - id: hub
         name: Read back the bundle and the universal APK
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: play-readback
           manifest: ${{ inputs.manifest }}
@@ -751,7 +751,7 @@ jobs:
           create_credentials_file: false
       - id: hub
         name: Sync the Play listing
-        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.109
+        uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.110
         with:
           command: play-listing
           manifest: ${{ inputs.manifest }}
