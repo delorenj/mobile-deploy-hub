@@ -46,6 +46,25 @@ test('signed private producer and consumer round trip exact identity and bytes',
   assert.equal(f.calls[0].init.headers['cache-control'], 'private, no-store');
 });
 
+test('only completed 200 PUT and full 200 GET return evidence; other 2xx fail closed', async () => {
+  const f = fixture();
+  const receipt = await write(f.store);
+  const object = f.objects.get(f.calls[0].url);
+  assert.deepEqual(await read(f.store, receipt.sha256), Buffer.from('private bytes'));
+  for (const status of [201, 202, 203, 204, 205, 206, 207, 208, 226]) {
+    for (const method of ['PUT', 'GET']) {
+      const calls = [];
+      const store = createPrivateHandoffStore({ credentials: creds, fetchImpl: async (url, init) => {
+        calls.push({ url, method: init.method });
+        return new Response([204, 205].includes(status) ? null : object, { status });
+      } });
+      const operation = method === 'PUT' ? write(store) : read(store, receipt.sha256);
+      await assert.rejects(operation, error => error.message.includes(`${method} refused (${status})`) && (method !== 'PUT' || error.message.includes('write outcome not confirmed')));
+      assert.deepEqual(calls.map(call => call.method), [method], `${method} ${status} must not fall back`);
+    }
+  }
+});
+
 test('one winner for concurrent and repeated creates; other attempts isolated', async () => {
   const f = fixture();
   const results = await Promise.allSettled(Array.from({ length: 8 }, (_, i) => write(f.store, identity, Buffer.from(String(i)))));

@@ -94,7 +94,10 @@ export function createPrivateHandoffStore(options = {}) {
     let response;
     try { response = await fetchImpl(url, { method, headers, ...(bytes ? { body: bytes } : {}), redirect: 'error', signal: AbortSignal.timeout(timeoutMs) }); }
     catch { bad(`${method} transport failure (write outcome may be unknown)`); }
-    if (!response || typeof response.status !== 'number' || !response.ok) bad(`${method} refused (${Number.isInteger(response?.status) ? response.status : 'invalid response'})`);
+    if (!response || response.status !== 200 || !response.ok) {
+      const status = Number.isInteger(response?.status) ? response.status : 'invalid response';
+      bad(`${method} refused (${status})${method === 'PUT' ? '; write outcome not confirmed' : ''}`);
+    }
     if (method === 'PUT') return;
     const length = response.headers?.get('content-length');
     if (length !== null && length !== undefined && (!/^[0-9]+$/.test(length) || Number(length) > maxBytes + 16388)) bad('object too large');
