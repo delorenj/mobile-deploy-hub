@@ -295,7 +295,8 @@ test('only the gate reads inputs.testflight; every downstream job reads the gate
   assert.match(template, /^ {6}testflight: \$\{\{ inputs\.testflight \}\}$/m);
   assert.ok(policy.callers.accept.includes(callerHash(template)));
   assert.match(code, /testflight:\n\s+description: [^\n]*[Oo]pt-in[^\n]*\n\s+type: boolean\n\s+default: false\n/);
-  assert.match(byName.announce, /name: completion-out\n\s+path: \$\{\{ runner\.temp \}\}\/hub-out\/completion\/completion\.json\n/);
+  assert.match(byName.announce, /command: announce/);
+  assert.doesNotMatch(byName.announce, /name: completion-out/);
 });
 
 test('the manifest accepts ios.store.preflight and ios.store.state as optional hooks, strictly', () => {

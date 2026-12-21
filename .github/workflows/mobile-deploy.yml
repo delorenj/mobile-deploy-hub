@@ -22,7 +22,7 @@ name: Mobile Deploy
 # whose iOS lane cannot run before plan. Only without that block does TestFlight follow the caller's opt-in. The gate passes
 # its decision to downstream jobs via needs.gate.outputs.testflight; only the gate reads inputs.testflight.
 # A store app that declares ios.store.preflight checks its tree out in preflight-ios and runs that hook before the bump.
-# announce writes the completion verdict (COMPLETE, INCOMPLETE or RED, and what is owed) as the completion-out artifact.
+# announce writes the completion verdict (COMPLETE, INCOMPLETE or RED, and what is owed) to a private handoff.
 #
 # `uses:` takes no expressions, so every `delorenj/mobile-deploy-hub/actions/hub@<tag>` below names one exact hub
 # version: a run and its reruns use one version, whatever `v1` points at later. `mise run release` flips them all in
@@ -270,6 +270,42 @@ jobs:
           play_token: ${{ steps.auth.outputs.access_token }}
           github_token: ${{ github.token }}
           needs: ${{ toJSON(needs) }}
+      - name: ${{ steps.hub.outputs.evidence_01 }}
+        if: ${{ always() && steps.hub.outputs.evidence_01 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_02 }}
+        if: ${{ always() && steps.hub.outputs.evidence_02 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_03 }}
+        if: ${{ always() && steps.hub.outputs.evidence_03 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_04 }}
+        if: ${{ always() && steps.hub.outputs.evidence_04 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_05 }}
+        if: ${{ always() && steps.hub.outputs.evidence_05 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_06 }}
+        if: ${{ always() && steps.hub.outputs.evidence_06 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_07 }}
+        if: ${{ always() && steps.hub.outputs.evidence_07 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_08 }}
+        if: ${{ always() && steps.hub.outputs.evidence_08 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_09 }}
+        if: ${{ always() && steps.hub.outputs.evidence_09 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_10 }}
+        if: ${{ always() && steps.hub.outputs.evidence_10 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_11 }}
+        if: ${{ always() && steps.hub.outputs.evidence_11 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_12 }}
+        if: ${{ always() && steps.hub.outputs.evidence_12 != '' }}
+        run: ':'
 
   android:
     needs: plan
@@ -560,7 +596,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: One Bloodbank event (a dry run only checks it) and the completion verdict
+      - id: hub
+        name: One Bloodbank event (a dry run only checks it) and the completion verdict
         uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
         with:
           command: announce
@@ -573,20 +610,48 @@ jobs:
           version: ${{ needs.plan.outputs.version }}
           build_sha: ${{ needs.plan.outputs.build_sha }}
           github_token: ${{ github.token }}
-      # The verdict `deploy.mjs ship` reads: COMPLETE, INCOMPLETE or RED, each required target and what is owed.
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
-        with:
-          name: completion-out
-          path: ${{ runner.temp }}/hub-out/completion/completion.json
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: ${{ inputs.dry_run && 1 || 7 }}
+      # Fixed steps expose only hub-produced marker chunks to the jobs API.
+      - name: ${{ steps.hub.outputs.evidence_01 }}
+        if: ${{ always() && steps.hub.outputs.evidence_01 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_02 }}
+        if: ${{ always() && steps.hub.outputs.evidence_02 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_03 }}
+        if: ${{ always() && steps.hub.outputs.evidence_03 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_04 }}
+        if: ${{ always() && steps.hub.outputs.evidence_04 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_05 }}
+        if: ${{ always() && steps.hub.outputs.evidence_05 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_06 }}
+        if: ${{ always() && steps.hub.outputs.evidence_06 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_07 }}
+        if: ${{ always() && steps.hub.outputs.evidence_07 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_08 }}
+        if: ${{ always() && steps.hub.outputs.evidence_08 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_09 }}
+        if: ${{ always() && steps.hub.outputs.evidence_09 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_10 }}
+        if: ${{ always() && steps.hub.outputs.evidence_10 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_11 }}
+        if: ${{ always() && steps.hub.outputs.evidence_11 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_12 }}
+        if: ${{ always() && steps.hub.outputs.evidence_12 != '' }}
+        run: ':'
 
   # GRUV-184 (one level up: every hub app with android.bundle): dispatched with play_readback=<versionCode> through the
   # app's deploy.yml, this is the only job that runs (the gate and announce skip; every other job needs one of them).
   # Read-only proof of what Play serves for that versionCode: the bundle listing (its sha256) and the Google-generated
-  # universal APK, kept as a short-retention artifact with the receipt. An edit is opened only to read and deleted
+  # universal APK, kept as private handoff evidence with the receipt. An edit is opened only to read and deleted
   # again; the hub's API allowlist makes a commit, a track change or an upload impossible. Same keyless auth as the
   # android job: the WIF provider's condition binds it to this repository, so nothing broader is handed out.
   play-readback:
@@ -611,7 +676,8 @@ jobs:
           token_format: access_token
           access_token_scopes: https://www.googleapis.com/auth/androidpublisher
           create_credentials_file: false
-      - name: Read back the bundle and the universal APK
+      - id: hub
+        name: Read back the bundle and the universal APK
         uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
         with:
           command: play-readback
@@ -619,14 +685,42 @@ jobs:
           play_readback: ${{ inputs.play_readback }}
           play_token: ${{ steps.auth.outputs.access_token }}
           github_token: ${{ github.token }}
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
-        with:
-          name: play-readback
-          path: ${{ runner.temp }}/hub-out/play-readback/
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: 3
+      - name: ${{ steps.hub.outputs.evidence_01 }}
+        if: ${{ always() && steps.hub.outputs.evidence_01 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_02 }}
+        if: ${{ always() && steps.hub.outputs.evidence_02 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_03 }}
+        if: ${{ always() && steps.hub.outputs.evidence_03 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_04 }}
+        if: ${{ always() && steps.hub.outputs.evidence_04 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_05 }}
+        if: ${{ always() && steps.hub.outputs.evidence_05 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_06 }}
+        if: ${{ always() && steps.hub.outputs.evidence_06 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_07 }}
+        if: ${{ always() && steps.hub.outputs.evidence_07 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_08 }}
+        if: ${{ always() && steps.hub.outputs.evidence_08 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_09 }}
+        if: ${{ always() && steps.hub.outputs.evidence_09 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_10 }}
+        if: ${{ always() && steps.hub.outputs.evidence_10 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_11 }}
+        if: ${{ always() && steps.hub.outputs.evidence_11 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_12 }}
+        if: ${{ always() && steps.hub.outputs.evidence_12 != '' }}
+        run: ':'
 
   # One level up from a hand edit in Play Console (every hub app with a Play app): dispatched with play_listing=true through
   # the app's deploy.yml, this is the only job that runs. It reads store/play/listing.json from the app checkout, compares
@@ -655,7 +749,8 @@ jobs:
           token_format: access_token
           access_token_scopes: https://www.googleapis.com/auth/androidpublisher
           create_credentials_file: false
-      - name: Sync the Play listing
+      - id: hub
+        name: Sync the Play listing
         uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.106
         with:
           command: play-listing
@@ -664,11 +759,39 @@ jobs:
           play_listing: 'true'
           play_token: ${{ steps.auth.outputs.access_token }}
           github_token: ${{ github.token }}
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
-        with:
-          name: play-listing
-          path: ${{ runner.temp }}/hub-out/play-listing/
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: 7
+      - name: ${{ steps.hub.outputs.evidence_01 }}
+        if: ${{ always() && steps.hub.outputs.evidence_01 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_02 }}
+        if: ${{ always() && steps.hub.outputs.evidence_02 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_03 }}
+        if: ${{ always() && steps.hub.outputs.evidence_03 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_04 }}
+        if: ${{ always() && steps.hub.outputs.evidence_04 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_05 }}
+        if: ${{ always() && steps.hub.outputs.evidence_05 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_06 }}
+        if: ${{ always() && steps.hub.outputs.evidence_06 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_07 }}
+        if: ${{ always() && steps.hub.outputs.evidence_07 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_08 }}
+        if: ${{ always() && steps.hub.outputs.evidence_08 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_09 }}
+        if: ${{ always() && steps.hub.outputs.evidence_09 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_10 }}
+        if: ${{ always() && steps.hub.outputs.evidence_10 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_11 }}
+        if: ${{ always() && steps.hub.outputs.evidence_11 != '' }}
+        run: ':'
+      - name: ${{ steps.hub.outputs.evidence_12 }}
+        if: ${{ always() && steps.hub.outputs.evidence_12 != '' }}
+        run: ':'

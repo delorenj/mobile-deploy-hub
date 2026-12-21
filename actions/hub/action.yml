@@ -110,6 +110,42 @@ inputs:
     default: ''
 
 outputs:
+  evidence_01:
+    description: Trusted evidence marker chunk 01
+    value: ${{ steps.publish.outputs.evidence_01 }}
+  evidence_02:
+    description: Trusted evidence marker chunk 02
+    value: ${{ steps.publish.outputs.evidence_02 }}
+  evidence_03:
+    description: Trusted evidence marker chunk 03
+    value: ${{ steps.publish.outputs.evidence_03 }}
+  evidence_04:
+    description: Trusted evidence marker chunk 04
+    value: ${{ steps.publish.outputs.evidence_04 }}
+  evidence_05:
+    description: Trusted evidence marker chunk 05
+    value: ${{ steps.publish.outputs.evidence_05 }}
+  evidence_06:
+    description: Trusted evidence marker chunk 06
+    value: ${{ steps.publish.outputs.evidence_06 }}
+  evidence_07:
+    description: Trusted evidence marker chunk 07
+    value: ${{ steps.publish.outputs.evidence_07 }}
+  evidence_08:
+    description: Trusted evidence marker chunk 08
+    value: ${{ steps.publish.outputs.evidence_08 }}
+  evidence_09:
+    description: Trusted evidence marker chunk 09
+    value: ${{ steps.publish.outputs.evidence_09 }}
+  evidence_10:
+    description: Trusted evidence marker chunk 10
+    value: ${{ steps.publish.outputs.evidence_10 }}
+  evidence_11:
+    description: Trusted evidence marker chunk 11
+    value: ${{ steps.publish.outputs.evidence_11 }}
+  evidence_12:
+    description: Trusted evidence marker chunk 12
+    value: ${{ steps.publish.outputs.evidence_12 }}
   handoff:
     description: Authenticated private handoff ticket from this producer
     value: ${{ steps.publish.outputs.handoff }}

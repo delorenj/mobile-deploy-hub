@@ -47,7 +47,8 @@ test('mandatory handoffs use job outputs and trusted action inputs, never artifa
     }
   }
   const artifactNames = Object.values(workflow.jobs).flatMap((j) => j.steps.filter((s) => s.uses?.startsWith('actions/upload-artifact@')).map((s) => s.with.name));
-  for (const name of ['completion-out', 'play-bundle', 'play-readback', 'play-listing']) assert.ok(artifactNames.includes(name), name);
+  for (const name of ['completion-out', 'play-readback', 'play-listing']) assert.ok(!artifactNames.includes(name), name);
+  assert.ok(artifactNames.includes('play-bundle'));
   assert.ok(artifactNames.some((n) => n.startsWith('play-recovery-')));
   assert.ok(artifactNames.some((n) => n.startsWith('release-recovery-')));
 });
@@ -67,6 +68,23 @@ test('composite consumes before hub and publishes afterwards without suppressing
   }
   assert.equal(publish.env.HUB_PUBLISHED_BUILD_SHA, expr('steps.hub.outputs.build_sha'));
   assert.equal(publish.env.HUB_PUBLISHED_VERSION, expr('steps.hub.outputs.version'));
+});
+
+test('fixed metadata steps expose only trusted published chunks for plan and external lanes', () => {
+  for (const name of ['plan', 'announce', 'play-listing', 'play-readback']) {
+    const steps = workflow.jobs[name].steps;
+    const hubIndex = steps.findIndex(s => s.id === 'hub');
+    assert.ok(hubIndex >= 0, name);
+    for (let i = 1; i <= 12; i++) {
+      const key = `evidence_${String(i).padStart(2, '0')}`;
+      assert.equal(action.outputs[key].value, expr(`steps.publish.outputs.${key}`));
+      const matches = steps.filter(s => s.name === expr(`steps.hub.outputs.${key}`));
+      assert.equal(matches.length, 1, `${name} ${key}`);
+      assert.ok(steps.indexOf(matches[0]) > hubIndex);
+      assert.equal(matches[0].if, expr(`always() && steps.hub.outputs.${key} != ''`));
+      assert.equal(matches[0].run, ':');
+    }
+  }
 });
 
 test('Android consumes plan before commands and publishes once after Play and Release', () => {

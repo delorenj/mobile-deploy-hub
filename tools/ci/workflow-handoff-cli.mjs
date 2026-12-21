@@ -11,6 +11,8 @@ import { writerCredentials } from './lib/s3.mjs';
 import { loadPolicy } from './lib/policy.mjs';
 import { setOutputs } from './lib/receipt.mjs';
 import { publishReceipts, consumeReceipts } from './workflow-handoff.mjs';
+import { publishExternal } from './external-handoff-producer.mjs';
+import { markerChunks } from './external-handoff.mjs';
 const fail = message => { throw Error(`workflow handoff adapter: ${message}`); };
 const specs = Object.freeze({
   gate: { handoff: 'gate-out', lane: 'gate', source: 'gate', required: 'hub-receipt-gate.json' },
@@ -155,9 +157,9 @@ async function restore({ ticket, expected, directory, store, required, validate 
 export async function main(mode, env = process.env, deps = {}) {
   if (!['consume', 'publish'].includes(mode)) fail('expected consume or publish');
   const command = env.HUB_COMMAND;
-  if (!['gate', 'preflight-ios', 'plan', 'android', 'release', 'play', 'ios-export', 'ios', 'deliver', 'announce', 'handoff-publish'].includes(command)) return;
+  if (!['gate', 'preflight-ios', 'plan', 'android', 'release', 'play', 'ios-export', 'ios', 'deliver', 'announce', 'play-listing', 'play-readback', 'handoff-publish'].includes(command)) return;
   const job = jobFor(env), needs = needsOf(env);
-  const producing = mode === 'publish' && (command === 'handoff-publish' ? 'android' : ['gate', 'plan', 'ios-export', 'ios', 'deliver'].includes(command) ? job : null);
+  const producing = mode === 'publish' && (command === 'handoff-publish' ? 'android' : ['gate', 'plan', 'ios-export', 'ios', 'deliver', 'announce', 'play-listing', 'play-readback'].includes(command) ? job : null);
   const consuming = mode === 'consume' ? consumption(command, job, needs) : [];
   if (!producing && !consuming.length && !(mode === 'consume' && job === 'announce')) return;
   if (env.GITHUB_ACTIONS !== 'true' || !env.RUNNER_TEMP || (!env.GITHUB_OUTPUT && producing)) fail('Actions context required');
@@ -168,13 +170,31 @@ export async function main(mode, env = process.env, deps = {}) {
     hubSha = await (deps.resolveHubSha || resolveHubSha)(env.HUB_REF, env.GH_TOKEN, deps.fetchImpl);
     store = deps.store || (env.RUNNER_OS === 'macOS' ? sshStore() : env.RUNNER_OS === 'Linux' ? createPrivateHandoffStore({ credentials: await writerCredentials() }) : fail('unsupported runner OS'));
   } catch (error) {
-    if (job !== 'announce') throw error;
+    if (job !== 'announce' || mode === 'publish') throw error;
     console.warn('HUB_HANDOFF_UNAVAILABLE transport or hub attestation');
     await setOutputs({ handoff_missing: JSON.stringify(consuming), handoff_dir: receiptRoot }, env);
     return;
   }
   const policySha = loadPolicy().sha256;
   if (producing) {
+    if (['announce', 'play-listing', 'play-readback'].includes(producing)) {
+      let build = env.GITHUB_SHA, version = 'nonbuild';
+      if (producing === 'announce') {
+        const plan = needs.plan;
+        if (plan?.result === 'success') {
+          build = plan.outputs?.build_sha;
+          version = plan.outputs?.version;
+          if (!build || !version || build !== env.HUB_BUILD_SHA || version !== env.HUB_VERSION) fail('trusted plan output required');
+        } else if (['failure', 'skipped', 'cancelled'].includes(plan?.result)) version = 'preplan-failure';
+        else fail('plan status required');
+      }
+      const identity = handoffIdentity({ repo: env.GITHUB_REPOSITORY, run: env.GITHUB_RUN_ID, attempt: Number(env.GITHUB_RUN_ATTEMPT),
+        handoff: producing === 'announce' ? 'completion-out' : producing, dispatch_sha: env.GITHUB_SHA, build_sha: build,
+        hub_ref: env.HUB_REF, hub_sha: hubSha, policy_sha256: policySha, lane: producing, version });
+      const { ticket, markers } = await publishExternal({ identity, directory: join(out, producing === 'announce' ? 'completion' : producing), scratch: env.RUNNER_TEMP, store });
+      await setOutputs({ ...Object.fromEntries(markers.map((value, i) => [`evidence_${String(i + 1).padStart(2, '0')}`, value])), handoff: JSON.stringify(ticket) }, env);
+      return;
+    }
     const spec = specs[producing]; if (!spec) fail('unsupported producer');
     const identity = identityFor(spec, env, needs, hubSha, policySha, true), dir = join(out, spec.source);
     let entries; try { entries = await readdir(dir); } catch { fail(`missing ${producing} receipt directory`); }
@@ -188,6 +208,7 @@ export async function main(mode, env = process.env, deps = {}) {
     } else names = entries.filter(name => name.endsWith('.json') && (!spec.only || spec.only.includes(name)));
     if (!names.includes(spec.required)) fail(`missing ${producing} receipt`);
     const ticket = await publishReceipts({ identity, files: names.map(name => join(dir, name)), store, validate: (files, id) => typedFiles(producing, files, id, env, { publish: true }) });
+    if (producing === 'plan') await setOutputs(Object.fromEntries(markerChunks(ticket).map((value, i) => [`evidence_${String(i + 1).padStart(2, '0')}`, value])), env);
     await setOutputs({ handoff: JSON.stringify(ticket) }, env);
   } else {
     const missing = [];

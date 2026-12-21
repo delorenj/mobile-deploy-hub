@@ -120,6 +120,45 @@ test('early plan failure uses preplan identity and survives announce custody', a
   assert.equal(readReceipts(dir).plan.refused, 'play');
 });
 
+test('external action adapter publishes genuine lane receipts and trusted markers, including RED and failure', async t => {
+  for (const lane of ['announce', 'play-listing', 'play-readback']) {
+    const f = await fixture(t), deps = { store: f.store, resolveHubSha: resolveHub };
+    let env = job(f, lane);
+    if (lane === 'announce') {
+      env = { ...env, HUB_BUILD_SHA: build, HUB_VERSION: '1.0.0', HUB_NEEDS: JSON.stringify({ plan: { result: 'success', outputs: { build_sha: build, version: '1.0.0' } } }) };
+      await receipt(f, 'completion', 'completion.json', { schema: 1, repo: f.env.GITHUB_REPOSITORY, run: { id: '123', attempt: 1 }, verdict: 'RED', version: '1.0.0', commit: build });
+    } else {
+      await receipt(f, lane, `hub-receipt-${lane}.json`, { lane, sha: null, version: null, outcome: 'failure' });
+    }
+    await main('publish', env, deps);
+    const ticket = await output(f), lines = (await readFile(f.env.GITHUB_OUTPUT, 'utf8')).trim().split('\n');
+    assert.equal(ticket.identity.lane, lane);
+    assert.ok(lines.some(line => line.startsWith('evidence_01=HUB-EVIDENCE-1:')));
+    assert.equal(ticket.identity.version, lane === 'announce' ? '1.0.0' : 'nonbuild');
+    assert.equal(f.objects.size, 1);
+  }
+  const f = await fixture(t), deps = { store: f.store, resolveHubSha: resolveHub };
+  const env = job(f, 'announce', { HUB_NEEDS: JSON.stringify({ plan: { result: 'skipped' } }) });
+  await assert.rejects(main('publish', env, deps), { code: 'ENOENT' });
+  assert.equal(await readFile(f.env.GITHUB_OUTPUT, 'utf8'), '');
+  await receipt(f, 'completion', 'completion.json', { schema: 1, repo: f.env.GITHUB_REPOSITORY, run: { id: '123', attempt: 1 }, verdict: 'COMPLETE', version: '1.0.0', commit: sha });
+  await assert.rejects(main('publish', env, deps), /must be RED/);
+  await receipt(f, 'completion', 'completion.json', { schema: 1, repo: f.env.GITHUB_REPOSITORY, run: { id: '123', attempt: 1 }, verdict: 'RED', version: '1.0.0', commit: sha });
+  await main('publish', env, deps);
+  assert.equal((await output(f)).identity.version, 'preplan-failure');
+});
+
+test('listing success publishes the actual nonbuild receipt through the action adapter', async t => {
+  const f = await fixture(t), lane = 'play-listing';
+  await receipt(f, lane, 'hub-receipt-play-listing.json', { lane, sha: null, version: null, outcome: 'success', play_listing: { committed: false, changed: false } });
+  await main('publish', job(f, lane), { store: f.store, resolveHubSha: resolveHub });
+  const ticket = await output(f), { attempt, ...fields } = ticket.identity;
+  const { consumeReceipts } = await import('./workflow-handoff.mjs');
+  const dir = join(f.root, 'listing-verified');
+  await consumeReceipts({ ticket, expected: { ...fields, currentAttempt: attempt }, store: f.store, directory: dir, required: ['hub-receipt-play-listing.json'] });
+  assert.equal(JSON.parse(await readFile(join(dir, 'hub-receipt-play-listing.json'))).play_listing.changed, false);
+});
+
 const renameForTest = async (a, b) => { const data = await readFile(a); await writeFile(b, data); };
 
 test('policy edition and declared export receipts survive; extra hook JSON is refused', async t => {

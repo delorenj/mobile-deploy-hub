@@ -1,0 +1,167 @@
+// External workflow evidence. All ticket bytes are carried in authenticated
+// GitHub job-step metadata, never obtained from a storage object or sidecar.
+import { handoffIdentity } from './lib/private-handoff.mjs';
+import { consumeReceipts } from './workflow-handoff.mjs';
+import { callerHash } from './lib/caller.mjs';
+import { createHash } from 'node:crypto';
+
+const fail = why => { throw new Error(`external handoff: ${why}`); };
+const repoPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const markerPrefix = 'HUB-EVIDENCE-1:';
+const runPattern = /^[1-9][0-9]{0,19}$/;
+const sha = /^[0-9a-f]{40}$/;
+const digest = /^[0-9a-f]{64}$/;
+const chunkSize = 120, maxChunks = 12;
+const workflowBase = 'delorenj/mobile-deploy-hub/.github/workflows/mobile-deploy.yml';
+const workflowRef = ref => typeof ref?.path === 'string' &&
+  [`${workflowBase}@v1`, `${workflowBase}@refs/tags/v1`, workflowBase].includes(ref.path) &&
+  (ref.ref === undefined || ['v1', 'refs/tags/v1'].includes(ref.ref));
+const callerPath = path => typeof path === 'string' &&
+  (path === '.github/workflows/deploy.yml' || /^\.github\/workflows\/deploy\.yml@refs\/(?:heads|tags)\/[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(path));
+
+// A bounded series keeps individual names short. Index and count are fixed-width
+// and authenticated along with every byte of the ticket.
+export function markerChunks(ticket) {
+  const id = handoffIdentity(ticket?.identity);
+  if (Object.keys(ticket).sort().join(',') !== 'identity,sha256' || !digest.test(ticket.sha256 ?? '')) fail('invalid ticket');
+  const encoded = Buffer.from(JSON.stringify({ identity: id, sha256: ticket.sha256 })).toString('base64url');
+  const count = Math.ceil(encoded.length / chunkSize);
+  if (count < 1 || count > maxChunks) fail('ticket too large');
+  return Array.from({ length: count }, (_, i) => `${markerPrefix}${String(i + 1).padStart(2, '0')}:${String(count).padStart(2, '0')}:${encoded.slice(i * chunkSize, (i + 1) * chunkSize)}`);
+}
+
+function ticketFromSteps(steps) {
+  const entries = steps.filter(step => typeof step?.name === 'string' && step.name.startsWith(markerPrefix));
+  if (!entries.length || entries.length > maxChunks) fail('marker missing or duplicated');
+  const parts = [];
+  let count;
+  for (const step of entries) {
+    if (step.status !== 'completed' || step.conclusion !== 'success') fail('marker incomplete');
+    const match = /^HUB-EVIDENCE-1:(\d{2}):(\d{2}):([A-Za-z0-9_-]{1,120})$/.exec(step.name);
+    if (!match) fail('invalid marker');
+    const index = Number(match[1]), n = Number(match[2]);
+    if (n < 1 || n > maxChunks || index < 1 || index > n || (count !== undefined && count !== n) || parts[index - 1] !== undefined) fail('invalid marker sequence');
+    count = n; parts[index - 1] = match[3];
+  }
+  if (entries.length !== count || Array.from({ length: count }, (_, i) => parts[i]).some(part => !part)) fail('missing marker chunk');
+  const encoded = parts.join('');
+  let ticket;
+  try { const raw = Buffer.from(encoded, 'base64url'); if (raw.toString('base64url') !== encoded) throw Error(); ticket = JSON.parse(raw); } catch { fail('invalid marker ticket'); }
+  const canonical = markerChunks(ticket);
+  if (canonical.length !== count || canonical.some((name, i) => name !== `${markerPrefix}${String(i + 1).padStart(2, '0')}:${String(count).padStart(2, '0')}:${parts[i]}`)) fail('noncanonical marker ticket');
+  return ticket;
+}
+
+// getJson and getText are authenticated GitHub API reads, with getText returning
+// the exact raw file bytes decoded as UTF-8 (not a working-tree checkout).
+// The plan's own authenticated job markers provide the independent build
+// binding; an announce ticket is never allowed to assert its own expected build.
+export async function deriveExternalExpected({ repo, run, attempt, job, getJson, getText }) {
+  if (!repoPattern.test(repo ?? '') || !runPattern.test(String(run ?? '')) || !Number.isSafeInteger(attempt) || attempt < 1 ||
+      !['announce', 'play-listing', 'play-readback'].includes(job) || typeof getJson !== 'function' || typeof getText !== 'function') fail('invalid request');
+  const base = `repos/${repo}/actions/runs/${run}`;
+  const info = await getJson(`${base}/attempts/${attempt}`);
+  if (String(info?.id) !== String(run) || info.run_attempt !== attempt || info.repository?.full_name !== repo ||
+      info.event !== 'workflow_dispatch' || !callerPath(info.path) || !sha.test(info.head_sha ?? '') || info.status !== 'completed') fail('run identity mismatch');
+  const refs = info.referenced_workflows;
+  if (!Array.isArray(refs) || refs.length !== 1 || !workflowRef(refs[0]) || !sha.test(refs[0].sha ?? '')) fail('reusable workflow identity mismatch');
+  const workflowSha = refs[0].sha;
+  const workflow = await getText(`repos/delorenj/mobile-deploy-hub/contents/.github/workflows/mobile-deploy.yml?ref=${workflowSha}`);
+  if (typeof workflow !== 'string' || Buffer.byteLength(workflow) > 1024 * 1024) fail('invalid workflow source');
+  const pins = [...workflow.matchAll(/^[ \t]*(?:-[ \t]+)?uses:[ \t]*delorenj\/mobile-deploy-hub\/actions\/hub@(v\d+\.\d+\.\d+)[ \t]*$/gm)].map(m => m[1]);
+  if (!pins.length || new Set(pins).size !== 1 ||
+      (workflow.match(/delorenj\/mobile-deploy-hub\/actions\/hub@/g) ?? []).length !== pins.length) fail('ambiguous hub action pin');
+  const hubRef = pins[0];
+  const commit = await getJson(`repos/delorenj/mobile-deploy-hub/commits/${hubRef}`);
+  if (!sha.test(commit?.sha ?? '')) fail('invalid hub action commit');
+  const policyText = await getText(`repos/delorenj/mobile-deploy-hub/contents/tools/ci/policy.json?ref=${commit.sha}`);
+  if (typeof policyText !== 'string' || Buffer.byteLength(policyText) > 1024 * 1024) fail('invalid policy source');
+  let policy;
+  try { policy = JSON.parse(policyText); } catch { fail('invalid policy JSON'); }
+  const policyDigest = createHash('sha256').update(policyText).digest('hex');
+  const caller = await getText(`repos/${repo}/contents/.github/workflows/deploy.yml?ref=${info.head_sha}`);
+  if (typeof caller !== 'string' || Buffer.byteLength(caller) > 1024 * 1024 ||
+      policy?.callers?.workflow !== '.github/workflows/deploy.yml' || !Array.isArray(policy?.callers?.accept) ||
+      !policy.callers.accept.includes(callerHash(caller))) fail('caller not accepted at dispatch');
+  let build = info.head_sha, version = 'nonbuild';
+  if (job === 'announce') {
+    let all = [], total;
+    for (let page = 1; page <= 100; page++) {
+      const result = await getJson(`${base}/attempts/${attempt}/jobs?per_page=100&page=${page}`);
+      if (!result || !Number.isSafeInteger(result.total_count) || result.total_count < 0 || !Array.isArray(result.jobs) ||
+          result.jobs.length > 100 || (total !== undefined && total !== result.total_count)) fail('invalid jobs page');
+      total = result.total_count; all.push(...result.jobs);
+      if (all.length > total || (!result.jobs.length && all.length !== total)) fail('incomplete jobs');
+      if (all.length === total) break;
+    }
+    if (all.length !== total || new Set(all.map(x => x?.id)).size !== all.length ||
+        all.some(x => !Number.isSafeInteger(x?.id) || x.id < 1)) fail('invalid jobs');
+    const plans = all.filter(x => x.name === 'deploy / plan');
+    if (plans.length !== 1) fail('plan job missing or duplicated');
+    const plan = plans[0];
+    if (String(plan.run_id) !== String(run) || !Number.isSafeInteger(plan.run_attempt) || plan.run_attempt < 1 ||
+        plan.run_attempt > attempt || plan.head_sha !== info.head_sha || plan.status !== 'completed' ||
+        !['success', 'failure', 'skipped', 'cancelled'].includes(plan.conclusion) || !Array.isArray(plan.steps)) fail('plan job identity mismatch');
+    if (plan.conclusion === 'success') {
+      const planTicket = ticketFromSteps(plan.steps), planId = handoffIdentity(planTicket.identity);
+      if (planId.repo !== repo || planId.run !== String(run) || planId.attempt !== plan.run_attempt ||
+          planId.handoff !== 'plan-out' || planId.lane !== 'plan' || planId.dispatch_sha !== info.head_sha ||
+          planId.hub_ref !== hubRef || planId.hub_sha !== commit.sha || planId.policy_sha256 !== policyDigest ||
+          planId.version === 'preplan-failure' || planId.version === 'preplan') fail('plan marker identity mismatch');
+      build = planId.build_sha; version = planId.version;
+    } else {
+      version = 'preplan-failure';
+    }
+  }
+  return { repo, run: String(run), currentAttempt: attempt, handoff: job === 'announce' ? 'completion-out' : job,
+    dispatch_sha: info.head_sha, build_sha: build, hub_ref: hubRef, hub_sha: commit.sha,
+    policy_sha256: policyDigest, lane: job, version, workflow_sha: workflowSha };
+}
+
+// getJson must use authenticated GitHub GETs. Caller separately supplies the
+// expected dispatch and released workflow SHA from a trusted control plane.
+export async function externalTicket({ repo, run, attempt, job, expected, getJson }) {
+  if (!repoPattern.test(repo ?? '') || !runPattern.test(String(run ?? '')) || !Number.isSafeInteger(attempt) || attempt < 1 ||
+      !['announce', 'play-listing', 'play-readback'].includes(job) || typeof getJson !== 'function') fail('invalid request');
+  if (!expected || expected.repo !== repo || expected.run !== String(run) || expected.currentAttempt !== attempt || !sha.test(expected.dispatch_sha ?? '') || !sha.test(expected.hub_sha ?? '') || !sha.test(expected.workflow_sha ?? '')) fail('trusted identity required');
+  const base = `repos/${repo}/actions/runs/${run}`;
+  const runInfo = await getJson(`${base}/attempts/${attempt}`);
+  if (!runInfo || String(runInfo.id) !== String(run) || runInfo.run_attempt !== attempt || runInfo.repository?.full_name !== repo ||
+      runInfo.event !== 'workflow_dispatch' || !callerPath(runInfo.path) ||
+      runInfo.head_sha !== expected.dispatch_sha || runInfo.status !== 'completed') fail('run identity mismatch');
+  const refs = runInfo.referenced_workflows;
+  if (!Array.isArray(refs) || refs.length !== 1 || !workflowRef(refs[0]) || refs[0].sha !== expected.workflow_sha) fail('reusable workflow identity mismatch');
+  let jobs = [], total;
+  for (let page = 1; page <= 100; page++) {
+    const result = await getJson(`${base}/attempts/${attempt}/jobs?per_page=100&page=${page}`);
+    if (!result || !Number.isSafeInteger(result.total_count) || result.total_count < 0 || !Array.isArray(result.jobs) || result.jobs.length > 100) fail('invalid jobs page');
+    if (total !== undefined && total !== result.total_count) fail('jobs changed while paging');
+    total = result.total_count;
+    jobs.push(...result.jobs);
+    if (jobs.length > total || (result.jobs.length === 0 && jobs.length !== total)) fail('incomplete jobs');
+    if (jobs.length === total) break;
+  }
+  if (jobs.length !== total) fail('jobs pagination limit');
+  const ids = jobs.map(entry => entry?.id);
+  if (ids.some(id => !Number.isSafeInteger(id) || id < 1) || new Set(ids).size !== ids.length) fail('invalid or duplicate jobs');
+  const matching = jobs.filter(entry => entry.name === `deploy / ${job}`);
+  if (matching.length !== 1) fail('producer job missing or duplicated');
+  const producer = matching[0];
+  if (String(producer.run_id) !== String(run) || !Number.isSafeInteger(producer.run_attempt) || producer.run_attempt < 1 || producer.run_attempt > attempt || producer.head_sha !== expected.dispatch_sha || producer.status !== 'completed' || !Array.isArray(producer.steps)) fail('producer identity mismatch');
+  const ticket = ticketFromSteps(producer.steps);
+  const { currentAttempt, workflow_sha, ...fields } = expected;
+  const identity = handoffIdentity(ticket.identity);
+  if (identity.attempt !== producer.run_attempt || Object.keys(fields).length !== 10 || Object.keys(fields).some(key => identity[key] !== fields[key])) fail('ticket identity mismatch');
+  return ticket;
+}
+
+export async function readExternalReceipts({ repo, run, attempt, job, expected, getJson, store, directory, required, validate }) {
+  const ticket = await externalTicket({ repo, run, attempt, job, expected, getJson });
+  const { workflow_sha, ...handoffExpected } = expected;
+  return consumeReceipts({ ticket, expected: handoffExpected, store, directory, required, validate });
+}
+
+export async function readVerifiedExternalReceipts({ repo, run, attempt, job, getJson, getText, store, directory, required, validate }) {
+  const expected = await deriveExternalExpected({ repo, run, attempt, job, getJson, getText });
+  return readExternalReceipts({ repo, run, attempt, job, expected, getJson, store, directory, required, validate });
+}
