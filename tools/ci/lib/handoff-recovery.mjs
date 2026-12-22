@@ -6,11 +6,14 @@ import { handoffFolder } from './handoff.mjs';
 import { sha256File } from './receipt.mjs';
 
 const fileName = /^(?!manifest\.json$)[A-Za-z0-9][A-Za-z0-9._-]*$/;
-function identity(env, config, files) {
+function identity(env, config, files, receipt) {
   const folder = handoffFolder(env);
+  const attempt = Number(receipt?.run_attempt);
+  const currentAttempt = Number(env.GITHUB_RUN_ATTEMPT);
+  if (!Number.isSafeInteger(attempt) || attempt < 1 || !Number.isSafeInteger(currentAttempt) || currentAttempt < 1 || attempt > currentAttempt) throw new Error('bad recovery producer attempt');
   if (!Array.isArray(files) || files.length === 0 || new Set(files).size !== files.length || files.some(name => !fileName.test(name))) throw new Error('bad recovery file name');
   if (!/^[a-f0-9]{40,64}$/i.test(config.buildSha ?? '') || !/^[a-f0-9]{40,64}$/i.test(env.GITHUB_SHA ?? '') || !/^v\d+\.\d+\.\d+$/.test(env.HUB_REF ?? '') || !config.version) throw new Error('bad recovery identity');
-  return { schema: 1, repo: env.GITHUB_REPOSITORY, run: String(env.GITHUB_RUN_ID), dispatch_sha: env.GITHUB_SHA, build_sha: config.buildSha, hub_ref: env.HUB_REF, version: config.version, dry_run: config.dryRun, testflight: config.testflight, names: [...files].sort(), folder };
+  return { schema: 2, repo: env.GITHUB_REPOSITORY, run: String(env.GITHUB_RUN_ID), attempt, dispatch_sha: env.GITHUB_SHA, build_sha: config.buildSha, hub_ref: env.HUB_REF, version: config.version, dry_run: config.dryRun, testflight: config.testflight, names: [...files].sort(), folder };
 }
 function realDir(path) {
   const paths = [];
@@ -42,11 +45,11 @@ function receiptDigests(receipt, id) {
 }
 
 export async function readRecovery({ root, env, config, files, receipt }) {
-  const id = identity(env, config, files);
+  const id = identity(env, config, files, receipt);
   const digests = receiptDigests(receipt, id);
   const [repo, run] = id.folder.split('/');
-  realDir(root); realDir(join(root, repo));
-  const dir = join(root, repo, run); realDir(dir);
+  realDir(root); realDir(join(root, repo)); realDir(join(root, repo, run));
+  const dir = join(root, repo, run, String(id.attempt)); realDir(dir);
   const marker = join(dir, 'manifest.json');
   if (!lstatSync(marker).isFile()) throw new Error('recovery manifest is not a regular file');
   const record = JSON.parse(readFileSync(marker, 'utf8'));
@@ -59,12 +62,15 @@ export async function readRecovery({ root, env, config, files, receipt }) {
   return record;
 }
 export async function saveRecovery({ root, env, config, out, files, receipt }) {
-  const id = identity(env, config, files);
+  const id = identity(env, config, files, receipt);
+  if (id.attempt !== Number(env.GITHUB_RUN_ATTEMPT)) throw new Error('recovery save requires current producer attempt');
   const digests = receiptDigests(receipt, id);
   mkdirSync(root, { recursive: true }); realDir(root);
-  const [repo, run] = id.folder.split('/'); const parent = join(root, repo);
+  const [repo, run] = id.folder.split('/'); const repoDir = join(root, repo);
+  mkdirSync(repoDir, { recursive: true }); realDir(repoDir);
+  const parent = join(repoDir, run);
   mkdirSync(parent, { recursive: true }); realDir(parent);
-  const destination = join(parent, run); const temp = join(parent, `.incoming-${run}-${randomUUID()}`);
+  const destination = join(parent, String(id.attempt)); const temp = join(parent, `.incoming-${id.attempt}-${randomUUID()}`);
   mkdirSync(temp);
   try {
     const entries = [];
