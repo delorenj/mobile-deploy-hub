@@ -109,7 +109,9 @@ export function pruneRunFolders({ root, env = process.env, now = Date.now(), sta
       if (own && run === self.run) continue;
       const state = own ? stateOf(self.full, run) : null;
       if (state && state.status !== 'completed') continue; // queued, waiting or in progress: a sibling still needs it
-      if (state?.conclusion === 'success') { drop(repo.name, run, 'run succeeded'); continue; }
+      if (state?.conclusion === 'success' && !existsSync(join(root, repo.name, run, 'ios'))) { drop(repo.name, run, 'run succeeded'); continue; }
+      // A later job step can fail after successful delivery. Preserve iOS
+      // staging for a rerun; reclaiming it needs producer exclusion.
       // Age and an unreadable run cannot establish that a queued or recoverable job is safe to delete.
       // Failed runs remain available for GitHub's supported rerun period; absent authoritative expiry,
       // retain them rather than guessing. Other repositories require their own readable authority.

@@ -312,10 +312,11 @@ export async function deliver(config, { env = process.env, home = homedir(), fet
   });
 }
 
-// MOBI-95: the last step of a deliver that succeeded. Only this scope's staging (the other deliver job may still need its
-// own half); a job that failed never gets here, so "Re-run failed jobs" still finds its input. Then the sweep.
+// Keep the iOS staging until a separately coordinated retention mechanism can
+// prove no later action step or delivery retry needs the exact IPA. Android's
+// existing retention remains unchanged.
 function dropStaged(staging, scope, devices, { home, env, log }) {
-  for (const platform of scope) rmSync(join(staging, platform), { recursive: true, force: true });
+  for (const platform of scope) if (platform !== 'ios') rmSync(join(staging, platform), { recursive: true, force: true });
   try { pruneStaging(devices, { home, env, log }); } catch (error) { log(`::warning::staging retention skipped (${firstLine(error.message)})`); }
 }
 

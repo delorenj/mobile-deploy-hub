@@ -243,6 +243,19 @@ test('staging: finished runs and emptied run folders go, a running sibling stays
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test('successful staging sweep retains exact iOS bytes for downstream reruns', () => {
+  const home = mkdtempSync(join(tmpdir(), 'hub-staging-rerun-'));
+  try {
+    const root = join(home, 'staging');
+    const ipa = join(root, 'own-app/45/ios/build.ipa');
+    mkdirSync(join(root, 'own-app/45/ios'), { recursive: true });
+    writeFileSync(ipa, 'exact');
+    const devices = { linux: { staging_dir: 'staging' } };
+    pruneStaging(devices, { home, env, stateOf: () => ({ status: 'completed', conclusion: 'success' }) });
+    assert.equal(readFileSync(ipa, 'utf8'), 'exact');
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test('policy and outbox retain only the current build', () => {
   const policy = JSON.parse(readFileSync(new URL('./policy.json', import.meta.url)));
   assert.equal(policy.delivery.s3.keep_apk, 1);
