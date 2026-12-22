@@ -32,7 +32,8 @@ export const handoffQuietMs = 4 * 60 * 60_000;
 const terminalMarker = '.hub-handoff-terminal.json';
 const terminalName = /^\.retired-(\d+)-(\d+)-([a-f0-9-]{36})$/;
 
-// Rename first: any producer recreating <run> publishes to a different inode, never the retired directory.
+// Rename separates names only; an open producer can still write the retired inode.
+// Never use this as evidence of producer exclusion or as a basis for deletion.
 // A crash between rename and marker leaves an unmarked generation retained, not guessed safe.
 export function retireHandoffFolder(root, env = process.env, log = () => {}) {
   const self = runFolderOf(env);
