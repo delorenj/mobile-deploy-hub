@@ -48,6 +48,11 @@ test('Release-only front door joins real-shaped evidence, refuses contradictions
     const reconcile = async options => { calls++; assert.equal(options.dryRun, true); assert.equal(options.strictAssets, true); assert.equal(options.stopOnUnknownCreate, true); assert.equal(options.stopOnUnknownUpload, true); assert.deepEqual(options.assets.map(p => basename(p)), ['app.apk', 'hub-receipt-android.json', bundleName, `${bundleName}.sha256`]); return { missing: ['app.apk'] }; };
     const opts = { gh, reconcile, root, readNotes: async () => JSON.stringify(notes), log: () => {} };
     const result = await recover({ repo, runId: '42' }, opts); assert.equal(result.tag, 'v0.0.232'); assert.equal(calls, 1);
+    const index = artifacts.findIndex(a => a.name === 'plan-out');
+    const [savedPlanArtifact] = artifacts.splice(index, 1);
+    await assert.rejects(recover({ repo, runId: '42' }, opts), /original producer job output with its authenticated identity and digest/);
+    assert.equal(calls, 1, 'missing authenticated provenance must not reconcile');
+    artifacts.splice(index, 0, savedPlanArtifact);
     const baselineAndroid = { ...android };
     for (const [field, value] of [['sha', 'c'.repeat(40)], ['repo', 'wrong/repo'], ['run_id', '99'], ['version', '0.0.233'], ['android_code', '233'], ['policy', 'f'.repeat(64)], ['dispatch_sha', 'f'.repeat(40)]]) {
       await put('release-recovery-1', 'hub-receipt-android.json', { ...baselineAndroid, [field]: value });
