@@ -22,12 +22,14 @@
 // Ship does the real work (dispatch, watch, completion verdict, rerun), with no dry preflight: the owner's rule is no
 // dry gating. Device installs still pending are the catch-up's, not a reason to build again.
 import { spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { loadPolicy } from './ci/lib/policy.mjs';
 import { withLock } from './ci/lib/lock.mjs';
-import { lastRealRun, macRunnerState, parseArguments, readCompletion, realGh, rerunWindowDays, ship } from './deploy.mjs';
+import { validateExternalContent } from './ci/external-content.mjs';
+import { externalEvidence, lastRealRun, macRunnerState, parseArguments, readCompletion, realGh, rerunWindowDays, ship } from './deploy.mjs';
 
 import { isEntry } from './ci/lib/entry.mjs';
 const REAL = run => /\bREAL\b/.test(run.displayTitle ?? '');
@@ -77,8 +79,20 @@ export async function reconcile(repo, app, deps) {
       if (plan) return say(state, detail);
       log(`AUTOSHIP_${state} ${repo} ${detail}: shipping`);
       let result, sending = false;
-      const onRealSending = () => { record({ unknown: { state, at: stamp() } }); sending = true; };
-      try { result = await shipApp({ repo, reruns: 0, ...options, onRealSending }); } catch (error) { if (!sending) undo(); throw error; }
+      const request = randomUUID();
+      const onRealSending = context => {
+        const current = receipts.read(app.slug);
+        const guard = state === 'RECOVER' ? { run: options.expectRecoveryId, value: current.recovered?.[options.expectRecoveryId] }
+          : state === 'REDELIVER' ? current.redelivered : current.dispatched;
+        receipts.write(app.slug, { ...current, unknown: { state, at: stamp(), request, guard, ...(context ? { target: context } : {}) } });
+        sending = true;
+      };
+      const onRealAccepted = binding => {
+        const current = receipts.read(app.slug);
+        if (!sending || current.unknown?.request !== request) throw new Error('autoship request changed before acceptance');
+        receipts.write(app.slug, { ...current, unknown: { ...current.unknown, binding } });
+      };
+      try { result = await shipApp({ repo, reruns: 0, ...options, onRealSending, onRealAccepted }); } catch (error) { if (!sending) undo(); throw error; }
       if (!sending) undo();
       else if (result.verdict !== 'UNKNOWN') record({ unknown: null });
       return say(state, `${detail}: ship ${result.verdict}${result.run ? ` (run ${result.run.databaseId})` : ''}`);
@@ -153,6 +167,49 @@ export async function reconcile(repo, app, deps) {
     if (/HUB_LOCK_TIMEOUT/.test(`${error.code ?? ''} ${error.message}`)) return say('LOCKED', 'another autoship pass holds this app');
     throw error;
   }
+}
+
+const receiptDigest = book => createHash('sha256').update(JSON.stringify(book)).digest('hex');
+
+// This path never calls ship. The observed book digest is a compare-and-swap token,
+// not authority: provider identity and private completion are checked again on apply.
+export async function reconcileUnknown(repo, app, { run, attempt, apply = false, observed }, deps) {
+  if (!app?.auto_ship?.enabled) throw new Error('app is not opted in');
+  if (!Number.isSafeInteger(run) || run < 1 || !Number.isSafeInteger(attempt) || attempt < 1) throw new Error('exact run and attempt required');
+  if (apply && !/^[a-f0-9]{64}$/.test(observed ?? '')) throw new Error('apply requires observed receipt digest');
+  const pass = async () => {
+    const book = deps.receipts.read(app.slug), digest = receiptDigest(book), unknown = book.unknown, binding = unknown?.binding;
+    const refused = reason => ({ status: 'REFUSED', reason, observed: digest, unknown: unknown ?? null });
+    if (!unknown) return refused('no unknown request');
+    if (apply && observed !== digest) return refused('receipt changed since inspection');
+    if (typeof unknown.request !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(unknown.request) || !binding || binding.run !== run || binding.attempt !== attempt) return refused('missing or mismatched request binding');
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    if (unknown.state === 'RECOVER') {
+      // Completion of the target does not prove an accepted request cannot start
+      // later: an independent rerun could have produced the observed attempt.
+      return refused('recovery request completion is not bound to the observed attempt');
+    } else if (unknown.state === 'DISPATCH' || unknown.state === 'REDELIVER') {
+      const guard = unknown.state === 'DISPATCH' ? book.dispatched : book.redelivered;
+      if (binding.kind !== 'dispatch' || attempt !== 1 || !shaPattern.test(binding.sha ?? '') || !unknown.guard || !same(unknown.guard, guard) || (unknown.state === 'DISPATCH' && guard?.sha !== binding.sha) || (unknown.state === 'REDELIVER' && (!Number.isSafeInteger(guard?.from) || guard.from < 1 || typeof guard.at !== 'string' || !Number.isFinite(Date.parse(guard.at))))) return refused('dispatch identity or guard mismatch');
+    } else return refused('unsupported unknown state');
+    let first, second, evidence;
+    try {
+      first = await deps.runInfo(repo, run);
+      evidence = await deps.evidence(repo, run);
+      second = await deps.runInfo(repo, run);
+    } catch { return refused('provider evidence unavailable'); }
+    const validRun = info => String(info?.id) === String(run) && info.repository?.full_name === repo && info.event === 'workflow_dispatch' && /^\.github\/workflows\/deploy\.yml(?:@refs\/(?:heads|tags)\/[A-Za-z0-9][A-Za-z0-9._/-]*)?$/.test(info.path ?? '') && info.status === 'completed' && ['success', 'failure'].includes(info.conclusion) && info.run_attempt === attempt && shaPattern.test(info.head_sha ?? '') && /\bREAL\b/.test(info.display_title ?? '');
+    if (!validRun(first) || !validRun(second) || JSON.stringify(first) !== JSON.stringify(second) || first.head_sha !== binding.sha) return refused('run identity changed or mismatched');
+    const proof = evidence?.receipt;
+    try { validateExternalContent(proof, 'announce'); } catch { return refused('invalid completion'); }
+    if (evidence?.kind !== 'private' || evidence.producerAttempt !== attempt || proof.repo !== repo || String(proof.run?.id) !== String(run) || Number(proof.run?.attempt) !== attempt || proof.dry_run !== false || proof.platform !== 'both' || (first.conclusion === 'failure' && proof.verdict !== 'RED')) return refused('completion identity mismatch');
+    if (receiptDigest(deps.receipts.read(app.slug)) !== digest) return refused('receipt changed during inspection');
+    const disposition = { request: unknown.request, state: unknown.state, run, attempt, verdict: proof.verdict, conclusion: first.conclusion, completion_sha256: createHash('sha256').update(JSON.stringify(proof)).digest('hex') };
+    if (!apply) return { status: 'READY', observed: digest, disposition };
+    deps.receipts.write(app.slug, { ...book, unknown: null, reconciled: [...(Array.isArray(book.reconciled) ? book.reconciled : []), { ...disposition, at: new Date().toISOString() }] });
+    return { status: 'SETTLED', observed: digest, disposition };
+  };
+  return deps.lock(app.slug, pass);
 }
 
 // ---- the real world
@@ -311,7 +368,7 @@ export const realDeps = ({ plan, log = console.log }) => ({
   },
   inspect: async (repo, app, sha) => inspectRemote(repo, app, sha),
   macState: async repo => macRunnerState(realGh, repo),
-  ship: ({ onRealSending, ...options }) => ship({ ...parseArguments(['ship', '--repo', options.repo, '--metered', 'allow', '--preflight', 'false']), ...options }, { gh: realGh, git: quietGit, log, onRealSending, watch: { capMs: 150 * 60_000 } }),
+  ship: ({ onRealSending, onRealAccepted, ...options }) => ship({ ...parseArguments(['ship', '--repo', options.repo, '--metered', 'allow', '--preflight', 'false']), ...options, captureDispatch: true }, { gh: realGh, git: quietGit, log, onRealSending, onRealAccepted, watch: { capMs: 150 * 60_000 } }),
   receipts: fileReceipts(),
   alert: ntfy,
   lock: (slug, fn) => withLock(`autoship-${slug}`, fn, { kind: 'hub-job', timeoutMs: 0 }),
@@ -319,7 +376,24 @@ export const realDeps = ({ plan, log = console.log }) => ({
   log,
 });
 
-export async function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2), overrides = {}) {
+  if (argv[0] === 'reconcile') {
+    const values = {}; let apply = false;
+    for (let i = 1; i < argv.length; i++) {
+      const key = argv[i];
+      if (key === '--apply' && !apply) { apply = true; continue; }
+      if (!['--app', '--run', '--attempt', '--observed'].includes(key) || values[key] !== undefined || !argv[i + 1]) throw new Error(`invalid option ${key}`);
+      values[key] = argv[++i];
+    }
+    if (!values['--app'] || !/^[1-9]\d*$/.test(values['--run'] ?? '') || !/^[1-9]\d*$/.test(values['--attempt'] ?? '') || (!apply && values['--observed'])) throw new Error('usage: autoship.mjs reconcile --app owner/repo --run ID --attempt N [--apply --observed DIGEST]');
+    const policy = overrides.policy ?? loadPolicy().policy, repo = values['--app'], app = policy.apps[repo];
+    if (!app) throw new Error('unknown app');
+    const deps = overrides.deps ?? { receipts: fileReceipts(), lock: (slug, fn) => withLock(`autoship-${slug}`, fn, { kind: 'hub-job', timeoutMs: 0 }), runInfo: async (r, id) => JSON.parse(realGh(['api', `repos/${r}/actions/runs/${id}`])), evidence: async (r, id) => externalEvidence(r, id) };
+    const result = await reconcileUnknown(repo, app, { run: Number(values['--run']), attempt: Number(values['--attempt']), apply, observed: values['--observed'] }, deps);
+    (overrides.log ?? console.log)(JSON.stringify(result));
+    if (result.status === 'REFUSED' && !overrides.deps) process.exitCode = 1;
+    return result;
+  }
   let plan = false, selected = null;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--plan') plan = true;

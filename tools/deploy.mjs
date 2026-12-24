@@ -159,8 +159,9 @@ export async function dispatchRun({ gh, args, listRuns, after, sha, sleep, log, 
   };
   for (let attempt = 1; ; attempt += 1) {
     onSending();
+    let response;
     try {
-      gh(args);
+      response = gh(args);
     } catch (error) {
       if (attempt > retries || !transientDispatchError(error)) throw error;
       const why = error.message.split('\n')[0];
@@ -173,7 +174,7 @@ export async function dispatchRun({ gh, args, listRuns, after, sha, sleep, log, 
       log(`${prefix}_DISPATCH_RETRY attempt ${attempt + 1} of ${retries + 1}: attempt ${attempt} failed (${why}) and no run appeared within ${Math.round(settleMs / 1000)}s`);
       continue;
     }
-    onSent();
+    onSent(response);
     return poll(timeoutMs);
   }
 }
@@ -542,7 +543,7 @@ function receiptsIn(dir, found = {}) {
 // The one command (TOWE-76). Exit statuses: shipExit. Nothing here prompts: running ship is the consent to recover a red
 // last real run with `gh run rerun --failed`, so an agent without a terminal gets the same behaviour as a person.
 export async function ship(options, {
-  gh, git, sleep = ms => new Promise(done => setTimeout(done, ms)), log = console.log, now = Date.now, timeoutMs = 120_000, pollMs = 3000, watch = {}, onRealSending = () => {},
+  gh, git, sleep = ms => new Promise(done => setTimeout(done, ms)), log = console.log, now = Date.now, timeoutMs = 120_000, pollMs = 3000, watch = {}, onRealSending = () => {}, onRealAccepted = () => {},
   scratch = () => mkdtempSync(join(tmpdir(), 'hub-ship-')), evidenceReader = externalEvidence,
 }) {
   const repo = options.repo || gh(['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner']).trim();
@@ -630,11 +631,16 @@ export async function ship(options, {
         const why = current.failure ? `${current.failure.job} failed at ${current.failure.stage ?? '?'}: ${current.failure.reason ?? 'no reason'}` : 'it is red';
         return finish('RED', `SHIP_RED ${repo} ${current.version ?? '?'} run ${id} ${run.url}: ${why}; ${policy.reruns === 0 ? 'the policy allows no automatic rerun' : `still red after ${policy.reruns} automatic rerun${policy.reruns === 1 ? '' : 's'}`} (same version, same commit). Owed: ${owed}`, { run, facts: current });
       }
-      let before = 1;
-      try { before = Number(JSON.parse(gh(['api', `repos/${repo}/actions/runs/${id}`, '--jq', '{status,conclusion,run_attempt}'])).run_attempt) || 1; } catch { /* the rerun still happens */ }
-      onRealSending();
+      let before = 1, beforeKnown = false;
+      try {
+        const prior = JSON.parse(gh(['api', `repos/${repo}/actions/runs/${id}`, '--jq', '{id,head_sha,status,conclusion,run_attempt}']));
+        before = Number(prior.run_attempt) || 1;
+        beforeKnown = String(prior.id) === String(id) && /^[a-f0-9]{40}$/.test(prior.head_sha ?? '') && prior.head_sha === run.headSha && prior.status === 'completed' && prior.conclusion !== 'success' && Number.isSafeInteger(prior.run_attempt) && prior.run_attempt > 0;
+      } catch { /* the rerun still happens, but cannot acquire an attributable binding */ }
+      onRealSending(beforeKnown ? { kind: 'recovery', run: id, before, sha: run.headSha } : undefined);
       state.realDispatched = true;
       gh(['run', 'rerun', String(id), ...R, '--failed']);
+      if (beforeKnown) onRealAccepted({ kind: 'recovery', run: id, attempt: before + 1, before });
       log(`SHIP_RERUN ${repo} run ${id} failed jobs re-run (${attempt}/${policy.reruns}; same version ${current.version ?? '?'}, same commit)`);
       // Wait for GitHub to start the new attempt, so the watch does not read the old attempt's verdict.
       let restarted = false;
@@ -707,14 +713,27 @@ export async function ship(options, {
   const dispatchAndWatch = async ({ dryRun, sha }) => {
     const after = newestId(listRuns());
     log(`SHIP_DISPATCH ${repo} ${dryRun ? 'dry run (dry_handoff)' : 'REAL run'} bump=${options.bump} metered=${options.metered} main=${short(sha)} hub=${hubRef} (TestFlight: caller opt-in or explicit completion policy)`);
+    let acceptedId;
     const started = await dispatchRun({
       gh, listRuns, after, sha, sleep, log, pollMs, timeoutMs, prefix: 'SHIP', retries: dryRun ? dispatchRetries : 0,
-      args: dispatchArguments({ workflow: options.workflow, dryRun, bump: options.bump, platform: 'both', testflight: false, play: false, dryHandoff: dryRun, metered: options.metered, repo }),
+      args: !dryRun && options.captureDispatch
+        ? ['api', '--method', 'POST', '-H', 'X-GitHub-Api-Version: 2026-03-10', `repos/${repo}/actions/workflows/${options.workflow}/dispatches`, '-f', 'ref=main', '-f', 'inputs[platform]=both', '-f', 'inputs[dry_run]=false', '-f', `inputs[bump]=${options.bump}`, '-f', 'inputs[testflight]=false', '-f', 'inputs[play]=false', '-f', 'inputs[dry_handoff]=false', '-f', `inputs[metered]=${options.metered}`]
+        : dispatchArguments({ workflow: options.workflow, dryRun, bump: options.bump, platform: 'both', testflight: false, play: false, dryHandoff: dryRun, metered: options.metered, repo }),
       onSending: () => { if (!dryRun) { onRealSending(); state.realDispatched = true; } },
+      onSent: response => {
+        if (!dryRun && options.captureDispatch) {
+          let value; try { value = JSON.parse(response); } catch { return; }
+          if (Number.isSafeInteger(value?.workflow_run_id) && value.workflow_run_id > 0) {
+            acceptedId = value.workflow_run_id;
+            onRealAccepted({ kind: 'dispatch', run: acceptedId, attempt: 1, sha });
+          }
+        }
+      },
     });
     if (started.length === 0) throw new Error(`no new ${options.workflow} run on ${short(sha)} appeared within ${Math.round(timeoutMs / 1000)}s of the ${dryRun ? 'dry' : 'real'} dispatch (did main move?); look at the Actions tab`);
     if (started.length > 1) throw new Error(`more than one new run started (${started.map(run => run.url).join(', ')}); another dispatch raced this one`);
     const [run] = started;
+    if (!dryRun && options.captureDispatch && (!acceptedId || run.databaseId !== acceptedId)) throw new Error('dispatch response and observed run do not match');
     log(`SHIP_RUN ${run.databaseId} ${dryRun ? 'dry run' : 'real run'} ${run.url}`);
     const status = await watchRun(gh, run.databaseId, R, { sleep, log, now, ...watch });
     log(verdictLine(status, run.databaseId, dryRun ? 'dry run' : 'real run', run.url, R));
