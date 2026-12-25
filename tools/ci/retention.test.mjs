@@ -1,7 +1,7 @@
 // MOBI-95: the hub keeps the current build and nothing older (lib/retention.mjs, policy delivery.s3, the Mac outbox).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { dropRunFolder, githubRunState, handoffExpiryMs, maxRunFolderAgeMs, pruneHandoffFolders, pruneRunFolders, rerunWindowMs, retireHandoffFolder, touchRunFolder } from './lib/retention.mjs';
@@ -18,6 +18,23 @@ function tree(paths, { old = [] } = {}) {
   return root;
 }
 const left = root => readdirSync(root).flatMap(repo => readdirSync(join(root, repo)).map(run => `${repo}/${run}`)).sort();
+
+test('observation: retiring a handoff does not exclude an already-open producer', () => {
+  const root = tree(['own-app/50']);
+  let fd;
+  try {
+    const path = join(root, 'own-app/50/export/build.tgz');
+    fd = openSync(path, 'a');
+    assert.equal(retireHandoffFolder(root, { ...env, GITHUB_RUN_ATTEMPT: '1' }), true);
+    writeSync(fd, '-after-retire');
+    closeSync(fd); fd = undefined;
+    const retired = readdirSync(join(root, 'own-app')).find(name => name.startsWith('.retired-'));
+    assert.equal(readFileSync(join(root, 'own-app', retired, 'export/build.tgz'), 'utf8'), 'x-after-retire');
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('this run, queued and running siblings and recent failures stay; succeeded runs go', () => {
   const states = {
@@ -240,6 +257,19 @@ test('staging: finished runs and emptied run folders go, a running sibling stays
     const states = { 49: { status: 'in_progress', conclusion: null }, 45: { status: 'completed', conclusion: 'success' }, 44: { status: 'completed', conclusion: 'failure' } };
     pruneStaging(devices, { home, env, stateOf: (_, run) => states[run] });
     assert.deepEqual(left(root), ['own-app/49', 'own-app/50'], 'the emptied failure folder goes; the failure keeps nothing to rerun');
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('successful staging sweep retains exact iOS bytes for downstream reruns', () => {
+  const home = mkdtempSync(join(tmpdir(), 'hub-staging-rerun-'));
+  try {
+    const root = join(home, 'staging');
+    const ipa = join(root, 'own-app/45/ios/build.ipa');
+    mkdirSync(join(root, 'own-app/45/ios'), { recursive: true });
+    writeFileSync(ipa, 'exact');
+    const devices = { linux: { staging_dir: 'staging' } };
+    pruneStaging(devices, { home, env, stateOf: () => ({ status: 'completed', conclusion: 'success' }) });
+    assert.equal(readFileSync(ipa, 'utf8'), 'exact');
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 

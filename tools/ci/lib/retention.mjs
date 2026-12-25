@@ -32,7 +32,8 @@ export const handoffQuietMs = 4 * 60 * 60_000;
 const terminalMarker = '.hub-handoff-terminal.json';
 const terminalName = /^\.retired-(\d+)-(\d+)-([a-f0-9-]{36})$/;
 
-// Rename first: any producer recreating <run> publishes to a different inode, never the retired directory.
+// Rename separates names only; an open producer can still write the retired inode.
+// Never use this as evidence of producer exclusion or as a basis for deletion.
 // A crash between rename and marker leaves an unmarked generation retained, not guessed safe.
 export function retireHandoffFolder(root, env = process.env, log = () => {}) {
   const self = runFolderOf(env);
@@ -109,7 +110,9 @@ export function pruneRunFolders({ root, env = process.env, now = Date.now(), sta
       if (own && run === self.run) continue;
       const state = own ? stateOf(self.full, run) : null;
       if (state && state.status !== 'completed') continue; // queued, waiting or in progress: a sibling still needs it
-      if (state?.conclusion === 'success') { drop(repo.name, run, 'run succeeded'); continue; }
+      if (state?.conclusion === 'success' && !existsSync(join(root, repo.name, run, 'ios'))) { drop(repo.name, run, 'run succeeded'); continue; }
+      // A later job step can fail after successful delivery. Preserve iOS
+      // staging for a rerun; reclaiming it needs producer exclusion.
       // Age and an unreadable run cannot establish that a queued or recoverable job is safe to delete.
       // Failed runs remain available for GitHub's supported rerun period; absent authoritative expiry,
       // retain them rather than guessing. Other repositories require their own readable authority.

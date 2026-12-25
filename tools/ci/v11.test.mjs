@@ -509,6 +509,23 @@ test('deliver publishes in order: versioned objects, manifest.plist, latest.json
   } finally { await f.cleanup(); }
 });
 
+test('iOS delivery rerun after a later action failure retains and republishes the exact IPA', async () => {
+  const f = await deliverFixture();
+  try {
+    const config = { ...f.configure(['--dry-run', 'false']), scope: 'ios' };
+    const invoke = env => deliver(config, { env, home: f.root, fetchImpl: notFound, s3Factory: async () => f.s3, log: () => {} });
+    const path = join(f.staging, 'ios', 'tower-of-lost-things-0.2.2-5.ipa');
+    await invoke(f.env);
+    assert.equal(readFileSync(path, 'utf8'), 'ipa bytes');
+    // A later composite publish failure reruns deliver while ios remains successful.
+    await invoke({ ...f.env, GITHUB_RUN_ATTEMPT: '2' });
+    assert.equal(readFileSync(path, 'utf8'), 'ipa bytes');
+    assert.equal(f.s3.writes.filter(write => write.op === 'put' && write.key.endsWith('.ipa')).length, 2);
+    writeFileSync(path, 'tampered');
+    await assert.rejects(invoke({ ...f.env, GITHUB_RUN_ATTEMPT: '3' }), /staged IPA has sha256/);
+  } finally { await f.cleanup(); }
+});
+
 test('a dry run deliver checks and renders everything and writes nothing', async () => {
   const f = await deliverFixture({ iosSent: false });
   try {
@@ -516,7 +533,7 @@ test('a dry run deliver checks and renders everything and writes nothing', async
     assert.equal(result.dryRun, true);
     assert.equal(f.s3.writes.length, 0);
     assert.ok(f.logs.some(line => /^HUB_PUBLISH_DRY_RUN would publish .*tower-of-lost-things-0\.2\.2-5\.apk.*nothing was written$/.test(line)), f.logs.join('\n'));
-    assert.equal(existsSync(join(f.staging, 'android')) || existsSync(join(f.staging, 'ios')), false, 'a dry run\'s staging is removed (each deliver job removes its own half)');
+    assert.equal(existsSync(join(f.staging, 'android')), false, 'Android staging is removed');
     assert.ok(result.published.ota, 'the would-be links reach the checked event');
   } finally { await f.cleanup(); }
 });

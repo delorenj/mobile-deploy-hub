@@ -256,7 +256,7 @@ The owner, 2026-12-12: "There is absolutely no reason to keep copies of builds."
 
 - **S3** (`policy.json` `delivery.s3`): `keep_apk` 1 and `keep_ipa` 1, plus whatever `latest.json` names per platform; the page has no build history to download.
 - **Mac outbox**: the current IPA per app (the iPad catch-up installs from it). **Quickdrop**: one APK.
-- **Per-run folders**: iOS handoff cleanup is suspended until producers and sweepers share Mac-local exclusion. All numeric and retired folders are retained, including successful runs; this prevents a delayed writer losing data but does not satisfy MOBI-95's disk-retention goal. Failed iOS jobs retain the handoff for rerun. Linux staging keeps its separate retention rule.
+- **Per-run folders**: iOS handoff cleanup is suspended until producers and sweepers share Mac-local exclusion. All numeric and retired folders are retained, including successful runs; this prevents a delayed writer losing data but does not satisfy MOBI-95's disk-retention goal. Failed iOS jobs retain the handoff for rerun. Linux retains sent iOS staging after delivery, including successful runs, because a later action step can fail and a delivery rerun still needs the exact IPA; this has no automated expiry yet and consumes disk.
 - **Not builds, kept**: the Mac's `handoff-cache/` (one rsync delta base per app, so the metered link carries only what changed) and same-run evidence a rerun needs (`play-recovery`).
 - Git tags and Release records are never deleted: version bumps and reruns read them. Their APK assets live on GitHub, not on a host disk, and are the recovery copy (2026-12-12 restored Earshot's beta APK from one).
 
