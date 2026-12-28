@@ -97,6 +97,42 @@ test('control-plane provenance derives pinned action, policy, accepted caller an
   const listing = await deriveExternalExpected({ ...args, job: 'play-listing' }); assert.equal(listing.version, 'nonbuild'); assert.equal(listing.build_sha, identity.dispatch_sha);
 });
 
+test('plan evidence reads authenticated original producer after a failed-job rerun', async t => {
+  const { deriveExternalExpected } = await import('./external-handoff.mjs');
+  const { callerHash } = await import('./lib/caller.mjs');
+  const { createHash } = await import('node:crypto');
+  const f = await fixture(t);
+  const caller = 'trusted caller';
+  const policy = JSON.stringify({ callers: { workflow: '.github/workflows/deploy.yml', accept: [callerHash(caller)] } });
+  const planId = { ...identity, handoff: 'plan-out', lane: 'plan', policy_sha256: createHash('sha256').update(policy).digest('hex') };
+  const source = join(f.root, 'hub-receipt-plan.json'); await writeFile(source, '{"original":true}');
+  const ticket = await publishReceipts({ identity: planId, files: [source], store: f.store });
+  const plan = { ...f.job, id: 45, name: 'deploy / plan', started_at: '2026-12-21T15:47:13Z', completed_at: '2026-12-21T15:47:25Z', steps: markerChunks(ticket).map(name => ({ name, status: 'completed', conclusion: 'success' })) };
+  const current = { ...f.run, run_attempt: 3 }, historical = { ...f.run, run_attempt: 2 };
+  const getJson = async path => {
+    if (path.endsWith('/attempts/3')) return current;
+    if (path.endsWith('/attempts/2')) return historical;
+    if (path.includes('/jobs?')) return { total_count: 1, jobs: [plan] };
+    if (path === 'repos/delorenj/mobile-deploy-hub/commits/v1.2.3') return { sha: identity.hub_sha };
+    throw Error(`unexpected ${path}`);
+  };
+  const getText = async path => path.includes('/mobile-deploy.yml?') ? 'jobs:\n  deploy:\n    steps:\n      - uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.3\n' : path.includes('/policy.json?') ? policy : caller;
+  const args = { repo: identity.repo, run: identity.run, attempt: 3, job: 'plan', getJson, getText };
+  const expectedPlan = await deriveExternalExpected(args);
+  assert.equal(expectedPlan.handoff, 'plan-out'); assert.equal(expectedPlan.currentAttempt, 3);
+  const verified = await externalTicket({ ...args, expected: expectedPlan });
+  assert.equal(verified.identity.attempt, 2);
+  const directory = join(f.root, 'plan');
+  await readExternalReceipts({ ...args, expected: expectedPlan, store: f.store, directory, required: ['hub-receipt-plan.json'] });
+  assert.equal(await readFile(join(directory, 'hub-receipt-plan.json'), 'utf8'), '{"original":true}');
+  plan.started_at = null;
+  await assert.rejects(deriveExternalExpected(args), /execution times missing/);
+  plan.started_at = '2026-12-21T15:47:13Z';
+  const bad = { ...ticket, sha256: '0'.repeat(64) };
+  plan.steps = markerChunks(bad).map(name => ({ name, status: 'completed', conclusion: 'success' }));
+  await assert.rejects(readExternalReceipts({ ...args, expected: expectedPlan, store: f.store, directory: join(f.root, 'bad') }), /mismatched/);
+});
+
 test('reused original producer attempt is bound to authenticated job metadata', async t => {
   const f = await fixture(t);
   f.run.run_attempt = 3;
