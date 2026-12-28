@@ -86,7 +86,9 @@ function fixture({ modern = true, adapter = goodAdapter, extra = {}, originalDep
   Object.keys(entries).forEach(name => refresh(name));
   const originalRun = { id: 123, repository: { full_name: repo }, status: 'completed', conclusion: 'failure', run_attempt: 1, event: 'workflow_dispatch', path: '.github/workflows/deploy.yml', head_branch: 'main', head_sha: dispatchSha, referenced_workflows: [{ path: `${hub}/.github/workflows/mobile-deploy.yml@refs/tags/v1`, sha: historical }] };
   const calls = [];
+  const legacyWorkflow = Buffer.from(['gate-out', 'plan-out', 'ios-out', 'ios-receipt'].map(name => `      - uses: actions/upload-artifact@v4\n        if: always()\n        with:\n          name: ${name}\n`).join(''));
   const responses = new Map([
+    [`repos/${hub}/contents/.github/workflows/mobile-deploy.yml?ref=${historical}`, { type: 'file', encoding: 'base64', sha: blob(legacyWorkflow), content: legacyWorkflow.toString('base64') }],
     [`repos/${repo}/actions/runs/123/attempts/1`, originalRun],
     [`repos/${hub}/git/ref/tags/v1.2.48`, { object: { type: 'commit', sha: historical } }],
     [`repos/${hub}/git/ref/tags/v9.0.0`, { object: { type: 'commit', sha: executing } }],
@@ -107,6 +109,22 @@ function fixture({ modern = true, adapter = goodAdapter, extra = {}, originalDep
   return { root, appDir, originalSha, reviewedSha, entries, ios, exported, remotes, request, options, refresh, originalRun, calls, responses, git,
     cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
+test('TestFlight binding rejects private and unknown producer workflows before archives', () => {
+  for (const [source, message] of [
+    ['jobs:\n  plan:\n    name: ${{ steps.hub.outputs.evidence_01 }}\n', /blocked_private_evidence/],
+    ['jobs:\n  unrelated:\n    steps: []\n', /blocked_legacy_evidence/],
+  ]) {
+    const f = fixture();
+    try {
+      const bytes = Buffer.from(source);
+      f.responses.set(`repos/${hub}/contents/.github/workflows/mobile-deploy.yml?ref=${historical}`, { type: 'file', encoding: 'base64', sha: blob(bytes), content: bytes.toString('base64') });
+      if (message.source === 'blocked_private_evidence') delete f.request.artifacts;
+      assert.throws(() => bindRecovery(f.request, f.options), message);
+      assert.equal(f.calls.some(args => args[1].includes('/actions/artifacts/')), false);
+    } finally { f.cleanup(); }
+  }
+});
+
 function appleFake({ present = false, edit = () => {}, onPost = null } = {}) {
   const calls = [];
   let assigned = present;

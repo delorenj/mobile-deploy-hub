@@ -251,7 +251,7 @@ export function bindRecovery(request, { gh = ghDefault, git = gitRead(request.ap
   const { repo, runId, attempt, reviewedSha, files, adapter, executorRelease, appDir } = request;
   need(/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') && /^[1-9]\d{0,19}$/.test(String(runId)) && Number.isSafeInteger(attempt) && attempt > 0, 'invalid original run/attempt');
   need(isAbsolute(appDir ?? '') && sha.test(reviewedSha ?? '') && validPath(adapter), 'explicit app path, full reviewed revision and offline adapter required');
-  need(request.artifacts && !Array.isArray(request.artifacts) && Object.keys(request.artifacts).every(k => ['ios-out', 'gate-out', 'plan-out', 'ios-receipt'].includes(k)), 'unsupported recovery evidence archive');
+  need(request.artifacts === undefined || (request.artifacts && typeof request.artifacts === 'object' && !Array.isArray(request.artifacts) && Object.keys(request.artifacts).every(k => ['ios-out', 'gate-out', 'plan-out', 'ios-receipt'].includes(k))), 'unsupported recovery evidence archive');
   need(Array.isArray(files) && files.length > 0 && files.length <= 32 && new Set(files).size === files.length && files.every(p => validPath(p) && /^(tools|scripts)\/.+\.mjs$/.test(p)) && files.includes(adapter), 'bounded reviewed ESM dependencies required');
   // Policy overrides are not an alternate authority, even in a local shell.
   need(!Object.keys(env).some(k => /^HUB_.*POLICY/.test(k)), 'policy environment override refused');
@@ -262,6 +262,17 @@ export function bindRecovery(request, { gh = ghDefault, git = gitRead(request.ap
   const originalRun = api(`repos/${repo}/actions/runs/${runId}/attempts/${attempt}`);
   need(String(originalRun.id) === String(runId) && originalRun.repository?.full_name === repo && originalRun.status === 'completed' && originalRun.conclusion === 'failure' && originalRun.run_attempt === attempt, 'original attempt must be exact completed failure');
   need(originalRun.event === 'workflow_dispatch' && originalRun.path === '.github/workflows/deploy.yml' && originalRun.head_branch === 'main' && sha.test(originalRun.head_sha ?? ''), 'foreign original workflow/event/source');
+  const workflowRefs = originalRun.referenced_workflows;
+  need(Array.isArray(workflowRefs) && workflowRefs.length === 1 &&
+    [`${HUB}/.github/workflows/mobile-deploy.yml@refs/tags/v1`, `${HUB}/.github/workflows/mobile-deploy.yml@v1`].includes(workflowRefs[0]?.path) && sha.test(workflowRefs[0]?.sha ?? ''),
+  'blocked_legacy_evidence: original workflow identity missing; preserve evidence');
+  const workflow = remoteFile(api, workflowRefs[0].sha, '.github/workflows/mobile-deploy.yml').toString('utf8');
+  need(Buffer.byteLength(workflow) <= 1024 * 1024, 'blocked_legacy_evidence: workflow source too large');
+  need(!/steps\.(?:hub|handoff)\.outputs\.evidence_01/.test(workflow), 'blocked_private_evidence: private TestFlight recovery is not supported; preserve original handoffs and seek reviewed recovery');
+  const uploads = [...workflow.matchAll(/^\s*- uses: actions\/upload-artifact@v4\s*\n(?:(?!\s*- (?:uses|name):)[^\n]*\n){0,12}?\s+name: (gate-out|plan-out|ios-out|ios-receipt)\s*$/gm)].map(match => match[1]);
+  need(['gate-out', 'plan-out', 'ios-out'].every(name => uploads.filter(item => item === name).length === 1) && uploads.filter(name => name === 'ios-receipt').length <= 1,
+    'blocked_legacy_evidence: original workflow is not a supported artifact producer; preserve custody');
+  if (request.artifacts?.['ios-receipt']) need(uploads.includes('ios-receipt'), 'blocked_legacy_evidence: original workflow did not produce ios-receipt');
   const archives = {};
   for (const name of ['ios-out', 'gate-out', 'plan-out', ...(request.artifacts?.['ios-receipt'] ? ['ios-receipt'] : [])]) archives[name] = authenticatedArchive(api, repo, runId, request.artifacts?.[name], name);
   const get = (archive, name) => { const bytes = archives[archive]?.files.get(name); need(bytes, `blocked_legacy_evidence: ${archive}/${name} missing`); return parse(bytes, name); };

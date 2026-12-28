@@ -415,7 +415,8 @@ jobs:
           github_token: ${{ github.token }}
           needs: ${{ toJSON(needs) }}
       # The exact uploaded AAB and its sha256 file. The release step attached them to the app's private Release when it
-      # could (play_bundle_release); an app with no release lane, or a public repo, keeps them on big-chungus (14 days).
+      # could (play_bundle_release); an app with no release lane, or a public repo, keeps them on big-chungus.
+      # Custody-aware bounded expiry is not implemented; the currently pinned action still uses age-based pruning.
       # The play receipt says which. Their absence with the output set fails: a bug to fix, not to hide.
       - name: Retain the Play bundle on big-chungus
         if: ${{ !cancelled() && !inputs.dry_run && steps.play.outputs.play_bundle != '' && steps.release.outputs.play_bundle_release != 'true' }}
