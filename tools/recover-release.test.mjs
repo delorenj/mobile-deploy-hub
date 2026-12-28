@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, cp, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { recover } from './recover-release.mjs';
 import { reconcileRelease } from './ci/lib/github-release.mjs';
 import { loadPolicy } from './ci/lib/policy.mjs';
 import { hermetic } from './ci/test-fixtures.mjs';
+import { publishReceipts } from './ci/workflow-handoff.mjs';
+import { markerChunks } from './ci/external-handoff.mjs';
 hermetic();
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -31,40 +33,64 @@ test('Release-only front door joins real-shaped evidence, refuses contradictions
     await put('plan-out', 'hub-receipt-plan.json', plan);
     for (const dir of ['release-recovery-1', 'play-recovery-1']) { await put(dir, 'hub-receipt-android.json', android); await put(dir, 'hub-receipt-android-play.json', play); await put(dir, 'app.apk', apk); }
     await put('play-recovery-1', bundleName, bundle); await put('play-recovery-1', `${bundleName}.sha256`, `${hash(bundle)}  ${bundleName}\n`);
-    const artifacts = Object.keys(dirs).map((name, index) => ({ id: index + 1, name, expired: false, workflow_run: { id: 42, head_sha: dispatch, repository_id: 3, head_repository_id: 3 } }));
+    const hostEvidenceRoot = join(root, 'host-evidence');
+    await mkdir(join(hostEvidenceRoot, repo, '42'), { recursive: true });
+    for (const name of ['release-recovery-1', 'play-recovery-1']) await cp(dirs[name], join(hostEvidenceRoot, repo, '42', name), { recursive: true });
+    const objects = new Map();
+    const store = { async create(key, bytes) { objects.set(key, Buffer.from(bytes)); }, async read(key) { if (!objects.has(key)) throw Error('missing private object'); return objects.get(key); } };
+    const hubSha = 'c'.repeat(40), workflowSha = 'd'.repeat(40);
+    const identity = { repo, run: '42', attempt: 1, dispatch_sha: dispatch, build_sha: build, hub_ref: common.hub_ref, hub_sha: hubSha, policy_sha256: policyInfo.sha256, version: common.version };
+    const planTicket = await publishReceipts({ identity: { ...identity, handoff: 'plan-out', lane: 'plan' }, files: [join(dirs['plan-out'], 'hub-receipt-plan.json')], store });
+    const androidTicket = await publishReceipts({ identity: { ...identity, handoff: 'android-out', lane: 'android' }, files: [join(dirs['release-recovery-1'], 'hub-receipt-android.json'), join(dirs['release-recovery-1'], 'hub-receipt-android-play.json')], store });
+    const makeJob = (name, ticket, id) => ({ id, name: `deploy / ${name}`, run_id: 42, run_attempt: 1, head_sha: dispatch, status: 'completed', conclusion: 'success', started_at: '2026-12-21T15:47:13Z', completed_at: '2026-12-21T15:47:25Z', steps: markerChunks(ticket).map(name => ({ name, status: 'completed', conclusion: 'success' })) });
+    const jobs = [makeJob('plan', planTicket, 1), makeJob('android', androidTicket, 2)];
+    let workflow = 'jobs:\n  deploy:\n    steps:\n      - uses: delorenj/mobile-deploy-hub/actions/hub@v1.2.101\n      - name: ${{ steps.hub.outputs.evidence_01 }}\n';
+    const run = { id: 42, repository: { full_name: repo, id: 3 }, head_repository: { full_name: repo }, path: policy.callers.workflow, event: 'workflow_dispatch', head_branch: 'main', status: 'completed', run_attempt: 2, head_sha: dispatch, referenced_workflows: [{ path: 'delorenj/mobile-deploy-hub/.github/workflows/mobile-deploy.yml@v1', sha: workflowSha }] };
     const gh = args => {
-      if (args[0] === 'run') { const name = args[args.indexOf('--name') + 1], dir = args[args.indexOf('--dir') + 1]; cpSync(dirs[name], dir, { recursive: true }); return ''; }
       const endpoint = args[1];
       const base = `repos/${repo}`;
       let value;
-      if (endpoint === `${base}/actions/runs/42`) value = { id: 42, repository: { full_name: repo, id: 3 }, head_repository: { full_name: repo }, path: policy.callers.workflow, event: 'workflow_dispatch', head_branch: 'main', status: 'completed', run_attempt: 2, head_sha: dispatch };
+      if (endpoint === `${base}/actions/runs/42` || endpoint.endsWith('/attempts/2')) value = run;
+      else if (endpoint.endsWith('/attempts/1')) value = { ...run, run_attempt: 1 };
+      else if (endpoint.includes('/jobs?')) value = { total_count: jobs.length, jobs };
       else if (endpoint === base) value = { private: true };
-      else if (endpoint.includes('/actions/runs/42/artifacts')) value = { total_count: artifacts.length, artifacts };
-      else if (endpoint.includes('/contents/')) { const text = endpoint.includes('mobile-deploy-hub/contents') ? source : endpoint.includes('deploy.yml') ? caller : JSON.stringify(manifest); value = { encoding: 'base64', content: Buffer.from(text).toString('base64') }; }
+      else if (endpoint === 'repos/delorenj/mobile-deploy-hub/commits/v1.2.101') value = { sha: hubSha };
+      else if (endpoint.includes('/contents/')) { const text = endpoint.includes('/mobile-deploy.yml?') ? workflow : endpoint.includes('mobile-deploy-hub/contents') ? source : endpoint.includes('deploy.yml') ? caller : JSON.stringify(manifest); value = { encoding: 'base64', content: Buffer.from(text).toString('base64') }; }
       else throw Error(`unexpected ${endpoint}`);
       return JSON.stringify(value);
     };
     let calls = 0;
     const reconcile = async options => { calls++; assert.equal(options.dryRun, true); assert.equal(options.strictAssets, true); assert.equal(options.stopOnUnknownCreate, true); assert.equal(options.stopOnUnknownUpload, true); assert.deepEqual(options.assets.map(p => basename(p)), ['app.apk', 'hub-receipt-android.json', bundleName, `${bundleName}.sha256`]); return { missing: ['app.apk'] }; };
-    const opts = { gh, reconcile, root, readNotes: async () => JSON.stringify(notes), log: () => {} };
+    const opts = { gh, reconcile, root, store, hostEvidenceRoot, readNotes: async () => JSON.stringify(notes), log: () => {} };
     const result = await recover({ repo, runId: '42' }, opts); assert.equal(result.tag, 'v0.0.232'); assert.equal(calls, 1);
-    const index = artifacts.findIndex(a => a.name === 'plan-out');
-    const [savedPlanArtifact] = artifacts.splice(index, 1);
-    await assert.rejects(recover({ repo, runId: '42' }, opts), /original producer job output with its authenticated identity and digest/);
+    const planKey = [...objects.keys()].find(key => key.endsWith('/plan-out'));
+    const originalObject = objects.get(planKey); objects.delete(planKey);
+    await assert.rejects(recover({ repo, runId: '42' }, opts), /missing private object/);
     assert.equal(calls, 1, 'missing authenticated provenance must not reconcile');
-    artifacts.splice(index, 0, savedPlanArtifact);
+    objects.set(planKey, originalObject);
+    const originalWorkflow = workflow;
+    workflow = 'jobs:\n  completion:\n    steps:\n        name: completion-out\n        name: play-listing\n        name: play-readback\n';
+    await assert.rejects(recover({ repo, runId: '42' }, opts), /legacy Release recovery requires authenticated archive bytes and identity/);
+    assert.equal(calls, 1, 'legacy without verified archive must never reconcile');
+    workflow = originalWorkflow;
+    const hostDirs = Object.fromEntries(['release-recovery-1', 'play-recovery-1'].map(name => [name, join(hostEvidenceRoot, repo, '42', name)]));
+    const putHost = (dir, name, content) => writeFile(join(hostDirs[dir], name), typeof content === 'object' && !Buffer.isBuffer(content) ? JSON.stringify(content) : content);
+    await symlink(join(root, 'outside'), join(hostDirs['release-recovery-1'], 'unsafe'));
+    await assert.rejects(recover({ repo, runId: '42' }, opts), /host Release evidence unavailable/);
+    await rm(join(hostDirs['release-recovery-1'], 'unsafe'));
+    await assert.rejects(recover({ repo: '../wrong', runId: '42' }, opts), /expected repository/);
     const baselineAndroid = { ...android };
     for (const [field, value] of [['sha', 'c'.repeat(40)], ['repo', 'wrong/repo'], ['run_id', '99'], ['version', '0.0.233'], ['android_code', '233'], ['policy', 'f'.repeat(64)], ['dispatch_sha', 'f'.repeat(40)]]) {
-      await put('release-recovery-1', 'hub-receipt-android.json', { ...baselineAndroid, [field]: value });
-      await assert.rejects(recover({ repo, runId: '42' }, opts), /Android receipt mismatch/); assert.equal(calls, 1);
+      await putHost('release-recovery-1', 'hub-receipt-android.json', { ...baselineAndroid, [field]: value });
+      await assert.rejects(recover({ repo, runId: '42' }, opts), /differs from authenticated producer/); assert.equal(calls, 1);
     }
-    await put('release-recovery-1', 'hub-receipt-android.json', baselineAndroid);
-    await put('release-recovery-1', 'app.apk', 'tampered');
+    await putHost('release-recovery-1', 'hub-receipt-android.json', baselineAndroid);
+    await putHost('release-recovery-1', 'app.apk', 'tampered');
     await assert.rejects(recover({ repo, runId: '42' }, opts), /APK digest mismatch/);
-    await put('release-recovery-1', 'app.apk', apk);
-    await put('play-recovery-1', bundleName, 'tampered');
+    await putHost('release-recovery-1', 'app.apk', apk);
+    await putHost('play-recovery-1', bundleName, 'tampered');
     await assert.rejects(recover({ repo, runId: '42' }, opts), /bundle digest or size mismatch/);
-    await put('play-recovery-1', bundleName, bundle);
+    await putHost('play-recovery-1', bundleName, bundle);
     let releaseState = null, creates = 0, uploads = 0;
     const invoke = args => {
       if (args[0] === 'api' && args[1].includes('/git/ref/')) return { status: 0, stdout: JSON.stringify({ object: { type: 'commit', sha: build } }) };

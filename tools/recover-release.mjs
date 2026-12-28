@@ -2,9 +2,9 @@
 // Reconcile the Android Release of one completed deploy from its retained original workflow evidence.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, rm, open } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, open, cp, lstat, readdir } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join, parse, resolve } from 'node:path';
 import { isEntry } from './ci/lib/entry.mjs';
 import { callerHash } from './ci/lib/caller.mjs';
 import { parseManifest, editionsOf } from './ci/lib/manifest.mjs';
@@ -15,6 +15,11 @@ import { readObject, writerCredentials } from './ci/lib/s3.mjs';
 import { accessFor } from './ci/lib/access.mjs';
 import { reconcileRelease } from './ci/lib/github-release.mjs';
 import { sha256File } from './ci/lib/receipt.mjs';
+import { classifyRun } from './ci/external-reader.mjs';
+import { deriveExternalExpected, externalTicket } from './ci/external-handoff.mjs';
+import { consumeReceipts } from './ci/workflow-handoff.mjs';
+import { createPrivateHandoffStore } from './ci/lib/private-handoff.mjs';
+import { evidenceRoot } from './ci/lib/run-evidence.mjs';
 
 const fail = message => { throw new Error(`HUB_RELEASE_RECOVERY_REFUSED ${message}`); };
 const id = value => /^[1-9]\d*$/.test(String(value ?? '')) && Number.isSafeInteger(Number(value));
@@ -23,8 +28,24 @@ const digest = value => /^[0-9a-f]{64}$/.test(value ?? '');
 const json = text => { try { return JSON.parse(text); } catch { fail('invalid GitHub response or receipt'); } };
 const hash = text => createHash('sha256').update(text).digest('hex');
 
-export async function recover({ repo, runId, dryRun = true }, { gh, policyInfo = loadPolicy(), readNotes, reconcile = reconcileRelease, log = console.log, root = tmpdir(), fenceRoot = join(homedir(), '.local/state/mobile-deploy-hub/release-recovery') } = {}) {
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo ?? '') || !id(runId) || typeof dryRun !== 'boolean') fail('expected repository owner/name and positive run id');
+async function copyEvidence(source, destination) {
+  const absolute = resolve(source), parts = [];
+  for (let path = absolute; path !== dirname(path); path = dirname(path)) parts.push(path);
+  parts.push(parse(absolute).root);
+  for (const path of parts.reverse()) if (!(await lstat(path)).isDirectory()) fail('unsafe host evidence path');
+  const inspect = async path => {
+    for (const entry of await readdir(path, { withFileTypes: true })) {
+      const child = join(path, entry.name), stat = await lstat(child);
+      if (stat.isDirectory()) await inspect(child);
+      else if (!stat.isFile()) fail('unsafe host evidence entry');
+    }
+  };
+  await inspect(absolute);
+  await cp(absolute, destination, { recursive: true, dereference: false, errorOnExist: true, force: false });
+}
+
+export async function recover({ repo, runId, dryRun = true }, { gh, policyInfo = loadPolicy(), readNotes, reconcile = reconcileRelease, log = console.log, root = tmpdir(), fenceRoot = join(homedir(), '.local/state/mobile-deploy-hub/release-recovery'), store: suppliedStore, hostEvidenceRoot = evidenceRoot(process.env) } = {}) {
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo ?? '') || repo.split('/').some(part => part === '.' || part === '..') || !id(runId) || typeof dryRun !== 'boolean') fail('expected repository owner/name and positive run id');
   const policy = policyInfo.policy, app = policy.apps[repo];
   if (!app?.lanes?.includes('android') || !policy.delivery.release) fail('repository is not an Android Release app in policy');
   const api = endpoint => json(gh(['api', endpoint]));
@@ -38,20 +59,63 @@ export async function recover({ repo, runId, dryRun = true }, { gh, policyInfo =
   };
   const caller = content(repo, policy.callers.workflow, run.head_sha);
   if (!policy.callers.accept.includes(callerHash(caller))) fail('original caller is not accepted by policy');
-  const listed = api(`repos/${repo}/actions/runs/${runId}/artifacts?per_page=100`);
-  if (!Array.isArray(listed.artifacts) || listed.total_count > listed.artifacts.length) fail('incomplete artifact list');
-  const getArtifact = async (name, directory) => {
-    const matches = listed.artifacts.filter(a => a.name === name);
-    if (name === 'plan-out' && matches.length === 0) fail('original plan-out artifact unavailable; private handoff recovery requires the original producer job output with its authenticated identity and digest, which this command cannot retrieve. Preserve all evidence and use a reviewed recovery path; do not infer an attempt from storage or substitute an unverified artifact');
-    if (matches.length !== 1 || matches[0].expired || String(matches[0].workflow_run?.id) !== String(runId) || matches[0].workflow_run?.head_sha !== run.head_sha || matches[0].workflow_run?.repository_id !== run.repository.id || matches[0].workflow_run?.head_repository_id !== run.repository.id) fail(`missing, ambiguous or unrelated artifact ${name}`);
-    await mkdir(directory, { recursive: true });
-    gh(['run', 'download', String(runId), '--repo', repo, '--name', name, '--dir', directory]);
+  const getJson = async endpoint => api(endpoint);
+  const getText = async endpoint => {
+    const doc = await getJson(endpoint);
+    if (doc?.encoding !== 'base64' || typeof doc.content !== 'string') fail('cannot authenticate workflow source');
+    return Buffer.from(doc.content, 'base64').toString('utf8');
   };
+  const kind = await classifyRun({ repo, run: String(runId), getJson, getText });
+  if (kind.attempt !== Number(run.run_attempt)) fail('run attempt changed while classifying');
   const scratch = await mkdtemp(join(root, 'hub-release-only-'));
   try {
-    const planDir = join(scratch, 'plan'); await getArtifact('plan-out', planDir);
-    const plan = json(await readFile(join(planDir, 'hub-receipt-plan.json'), 'utf8'));
-    const version = plan.version, code = String(plan.android_code), buildSha = plan.sha, attempt = String(plan.run_attempt);
+    let plan, planTicket, androidTicket, androidProof;
+    const recoveryRoot = join(scratch, `recovery-${runId}-${Number(run.run_attempt) + 1}`);
+    const planDir = join(scratch, 'plan');
+    if (kind.kind === 'private') {
+      const store = suppliedStore ?? createPrivateHandoffStore({ credentials: await writerCredentials() });
+      const read = async job => {
+        const expected = await deriveExternalExpected({ repo, run: String(runId), attempt: kind.attempt, job, getJson, getText });
+        const ticket = await externalTicket({ repo, run: String(runId), attempt: kind.attempt, job, expected, getJson });
+        const { workflow_sha, ...fields } = expected;
+        const directory = job === 'plan' ? planDir : join(scratch, 'authenticated-android');
+        const required = `hub-receipt-${job}.json`;
+        await consumeReceipts({ ticket, expected: fields, store, directory, required: [required], validate(files, identity) {
+          const allowed = job === 'plan' ? new Set([required]) : new Set([required, 'hub-receipt-android-play.json', 'hub-receipt-android-release.json']);
+          if (files.some(file => !allowed.has(file.name))) fail(`unsupported ${job} evidence`);
+          for (const file of files) {
+            const receipt = json(file.data.toString('utf8'));
+            const lane = file.name.slice('hub-receipt-'.length, -5);
+            if (receipt.schema !== 1 || receipt.lane !== lane || receipt.repo !== identity.repo || String(receipt.run_id) !== identity.run || Number(receipt.run_attempt) !== identity.attempt || receipt.dispatch_sha !== identity.dispatch_sha || receipt.sha !== identity.build_sha || receipt.version !== identity.version || receipt.hub_ref !== identity.hub_ref || receipt.policy !== identity.policy_sha256) fail(`${job} receipt provenance mismatch`);
+          }
+        } });
+        return { ticket, directory };
+      };
+      const verified = await read('plan'); planTicket = verified.ticket;
+      plan = json(await readFile(join(verified.directory, 'hub-receipt-plan.json'), 'utf8'));
+      const androidVerified = await read('android'); androidTicket = androidVerified.ticket;
+      androidProof = androidVerified.directory;
+    } else {
+      fail('legacy Release recovery requires authenticated archive bytes and identity; use reviewed archive recovery, preserving all evidence');
+    }
+    const version = plan.version, code = String(plan.android_code), buildSha = plan.sha, attempt = String(androidTicket.identity.attempt);
+    if (Number(plan.run_attempt) !== planTicket.identity.attempt || Number(attempt) < Number(plan.run_attempt)) fail('producer attempt chronology mismatch');
+    const androidDir = join(recoveryRoot, `release-recovery-${attempt}`);
+    const sourceDir = join(hostEvidenceRoot, repo, String(runId), `release-recovery-${attempt}`);
+    await mkdir(recoveryRoot, { recursive: true });
+    try { await copyEvidence(sourceDir, androidDir); }
+    catch { fail('original host Release evidence unavailable; preserve custody'); }
+    const proofFiles = await readdir(androidProof);
+    for (const name of ['hub-receipt-android.json', 'hub-receipt-android-play.json']) {
+      if (!proofFiles.includes(name)) {
+        try { await lstat(join(androidDir, name)); fail(`${name} absent from authenticated producer`); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+        continue;
+      }
+      const expected = await readFile(join(androidProof, name));
+      const actual = await readFile(join(androidDir, name));
+      if (!actual.equals(expected)) fail(`${name} differs from authenticated producer`);
+    }
     if (plan.schema !== 1 || plan.lane !== 'plan' || plan.outcome !== 'success' || plan.dry_run !== false || plan.repo !== repo || String(plan.run_id) !== String(runId) || !id(attempt) || Number(attempt) > Number(run.run_attempt) || plan.dispatch_sha !== run.head_sha || plan.ref !== 'refs/heads/main' || !sha(buildSha) || !/^\d+\.\d+\.\d+$/.test(version ?? '') || !id(code) || !/^v\d+\.\d+\.\d+$/.test(plan.hub_ref ?? '') || !digest(plan.policy) || plan.policy !== policyInfo.sha256 || plan.bump?.committed !== true || plan.bump?.tag !== tagOf(app, version) || plan.bump?.to !== version) fail('original plan identity, tag, or policy mismatch');
     const originalPolicy = content('delorenj/mobile-deploy-hub', 'tools/ci/policy.json', plan.hub_ref);
     if (hash(originalPolicy) !== plan.policy) fail('original policy digest differs from released hub ref');
@@ -59,9 +123,6 @@ export async function recover({ repo, runId, dryRun = true }, { gh, policyInfo =
     if (manifest.project.slug !== app.slug || manifest.android?.package !== app.android?.package || manifest.android?.signer_sha256 !== app.android?.signer_sha256) fail('manifest differs from policy pins');
     if (editionsOf(manifest).length) fail('multi-edition Release evidence is not yet supported');
     const currentAttempt = String(Number(run.run_attempt) + 1);
-    const recoveryRoot = join(scratch, `recovery-${runId}-${currentAttempt}`);
-    const androidDir = join(recoveryRoot, `release-recovery-${attempt}`);
-    await getArtifact(`release-recovery-${attempt}`, androidDir);
     const android = json(await readFile(join(androidDir, 'hub-receipt-android.json'), 'utf8'));
     const matches = r => r.schema === 1 && r.outcome === 'success' && r.dry_run === false && r.repo === repo && String(r.run_id) === String(runId) && String(r.run_attempt) === attempt && r.dispatch_sha === run.head_sha && r.sha === buildSha && r.version === version && String(r.android_code) === code && r.hub_ref === plan.hub_ref && r.policy === plan.policy;
     if (!matches(android) || android.lane !== 'android' || android.signer !== app.android.signer_sha256 || android.release_recovery !== undefined) fail('original Android receipt mismatch');
@@ -71,7 +132,10 @@ export async function recover({ repo, runId, dryRun = true }, { gh, policyInfo =
     const assets = [apk, join(androidDir, 'hub-receipt-android.json')];
     if (manifest.android.receipt) {
       const file = join(androidDir, basename(manifest.android.receipt));
-      const receipt = json(await readFile(file, 'utf8'));
+      const receiptBytes = await readFile(file);
+      const proof = android.artifacts?.filter(x => x.name === basename(file)) ?? [];
+      if (proof.length !== 1 || !digest(proof[0].sha256) || hash(receiptBytes) !== proof[0].sha256) fail('original app receipt lacks authenticated digest');
+      const receipt = json(receiptBytes.toString('utf8'));
       if ((receipt.version && receipt.version !== version) || (receipt.version_code !== undefined && String(receipt.version_code) !== code)) fail('app receipt version mismatch');
       assets.splice(1, 0, file);
     }
@@ -81,7 +145,9 @@ export async function recover({ repo, runId, dryRun = true }, { gh, policyInfo =
     try { play = json(await readFile(playFile, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     if (play) {
       if (!matches(play) || play.lane !== 'android-play' || !manifest.android.bundle) fail('original Play receipt mismatch');
-      const playDir = join(recoveryRoot, `play-recovery-${attempt}`); await getArtifact(`play-recovery-${attempt}`, playDir);
+      const playDir = join(recoveryRoot, `play-recovery-${attempt}`);
+      try { await copyEvidence(join(hostEvidenceRoot, repo, String(runId), `play-recovery-${attempt}`), playDir); }
+      catch { fail('original host Play evidence unavailable; preserve custody'); }
       const savedPlay = await readFile(join(playDir, 'hub-receipt-android-play.json'));
       if (hash(savedPlay) !== hash(await readFile(playFile))) fail('conflicting original Play receipts');
       const config = { out: scratch, dryRun: false, play: true, version, androidCode: code, buildSha, track: play.play?.track };
@@ -98,7 +164,7 @@ export async function recover({ repo, runId, dryRun = true }, { gh, policyInfo =
       if (bundleProof.length !== 1 || bundleProof[0].sha256 !== item.sha256) fail('Android and Play bundle digests differ');
       assets.push(recovered.file, `${recovered.file}.sha256`);
       playNote = `\nPlay bundle: ${item.name} sha256 ${item.sha256} (${item.bytes} bytes; Play's sha256 matched at upload).`;
-    } else if (android.play || listed.artifacts.some(a => a.name === `play-recovery-${attempt}`)) fail('Play receipt missing');
+    } else if (android.play) fail('Play receipt missing');
     if (new Set(assets.map(file => basename(file))).size !== assets.length) fail('duplicate Release asset names');
     const saved = await readNotes(policy, notesKey(app.slug, version));
     if (!saved) fail('canonical versioned release notes missing');

@@ -73,17 +73,18 @@ test('composite consumes before hub and publishes afterwards without suppressing
 });
 
 test('fixed metadata steps expose only trusted published chunks for plan and external lanes', () => {
-  for (const name of ['plan', 'announce', 'play-listing', 'play-readback']) {
+  for (const name of ['plan', 'android', 'announce', 'play-listing', 'play-readback']) {
     const steps = workflow.jobs[name].steps;
-    const hubIndex = steps.findIndex(s => s.id === 'hub');
+    const producer = name === 'android' ? 'handoff' : 'hub';
+    const hubIndex = steps.findIndex(s => s.id === producer);
     assert.ok(hubIndex >= 0, name);
     for (let i = 1; i <= 12; i++) {
       const key = `evidence_${String(i).padStart(2, '0')}`;
       assert.equal(action.outputs[key].value, expr(`steps.publish.outputs.${key}`));
-      const matches = steps.filter(s => s.name === expr(`steps.hub.outputs.${key}`));
+      const matches = steps.filter(s => s.name === expr(`steps.${producer}.outputs.${key}`));
       assert.equal(matches.length, 1, `${name} ${key}`);
       assert.ok(steps.indexOf(matches[0]) > hubIndex);
-      assert.equal(matches[0].if, expr(`always() && steps.hub.outputs.${key} != ''`));
+      assert.equal(matches[0].if, expr(`always() && steps.${producer}.outputs.${key} != ''`));
       assert.equal(matches[0].run, ':');
     }
   }
@@ -94,7 +95,7 @@ test('Android consumes plan before commands and publishes once after Play and Re
   const commands = hubs(workflow.jobs.android).map((s) => s.with.command);
   assert.deepEqual(commands, ['evidence-restore', 'android', 'play', 'evidence-retain', 'evidence-retain', 'release', 'evidence-retain', 'handoff-publish']);
   const final = steps.findIndex((s) => s.id === 'handoff');
-  assert.equal(final, steps.length - 1);
+  assert.equal(steps.length - final - 1, 12);
   assert.equal(steps[final].if, expr('always()'));
   for (const command of ['android', 'play', 'release', 'handoff-publish']) {
     const step = steps.find((s) => s.with?.command === command);

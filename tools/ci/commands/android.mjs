@@ -109,6 +109,9 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
     await checkAppReceipt(join(config.cwd, spec.receipt), config, spec.receipt);
     await copyFile(join(config.cwd, spec.receipt), join(out, basename(spec.receipt)));
   }
+  if (spec.receipt && exists(join(out, basename(spec.receipt)))) {
+    artifacts.push({ name: basename(spec.receipt), sha256: await sha256File(join(out, basename(spec.receipt))) });
+  }
   if (config.play) {
     // The Play upload goes to the policy's store package (the device package when the app has no separate Play app).
     // The hook builds and signs with what the hub tells it; the hub then reads the copy it will upload.

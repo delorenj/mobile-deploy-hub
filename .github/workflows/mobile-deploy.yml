@@ -436,6 +436,42 @@ jobs:
           build_sha: ${{ needs.plan.outputs.build_sha }}
           needs: ${{ toJSON(needs) }}
           github_token: ${{ github.token }}
+      - name: ${{ steps.handoff.outputs.evidence_01 }}
+        if: ${{ always() && steps.handoff.outputs.evidence_01 != '' }}
+        run: ':'
+      - name: ${{ steps.handoff.outputs.evidence_02 }}
+        if: ${{ always() && steps.handoff.outputs.evidence_02 != '' }}
+        run: ':'
+      - name: ${{ steps.handoff.outputs.evidence_03 }}
+        if: ${{ always() && steps.handoff.outputs.evidence_03 != '' }}
+        run: ':'
+      - name: ${{ steps.handoff.outputs.evidence_04 }}
+        if: ${{ always() && steps.handoff.outputs.evidence_04 != '' }}
+        run: ':'
+      - name: ${{ steps.handoff.outputs.evidence_05 }}
+        if: ${{ always() && steps.handoff.outputs.evidence_05 != '' }}
+        run: ':'
+      - name: ${{ steps.handoff.outputs.evidence_06 }}
+        if: ${{ always() && steps.handoff.outputs.evidence_06 != '' }}
+        run: ':'
+      - name: ${{ steps.handoff.outputs.evidence_07 }}
+        if: ${{ always() && steps.handoff.outputs.evidence_07 != '' }}
+        run: ':'
+      - name: ${{ steps.handoff.outputs.evidence_08 }}
+        if: ${{ always() && steps.handoff.outputs.evidence_08 != '' }}
+        run: ':'
+      - name: ${{ steps.handoff.outputs.evidence_09 }}
+        if: ${{ always() && steps.handoff.outputs.evidence_09 != '' }}
+        run: ':'
+      - name: ${{ steps.handoff.outputs.evidence_10 }}
+        if: ${{ always() && steps.handoff.outputs.evidence_10 != '' }}
+        run: ':'
+      - name: ${{ steps.handoff.outputs.evidence_11 }}
+        if: ${{ always() && steps.handoff.outputs.evidence_11 != '' }}
+        run: ':'
+      - name: ${{ steps.handoff.outputs.evidence_12 }}
+        if: ${{ always() && steps.handoff.outputs.evidence_12 != '' }}
+        run: ':'
 
   ios-export:
     needs: [gate, plan]

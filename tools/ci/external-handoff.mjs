@@ -111,7 +111,7 @@ async function authenticateProducer({ base, repo, run, attempt, job, producer, t
 // binding; an announce ticket is never allowed to assert its own expected build.
 export async function deriveExternalExpected({ repo, run, attempt, job, getJson, getText, includeCompletion = false }) {
   if (!repoPattern.test(repo ?? '') || !runPattern.test(String(run ?? '')) || !Number.isSafeInteger(attempt) || attempt < 1 ||
-      !['announce', 'plan', 'play-listing', 'play-readback'].includes(job) || typeof getJson !== 'function' || typeof getText !== 'function') fail('invalid request');
+      !['announce', 'plan', 'android', 'play-listing', 'play-readback'].includes(job) || typeof getJson !== 'function' || typeof getText !== 'function') fail('invalid request');
   const base = `repos/${repo}/actions/runs/${run}`;
   const info = await getJson(`${base}/attempts/${attempt}`);
   if (String(info?.id) !== String(run) || info.run_attempt !== attempt || info.repository?.full_name !== repo ||
@@ -140,7 +140,7 @@ export async function deriveExternalExpected({ repo, run, attempt, job, getJson,
       policy?.callers?.workflow !== '.github/workflows/deploy.yml' || !Array.isArray(policy?.callers?.accept) ||
       !policy.callers.accept.includes(callerHash(caller))) fail('caller not accepted at dispatch');
   let build = info.head_sha, version = 'nonbuild', completionContext;
-  if (job === 'announce' || job === 'plan') {
+  if (job === 'announce' || job === 'plan' || job === 'android') {
     const all = await jobsForAttempt(base, attempt, getJson);
     if (includeCompletion) {
       if ((workflow.match(/HUB-CONTEXT-1:/g) ?? []).length !== 1 || !workflow.includes("HUB-CONTEXT-1:${{ inputs.platform }}:${{ inputs.dry_run }}:${{ inputs.testflight }}:${{ inputs.android_channel }}:${{ steps.hub.outputs.ios_lane }}")) fail('workflow lacks trusted gate context');
@@ -177,11 +177,11 @@ export async function deriveExternalExpected({ repo, run, attempt, job, getJson,
       await authenticateProducer({ base, repo, run, attempt, job: 'plan', producer: plan, ticket: planTicket, info, getJson });
       build = planId.build_sha; version = planId.version;
     } else {
-      if (job === 'plan') fail('successful plan producer required');
+      if (job !== 'announce') fail('successful plan producer required');
       version = 'preplan-failure';
     }
   }
-  const result = { repo, run: String(run), currentAttempt: attempt, handoff: job === 'announce' ? 'completion-out' : job === 'plan' ? 'plan-out' : job,
+  const result = { repo, run: String(run), currentAttempt: attempt, handoff: job === 'announce' ? 'completion-out' : job === 'plan' ? 'plan-out' : job === 'android' ? 'android-out' : job,
     dispatch_sha: info.head_sha, build_sha: build, hub_ref: hubRef, hub_sha: commit.sha,
     policy_sha256: policyDigest, lane: job, version, workflow_sha: workflowSha };
   if (includeCompletion && job === 'announce') Object.defineProperty(result, 'completionContext', { value: completionContext });
@@ -192,7 +192,7 @@ export async function deriveExternalExpected({ repo, run, attempt, job, getJson,
 // expected dispatch and released workflow SHA from a trusted control plane.
 export async function externalTicket({ repo, run, attempt, job, expected, getJson }) {
   if (!repoPattern.test(repo ?? '') || !runPattern.test(String(run ?? '')) || !Number.isSafeInteger(attempt) || attempt < 1 ||
-      !['announce', 'plan', 'play-listing', 'play-readback'].includes(job) || typeof getJson !== 'function') fail('invalid request');
+      !['announce', 'plan', 'android', 'play-listing', 'play-readback'].includes(job) || typeof getJson !== 'function') fail('invalid request');
   if (!expected || expected.repo !== repo || expected.run !== String(run) || expected.currentAttempt !== attempt || !sha.test(expected.dispatch_sha ?? '') || !sha.test(expected.hub_sha ?? '') || !sha.test(expected.workflow_sha ?? '')) fail('trusted identity required');
   const base = `repos/${repo}/actions/runs/${run}`;
   const runInfo = await getJson(`${base}/attempts/${attempt}`);

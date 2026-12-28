@@ -46,13 +46,13 @@ test('a per-attempt name is never overwritten, the bundle is, and nothing to kee
   assert.deepEqual(restore({ env: { ...env, GITHUB_RUN_ID: '43' }, into: join(root, 'empty') }), []);
 });
 
-test('retention removes this repo\'s old runs and keeps the current one', async () => {
+test('age alone cannot prune another run while custody exclusion is unavailable', async () => {
   const { android, env } = await fixture();
   retain({ env: { ...env, GITHUB_RUN_ID: '7' }, kind: 'play-recovery', from: android });
   const old = join(env.HUB_RUN_EVIDENCE_ROOT, 'delorenj/app/7');
   const past = new Date(Date.now() - (RETAIN_DAYS + 1) * 86_400_000);
   await utimes(old, past, past);
   retain({ env, kind: 'play-recovery', from: android });
-  assert.ok(!existsSync(old));
+  assert.ok(existsSync(old));
   assert.deepEqual(prune(env), []);
 });

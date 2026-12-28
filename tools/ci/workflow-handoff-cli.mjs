@@ -208,7 +208,7 @@ export async function main(mode, env = process.env, deps = {}) {
     } else names = entries.filter(name => name.endsWith('.json') && (!spec.only || spec.only.includes(name)));
     if (!names.includes(spec.required)) fail(`missing ${producing} receipt`);
     const ticket = await publishReceipts({ identity, files: names.map(name => join(dir, name)), store, validate: (files, id) => typedFiles(producing, files, id, env, { publish: true }) });
-    if (producing === 'plan') await setOutputs(Object.fromEntries(markerChunks(ticket).map((value, i) => [`evidence_${String(i + 1).padStart(2, '0')}`, value])), env);
+    if (producing === 'plan' || producing === 'android') await setOutputs(Object.fromEntries(markerChunks(ticket).map((value, i) => [`evidence_${String(i + 1).padStart(2, '0')}`, value])), env);
     await setOutputs({ handoff: JSON.stringify(ticket) }, env);
   } else {
     const missing = [];

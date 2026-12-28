@@ -7,10 +7,11 @@
 // Layout: <root>/<owner>/<repo>/<run_id>/<name>/<files>, the same tree download-artifact produced under
 // recovery-<run>-<attempt>/, so recoverPlay and the release recovery read it unchanged.
 // Root: HUB_RUN_EVIDENCE_ROOT, else ~/.local/state/mobile-deploy-hub/run-evidence.
-// Retention: retain removes this repo's run directories older than RETAIN_DAYS. Only a rerun of the same run reads them.
+// Custody cannot be inferred from directory age; automatic deletion is suspended
+// until all writers and recovery readers share a disposition/exclusion protocol.
 import { cpSync, existsSync, globSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, relative } from 'node:path';
+import { join } from 'node:path';
 
 export const RETAIN_DAYS = 14;
 const NAME = /^(play-recovery-[1-9]\d*|release-recovery-[1-9]\d*|play-bundle)$/;
@@ -70,14 +71,7 @@ export function restore({ env, into }) {
   return names;
 }
 
-export function prune(env, now = Date.now()) {
-  const repoDir = join(runDir(env), '..');
-  const cutoff = now - RETAIN_DAYS * 86_400_000;
-  const removed = [];
-  for (const entry of readdirSync(repoDir, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !RUN.test(entry.name) || entry.name === env.GITHUB_RUN_ID) continue;
-    const path = join(repoDir, entry.name);
-    if (statSync(path).mtimeMs < cutoff) { rmSync(path, { recursive: true, force: true }); removed.push(relative(evidenceRoot(env), path)); }
-  }
-  return removed;
+export function prune(env) {
+  runDir(env); // validate caller identity even while pruning is suspended
+  return [];
 }
