@@ -64,7 +64,7 @@ export function dropHandoffGeneration(root, env, attempt, id, log = () => {}) {
 
 // Caller holds mac-ios. Only immutable, uniquely published generations are
 // eligible. Unfenced legacy paths and in-progress incoming copies are untouched.
-export function pruneHandoffFolders({ root, apps = [], env = process.env, now = Date.now(), stateOf = (full, run) => githubRunState(full, run, env, spawnSync, { handoff: true }), remove = path => rmSync(path, { recursive: true, force: true }), log = () => {} }) {
+export function pruneHandoffFolders({ root, apps = [], env = process.env, now = Date.now(), stateOf = (full, run) => githubRunState(full, run, env, spawnSync, { handoff: true, hostLogin: true }), remove = path => rmSync(path, { recursive: true, force: true }), log = () => {} }) {
   const removed = [];
   if (!realDirectory(root)) return removed;
   const base = join(root, '.v2');
@@ -78,15 +78,18 @@ export function pruneHandoffFolders({ root, apps = [], env = process.env, now = 
   }
   const self = runFolderOf(env);
   for (const [repo, full] of identities) {
+    try {
     if (!full || !realDirectory(join(base, repo))) continue;
     for (const entry of readdirSync(join(base, repo), { withFileTypes: true })) {
       const run = entry.name;
       if (!entry.isDirectory() || !/^\d+$/.test(run) || (full === self?.full && run === self.run)) continue;
+      try {
       const runPath = join(base, repo, run);
       if (!realDirectory(runPath)) continue;
       let state;
       try { state = stateOf(full, run); } catch (error) { log(`::warning::handoff state unknown ${full}/${run}: ${error.message}`); continue; }
-      if (state?.status !== 'completed' || typeof state.conclusion !== 'string' || !Number.isFinite(state.createdMs) || !Number.isFinite(state.endedMs) || state.createdMs > now - handoffExpiryMs || state.endedMs > now - handoffExpiryMs) continue;
+      if (!state) { log(`::warning::handoff state unknown ${full}/${run}; check host gh Actions read access`); continue; }
+      if (state.status !== 'completed' || typeof state.conclusion !== 'string' || !Number.isFinite(state.createdMs) || !Number.isFinite(state.endedMs) || state.createdMs > now - handoffExpiryMs || state.endedMs > now - handoffExpiryMs) continue;
       for (const attempt of readdirSync(runPath, { withFileTypes: true })) {
         if (!attempt.isDirectory() || !/^[1-9]\d*$/.test(attempt.name)) continue;
         const attemptPath = join(runPath, attempt.name);
@@ -104,7 +107,9 @@ export function pruneHandoffFolders({ root, apps = [], env = process.env, now = 
           }
         }
       }
+      } catch (error) { log(`::warning::handoff retention skipped ${repo}/${run}: ${error.message}`); }
     }
+    } catch (error) { log(`::warning::handoff retention skipped ${repo}: ${error.message}`); }
   }
   return removed;
 }
@@ -120,10 +125,14 @@ export function runFolderOf(env = process.env) {
 }
 
 // A run's state from GitHub: { status, conclusion, endedMs } or null when it cannot be read (no token, 404, network).
-export function githubRunState(full, run, env = process.env, invoke = spawnSync, { handoff = false } = {}) {
-  if (!env.GH_TOKEN && !env.GITHUB_TOKEN) return null;
+export function githubRunState(full, run, env = process.env, invoke = spawnSync, { handoff = false, hostLogin = false } = {}) {
+  if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(full ?? '') || !/^\d+$/.test(String(run ?? ''))) return null;
+  if (!hostLogin && !env.GH_TOKEN && !env.GITHUB_TOKEN) return null;
+  const clean = { ...env };
+  if (hostLogin) { delete clean.GH_TOKEN; delete clean.GITHUB_TOKEN; }
+  else clean.GH_TOKEN = env.GH_TOKEN || env.GITHUB_TOKEN;
   const result = invoke('gh', ['api', `repos/${full}/actions/runs/${run}`], {
-    env: { ...env, GH_TOKEN: env.GH_TOKEN || env.GITHUB_TOKEN }, encoding: 'utf8', timeout: 30_000,
+    env: clean, encoding: 'utf8', timeout: 30_000,
   });
   if (result.error || result.status !== 0) return null;
   try {

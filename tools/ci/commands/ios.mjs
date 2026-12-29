@@ -321,11 +321,12 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
     const spec = manifest.ios ?? (() => { throw new Error('the manifest has no ios section'); })();
     const devices = loadDevices(env);
     const hasHandoff = Boolean(spec.export) && (!config.dryRun || config.dryHandoff);
-    // Startup sweeps on every iOS lane, including apps without an export handoff.
-    try {
-      if (hasHandoff) touchRunFolder(join(home, devices.mac.handoff_dir), env);
-      await withLock('mac-ios', () => pruneHandoffFolders({ root: join(home, devices.mac.handoff_dir), apps: Object.keys(policy.apps), env, log, ...(retentionStateOf ? { stateOf: retentionStateOf } : {}) }), { env, log, timeoutMs: 5_000, ...lockOptions });
-    } catch (error) { log(`::warning::handoff retention skipped (${firstLine(error.message)})`); }
+    // The sweep runs inside the existing device take below; it must not enqueue
+    // a separate mac-ios claim or emit a second timeout for one lane.
+    if (hasHandoff) {
+      try { touchRunFolder(join(home, devices.mac.handoff_dir), env); }
+      catch (error) { log(`::warning::handoff touch skipped (${firstLine(error.message)})`); }
+    }
     requirePlan(config);
     uploadHookEnvironment(config, env, {}); // refuse before build or any device/store side effect
     // Before anything can fail: the next run's checkout on this Mac fetches a delta, not the whole tree (lib/git.mjs).
@@ -355,6 +356,7 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
     }
     let consumedGeneration = null;
     const handoff = Boolean(spec.export) && (!config.dryRun || config.dryHandoff);
+    const receiveExport = async () => {
     if (handoff) {
       let exportReceipt;
       try { exportReceipt = JSON.parse(readFileSync(join(out, 'hub-receipt-ios-export.json'), 'utf8')); } catch { throw new Error('hub-receipt-ios-export.json is missing (the ios-receipt artifact): the Mac cannot check the handoff'); }
@@ -370,11 +372,11 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
           await receiveHandoff({ names, expected, archives: exportReceipt.handoff?.archives ?? [], base: devices.mac.handoff_dir, into: out, env, home, runner, log, generation, attempt: exportReceipt.run_attempt, id: exportReceipt.handoff?.generation_id });
         }
       };
-      if (generation) await withLock('mac-ios', receive, { env, log, ...lockOptions });
-      else await receive();
+      await receive();
       if (generation) consumedGeneration = { attempt: exportReceipt.run_attempt, id: exportReceipt.handoff?.generation_id };
       if (exportReceipt.handoff?.mac_bytes) { macBytes.in += exportReceipt.handoff.mac_bytes.in ?? 0; macBytes.out += exportReceipt.handoff.mac_bytes.out ?? 0; }
     }
+    };
     const canBuild = !spec.export || handoff;
     let ipa = null;
     let facts = null;
@@ -389,6 +391,9 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
     track.stage = 'preflight';
     await macLane(async () => {
       track.stage = 'preflight';
+      try { pruneHandoffFolders({ root: join(home, devices.mac.handoff_dir), apps: Object.keys(policy.apps), env, log, ...(retentionStateOf ? { stateOf: retentionStateOf } : {}) }); }
+      catch (error) { log(`::warning::handoff retention skipped (${firstLine(error.message)})`); }
+      await receiveExport();
       checkDisk(home, devices, { log });
       if (!canBuild) {
         delivery.reason = 'dry run without dry_handoff: the IPA was not built';

@@ -191,6 +191,33 @@ test('v2 sweep warns on a deletion failure and continues with other expired gene
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('v2 sweep isolates malformed app and run paths from valid siblings', () => {
+  const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const root = tree([`.v2/good-app/7/1/${id}`, `.v2/good-app/8/1/${id}`]);
+  const outside = tree(['untouched/1']);
+  const logs = [];
+  const old = Date.now() - handoffExpiryMs - 1000;
+  try {
+    symlinkSync(outside, join(root, '.v2/bad-app'));
+    symlinkSync(outside, join(root, '.v2/good-app/7/2'));
+    const removed = pruneHandoffFolders({ root, apps: ['bad/app', 'good/app'], env, stateOf: () => ({ status: 'completed', conclusion: 'success', createdMs: old, endedMs: old }), log: line => logs.push(line) });
+    assert.ok(removed.includes(`good-app/8/1/${id}`));
+    assert.ok(existsSync(join(outside, 'untouched/1/export/build.tgz')));
+    assert.ok(logs.some(line => line.includes('bad-app')));
+  } finally { rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
+});
+
+test('collector host login drops job tokens without modifying caller env', () => {
+  const run = { id: 7, repository: { full_name: 'other/app' }, path: '.github/workflows/deploy.yml', event: 'workflow_dispatch', status: 'completed', conclusion: 'success', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-02T00:00:00Z' };
+  const input = { GH_TOKEN: 'fixture', GITHUB_TOKEN: 'fixture2', HOME: '/fake' };
+  const result = githubRunState('other/app', '7', input, (_cmd, _args, options) => {
+    assert.equal('GH_TOKEN' in options.env, false); assert.equal('GITHUB_TOKEN' in options.env, false);
+    return { status: 0, stdout: JSON.stringify(run) };
+  }, { handoff: true, hostLogin: true });
+  assert.equal(result.status, 'completed');
+  assert.equal(input.GH_TOKEN, 'fixture');
+});
+
 test('retired sweep retains colliding policy identity', () => {
   const root = tree(['a-b-c/50']);
   try {
