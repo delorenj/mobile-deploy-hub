@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { iosExport, ios } from './commands/ios.mjs';
 import { parseConfig } from './lib/config.mjs';
+import { sendHandoffDelta } from './lib/handoff.mjs';
 import { hermetic } from './test-fixtures.mjs';
 
 hermetic();
@@ -33,7 +34,7 @@ test('actual iosExport saves its producer-attempt bytes and ios retry receives t
   assert.deepEqual(receipt.recovery, { schema: 2 });
   assert.ok(readFileSync(join(custody, 'owner-app/123/1/private.tgz')).equals(readFileSync(join(exportOut, 'ios/private.tgz'))));
   mkdirSync(join(macOut, 'ios'), { recursive: true });
-  const generation = join(root, devices.mac.handoff_dir, '.v2/owner-app/123/1');
+  const generation = join(root, devices.mac.handoff_dir, '.v2/owner-app/123/1', receipt.handoff.generation_id);
   mkdirSync(generation, { recursive: true });
   copyFileSync(join(exportOut, 'ios/private.tgz'), join(generation, 'private.tgz'));
   copyFileSync(join(exportOut, 'ios/private.json'), join(generation, 'private.json'));
@@ -43,11 +44,20 @@ test('actual iosExport saves its producer-attempt bytes and ios retry receives t
   writeFileSync(join(macOut, 'ios/hub-receipt-ios-export.json'), JSON.stringify(receipt));
   const boundaries = { inspect: () => ({ bundle: 'fixture.app', version: '1.2.3', build: '1', signer: 'fixture-signer', profile: { name: 'fixture' }, app: 'fixture.app' }), ipadFactory: () => ({ find: () => ({ tunnel: 'connected' }), installed: () => null }), linkNow: () => ({ link: 'metered' }) };
   const mac = { ...cfg, command: 'ios', out: macOut };
-  await ios(mac, { env, home: root, runner: writer, log: () => {}, ...boundaries });
+  const base = join(root, devices.mac.handoff_dir);
+  const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const paths = ['1', '2', '3', '4'].map(run => join(base, '.v2/delorenj-gruvato', run, '1', id));
+  for (const path of paths) { mkdirSync(path, { recursive: true }); writeFileSync(join(path, 'payload'), 'fixture'); }
+  const old = Date.now() - 33 * 24 * 60 * 60_000;
+  const states = { 1: { status: 'completed', conclusion: 'failure', createdMs: old, endedMs: old }, 2: { status: 'queued' }, 3: null, 4: { status: 'completed', conclusion: 'success', createdMs: old, endedMs: Date.now() } };
+  await assert.rejects(ios(mac, { env, home: root, runner: writer, log: () => {}, ...boundaries, inspect: () => { throw new Error('inspection failed'); }, retentionStateOf: () => null }), /inspection failed/);
+  assert.equal(existsSync(generation), true, 'failed consumer keeps producer handoff');
+  await ios(mac, { env, home: root, runner: writer, log: () => {}, retentionStateOf: (full, run) => { assert.equal(full, 'delorenj/gruvato'); return states[run]; }, ...boundaries });
+  assert.deepEqual(paths.map(existsSync), [false, true, true, true]);
   assert.equal(readFileSync(join(macOut, 'ios/device.ipa'), 'utf8'), 'exact-export');
-  // Model a later composite publication failure and removal of the Mac inputs.
-  // Deletion is still disabled in production; this is not cleanup proof.
-  rmSync(generation, { recursive: true });
+  // Model a later composite publication failure. The production consumer must
+  // have removed its own inputs before the rerun recovers the exact bytes.
+  assert.equal(existsSync(generation), false);
   const retry = { ...env, GITHUB_RUN_ATTEMPT: '2' };
   const reader = (cmd, args) => {
     assert.equal(cmd, 'rsync');
@@ -61,5 +71,26 @@ test('actual iosExport saves its producer-attempt bytes and ios retry receives t
   assert.ok(readFileSync(join(macOut, 'ios/private.tgz')).equals(readFileSync(join(exportOut, 'ios/private.tgz'))));
   assert.equal(existsSync(join(custody, 'owner-app/123/1/private.tgz')), true);
   writeFileSync(join(custody, 'owner-app/123/1/private.tgz'), 'corrupt');
-  await assert.rejects(ios(mac, { env: retry, home: root, runner: reader, log: () => {} }), /recovered export digest mismatch: private.tgz/);
+  await assert.rejects(ios(mac, { env: retry, home: root, runner: reader, log: () => {}, ...boundaries }), /recovered export digest mismatch: private.tgz/);
+});
+
+test('uncertain writes to incoming never trigger publish or retry', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'hub-incoming-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = join(root, 'tree'); mkdirSync(source); writeFileSync(join(source, 'x'), 'payload');
+  const archive = join(root, 'private.tgz');
+  assert.equal(spawnSync('tar', ['-czf', archive, '-C', source, '.']).status, 0);
+  const receipt = join(root, 'private.json'); writeFileSync(receipt, '{}');
+  for (const fail of ['clone', 'receipts']) {
+    const calls = [];
+    const runner = (cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === 'tar') { const p = spawnSync(cmd, args); if (p.status !== 0) throw Error('tar failed'); return ''; }
+      if ((fail === 'clone' && cmd === 'ssh' && args.at(-1).includes('cp -cR')) || (fail === 'receipts' && cmd === 'rsync' && args.includes(receipt))) throw new Error('remote outcome unknown');
+      return 'Total bytes sent: 1\nTotal bytes received: 1\n';
+    };
+    await assert.rejects(sendHandoffDelta({ host: 'hub-mac', base: 'handoff', cache: 'cache', archives: [{ name: 'private.tgz', tgz: archive }], receipts: [receipt], unpackInto: join(root, 'unpack'), env: { GITHUB_REPOSITORY: 'owner/app', GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1' }, generation: true, runner, log: () => {}, retryOptions: { sleep: () => {} } }), /remote outcome unknown/);
+    assert.equal(calls.filter(([cmd, args]) => cmd === 'ssh' && args.at(-1).includes("mv '")).length, 0);
+    assert.equal(calls.filter(([cmd, args]) => fail === 'clone' ? cmd === 'ssh' && args.at(-1).includes('cp -cR') : cmd === 'rsync' && args.includes(receipt)).length, 1);
+  }
 });

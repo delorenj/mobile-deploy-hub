@@ -157,7 +157,7 @@ test('legacy retired generations remain without producer exclusion', () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('suspended sweep logs why and rejects root symlink', () => {
+test('legacy sweep leaves unfenced paths and rejects root symlink', () => {
   const root = tree(['own-app/50', 'other-app/7']);
   try {
     retireHandoffFolder(root, { ...env, GITHUB_RUN_ATTEMPT: '1' });
@@ -167,13 +167,27 @@ test('suspended sweep logs why and rejects root symlink', () => {
     const stateOf = () => ({ status: 'completed', conclusion: 'failure', createdMs: now - handoffExpiryMs - 1000, endedMs: now - 5 * 60 * 60_000 });
     const result = pruneHandoffFolders({ root, apps: ['own/app', 'own-app/extra', 'other/app'], now, stateOf, log: text => logs.push(text), remove: path => { if (path.includes('other-app')) throw new Error('injected denial'); rmSync(path, { recursive: true }); } });
     assert.deepEqual(result, []);
-    assert.ok(logs.some(text => text.includes('producer exclusion is not established')));
+    assert.deepEqual(logs, []);
     const link = `${root}-link`;
     symlinkSync(root, link);
     try {
       assert.throws(() => pruneHandoffFolders({ root: link, apps: [] }), /refuses/);
       assert.throws(() => retireHandoffFolder(link, { ...env, GITHUB_RUN_ATTEMPT: '1' }), /refuses/);
     } finally { unlinkSync(link); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('v2 sweep warns on a deletion failure and continues with other expired generations', () => {
+  const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const root = tree([`.v2/other-app/7/1/${id}`, `.v2/other-app/8/1/${id}`]);
+  const logs = [];
+  const old = Date.now() - handoffExpiryMs - 1000;
+  try {
+    const removed = pruneHandoffFolders({ root, apps: ['other/app'], env, stateOf: () => ({ status: 'completed', conclusion: 'failure', createdMs: old, endedMs: old }), log: line => logs.push(line), remove: path => { if (path.includes('/7/')) throw new Error('fixture denial'); rmSync(path, { recursive: true }); } });
+    assert.deepEqual(removed, [`other-app/8/1/${id}`]);
+    assert.equal(existsSync(join(root, `.v2/other-app/7/1/${id}`)), true);
+    assert.equal(existsSync(join(root, `.v2/other-app/8/1/${id}`)), false);
+    assert.ok(logs.some(line => line.includes('::warning::') && line.includes('fixture denial')));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

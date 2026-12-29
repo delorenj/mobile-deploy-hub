@@ -50,10 +50,63 @@ export function retireHandoffFolder(root, env = process.env, log = () => {}) {
   return true;
 }
 
-// Until producers and sweepers share Mac-local exclusion, fail closed even for old runs.
-export function pruneHandoffFolders({ root, log = () => {} }) {
-  if (realDirectory(root)) log('::warning::handoff retention suspended: producer exclusion is not established');
-  return [];
+// Remove one receipt-bound v2 generation only. Caller establishes producer
+// completion and serializes consumers using the mac-ios lock.
+export function dropHandoffGeneration(root, env, attempt, id, log = () => {}) {
+  const self = runFolderOf(env);
+  if (!self || !/^[1-9]\d*$/.test(String(attempt ?? '')) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id ?? '')) return false;
+  const path = join(root, '.v2', self.repo, self.run, String(attempt), id);
+  if (!realDirectory(path)) return false;
+  rmSync(path, { recursive: true, force: true });
+  log(`HUB_RETENTION removed ${self.repo}/${self.run}/${attempt}/${id}`);
+  return true;
+}
+
+// Caller holds mac-ios. Only immutable, uniquely published generations are
+// eligible. Unfenced legacy paths and in-progress incoming copies are untouched.
+export function pruneHandoffFolders({ root, apps = [], env = process.env, now = Date.now(), stateOf = (full, run) => githubRunState(full, run, env, spawnSync, { handoff: true }), remove = path => rmSync(path, { recursive: true, force: true }), log = () => {} }) {
+  const removed = [];
+  if (!realDirectory(root)) return removed;
+  const base = join(root, '.v2');
+  if (!realDirectory(base)) return removed;
+  const identities = new Map();
+  for (const full of apps) {
+    const match = /^([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)$/.exec(full);
+    if (!match) continue;
+    const key = `${match[1]}-${match[2]}`;
+    identities.set(key, identities.has(key) ? null : full);
+  }
+  const self = runFolderOf(env);
+  for (const [repo, full] of identities) {
+    if (!full || !realDirectory(join(base, repo))) continue;
+    for (const entry of readdirSync(join(base, repo), { withFileTypes: true })) {
+      const run = entry.name;
+      if (!entry.isDirectory() || !/^\d+$/.test(run) || (full === self?.full && run === self.run)) continue;
+      const runPath = join(base, repo, run);
+      if (!realDirectory(runPath)) continue;
+      let state;
+      try { state = stateOf(full, run); } catch (error) { log(`::warning::handoff state unknown ${full}/${run}: ${error.message}`); continue; }
+      if (state?.status !== 'completed' || typeof state.conclusion !== 'string' || !Number.isFinite(state.createdMs) || !Number.isFinite(state.endedMs) || state.createdMs > now - handoffExpiryMs || state.endedMs > now - handoffExpiryMs) continue;
+      for (const attempt of readdirSync(runPath, { withFileTypes: true })) {
+        if (!attempt.isDirectory() || !/^[1-9]\d*$/.test(attempt.name)) continue;
+        const attemptPath = join(runPath, attempt.name);
+        if (!realDirectory(attemptPath)) continue;
+        for (const generation of readdirSync(attemptPath, { withFileTypes: true })) {
+          if (!generation.isDirectory() || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(generation.name)) continue;
+          const path = join(attemptPath, generation.name);
+          if (!realDirectory(path)) continue;
+          try {
+            remove(path);
+            removed.push(`${repo}/${run}/${attempt.name}/${generation.name}`);
+            log(`HUB_RETENTION removed ${removed.at(-1)} (terminal and expired)`);
+          } catch (error) {
+            log(`::warning::handoff retention could not remove ${repo}/${run}/${attempt.name}/${generation.name}: ${error.message}`);
+          }
+        }
+      }
+    }
+  }
+  return removed;
 }
 
 // `<owner>-<repo>` and the run id of this job, or null outside Actions.

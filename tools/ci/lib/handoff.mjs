@@ -16,10 +16,10 @@
 // v1.1.3: a transfer that breaks keeps its partial file on the Mac (--partial-dir, which openrsync takes), so a retry
 // sends only the rest instead of the whole file again; the bytes a failed attempt already moved (GNU rsync's progress
 // on big-chungus, an upper bound) count into HUB_MAC_BYTES and the receipt.
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { copyFileSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { runBounded } from './exec.mjs';
 import { parseRsyncStats } from './metered.mjs';
 import { sha256File } from './receipt.mjs';
@@ -30,13 +30,14 @@ const safePath = /^[A-Za-z0-9._/-]+$/;
 export const partialDir = '.rsync-partial';
 
 // <owner>-<repo>/<run id>, relative to the handoff base on the Mac.
-export function handoffFolder(env = process.env, { generation = false, attempt = env.GITHUB_RUN_ATTEMPT } = {}) {
+export function handoffFolder(env = process.env, { generation = false, attempt = env.GITHUB_RUN_ATTEMPT, id } = {}) {
   const [owner, repo] = (env.GITHUB_REPOSITORY ?? '').split('/');
   const run = env.GITHUB_RUN_ID ?? '';
   if (!safe.test(owner ?? '') || !safe.test(repo ?? '') || !/^\d+$/.test(run)) throw new Error('the handoff needs GITHUB_REPOSITORY and GITHUB_RUN_ID');
   if (!generation) return `${owner}-${repo}/${run}`;
   if (!/^[1-9]\d*$/.test(String(attempt ?? ''))) throw new Error('the handoff needs a producer attempt');
-  return `.v2/${owner}-${repo}/${run}/${attempt}`;
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id ?? '')) throw new Error('the handoff needs a generation id');
+  return `.v2/${owner}-${repo}/${run}/${attempt}/${id}`;
 }
 
 export const repoFolder = env => handoffFolder(env).split('/')[0];
@@ -121,9 +122,11 @@ function rsync(args, { env, runner, timeout = 30 * 60_000, label, failed = null 
 export async function sendHandoffDelta({ host, base, cache, archives, receipts = [], unpackInto, env = process.env, runner = runBounded, log = console.log, retryOptions = {}, generation = false }) {
   check({ host, base, cache });
   for (const file of [...archives.map(item => item.tgz), ...receipts]) if (!safe.test(basename(file))) throw new Error(`bad handoff file name ${basename(file)}`);
-  const folder = handoffFolder(env, { generation });
+  const generationId = generation ? randomUUID() : undefined;
+  const folder = handoffFolder(env, { generation, id: generationId });
   const repo = repoFolder(env);
-  const remoteRun = `${base}/${folder}`;
+  const remoteFinal = `${base}/${folder}`;
+  const remoteRun = generation ? `${base}/.incoming/${generationId}` : remoteFinal;
   const remoteCache = `${cache}/${repo}`;
   const total = { in: 0, out: 0 };
   const add = stats => { total.in += stats.sent ?? 0; total.out += stats.received ?? 0; };
@@ -144,6 +147,27 @@ export async function sendHandoffDelta({ host, base, cache, archives, receipts =
     mkdirSync(tree, { recursive: true });
     runner('tar', ['-xzf', tgz, '-C', tree], { env, timeout: 10 * 60_000, label: `tar -x ${name}` });
     const digest = await treeDigest(tree);
+    if (generation) {
+      // Retry only writes to the disposable shared cache. Once writing into the
+      // unique incoming generation starts, any uncertainty aborts the export:
+      // a disconnected remote rsync or cp can otherwise outlive a retry and
+      // continue writing an inode after it was renamed into the published tree.
+      let mode = 'tree';
+      try {
+        retried(() => add(rsync(['-rlpt', '-z', '--checksum', '--delete', `${tree}/`, `${host}:${remoteCache}/${stem}/`], { env, runner, label: `rsync ${stem} to ${host}`, failed })), { log, label: `rsync ${stem}`, ...retryOptions });
+      } catch (error) {
+        if (connectionError(error)) throw error;
+        mode = 'tgz';
+      }
+      if (mode === 'tree') {
+        runner('ssh', [...sshOptions, host, `(cp -cR '${remoteCache}/${stem}' '${remoteRun}/${stem}.tree' 2>/dev/null || cp -R '${remoteCache}/${stem}' '${remoteRun}/${stem}.tree')`], { env, timeout: 10 * 60_000, label: `ssh ${host} clone ${stem}` });
+      } else {
+        add(rsync(['-t', '-z', tgz, `${host}:${remoteRun}/${name}`], { env, runner, label: `rsync ${name} to ${host}`, failed }));
+      }
+      results.push({ name, mode, tree_sha256: digest.sha256, files: digest.files, bytes: digest.bytes });
+      rmSync(tree, { recursive: true, force: true });
+      continue;
+    }
     const attempt = rsyncPath => {
       add(rsync(['-rlpt', '-z', '--checksum', '--delete', ...(rsyncPath ? [`--rsync-path=${rsyncPath}`] : []), `${tree}/`, `${host}:${remoteCache}/${stem}/`], { env, runner, label: `rsync ${stem} to ${host}`, failed }));
       runner('ssh', [...sshOptions, host, `rm -rf '${remoteRun}/${stem}.tree' && (cp -cR '${remoteCache}/${stem}' '${remoteRun}/${stem}.tree' 2>/dev/null || cp -R '${remoteCache}/${stem}' '${remoteRun}/${stem}.tree')`], { env, timeout: 10 * 60_000, label: `ssh ${host} clone ${stem}` });
@@ -172,20 +196,30 @@ export async function sendHandoffDelta({ host, base, cache, archives, receipts =
     results.push({ name, mode, tree_sha256: digest.sha256, files: digest.files, bytes: digest.bytes });
     rmSync(tree, { recursive: true, force: true });
   }
-  if (receipts.length > 0) add(retried(() => rsync(['-t', ...receipts, `${host}:${remoteRun}/`], { env, runner, label: `rsync receipts to ${host}`, failed }), { log, label: 'rsync receipts', ...retryOptions }));
+  if (receipts.length > 0) {
+    const transfer = () => add(rsync(['-t', ...receipts, `${host}:${remoteRun}/`], { env, runner, label: `rsync receipts to ${host}`, failed }));
+    if (generation) transfer();
+    else retried(transfer, { log, label: 'rsync receipts', ...retryOptions });
+  }
+  if (generation) {
+    // Only publish after every write returned successfully. An uncertain SSH
+    // outcome fails the export; incoming is never a sweep candidate.
+    const script = `mkdir -p '${dirname(remoteFinal)}' && test ! -e '${remoteFinal}' && mv '${remoteRun}' '${remoteFinal}'`;
+    runner('ssh', [...sshOptions, host, script], { env, timeout: 90_000, label: `publish handoff ${host}` });
+  }
   if (failed.bytes > 0) {
     total.in += failed.bytes;
     log(`HUB_MAC_BYTES_RETRIED ${failed.bytes} bytes moved by failed attempts (kept as partial files and resumed)`);
   }
   log(`HUB_MAC_BYTES in=${total.in} out=${total.out} (Xcode handoff to ${host})`);
   log(`HUB_HANDOFF_DELTA bytes=${total.in + total.out} ${results.map(item => `${item.name}=${item.mode}`).join(' ')} -> ${host}:${remoteRun}`);
-  return { host, folder: remoteRun, archives: results, receipts: receipts.map(file => basename(file)), mac_bytes: total };
+  return { host, folder: remoteFinal, ...(generation ? { generation_id: generationId } : {}), archives: results, receipts: receipts.map(file => basename(file)), mac_bytes: total };
 }
 
 // Mac side: the run's folder holds a tree (checked against tree_sha256, then packed into the tarball the hook reads)
 // or a tarball (checked against its sha256), and the receipts (checked against theirs). Everything lands in `into`.
-export async function receiveHandoff({ names, expected, archives = [], base, into, env = process.env, home = homedir(), runner = runBounded, log = console.log, generation = false, attempt = env.GITHUB_RUN_ATTEMPT }) {
-  const folder = join(home, base, handoffFolder(env, { generation, attempt }));
+export async function receiveHandoff({ names, expected, archives = [], base, into, env = process.env, home = homedir(), runner = runBounded, log = console.log, generation = false, attempt = env.GITHUB_RUN_ATTEMPT, id }) {
+  const folder = join(home, base, handoffFolder(env, { generation, attempt, id }));
   mkdirSync(into, { recursive: true });
   const modes = Object.fromEntries(archives.map(item => [item.name, item]));
   for (const name of names) {
