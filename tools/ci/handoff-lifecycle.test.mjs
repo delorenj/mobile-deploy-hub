@@ -20,7 +20,7 @@ test('actual iosExport saves its producer-attempt bytes and ios retry receives t
   const devices = JSON.parse(readFileSync(join(repo, 'tools/ci/devices.json')));
   devices.mac.min_free_gib = 0.000001;
   writeFileSync(join(root, 'devices.json'), JSON.stringify(devices)); env.HUB_DEVICES = join(root, 'devices.json');
-  const manifest = { schema: 2, project: { slug: 'fixture', name: 'Fixture' }, version: { read: 'exit 91', bump: 'exit 92' }, ios: { bundle: 'fixture.app', export: 'mkdir -p "$HUB_OUT/ios/tree"; printf exact-export > "$HUB_OUT/ios/tree/input"; tar -czf "$HUB_OUT/ios/private.tgz" -C "$HUB_OUT/ios/tree" .; printf \'{"version":"1.2.3","distribution":"private"}\' > "$HUB_OUT/ios/private.json"', archive: 'private.tgz', receipt: 'private.json', device: 'exit 94', device_artifact: 'app.xcarchive' } };
+  const manifest = { schema: 2, project: { slug: 'fixture', name: 'Fixture' }, version: { read: 'exit 91', bump: 'exit 92' }, ios: { bundle: 'fixture.app', export: 'mkdir -p "$HUB_OUT/ios/tree"; printf exact-export > "$HUB_OUT/ios/tree/input"; tar -czf "$HUB_OUT/ios/private.tgz" -C "$HUB_OUT/ios/tree" .; printf \'{"version":"1.2.3","distribution":"private"}\' > "$HUB_OUT/ios/private.json"', archive: 'private.tgz', receipt: 'private.json', device: 'tar -xzf "$HUB_OUT/ios/private.tgz" -C "$HUB_OUT/ios"; cp "$HUB_OUT/ios/input" "$HUB_OUT/ios/device.ipa"', device_artifact: 'device.ipa' } };
   writeFileSync(join(root, 'manifest.json'), JSON.stringify(manifest));
   const cfg = { ...parseConfig(['ios-export', '--manifest', 'manifest.json', '--out', exportOut, '--version', '1.2.3', '--build-sha', 'b'.repeat(40), '--dry-handoff', 'true'], env), cwd: root };
   const writer = (cmd, args) => {
@@ -33,9 +33,22 @@ test('actual iosExport saves its producer-attempt bytes and ios retry receives t
   assert.deepEqual(receipt.recovery, { schema: 2 });
   assert.ok(readFileSync(join(custody, 'owner-app/123/1/private.tgz')).equals(readFileSync(join(exportOut, 'ios/private.tgz'))));
   mkdirSync(join(macOut, 'ios'), { recursive: true });
+  const generation = join(root, devices.mac.handoff_dir, '.v2/owner-app/123/1');
+  mkdirSync(generation, { recursive: true });
+  copyFileSync(join(exportOut, 'ios/private.tgz'), join(generation, 'private.tgz'));
+  copyFileSync(join(exportOut, 'ios/private.json'), join(generation, 'private.json'));
+  // Simulate the tarball fallback in the trusted producer receipt, then run the
+  // actual consumer successfully with device/inspection boundaries faked.
+  receipt.handoff.archives = [{ name: 'private.tgz', mode: 'tgz' }];
   writeFileSync(join(macOut, 'ios/hub-receipt-ios-export.json'), JSON.stringify(receipt));
-  const retry = { ...env, GITHUB_RUN_ATTEMPT: '2' };
+  const boundaries = { inspect: () => ({ bundle: 'fixture.app', version: '1.2.3', build: '1', signer: 'fixture-signer', profile: { name: 'fixture' }, app: 'fixture.app' }), ipadFactory: () => ({ find: () => ({ tunnel: 'connected' }), installed: () => null }), linkNow: () => ({ link: 'metered' }) };
   const mac = { ...cfg, command: 'ios', out: macOut };
+  await ios(mac, { env, home: root, runner: writer, log: () => {}, ...boundaries });
+  assert.equal(readFileSync(join(macOut, 'ios/device.ipa'), 'utf8'), 'exact-export');
+  // Model a later composite publication failure and removal of the Mac inputs.
+  // Deletion is still disabled in production; this is not cleanup proof.
+  rmSync(generation, { recursive: true });
+  const retry = { ...env, GITHUB_RUN_ATTEMPT: '2' };
   const reader = (cmd, args) => {
     assert.equal(cmd, 'rsync');
     const remote = args.at(-2);
@@ -43,7 +56,8 @@ test('actual iosExport saves its producer-attempt bytes and ios retry receives t
     copyFileSync(join(custody, 'owner-app/123/1', remote.split('/').at(-1)), args.at(-1));
     return '';
   };
-  await assert.rejects(ios(mac, { env: retry, home: root, runner: reader, log: () => {} }), /hook ios.device failed/);
+  await ios(mac, { env: retry, home: root, runner: reader, log: () => {}, ...boundaries });
+  assert.equal(readFileSync(join(macOut, 'ios/device.ipa'), 'utf8'), 'exact-export');
   assert.ok(readFileSync(join(macOut, 'ios/private.tgz')).equals(readFileSync(join(exportOut, 'ios/private.tgz'))));
   assert.equal(existsSync(join(custody, 'owner-app/123/1/private.tgz')), true);
   writeFileSync(join(custody, 'owner-app/123/1/private.tgz'), 'corrupt');

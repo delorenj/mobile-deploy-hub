@@ -314,7 +314,7 @@ export async function storeTake({ track, spec, config, policy, out, team, hooks,
   return storeIpa;
 }
 
-export async function ios(config, { env = process.env, home = homedir(), log = console.log, runner = runBounded, sleep, now, linkNow = null, lockOptions = {} } = {}) {
+export async function ios(config, { env = process.env, home = homedir(), log = console.log, runner = runBounded, sleep, now, linkNow = null, lockOptions = {}, inspect = inspectIpa, ipadFactory = ({ env: current, devices: target }) => createIpad({ devicectl: createDevicectl({ env: current }), udid: target.ios.udid, model: target.ios.model }) } = {}) {
   const { policy } = policyBanner(log);
   const manifest = await loadManifest(config.cwd, config.manifest);
   return guarded('ios', join(config.out, 'ios'), config, env, async track => {
@@ -398,7 +398,7 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
         ? exportIpa({ archive: artifact, out: join(out, 'device-export'), team: devices.apple.team, env, timeoutMs: Number(env.HUB_EXPORT_TIMEOUT_MS) || 900_000 })
         : artifact;
       if (!statSync(ipaPath).isFile()) throw new Error(`${spec.device_artifact} is not an .ipa file`);
-      facts = inspectIpa({ ipa: ipaPath, into: join(out, 'ipa-check'), bundle: spec.bundle, version: config.version, team: devices.apple.team, udid: devices.ios.udid, signer: devices.apple.dev_signer_sha1, env });
+      facts = inspect({ ipa: ipaPath, into: join(out, 'ipa-check'), bundle: spec.bundle, version: config.version, team: devices.apple.team, udid: devices.ios.udid, signer: devices.apple.dev_signer_sha1, env });
       const sha256 = await sha256File(ipaPath);
       const bytes = statSync(ipaPath).size;
       ipa = { verified: true, sha256, bytes, build: facts.build, signer: facts.signer, profile: facts.profile, path: ipaPath, sent: false, staged_name: null };
@@ -408,7 +408,7 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
       if (!config.dryRun) ipa.outbox = keepInOutbox({ ipa: ipaPath, home, devices, slug: manifest.project.slug, version: facts.version, build: facts.build, log });
 
       track.stage = 'preflight';
-      const ipad = createIpad({ devicectl: createDevicectl({ env }), udid: devices.ios.udid, model: devices.ios.model });
+      const ipad = ipadFactory({ env, devices });
       const reach = await reachIpad(ipad, { waitMs: Number(env.HUB_IPAD_WAIT_MS) || policy.devices.ipad_wait_s * 1000, ...(sleep ? { sleep } : {}), ...(now ? { now } : {}) });
       if (!reach.reachable) {
         delivery.reason = reach.reason;
