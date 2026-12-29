@@ -1,10 +1,12 @@
 // Immutable compressed exports used to reconstruct a run after the Mac discards its handoff.
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { userInfo } from 'node:os';
 import { dirname, join, parse, resolve } from 'node:path';
 import { handoffFolder } from './handoff.mjs';
 import { sha256File } from './receipt.mjs';
 
+export const recoveryRoot = () => join(userInfo().homedir, '.cache/mobile-deploy-hub/handoff-recovery');
 const fileName = /^(?!manifest\.json$)[A-Za-z0-9][A-Za-z0-9._-]*$/;
 function identity(env, config, files, receipt) {
   const folder = handoffFolder(env);
@@ -24,9 +26,8 @@ function realDir(path) {
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error(`recovery refuses non-directory ${part}`);
   }
 }
-// The caller must supply the independently transported hub ios-export receipt; a manifest
-// stored beside the bytes is not an authority for them. This module is not yet wired into
-// the producer or consumer and cannot by itself establish receipt provenance.
+// The consumer must receive the independently authenticated hub ios-export receipt;
+// a manifest stored beside the bytes cannot establish provenance.
 function receiptDigests(receipt, id) {
   if (!receipt || receipt.lane !== 'ios-export' || receipt.outcome !== 'success' ||
       receipt.repo !== id.repo || String(receipt.run_id) !== id.run ||
@@ -42,6 +43,12 @@ function receiptDigests(receipt, id) {
   }
   if (id.names.some(name => !digests.has(name))) throw new Error('recovery export receipt missing artifact');
   return digests;
+}
+
+export function recoverySelection({ env, config, files, receipt }) {
+  const id = identity(env, config, files, receipt);
+  const digests = receiptDigests(receipt, id);
+  return { folder: `${id.folder}/${id.attempt}`, names: id.names, digests };
 }
 
 export async function readRecovery({ root, env, config, files, receipt }) {
