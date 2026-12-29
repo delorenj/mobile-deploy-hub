@@ -1,6 +1,6 @@
 // Immutable compressed exports used to reconstruct a run after the Mac discards its handoff.
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, parse, resolve } from 'node:path';
 import { handoffFolder } from './handoff.mjs';
 import { sha256File } from './receipt.mjs';
@@ -61,6 +61,31 @@ export async function readRecovery({ root, env, config, files, receipt }) {
   }
   return record;
 }
+// Copy a verified generation to a private scratch directory for a transport to
+// consume. Recheck the copied bytes against the independent receipt: validation
+// of the source before copy alone would leave a concurrent-change window. This
+// helper does not establish producer provenance or coordinate retention; callers
+// must do both before using it in the workflow, and remove the returned directory.
+export async function snapshotRecovery({ root, env, config, files, receipt, scratch }) {
+  const id = identity(env, config, files, receipt);
+  const digests = receiptDigests(receipt, id);
+  await readRecovery({ root, env, config, files, receipt });
+  realDir(scratch);
+  const dir = mkdtempSync(join(scratch, 'hub-handoff-recovery-'));
+  try {
+    const source = join(root, ...id.folder.split('/'), String(id.attempt));
+    for (const name of id.names) {
+      const path = join(dir, name);
+      copyFileSync(join(source, name), path);
+      if (await sha256File(path) !== digests.get(name)) throw new Error(`recovery snapshot digest mismatch: ${name}`);
+    }
+    return { dir, files: id.names, attempt: id.attempt };
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 export async function saveRecovery({ root, env, config, out, files, receipt }) {
   const id = identity(env, config, files, receipt);
   if (id.attempt !== Number(env.GITHUB_RUN_ATTEMPT)) throw new Error('recovery save requires current producer attempt');
