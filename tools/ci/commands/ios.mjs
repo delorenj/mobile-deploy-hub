@@ -78,12 +78,12 @@ export async function iosExport(config, { env = process.env, log = console.log, 
     if (!config.dryRun || config.dryHandoff) {
       const archives = [{ name: spec.archive, tgz: join(out, spec.archive) }, ...(config.testflight ? [{ name: spec.store.archive, tgz: join(out, spec.store.archive) }] : [])];
       const receipts = [join(out, spec.receipt), ...(config.testflight ? [join(out, spec.store.receipt)] : [])];
-      handoff = await sendHandoffDelta({ host: devices.mac.host, base: devices.mac.handoff_dir, cache: devices.mac.handoff_cache, archives, receipts, unpackInto: join(config.out, 'handoff-trees'), env, runner, log });
+      handoff = await sendHandoffDelta({ host: devices.mac.host, base: devices.mac.handoff_dir, cache: devices.mac.handoff_cache, archives, receipts, unpackInto: join(config.out, 'handoff-trees'), env, runner, log, generation: true });
       notes.push(`handed to ${devices.mac.host}:${handoff.folder} as a delta: ${handoff.mac_bytes.in} bytes in, ${handoff.mac_bytes.out} out (${handoff.archives.map(item => `${item.name} ${item.mode}`).join(', ')})`);
     } else {
       notes.push('handoff skipped: a dry run hands the Xcode project to the Mac only with dry_handoff=true, so the iPad build is not checked');
     }
-    const exportReceipt = buildReceipt({ lane: 'ios-export', config, env, version: config.version, build: config.iosBuild || null, artifacts, notes, handoff, recovery: handoff ? { schema: 1 } : null, mac_bytes: handoff?.mac_bytes ?? null });
+    const exportReceipt = buildReceipt({ lane: 'ios-export', config, env, version: config.version, build: config.iosBuild || null, artifacts, notes, handoff, recovery: handoff ? { schema: 2 } : null, mac_bytes: handoff?.mac_bytes ?? null });
     if (handoff) {
       // Receipt publication is downstream: a successful producer must already
       // have the exact bytes available under its own attempt.
@@ -359,12 +359,12 @@ export async function ios(config, { env = process.env, home = homedir(), log = c
       try { exportReceipt = JSON.parse(readFileSync(join(out, 'hub-receipt-ios-export.json'), 'utf8')); } catch { throw new Error('hub-receipt-ios-export.json is missing (the ios-receipt artifact): the Mac cannot check the handoff'); }
       const expected = Object.fromEntries((exportReceipt.artifacts ?? []).map(item => [item.name, item.sha256]));
       const names = [spec.archive, spec.receipt, ...(config.testflight ? [spec.store.archive, spec.store.receipt] : [])];
-      if (exportReceipt.recovery?.schema === 1 && Number(env.GITHUB_RUN_ATTEMPT) > Number(exportReceipt.run_attempt) && !existsSync(join(home, devices.mac.handoff_dir, handoffFolder(env)))) {
+      const generation = exportReceipt.recovery?.schema === 2;
+      const folder = handoffFolder(env, { generation, attempt: exportReceipt.run_attempt });
+      if (generation && Number(env.GITHUB_RUN_ATTEMPT) > Number(exportReceipt.run_attempt) && !existsSync(join(home, devices.mac.handoff_dir, folder))) {
         await recoverExport({ names, receipt: exportReceipt, config, env, devices, out, runner, log });
       } else {
-        // Older pinned producers did not save recovery bytes. Preserve their
-        // existing handoff and its original failure semantics.
-        await receiveHandoff({ names, expected, archives: exportReceipt.handoff?.archives ?? [], base: devices.mac.handoff_dir, into: out, env, home, runner, log });
+        await receiveHandoff({ names, expected, archives: exportReceipt.handoff?.archives ?? [], base: devices.mac.handoff_dir, into: out, env, home, runner, log, generation, attempt: exportReceipt.run_attempt });
       }
       if (exportReceipt.handoff?.mac_bytes) { macBytes.in += exportReceipt.handoff.mac_bytes.in ?? 0; macBytes.out += exportReceipt.handoff.mac_bytes.out ?? 0; }
     }

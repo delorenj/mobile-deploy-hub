@@ -30,11 +30,13 @@ const safePath = /^[A-Za-z0-9._/-]+$/;
 export const partialDir = '.rsync-partial';
 
 // <owner>-<repo>/<run id>, relative to the handoff base on the Mac.
-export function handoffFolder(env = process.env) {
+export function handoffFolder(env = process.env, { generation = false, attempt = env.GITHUB_RUN_ATTEMPT } = {}) {
   const [owner, repo] = (env.GITHUB_REPOSITORY ?? '').split('/');
   const run = env.GITHUB_RUN_ID ?? '';
   if (!safe.test(owner ?? '') || !safe.test(repo ?? '') || !/^\d+$/.test(run)) throw new Error('the handoff needs GITHUB_REPOSITORY and GITHUB_RUN_ID');
-  return `${owner}-${repo}/${run}`;
+  if (!generation) return `${owner}-${repo}/${run}`;
+  if (!/^[1-9]\d*$/.test(String(attempt ?? ''))) throw new Error('the handoff needs a producer attempt');
+  return `.v2/${owner}-${repo}/${run}/${attempt}`;
 }
 
 export const repoFolder = env => handoffFolder(env).split('/')[0];
@@ -116,10 +118,10 @@ function rsync(args, { env, runner, timeout = 30 * 60_000, label, failed = null 
 }
 
 // Linux side. archives: [{ name, tgz }] (the export's tarballs); receipts: small JSON files sent alongside.
-export async function sendHandoffDelta({ host, base, cache, archives, receipts = [], unpackInto, env = process.env, runner = runBounded, log = console.log, retryOptions = {} }) {
+export async function sendHandoffDelta({ host, base, cache, archives, receipts = [], unpackInto, env = process.env, runner = runBounded, log = console.log, retryOptions = {}, generation = false }) {
   check({ host, base, cache });
   for (const file of [...archives.map(item => item.tgz), ...receipts]) if (!safe.test(basename(file))) throw new Error(`bad handoff file name ${basename(file)}`);
-  const folder = handoffFolder(env);
+  const folder = handoffFolder(env, { generation });
   const repo = repoFolder(env);
   const remoteRun = `${base}/${folder}`;
   const remoteCache = `${cache}/${repo}`;
@@ -182,8 +184,8 @@ export async function sendHandoffDelta({ host, base, cache, archives, receipts =
 
 // Mac side: the run's folder holds a tree (checked against tree_sha256, then packed into the tarball the hook reads)
 // or a tarball (checked against its sha256), and the receipts (checked against theirs). Everything lands in `into`.
-export async function receiveHandoff({ names, expected, archives = [], base, into, env = process.env, home = homedir(), runner = runBounded, log = console.log }) {
-  const folder = join(home, base, handoffFolder(env));
+export async function receiveHandoff({ names, expected, archives = [], base, into, env = process.env, home = homedir(), runner = runBounded, log = console.log, generation = false, attempt = env.GITHUB_RUN_ATTEMPT }) {
+  const folder = join(home, base, handoffFolder(env, { generation, attempt }));
   mkdirSync(into, { recursive: true });
   const modes = Object.fromEntries(archives.map(item => [item.name, item]));
   for (const name of names) {

@@ -30,7 +30,7 @@ test('actual iosExport saves its producer-attempt bytes and ios retry receives t
   };
   await iosExport(cfg, { env, runner: writer, custodyRoot: custody, log: () => {} });
   const receipt = JSON.parse(readFileSync(join(exportOut, 'ios/hub-receipt-ios-export.json')));
-  assert.deepEqual(receipt.recovery, { schema: 1 });
+  assert.deepEqual(receipt.recovery, { schema: 2 });
   assert.ok(readFileSync(join(custody, 'owner-app/123/1/private.tgz')).equals(readFileSync(join(exportOut, 'ios/private.tgz'))));
   mkdirSync(join(macOut, 'ios'), { recursive: true });
   writeFileSync(join(macOut, 'ios/hub-receipt-ios-export.json'), JSON.stringify(receipt));
