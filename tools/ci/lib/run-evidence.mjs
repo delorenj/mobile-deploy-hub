@@ -9,12 +9,12 @@
 // Root: HUB_RUN_EVIDENCE_ROOT, else ~/.local/state/mobile-deploy-hub/run-evidence.
 // Custody cannot be inferred from directory age; automatic deletion is suspended
 // until all writers and recovery readers share a disposition/exclusion protocol.
-import { cpSync, existsSync, globSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, globSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 export const RETAIN_DAYS = 14;
-const NAME = /^(play-recovery-[1-9]\d*|release-recovery-[1-9]\d*|play-bundle)$/;
+const NAME = /^(play-recovery-[1-9]\d*|play-intent-[1-9]\d*|release-recovery-[1-9]\d*|play-bundle)$/;
 const OWNER_REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const RUN = /^[1-9]\d*$/;
 
@@ -30,6 +30,7 @@ function runDir(env) {
 // What one evidence name holds, relative to hub-out/android.
 export function selection(kind, attempt) {
   if (!RUN.test(String(attempt ?? ''))) throw new Error('HUB_EVIDENCE_REFUSED invalid GITHUB_RUN_ATTEMPT');
+  if (kind === 'play-intent') return { name: `play-intent-${attempt}`, patterns: ['*.json', '*.aab', '*.aab.sha256', '*.apk', 'editions/**/*.apk', 'editions/**/*.json'], overwrite: false };
   if (kind === 'play-recovery') return { name: `play-recovery-${attempt}`, patterns: ['**/*'], overwrite: false };
   if (kind === 'release-recovery') return { name: `release-recovery-${attempt}`, patterns: ['*.json', '*.apk', 'editions/**/*.json', 'editions/**/*.apk'], overwrite: false };
   const bundle = /^play-bundle:([^/\\]+)$/.exec(kind ?? '');
@@ -49,9 +50,12 @@ export function retain({ env, kind, from, now = Date.now() }) {
   mkdirSync(dir, { recursive: true });
   const staging = join(dir, `.${name}.${process.pid}.tmp`);
   rmSync(staging, { recursive: true, force: true });
+  mkdirSync(staging, { recursive: true, mode: 0o700 });
+  chmodSync(staging, 0o700);
   for (const file of files) {
-    mkdirSync(join(staging, file, '..'), { recursive: true });
+    mkdirSync(join(staging, file, '..'), { recursive: true, mode: 0o700 });
     cpSync(join(from, file), join(staging, file), { dereference: true });
+    chmodSync(join(staging, file), 0o600);
   }
   if (existsSync(target)) rmSync(target, { recursive: true, force: true });
   renameSync(staging, target);

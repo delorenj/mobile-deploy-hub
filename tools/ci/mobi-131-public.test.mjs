@@ -1,0 +1,108 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { parseConfig } from './lib/config.mjs';
+import { loadPolicy } from './lib/policy.mjs';
+import { digestOf } from './lib/play.mjs';
+import { restore } from './lib/run-evidence.mjs';
+import { play } from './commands/android.mjs';
+import { hermetic, makeBundle } from './test-fixtures.mjs';
+hermetic();
+
+const repo = 'delorenj/green-in-between';
+const appPolicy = loadPolicy().policy.apps[repo];
+const tracks = ['internal', 'alpha'];
+const published = 'RELEASE_LIFECYCLE_STATE_PUBLISHED';
+async function setup() {
+  const root = await mkdtemp(join(tmpdir(), 'mobi131-public-'));
+  const cwd = join(root, 'app'), out = join(root, 'out'), bin = join(root, 'bin');
+  await Promise.all([cwd, join(out, 'android'), bin].map(p => mkdir(p, { recursive: true })));
+  const manifest = { schema: 2, project: { slug: 'green-in-between', name: 'GIB' }, version: { read: 'true', bump: 'true' }, android: { package: appPolicy.android.package, signer_sha256: appPolicy.android.signer_sha256, export: 'true', artifact: 'App.apk', bundle: 'true', bundle_artifact: 'App.aab' } };
+  await writeFile(join(cwd, 'mobile-deploy.json'), JSON.stringify(manifest));
+  const cert = appPolicy.android.store_upload_sha256.match(/../g).join(':').toUpperCase();
+  for (const [name, body] of [['jarsigner', 'echo jar verified'], ['keytool', `printf 'Signer #1:\\nSHA256: ${cert}\\n'`]]) { const file = join(bin, name); await writeFile(file, `#!/bin/sh\n${body}\n`); await chmod(file, 0o755); }
+  const bytes = makeBundle({ package: appPolicy.android.store_package, versionCode: 42 });
+  const digest = digestOf(bytes);
+  await writeFile(join(out, 'android/App.aab'), bytes);
+  await writeFile(join(out, 'android/hub-receipt-android.json'), JSON.stringify({ lane: 'android', outcome: 'success', play: { sha256: digest.sha256 } }));
+  const output = join(root, 'output'); await writeFile(output, '');
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, JAVA_HOME: root, GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: '42', GITHUB_RUN_ATTEMPT: '1', GITHUB_SHA: 'a'.repeat(40), GITHUB_OUTPUT: output, HUB_RUN_EVIDENCE_ROOT: join(root, 'evidence'), HUB_LOCK_DIR: join(root, 'locks'), PLAY_TOKEN: 'fake' };
+  const config = { ...parseConfig(['play', '--out', out, '--version', '1.2.3', '--android-code', '42', '--dry-run', 'false', '--play', 'true'], env), cwd, buildSha: 'b'.repeat(40) };
+  return { root, out, env, config, digest, output, cleanup: () => rm(root, { recursive: true, force: true }) };
+}
+function fake(digest, mode = 'ok') {
+  const calls = []; let edits = 0;
+  const fetchImpl = async (url, init) => {
+    const path = new URL(url).pathname, method = init.method;
+    calls.push({ path, method });
+    const track = tracks.find(t => path.endsWith(`/tracks/${t}`) || path.endsWith(`/tracks/${t}/releases`));
+    let data = {};
+    if (method === 'POST' && path.endsWith('/edits')) data = { id: `E${++edits}` };
+    else if (method === 'GET' && path.endsWith('/bundles')) data = { bundles: mode === 'blocked-same' ? [{ versionCode: 42, sha256: digest.sha256 }] : mode === 'blocked-other' ? [{ versionCode: 42, sha256: 'f'.repeat(64) }] : mode === 'blocked-newer' ? [{ versionCode: 43 }] : mode === 'reconcile' ? [{ versionCode: 42, sha256: digest.sha256 }] : [] };
+    else if (method === 'GET' && path.endsWith('/apks')) data = { apks: [] };
+    else if (path.includes('/upload/')) data = { versionCode: 42, ...digestOf(init.body) };
+    else if (method === 'PUT' && mode === `put-${track}`) return new Response('bad', { status: 400 });
+    else if (method === 'POST' && path.endsWith(':commit') && mode === 'commit-lost') throw new Error('connection lost');
+    else if (method === 'GET' && track && path.endsWith('/releases')) {
+      if (mode === `http-${track}`) throw new Error('read timeout');
+      const artifact = mode === `array-${track}` ? [42] : mode === `string-artifact-${track}` ? '42' : 42;
+      const lifecycle = mode === `review-${track}` || (mode === 'pending' && track === 'alpha') ? 'RELEASE_LIFECYCLE_STATE_IN_REVIEW' : mode === `rejected-${track}` ? 'RELEASE_LIFECYCLE_STATE_NOT_APPROVED' : published;
+      const s = { track, activeArtifacts: [{ versionCode: artifact }], releaseLifecycleState: lifecycle };
+      data = { releases: mode === 'duplicate' && track === 'alpha' ? [s, s] : mode === `capped-${track}` ? Array(20).fill(s) : [s] };
+    } else if (method === 'GET' && track) {
+      const status = mode === `draft-${track}` ? 'draft' : mode === `partial-${track}` ? 'inProgress' : mode === `halted-${track}` ? 'halted' : 'completed';
+      const code = mode === `missing-${track}` ? '41' : mode === `bad-code-${track}` ? '042' : '42';
+      data = { track, releases: [{ versionCodes: [code], status, ...(['inProgress', 'halted'].includes(status) ? { userFraction: 0.5 } : {}) }] };
+    }
+    return new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  return { calls, fetchImpl };
+}
+for (const mode of ['ok', 'duplicate', 'pending', 'put-internal', 'put-alpha', 'commit-lost', 'blocked-same', 'blocked-other', 'blocked-newer', ...tracks.flatMap(t => ['array', 'string-artifact', 'review', 'rejected', 'capped', 'http', 'draft', 'partial', 'halted', 'missing', 'bad-code'].map(m => `${m}-${t}`))]) test(`public GIB Play ${mode}`, async t => {
+  const f = await setup(); t.after(f.cleanup); const api = fake(f.digest, mode);
+  if (mode === 'ok') { const result = await play(f.config, { env: f.env, fetchImpl: api.fetchImpl, log() {} }); assert.deepEqual(result.tracks.map(x => x.availability), ['confirmed_published', 'confirmed_published']); }
+  else await assert.rejects(play(f.config, { env: f.env, fetchImpl: api.fetchImpl, log() {} }));
+  const receipt = JSON.parse(await readFile(join(f.out, 'android/hub-receipt-android-play.json'), 'utf8'));
+  assert.equal(receipt.outcome, mode === 'ok' ? 'success' : 'failure');
+  const saved = join(f.env.HUB_RUN_EVIDENCE_ROOT, repo, '42', 'play-intent-1');
+  assert.equal(digestOf(await readFile(join(saved, 'green-in-between-1.2.3-42.aab'))).sha256, f.digest.sha256);
+  assert.match(await readFile(f.output, 'utf8'), /play_bundle=green-in-between-1.2.3-42.aab/);
+  if (mode.startsWith('blocked')) { assert.equal(receipt.play.state, 'blocked_by_existing_code'); assert.equal(receipt.play.same_bundle, mode === 'blocked-same'); assert.equal(receipt.play.transaction.state, 'not_submitted'); assert.equal(api.calls.some(c => c.path.includes('/upload/')), false); }
+  if (mode === 'pending') {
+    const env2 = { ...f.env, GITHUB_RUN_ATTEMPT: '2' };
+    restore({ env: env2, into: join(f.out, 'recovery-42-2') });
+    const api2 = fake(f.digest, 'reconcile');
+    const result = await play(f.config, { env: env2, fetchImpl: api2.fetchImpl, log() {} });
+    assert.equal(result.state, 'reconciled'); assert.equal(result.uploaded, false);
+    assert.equal(api2.calls.some(c => c.path.includes('/upload/') || c.method === 'PUT' || c.path.endsWith(':commit')), false);
+  }
+});
+
+test('policy, bundle and staged-digest refusals occur before Play or intent retention', async t => {
+  for (const mode of ['production', 'beta', 'wrong-package', 'wrong-signer', 'wrong-digest', 'play-false']) {
+    const f = await setup(); t.after(f.cleanup); const api = fake(f.digest);
+    if (mode === 'production' || mode === 'beta') f.config.track = mode;
+    if (mode === 'play-false') f.config.play = false;
+    if (mode === 'wrong-package') await writeFile(join(f.out, 'android/App.aab'), makeBundle({ package: 'io.other.app', versionCode: 42 }));
+    if (mode === 'wrong-signer') await writeFile(join(f.root, 'bin/keytool'), '#!/bin/sh\nprintf "Signer #1:\\nSHA256: 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\\n"\n');
+    if (mode === 'wrong-digest') await writeFile(join(f.out, 'android/hub-receipt-android.json'), JSON.stringify({ lane: 'android', play: { sha256: '0'.repeat(64) } }));
+    await assert.rejects(play(f.config, { env: f.env, fetchImpl: api.fetchImpl, log() {} }), undefined, mode);
+    assert.equal(api.calls.length, 0, mode);
+  }
+});
+
+test('rerun refuses absent or altered prior intent before any Play call', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  const env2 = { ...f.env, GITHUB_RUN_ATTEMPT: '2' };
+  const api = fake(f.digest, 'reconcile');
+  await assert.rejects(play(f.config, { env: env2, fetchImpl: api.fetchImpl, log() {} }), /missing or ambiguous prior transaction intent/);
+  assert.equal(api.calls.length, 0);
+  await assert.rejects(play(f.config, { env: f.env, fetchImpl: fake(f.digest, 'pending').fetchImpl, log() {} }));
+  const root = join(f.out, 'recovery-42-2');
+  restore({ env: env2, into: root });
+  await writeFile(join(root, 'play-intent-1', 'green-in-between-1.2.3-42.aab'), 'not the retained AAB');
+  await assert.rejects(play(f.config, { env: env2, fetchImpl: api.fetchImpl, log() {} }), /transaction intent does not match/);
+  assert.equal(api.calls.length, 0);
+});

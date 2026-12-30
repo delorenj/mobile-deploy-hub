@@ -15,7 +15,10 @@ const reviewed = Object.freeze({
   'tools/ci/lib/android-target.mjs': '05ed8924bfc4ff30c97bfae0b0e79062aeb85d3d9257c5d38c0f984763210e5c',
   'tools/ci/lib/latest.mjs': 'a2e902c8b47cefd9b339bc8036684284e0b5b772c1f4bd5e5b7cf201854d39a8',
   'tools/ci/lib/lock.mjs': 'db3e91bf7cf9a62f06ce0efd88bfae302b95592ccb85fbfd45537855c8c779d4',
-  'tools/ci/lib/policy.mjs': 'a18a31afe30b817742a5faabdd1fd4d33ed66fdd663c7789f3673a88170e4a85',
+  // MOBI-131: reviewed delta adds only strict optional Play-track policy parsing and
+  // accessor; catch-up's target, lock, device and recovery decisions are unchanged.
+  // This validator remains release-local: historical releases retain their old pin.
+  'tools/ci/lib/policy.mjs': '83ab9ef893da8b7ffef1653b9fcece5ce92ed6fbfa4587ae6e0371b6ced8f7b8',
   'tools/ci/lib/devices.mjs': '909b35225d641fa373e7463721919974068143b4201b1d3cbcea168581bacc20',
   'tools/ci/lib/exec.mjs': 'b014ce3182b3b4f2a5cc763ef4fc2745fe68753b34522e4127f3c33102f592f9',
   'tools/ci/lib/pause.mjs': 'd5375b09e264555999cc6ed2deffa5210550d396e553b49794332bc4fee0790b',

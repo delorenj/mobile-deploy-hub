@@ -16,6 +16,28 @@ import { dirname } from 'node:path';
 import { withLock } from './lock.mjs';
 
 const api = 'https://androidpublisher.googleapis.com/androidpublisher/v3/applications';
+// Play's edit versionCodes are decimal int64 strings; ReleaseSummary artifacts are
+// documented integers. Accept only canonical positive scalars, never JS coercion.
+const editCode = value => typeof value === 'string' && /^[1-9]\d{0,9}$/.test(value) && Number.isSafeInteger(Number(value));
+const artifactCode = value => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+
+export function publicationEvidence(track, code, observed, lifecycle) {
+  const bad = () => ({ observed_status: null, lifecycle: null, availability: 'unknown' });
+  if (!observed || observed.track !== track || !Array.isArray(observed.releases) || !lifecycle || !Array.isArray(lifecycle.releases) || lifecycle.releases.length >= 20) return bad();
+  const validTrack = r => r && typeof r === 'object' && !Array.isArray(r) && ['draft', 'completed', 'inProgress', 'halted'].includes(r.status) && Array.isArray(r.versionCodes) && r.versionCodes.length > 0 && r.versionCodes.every(editCode) && new Set(r.versionCodes).size === r.versionCodes.length && (['inProgress', 'halted'].includes(r.status) ? typeof r.userFraction === 'number' && Number.isFinite(r.userFraction) && r.userFraction > 0 && r.userFraction < 1 : !Object.hasOwn(r, 'userFraction'));
+  const states = ['RELEASE_LIFECYCLE_STATE_DRAFT', 'RELEASE_LIFECYCLE_STATE_NOT_SENT_FOR_REVIEW', 'RELEASE_LIFECYCLE_STATE_IN_REVIEW', 'RELEASE_LIFECYCLE_STATE_APPROVED_NOT_PUBLISHED', 'RELEASE_LIFECYCLE_STATE_NOT_APPROVED', 'RELEASE_LIFECYCLE_STATE_PUBLISHED'];
+  const validSummary = r => r && typeof r === 'object' && !Array.isArray(r) && r.track === track && states.includes(r.releaseLifecycleState) && Array.isArray(r.activeArtifacts) && r.activeArtifacts.length > 0 && r.activeArtifacts.every(a => a && typeof a === 'object' && !Array.isArray(a) && artifactCode(a.versionCode)) && new Set(r.activeArtifacts.map(a => String(a.versionCode))).size === r.activeArtifacts.length;
+  if (!observed.releases.every(validTrack) || !lifecycle.releases.every(validSummary)) return bad();
+  const matches = observed.releases.filter(r => r.versionCodes.includes(String(code)));
+  const summaries = lifecycle.releases.filter(r => r.activeArtifacts.some(a => String(a.versionCode) === String(code)));
+  if (matches.length !== 1 || summaries.length !== 1 || observed.releases.length !== 1 || lifecycle.releases.length !== 1) return bad();
+  const codes = matches[0].versionCodes;
+  const artifacts = summaries[0].activeArtifacts.map(a => String(a.versionCode));
+  if (codes.length !== artifacts.length || codes.some(c => !artifacts.includes(c))) return bad();
+  const result = { observed_status: matches[0].status, lifecycle: summaries[0].releaseLifecycleState, availability: 'unknown' };
+  if (result.observed_status === 'completed' && result.lifecycle === 'RELEASE_LIFECYCLE_STATE_PUBLISHED') result.availability = 'confirmed_published';
+  return result;
+}
 const upload = 'https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications';
 
 // What the app's android.bundle hook may rely on (MOBI-18), the same for every app that ships a Play bundle:
@@ -80,13 +102,39 @@ export function bundleFileName(slug, version, code) {
   return `${slug}-${version}-${code}.aab`;
 }
 
-export async function uploadBundle({ pkg, track = 'internal', requiredTracks = null, aab, token, expectedCode, status, fetchImpl = fetch, log = console.log }) {
+export async function reconcileRequired({ pkg, tracks, code, sha256, token, fetchImpl = fetch }) {
+  if (!token || !Number.isSafeInteger(code) || code <= 0 || !/^[0-9a-f]{64}$/.test(sha256) || !Array.isArray(tracks) || tracks.length !== 2 || new Set(tracks).size !== 2 || tracks.some(t => !['internal', 'alpha'].includes(t))) throw new Error('HUB_PLAY_RECOVERY_REFUSED invalid reconciliation identity');
+  const base = `${api}/${pkg}`;
+  const call = async (method, path, body) => {
+    const response = await fetchImpl(`${base}${path}`, { method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, ...(body ? { body } : {}), signal: AbortSignal.timeout(60_000) });
+    if (!response.ok) throw new Error(`HUB_PLAY_RECOVERY_REFUSED Play read ${method} ${path}: ${response.status}`);
+    return response.status === 204 ? null : response.json();
+  };
+  const edit = (await call('POST', '/edits', '{}'))?.id;
+  if (typeof edit !== 'string' || !/^[A-Za-z0-9_-]+$/.test(edit)) throw new Error('HUB_PLAY_RECOVERY_REFUSED invalid readback edit');
+  try {
+    const bundles = await call('GET', `/edits/${edit}/bundles`);
+    if (!Array.isArray(bundles?.bundles)) throw new Error('HUB_PLAY_RECOVERY_REFUSED missing bundle listing');
+    const matches = bundles.bundles.filter(b => b && typeof b === 'object' && !Array.isArray(b) && (b.versionCode === code || b.versionCode === String(code)));
+    if (matches.length !== 1 || matches[0].sha256 !== sha256) throw new Error('HUB_PLAY_RECOVERY_REFUSED bundle identity unknown');
+    const results = [];
+    for (const track of tracks) {
+      const observed = await call('GET', `/edits/${edit}/tracks/${track}`);
+      const lifecycle = await call('GET', `/tracks/${track}/releases`);
+      results.push({ track, versionCode: code, ...publicationEvidence(track, code, observed, lifecycle) });
+    }
+    if (results.some(item => item.availability !== 'confirmed_published')) throw new Error('HUB_PLAY_RECOVERY_REFUSED required publication unknown');
+    return results;
+  } finally { try { await call('DELETE', `/edits/${edit}`); } catch { /* read edit expires */ } }
+}
+
+export async function uploadBundle({ pkg, track = 'internal', requiredTracks = null, aab, token, expectedCode, expectedSha256, status, fetchImpl = fetch, log = console.log }) {
   if (!token) throw new Error('PLAY_TOKEN is empty; the keyless auth step did not run or failed');
   if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(pkg)) throw new Error(`"${pkg}" is not a package name`);
   const defaulted = status === undefined || status === '';
   if (requiredTracks && (!Array.isArray(requiredTracks) || requiredTracks.length !== 2 || new Set(requiredTracks).size !== 2 || requiredTracks.some(t => !['internal', 'alpha'].includes(t)) || (!defaulted && status !== 'completed') || !Number.isSafeInteger(expectedCode) || expectedCode <= 0)) throw new Error('HUB_PLAY_REQUIRED_REFUSED required tracks need internal and alpha, completed status and planned code');
   let released = defaulted ? defaultPlayStatus(track) : status;
-  const progress = requiredTracks ? { state: 'not_submitted', package: pkg, versionCode: expectedCode, tracks: requiredTracks.map(name => ({ track: name, versionCode: expectedCode, submitted: false, availability: 'unknown' })) } : null;
+  const progress = requiredTracks ? { state: 'not_submitted', package: pkg, versionCode: expectedCode, tracks: requiredTracks.map(name => ({ track: name, versionCode: expectedCode, edit_assigned: false, availability: 'unknown' })) } : null;
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
   const call = async (method, url, { body, contentType, signal } = {}) => {
     const response = await fetchImpl(url, { method, headers: contentType ? { ...headers, 'Content-Type': contentType } : headers, body, signal });
@@ -96,6 +144,7 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
 
   const bytes = await readFile(aab);
   const digest = digestOf(bytes);
+  if (expectedSha256 && digest.sha256 !== expectedSha256) throw new Error('HUB_PLAY_BUNDLE_REFUSED changed after retained intent; no edit made');
   const edit = (await call('POST', `${api}/${pkg}/edits`, { body: '{}' })).id;
   log(`PLAY_EDIT ${edit}`);
   try {
@@ -154,7 +203,7 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
       progress.bundle = { sha256: digest.sha256, sha1: digest.sha1, bytes: digest.bytes, play_sha256: playSha256 };
       for (const item of progress.tracks) {
         await call('PUT', `${api}/${pkg}/edits/${edit}/tracks/${item.track}`, { body: JSON.stringify({ track: item.track, releases: [{ versionCodes: [String(code)], status: 'completed' }] }) });
-        item.submitted = true;
+        item.edit_assigned = true;
         item.requested_status = 'completed';
       }
       progress.state = 'commit_unknown';
@@ -166,12 +215,7 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
         for (const item of progress.tracks) {
           const observed = await call('GET', `${api}/${pkg}/edits/${verifyEdit}/tracks/${item.track}`, { signal: AbortSignal.timeout(60_000) });
           const lifecycle = await call('GET', `${api}/${pkg}/tracks/${item.track}/releases`, { signal: AbortSignal.timeout(60_000) });
-          const releases = Array.isArray(observed?.releases) ? observed.releases : [];
-          const matching = releases.filter(r => Array.isArray(r?.versionCodes) && r.versionCodes.includes(String(code)));
-          const summaries = Array.isArray(lifecycle?.releases) ? lifecycle.releases.filter(r => r?.track === item.track && Array.isArray(r.activeArtifacts) && r.activeArtifacts.some(a => Number(a?.versionCode) === code)) : [];
-          item.observed_status = matching.length === 1 ? matching[0].status ?? null : null;
-          item.lifecycle = summaries.length === 1 ? summaries[0].releaseLifecycleState ?? null : null;
-          if (observed?.track === item.track && matching.length === 1 && matching[0].status === 'completed' && !Object.hasOwn(matching[0], 'userFraction') && summaries.length === 1 && item.lifecycle === 'RELEASE_LIFECYCLE_STATE_PUBLISHED') item.availability = 'confirmed_published';
+          Object.assign(item, publicationEvidence(item.track, code, observed, lifecycle));
         }
       } finally {
         try { await call('DELETE', `${api}/${pkg}/edits/${verifyEdit}`, { signal: AbortSignal.timeout(60_000) }); } catch { /* read-only edit expires */ }
@@ -194,7 +238,7 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
     log(`PLAY_COMMITTED ${pkg} track=${track} status=${released} versionCode=${code}`);
     return { edit, versionCode: code, track, status: released, bundle: { sha256: digest.sha256, sha1: digest.sha1, bytes: digest.bytes, play_sha256: playSha256, play_sha1: playSha1 || null } };
   } catch (error) {
-    if (progress) error.play = progress;
+    if (progress) error.play = error.play ? { ...error.play, transaction: progress } : progress;
     try { await call('DELETE', `${api}/${pkg}/edits/${edit}`); log(`PLAY_EDIT_DELETED ${edit}`); } catch { /* the edit expires on its own */ }
     throw error;
   }

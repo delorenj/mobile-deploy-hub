@@ -23,7 +23,7 @@ import { loadDevices } from '../lib/devices.mjs';
 import { launchSmoke } from '../lib/launch-smoke.mjs';
 import { hook, run } from '../lib/exec.mjs';
 import { reconcileRelease } from '../lib/github-release.mjs';
-import { recoverPlay, stageRecoveredPlay, retainedReleaseAssets } from '../lib/play-recovery.mjs';
+import { recoverPlay, recoverPlayIntent, stageRecoveredPlay, retainedReleaseAssets } from '../lib/play-recovery.mjs';
 import { recoverRelease } from '../lib/release-recovery.mjs';
 import { exportGodot } from '../lib/godot.mjs';
 import { apkName, busyReason } from '../lib/latest.mjs';
@@ -31,13 +31,14 @@ import { holdsOf, releaseReservation, withLock } from '../lib/lock.mjs';
 import { editionApkName, editionLane, isPublicEdition } from '../lib/editions.mjs';
 import { editionsOf, loadManifest } from '../lib/manifest.mjs';
 import { editionPinOf, loadPolicy, playTracksOf, requiredPlayTracksOf, tagOf } from '../lib/policy.mjs';
-import { bundleFileName, digestOf, playHookEnv, uploadBundle, withPlayEdit } from '../lib/play.mjs';
+import { bundleFileName, digestOf, playHookEnv, reconcileRequired, uploadBundle, withPlayEdit } from '../lib/play.mjs';
 import { clearPlayOrder, markPlayUploaded, notePlayOrder, playOrderDeadline, playUploaded, waitForLowerCodes } from '../lib/play-order.mjs';
 import { playTargetOf } from '../lib/policy.mjs';
 import { dropApk, s26OnLan } from '../lib/quickdrop.mjs';
 import { buildReceipt, setOutputs, sha256File, writeReceipt } from '../lib/receipt.mjs';
 import { notesKey, notesText, plannedNotes, assertNotesRevision } from '../lib/release-notes.mjs';
 import { jobWriter, readObject } from '../lib/s3.mjs';
+import { retain as retainRunEvidence } from '../lib/run-evidence.mjs';
 import { latestKey, parseLatest } from '../lib/latest.mjs';
 import { dedicatedPhones } from '../lib/qa-phones.mjs';
 import { assertNoUnknownSmoke } from '../../catchup/catchup.mjs';
@@ -72,7 +73,8 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
   applyBump(config, env);
   const hooks = hookEnvironment(config, env, { HUB_TEAM: devices.apple.team });
   const target = config.play ? playTargetOf(policy.apps[env.GITHUB_REPOSITORY ?? ''], spec.package) : null;
-  const playRecovery = target ? await recoverPlay({ config, env, manifest, target }) : null;
+  const required = requiredPlayTracksOf(app);
+  const playRecovery = target ? (required && Number(env.GITHUB_RUN_ATTEMPT || 1) > 1 ? await recoverPlayIntent({ config, env, manifest, target, tracks: required }) : await recoverPlay({ config, env, manifest, target })) : null;
   const releaseRecovery = !playRecovery && !config.dryRun && policy.delivery.release && Number(env.GITHUB_RUN_ATTEMPT || 1) > 1 ? await recoverRelease({ config: { ...config, releaseTag: tagOf(app, config.version) }, env, manifest, policy, staging: recoveryStaging(config, manifest, env, home, app) }) : null;
   const recovered = playRecovery ?? releaseRecovery;
   if (config.play && releaseRecovery) throw new Error('HUB_RELEASE_RECOVERY_REFUSED Play commit evidence is missing');
@@ -119,7 +121,7 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
     const stagedAab = join(out, basename(spec.bundle_artifact));
     if (recovered) {
       await stageRecoveredPlay(recovered, out, spec.bundle_artifact);
-      log(`HUB_PLAY_RECOVERY_STAGED ${recovered.receipt.play.bundle.name}: prior committed bytes retained, no bundle rebuild`);
+      log(`HUB_PLAY_RECOVERY_STAGED ${recovered.receipt?.play?.bundle?.name ?? recovered.intent?.bundle?.name}: retained bytes, no bundle rebuild`);
     } else {
       hook('android.bundle', spec.bundle, { cwd: config.cwd, env: playHookEnv(hooks, target, spec.bundle_signing) });
       const aab = join(config.cwd, spec.bundle_artifact);
@@ -394,6 +396,19 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     // Edits, bundle upload and track all name the store package; the policy, never the manifest, says which it is.
     const target = playTargetOf(policy.apps[env.GITHUB_REPOSITORY ?? ''], spec.package);
     const aab = join(config.out, 'android', basename(spec.bundle_artifact));
+    const requiredTracks = requiredPlayTracksOf(app);
+    if (requiredTracks && Number(env.GITHUB_RUN_ATTEMPT || 1) > 1) {
+      const prior = await recoverPlayIntent({ config, env, manifest, target, tracks: requiredTracks });
+      if (await sha256File(aab) !== prior.digest.sha256) throw new Error('HUB_PLAY_RECOVERY_REFUSED staged bundle differs from retained intent');
+      const tracks = await withPlayEdit(target.package, () => reconcileRequired({ pkg: target.package, tracks: requiredTracks, code: Number(config.androidCode), sha256: prior.digest.sha256, token: env.PLAY_TOKEN, fetchImpl }), { env, log });
+      const name = prior.intent.bundle.name;
+      await copyFile(prior.file, join(config.out, 'android', name));
+      await writeFile(join(config.out, 'android', `${name}.sha256`), `${prior.digest.sha256}  ${name}\n`);
+      await setOutputs({ play_bundle: name, play_recovered: 'true' }, env);
+      const result = { state: 'reconciled', uploaded: false, package: target.package, track: config.track, versionCode: Number(config.androidCode), tracks, availability: 'confirmed_published', bundle: prior.intent.bundle, prior_attempt: prior.attempt };
+      await writeReceipt(join(config.out, 'android'), buildReceipt({ lane: 'android-play', config, env, version: config.version, androidCode: config.androidCode, play: result, artifacts: [{ name, sha256: prior.digest.sha256 }], notes: ['Required tracks reconciled from fresh Play reads; no second upload.'] }), env);
+      return result;
+    }
     const recovered = await recoverPlay({ config, env, manifest, target });
     if (recovered) {
       if (await sha256File(aab) !== recovered.digest.sha256) throw new Error('HUB_PLAY_RECOVERY_REFUSED staged bundle differs from retained committed bytes');
@@ -425,6 +440,16 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     if (!stagedSha) throw new Error(`HUB_PLAY_BUNDLE_REFUSED missing-stage: the android lane's receipt under ${join(config.out, 'android')} names no staged bundle sha256 for ${basename(spec.bundle_artifact)}; refusing to upload bytes nobody staged and checked`);
     const here = await sha256File(aab);
     if (here !== stagedSha) throw new Error(`HUB_PLAY_BUNDLE_REFUSED changed: the android lane staged sha256=${stagedSha} for ${basename(spec.bundle_artifact)} but this step reads sha256=${here}; the bundle changed between jobs`);
+    if (requiredTracks) {
+      const name = bundleFileName(manifest.project.slug, config.version, config.androidCode);
+      const bytes = await readFile(aab);
+      const digest = digestOf(bytes);
+      await copyFile(aab, join(config.out, 'android', name));
+      await writeFile(join(config.out, 'android', `${name}.sha256`), `${digest.sha256}  ${name}\n`);
+      await writeFile(join(config.out, 'android', 'play-intent.json'), JSON.stringify({ schema: 1, state: 'prepared_unknown', repo: env.GITHUB_REPOSITORY, run_id: env.GITHUB_RUN_ID, run_attempt: env.GITHUB_RUN_ATTEMPT, dispatch_sha: env.GITHUB_SHA, build_sha: config.buildSha, version: config.version, versionCode: String(config.androidCode), package: target.package, tracks: requiredTracks, bundle: { name, bytes: digest.bytes, sha256: digest.sha256 } }, null, 2) + '\n');
+      retainRunEvidence({ env, kind: 'play-intent', from: join(config.out, 'android') });
+      await setOutputs({ play_bundle: name }, env);
+    }
     // MOBI-79: a lower code of this app that another run planned earlier goes to Play first (bounded; lib/play-order.mjs). The
     // wait holds no lock, and this run's own note is cleared however the upload ends, so a later run never waits on it.
     let uploaded;
@@ -435,10 +460,11 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
       uploaded = await withPlayEdit(target.package, () => uploadBundle({
         pkg: target.package,
         track: config.track,
-        requiredTracks: requiredPlayTracksOf(policy.apps[env.GITHUB_REPOSITORY ?? '']),
+        requiredTracks,
         aab,
         token: env.PLAY_TOKEN,
         expectedCode: config.androidCode ? Number(config.androidCode) : undefined,
+        expectedSha256: requiredTracks ? stagedSha : undefined,
         status: config.playStatusExplicit ? config.playStatus : undefined,
         fetchImpl,
         log,
