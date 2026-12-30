@@ -10,7 +10,7 @@ const source = readFileSync(policyFile, 'utf8');
 test('Play track policy defaults to internal and validates explicit per-app allowlists strictly', () => {
   const base = JSON.parse(source);
   for (const [repo, app] of Object.entries(base.apps)) {
-    if (app.android) assert.deepEqual(app.android.play_tracks, ['internal'], repo);
+    if (app.android) assert.deepEqual(app.android.play_tracks, repo === 'delorenj/green-in-between' ? ['internal', 'alpha'] : ['internal'], repo);
   }
   const repo = 'delorenj/tower-of-lost-things';
   const copy = structuredClone(base);

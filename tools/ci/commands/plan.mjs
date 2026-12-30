@@ -29,7 +29,7 @@ import { jobWriter, readObject } from '../lib/s3.mjs';
 import { parseVersionInfo } from '../lib/version.mjs';
 import { checkCaller, refusal } from '../lib/caller.mjs';
 import { androidLockOf, devicesForApp, findAndroid, targetAdb, targetLabel, targetMarker } from '../lib/android-target.mjs';
-import { defaultGroups, groupsLabel, iosVersionOf, playTargetOf, tagOnlyOf, tagPrefixOf, testflightPolicyOf } from '../lib/policy.mjs';
+import { defaultGroups, groupsLabel, iosVersionOf, playTargetOf, requiredPlayTracksOf, tagOnlyOf, tagPrefixOf, testflightPolicyOf } from '../lib/policy.mjs';
 import { probeAccess, withPlayEdit } from '../lib/play.mjs';
 import { notePlayOrder } from '../lib/play-order.mjs';
 import { checkDisk, checkSecrets, firstLine, guarded, isoNow, peekS26, policyBanner, reachIpad, readMacLink, refuse, releaseFor, releaseMacIos, reserveFor, runOf, short, testflightHookEnv } from './common.mjs';
@@ -227,6 +227,7 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
     if (config.play) {
       // No account-level and production-track-specific evidence source has been established.
       if (config.track === 'production') throw refuse('play-eligibility', 'HUB_PLAY_PRODUCTION_UNKNOWN production permission and eligibility are unverified; no Play edit or version was spent');
+      if (requiredPlayTracksOf(app) && config.playStatusExplicit && config.playStatus !== 'completed') throw refuse('play-status', 'required Play tracks require completed status; nothing was spent');
       if (!scope.android) throw refuse('play', '--play needs the Android lane (platform both or android)');
       if (!manifest.android.bundle) throw refuse('play', `--play needs an android.bundle hook and ${manifest.android.package} declares none; Play stays blocked on the Play launch spec`);
       // A dry run needs them too: it mints the Play token for the access probe below (read-only; it never writes to Play).

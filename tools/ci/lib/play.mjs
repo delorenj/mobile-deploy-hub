@@ -80,11 +80,13 @@ export function bundleFileName(slug, version, code) {
   return `${slug}-${version}-${code}.aab`;
 }
 
-export async function uploadBundle({ pkg, track = 'internal', aab, token, expectedCode, status, fetchImpl = fetch, log = console.log }) {
+export async function uploadBundle({ pkg, track = 'internal', requiredTracks = null, aab, token, expectedCode, status, fetchImpl = fetch, log = console.log }) {
   if (!token) throw new Error('PLAY_TOKEN is empty; the keyless auth step did not run or failed');
   if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(pkg)) throw new Error(`"${pkg}" is not a package name`);
   const defaulted = status === undefined || status === '';
+  if (requiredTracks && (!Array.isArray(requiredTracks) || requiredTracks.length !== 2 || new Set(requiredTracks).size !== 2 || requiredTracks.some(t => !['internal', 'alpha'].includes(t)) || (!defaulted && status !== 'completed') || !Number.isSafeInteger(expectedCode) || expectedCode <= 0)) throw new Error('HUB_PLAY_REQUIRED_REFUSED required tracks need internal and alpha, completed status and planned code');
   let released = defaulted ? defaultPlayStatus(track) : status;
+  const progress = requiredTracks ? { state: 'not_submitted', package: pkg, versionCode: expectedCode, tracks: requiredTracks.map(name => ({ track: name, versionCode: expectedCode, submitted: false, availability: 'unknown' })) } : null;
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
   const call = async (method, url, { body, contentType, signal } = {}) => {
     const response = await fetchImpl(url, { method, headers: contentType ? { ...headers, 'Content-Type': contentType } : headers, body, signal });
@@ -101,6 +103,7 @@ export async function uploadBundle({ pkg, track = 'internal', aab, token, expect
     const max = highestVersionCode(bundles, await call('GET', `${api}/${pkg}/edits/${edit}/apks`));
     if (expectedCode !== undefined && expectedCode <= max) {
       const blocked = codeBlocked({ pkg, track, planned: expectedCode, max, bundles: bundles?.bundles ?? [], digest });
+      if (requiredTracks) throw blocked;
       // The package-wide maximum is not evidence of this track. Accept only a known active
       // release whose higher code is also present in the bundle listing; draft, halted and
       // partial rollouts are not proof of complete delivery. A failed or malformed read preserves the refusal.
@@ -146,6 +149,37 @@ export async function uploadBundle({ pkg, track = 'internal', aab, token, expect
     }
     log(`HUB_PLAY_BUNDLE_VERIFIED ${pkg} versionCode=${code} sha256=${digest.sha256} play_sha256=${playSha256} bytes=${digest.bytes}`);
     log(`PLAY_UPLOADED versionCode=${code}`);
+    if (requiredTracks) {
+      progress.state = 'uploaded';
+      progress.bundle = { sha256: digest.sha256, sha1: digest.sha1, bytes: digest.bytes, play_sha256: playSha256 };
+      for (const item of progress.tracks) {
+        await call('PUT', `${api}/${pkg}/edits/${edit}/tracks/${item.track}`, { body: JSON.stringify({ track: item.track, releases: [{ versionCodes: [String(code)], status: 'completed' }] }) });
+        item.submitted = true;
+        item.requested_status = 'completed';
+      }
+      progress.state = 'commit_unknown';
+      await call('POST', `${api}/${pkg}/edits/${edit}:commit`);
+      progress.state = 'committed_unverified';
+      const verifyEdit = (await call('POST', `${api}/${pkg}/edits`, { body: '{}', signal: AbortSignal.timeout(60_000) })).id;
+      if (typeof verifyEdit !== 'string' || !verifyEdit) throw new Error('HUB_PLAY_PUBLICATION_UNKNOWN missing readback edit');
+      try {
+        for (const item of progress.tracks) {
+          const observed = await call('GET', `${api}/${pkg}/edits/${verifyEdit}/tracks/${item.track}`, { signal: AbortSignal.timeout(60_000) });
+          const lifecycle = await call('GET', `${api}/${pkg}/tracks/${item.track}/releases`, { signal: AbortSignal.timeout(60_000) });
+          const releases = Array.isArray(observed?.releases) ? observed.releases : [];
+          const matching = releases.filter(r => Array.isArray(r?.versionCodes) && r.versionCodes.includes(String(code)));
+          const summaries = Array.isArray(lifecycle?.releases) ? lifecycle.releases.filter(r => r?.track === item.track && Array.isArray(r.activeArtifacts) && r.activeArtifacts.some(a => Number(a?.versionCode) === code)) : [];
+          item.observed_status = matching.length === 1 ? matching[0].status ?? null : null;
+          item.lifecycle = summaries.length === 1 ? summaries[0].releaseLifecycleState ?? null : null;
+          if (observed?.track === item.track && matching.length === 1 && matching[0].status === 'completed' && !Object.hasOwn(matching[0], 'userFraction') && summaries.length === 1 && item.lifecycle === 'RELEASE_LIFECYCLE_STATE_PUBLISHED') item.availability = 'confirmed_published';
+        }
+      } finally {
+        try { await call('DELETE', `${api}/${pkg}/edits/${verifyEdit}`, { signal: AbortSignal.timeout(60_000) }); } catch { /* read-only edit expires */ }
+      }
+      if (progress.tracks.some(item => item.availability !== 'confirmed_published')) throw new Error('HUB_PLAY_PUBLICATION_UNKNOWN required track publication not confirmed');
+      progress.state = 'confirmed_published';
+      return { edit, versionCode: code, track, status: 'completed', tracks: progress.tracks, bundle: { ...progress.bundle, play_sha1: playSha1 || null } };
+    }
     const assign = state => call('PUT', `${api}/${pkg}/edits/${edit}/tracks/${track}`, { body: JSON.stringify({ track, releases: [{ versionCodes: [String(code)], status: state }] }) });
     try {
       await assign(released);
@@ -160,6 +194,7 @@ export async function uploadBundle({ pkg, track = 'internal', aab, token, expect
     log(`PLAY_COMMITTED ${pkg} track=${track} status=${released} versionCode=${code}`);
     return { edit, versionCode: code, track, status: released, bundle: { sha256: digest.sha256, sha1: digest.sha1, bytes: digest.bytes, play_sha256: playSha256, play_sha1: playSha1 || null } };
   } catch (error) {
+    if (progress) error.play = progress;
     try { await call('DELETE', `${api}/${pkg}/edits/${edit}`); log(`PLAY_EDIT_DELETED ${edit}`); } catch { /* the edit expires on its own */ }
     throw error;
   }

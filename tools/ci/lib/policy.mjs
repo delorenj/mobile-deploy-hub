@@ -147,6 +147,7 @@ function androidStore(where, android) {
 // Play track policy defaults to internal for an app without an explicit allowlist.
 export const defaultPlayTracks = Object.freeze(['internal']);
 export const playTracksOf = app => app?.android?.play_tracks ?? defaultPlayTracks;
+export const requiredPlayTracksOf = app => app?.android?.play_required_tracks ?? null;
 
 // Where the Play upload goes and what its bundle is held to: the policy's store package and upload certificate, else the
 // device package (nothing pinned about the signer). `app` may be null for a repository the policy does not list (a local
@@ -206,10 +207,14 @@ export function parsePolicy(source) {
     if (slugs.has(app.slug)) fail(`apps: slug ${app.slug} is used twice`);
     slugs.add(app.slug);
     if (app.lanes.includes('android')) {
-      exact(`apps.${repo}.android`, app.android, ['package', 'signer_sha256'], ['editions', 'public', 'store_package', 'store_upload_sha256', 'target', 'play_tracks']);
+      exact(`apps.${repo}.android`, app.android, ['package', 'signer_sha256'], ['editions', 'public', 'store_package', 'store_upload_sha256', 'target', 'play_tracks', 'play_required_tracks']);
       if ('play_tracks' in app.android) {
         const tracks = app.android.play_tracks;
         if (!Array.isArray(tracks) || tracks.length === 0 || tracks.some(track => typeof track !== 'string' || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(track)) || new Set(tracks).size !== tracks.length) fail(`apps.${repo}.android.play_tracks must list unique Play track names (letters, digits, underscore or hyphen)`);
+      }
+      if ('play_required_tracks' in app.android) {
+        const tracks = app.android.play_required_tracks;
+        if (!Array.isArray(tracks) || tracks.length < 2 || tracks.length > 2 || tracks.some(track => !['internal', 'alpha'].includes(track)) || new Set(tracks).size !== tracks.length || tracks.some(track => !playTracksOf(app).includes(track))) fail(`apps.${repo}.android.play_required_tracks must list internal and alpha once, both allowed`);
       }
       if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(app.android.package ?? '')) fail(`apps.${repo}.android.package must be an Android package name`);
       if (!/^[0-9a-f]{64}$/.test(app.android.signer_sha256 ?? '')) fail(`apps.${repo}.android.signer_sha256 must be the lowercase sha256 of the signing certificate`);

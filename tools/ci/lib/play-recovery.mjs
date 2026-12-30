@@ -3,6 +3,7 @@ import { readdir, readFile, copyFile } from 'node:fs/promises';
 import { join, basename, relative, isAbsolute } from 'node:path';
 import { sha256File } from './receipt.mjs';
 import { digestOf, bundleFileName } from './play.mjs';
+import { loadPolicy, requiredPlayTracksOf } from './policy.mjs';
 
 const canonicalId = value => {
   if (typeof value === 'string') return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) ? value : null;
@@ -15,6 +16,8 @@ export async function recoverPlay({ config, env, manifest, target }) {
   const runId = canonicalId(env.GITHUB_RUN_ID), currentAttempt = canonicalId(env.GITHUB_RUN_ATTEMPT), code = canonicalId(config.androidCode);
   if (!runId || !currentAttempt || !code) throw new Error('HUB_PLAY_RECOVERY_REFUSED invalid run identity or code');
   if (Number(currentAttempt) < 2) return null;
+  const required = requiredPlayTracksOf(loadPolicy().policy.apps[env.GITHUB_REPOSITORY]);
+  if (required) throw new Error('HUB_PLAY_RECOVERY_REFUSED required track publication must be freshly reconciled; prior receipt alone cannot prove current availability');
   const root = join(config.out, `recovery-${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}`);
   const entries = await readdir(root, { withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
   const names = entries.filter(entry => entry.isDirectory()).map(entry => entry.name);

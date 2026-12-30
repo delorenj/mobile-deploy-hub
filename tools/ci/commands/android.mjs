@@ -30,7 +30,7 @@ import { apkName, busyReason } from '../lib/latest.mjs';
 import { holdsOf, releaseReservation, withLock } from '../lib/lock.mjs';
 import { editionApkName, editionLane, isPublicEdition } from '../lib/editions.mjs';
 import { editionsOf, loadManifest } from '../lib/manifest.mjs';
-import { editionPinOf, loadPolicy, tagOf } from '../lib/policy.mjs';
+import { editionPinOf, loadPolicy, playTracksOf, requiredPlayTracksOf, tagOf } from '../lib/policy.mjs';
 import { bundleFileName, digestOf, playHookEnv, uploadBundle, withPlayEdit } from '../lib/play.mjs';
 import { clearPlayOrder, markPlayUploaded, notePlayOrder, playOrderDeadline, playUploaded, waitForLowerCodes } from '../lib/play-order.mjs';
 import { playTargetOf } from '../lib/policy.mjs';
@@ -387,6 +387,8 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     const { policy } = policyBanner(log, policyFile);
     const manifest = await loadManifest(config.cwd, config.manifest);
     if (!config.play) throw new Error('the play command needs --play true');
+    const app = policy.apps[env.GITHUB_REPOSITORY ?? ''];
+    if (app && !playTracksOf(app).includes(config.track)) throw new Error('HUB_PLAY_TRACK_REFUSED track is not permitted by policy');
     const spec = manifest.android;
     if (!spec?.bundle_artifact) throw new Error('the manifest declares no android.bundle_artifact');
     // Edits, bundle upload and track all name the store package; the policy, never the manifest, says which it is.
@@ -433,6 +435,7 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
       uploaded = await withPlayEdit(target.package, () => uploadBundle({
         pkg: target.package,
         track: config.track,
+        requiredTracks: requiredPlayTracksOf(policy.apps[env.GITHUB_REPOSITORY ?? '']),
         aab,
         token: env.PLAY_TOKEN,
         expectedCode: config.androidCode ? Number(config.androidCode) : undefined,
@@ -472,7 +475,7 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     await setOutputs({ play_bundle: name }, env);
     await writeReceipt(join(config.out, 'android'), buildReceipt({
       lane: 'android-play', config, env, version: config.version, androidCode: config.androidCode,
-      play: { package: target.package, track: uploaded.track, status: uploaded.status, versionCode: uploaded.versionCode, edit: uploaded.edit, order: { waited_ms: ordered.waited_ms, timed_out: ordered.timed_out, ahead: ordered.ahead.map(note => note.code) }, bundle: { name, bytes: digest.bytes, sha256: digest.sha256, sha1: uploaded.bundle.sha1, play_sha256: uploaded.bundle.play_sha256, play_sha1: uploaded.bundle.play_sha1 }, retained },
+      play: { package: target.package, track: uploaded.track, status: uploaded.status, ...(uploaded.tracks ? { tracks: uploaded.tracks, availability: 'confirmed_published' } : { availability: 'unverified' }), versionCode: uploaded.versionCode, edit: uploaded.edit, order: { waited_ms: ordered.waited_ms, timed_out: ordered.timed_out, ahead: ordered.ahead.map(note => note.code) }, bundle: { name, bytes: digest.bytes, sha256: digest.sha256, sha1: uploaded.bundle.sha1, play_sha256: uploaded.bundle.play_sha256, play_sha1: uploaded.bundle.play_sha1 }, retained },
       artifacts: [{ name, sha256: digest.sha256 }],
       notes: [`Play ${target.package} ${config.track}: uploaded versionCode ${uploaded.versionCode} as ${uploaded.status}; the exact AAB (${digest.bytes} bytes) is retained as ${name} (sha256 matched Play's at upload)`],
     }), env);
