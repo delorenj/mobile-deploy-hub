@@ -148,24 +148,23 @@ async function uploadScreenshot(client, setId, { name, bytes, md5: sum }) {
   throw new Error(`${name} did not finish processing in time`);
 }
 
-// A screenshot uploaded with the Admin key can only be deleted with it (the App Manager key gets a 403), so a refused
-// delete is retried once through the Admin client.
+// The App Manager key gets a 403 on a version's first screenshot set (GIB, 2026-12-30) and on deleting a screenshot the
+// Admin key uploaded, so a refused call is retried once through the Admin client. A set the Admin key made is filled with it.
 export async function applyScreenshots(client, localizationId, local, remote, types, log = console.log, adminFor = null) {
+  const refused = (c, error) => adminFor && c.which !== 'admin' && /\b403\b/.test(String(error.message));
+  const orAdmin = async (c, send) => { try { return [await send(c), c]; } catch (error) { if (!refused(c, error)) throw error; return [await send(adminFor()), adminFor()]; } };
   for (const { type } of types) {
     let set = remote[type];
+    let via = client;
     if (!set) {
-      const made = (await client.post('/v1/appScreenshotSets', { data: { type: 'appScreenshotSets', attributes: { screenshotDisplayType: type }, relationships: { appStoreVersionLocalization: { data: { type: 'appStoreVersionLocalizations', id: localizationId } } } } })).data;
-      set = { id: made.id, shots: [] };
+      const [made, by] = await orAdmin(client, c => c.post('/v1/appScreenshotSets', { data: { type: 'appScreenshotSets', attributes: { screenshotDisplayType: type }, relationships: { appStoreVersionLocalization: { data: { type: 'appStoreVersionLocalizations', id: localizationId } } } } }));
+      via = by;
+      set = { id: made.data.id, shots: [] };
     }
-    for (const shot of set.shots) {
-      try { await client.delete(`/v1/appScreenshots/${shot.id}`); } catch (error) {
-        if (!adminFor || client.which === 'admin' || !/\b403\b/.test(String(error.message))) throw error;
-        await adminFor().delete(`/v1/appScreenshots/${shot.id}`);
-      }
-    }
+    for (const shot of set.shots) await orAdmin(via, c => c.delete(`/v1/appScreenshots/${shot.id}`));
     const ids = [];
-    for (const file of local[type]) { ids.push(await uploadScreenshot(client, set.id, file)); log(`  uploaded ${type}/${file.name}`); }
-    await client.patch(`/v1/appScreenshotSets/${set.id}/relationships/appScreenshots`, { data: ids.map(id => ({ type: 'appScreenshots', id })) });
+    for (const file of local[type]) { const [id, by] = await orAdmin(via, c => uploadScreenshot(c, set.id, file)); via = by; ids.push(id); log(`  uploaded ${type}/${file.name}`); }
+    await orAdmin(via, c => c.patch(`/v1/appScreenshotSets/${set.id}/relationships/appScreenshots`, { data: ids.map(id => ({ type: 'appScreenshots', id })) }));
   }
 }
 

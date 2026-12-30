@@ -287,6 +287,32 @@ test('push --only screenshots replaces the sets and never writes a text field', 
   await assert.rejects(push({ dir, repo, only: 'nope', client, read, log: () => {} }), /--only takes/);
 });
 
+test('a first screenshot set the App Manager key may not make is made and filled with the Admin key', async () => {
+  const { db, client } = fakeAsc();
+  const dir = appDir({ shots: true });
+  const tried = [];
+  const manager = { ...client, which: 'manager', post: async path => { tried.push(path); throw new Error(`ASC POST ${path} -> 403 (FORBIDDEN_ERROR)`); } };
+  const admin = { ...client, which: 'admin' };
+  const result = await push({ dir, repo, apply: true, only: 'screenshots', client: manager, adminClient: admin, read, log: () => {} });
+  assert.equal(result.clean, true);
+  assert.deepEqual(tried, ['/v1/appScreenshotSets'], 'the uploads follow the key that made the set');
+  assert.equal(Object.values(db.sets)[0].shots.length, 2);
+  const broken = { ...client, which: 'manager', post: async path => { throw new Error(`ASC POST ${path} -> 500`); } };
+  const { client: fresh } = fakeAsc();
+  await assert.rejects(push({ dir: appDir({ shots: true }), repo, apply: true, only: 'screenshots', client: { ...fresh, ...{ which: 'manager', post: broken.post } }, adminClient: admin, read, log: () => {} }), /500/);
+});
+
+test('an app outside the Kids category answers kidsAgeBand with null, and a pull keeps that answer', () => {
+  const file = base();
+  file.ageRating.kidsAgeBand = null;
+  assert.equal(desiredState(parseListing(file)).ageRating.kidsAgeBand, null);
+  file.ageRating.gambling = null;
+  assert.throws(() => parseListing(file), /ageRating.gambling must be one of/);
+  const pulled = snapshotToListing({ ageRating: { ...allNo, kidsAgeBand: null } }, { locale: 'en-US' });
+  assert.equal(pulled.ageRating.kidsAgeBand, null);
+  parseListing(pulled);
+});
+
 test('a screenshot delete the App Manager key may not make is retried once with the Admin key', async () => {
   const { db, client } = fakeAsc();
   const dir = appDir({ shots: true });
