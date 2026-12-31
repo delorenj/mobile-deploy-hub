@@ -23,7 +23,7 @@ import { loadDevices } from '../lib/devices.mjs';
 import { launchSmoke } from '../lib/launch-smoke.mjs';
 import { hook, run } from '../lib/exec.mjs';
 import { reconcileRelease } from '../lib/github-release.mjs';
-import { recoverPlay, recoverPlayIntent, stageRecoveredPlay, retainedReleaseAssets } from '../lib/play-recovery.mjs';
+import { priorPlay, recoverPlay, stageRecoveredPlay, retainedReleaseAssets } from '../lib/play-recovery.mjs';
 import { recoverRelease } from '../lib/release-recovery.mjs';
 import { exportGodot } from '../lib/godot.mjs';
 import { apkName, busyReason } from '../lib/latest.mjs';
@@ -73,8 +73,8 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
   applyBump(config, env);
   const hooks = hookEnvironment(config, env, { HUB_TEAM: devices.apple.team });
   const target = config.play ? playTargetOf(policy.apps[env.GITHUB_REPOSITORY ?? ''], spec.package) : null;
-  const required = requiredPlayTracksOf(app);
-  const playRecovery = target ? (required && Number(env.GITHUB_RUN_ATTEMPT || 1) > 1 ? await recoverPlayIntent({ config, env, manifest, target, tracks: required }) : await recoverPlay({ config, env, manifest, target })) : null;
+  const prior = target ? await priorPlay({ config, env, manifest, target, tracks: requiredPlayTracksOf(app) }) : null;
+  const playRecovery = prior?.committed ?? prior?.intent ?? null;
   const releaseRecovery = !playRecovery && !config.dryRun && policy.delivery.release && Number(env.GITHUB_RUN_ATTEMPT || 1) > 1 ? await recoverRelease({ config: { ...config, releaseTag: tagOf(app, config.version) }, env, manifest, policy, staging: recoveryStaging(config, manifest, env, home, app) }) : null;
   const recovered = playRecovery ?? releaseRecovery;
   if (config.play && releaseRecovery) throw new Error('HUB_RELEASE_RECOVERY_REFUSED Play commit evidence is missing');
@@ -378,12 +378,49 @@ export function rearmPlayOrder({ config, manifest, policy, env = process.env, lo
   }
 }
 
+// The publication wait ends this long before GitHub kills the job: enough to retain the evidence, publish the Release (its own
+// reserve is 4 minutes, lib/github-release.mjs) or, when Google has not published, to write the failure receipt. A wait or a
+// Release cut short is finished by `gh run rerun --failed`, which uploads nothing again.
+export const PLAY_PUBLICATION_RESERVE_MS = 7 * 60_000;
+export const publicationDeadline = (env, start) => playOrderDeadline({ env, reserveMs: PLAY_PUBLICATION_RESERVE_MS, ...(start ? { start } : {}) });
+
+// Where the retained bundle ends up: the app's private Release, or big-chungus when the policy runs no release lane.
+function bundleCustody(name) {
+  const hasRelease = Boolean(loadPolicy().policy.delivery?.release);
+  const store = { artifact: 'play-bundle', store: 'big-chungus', retention_days: 14 };
+  const file = { name, sha256_file: `${name}.sha256` };
+  return { hasRelease, retained: hasRelease ? { via: 'release', ...file, fallback: store } : { via: 'big-chungus', ...store, reason: 'the policy runs no release lane for this app', ...file } };
+}
+
+// MOBI-131: an earlier attempt committed this exact bundle and Play now shows it published on every required track. Its
+// receipt says so without claiming an upload or an edit of its own, and carries the intent that proves whose bytes they are.
+async function keepReconciled({ config, env, log, target, prior, reconciliation }) {
+  const out = join(config.out, 'android'), { name } = prior.intent.bundle;
+  await copyFile(prior.file, join(out, name));
+  await writeFile(join(out, `${name}.sha256`), `${prior.digest.sha256}  ${name}\n`);
+  const intentBytes = await readFile(join(prior.directory, 'play-intent.json'));
+  await writeFile(join(out, 'play-intent.json'), intentBytes);
+  markPlayUploaded({ pkg: target.package, code: config.androidCode, env });
+  clearPlayOrder({ pkg: target.package, env, log });
+  await setOutputs({ play_bundle: name }, env);
+  const play = { state: 'reconciled', uploaded: false, package: target.package, track: config.track, versionCode: Number(config.androidCode), tracks: reconciliation.tracks, availability: 'confirmed_published', bundle: { ...prior.intent.bundle, play_sha256: reconciliation.play_sha256 }, prior_attempt: prior.attempt, intent_sha256: digestOf(intentBytes).sha256, retained: bundleCustody(name).retained };
+  await writeReceipt(out, buildReceipt({
+    lane: 'android-play', config, env, version: config.version, androidCode: config.androidCode, play,
+    artifacts: [{ name, sha256: prior.digest.sha256 }],
+    notes: ['Required tracks reconciled from fresh Play reads; no second upload.'],
+  }), env);
+  log(`HUB_PLAY_RECONCILED ${target.package} versionCode=${config.androidCode} tracks=${reconciliation.tracks.map(item => item.track).join(',')}: attempt ${prior.attempt} committed it and Play shows it published; no upload`);
+  return play;
+}
+
 // The Play upload and the Release run as later steps of the android job. Each writes its own receipt (lane android-play,
 // android-release), so a failure there is reported at stage deliver while the android lane's receipt keeps the S26's
-// real delivery (installed or pending).
+// real delivery (installed or pending). A failure receipt names the version too: Release-only recovery authenticates every
+// receipt of the android job against the run's version, so one without it blocked the recovery it was evidence for.
 export async function play(config, { env = process.env, fetchImpl, policyFile, log = console.log, order = {}, publication = {} } = {}) {
   return guarded('android-play', join(config.out, 'android'), config, env, async track => {
     track.stage = 'deliver';
+    track.receipt = { version: config.version, androidCode: config.androidCode };
     if (config.dryRun) throw new Error('refusing to contact Play on a dry run');
     if (config.track === 'production') throw new Error('HUB_PLAY_PRODUCTION_UNKNOWN production permission and eligibility are unverified; no Play edit was made');
     const { policy } = policyBanner(log, policyFile);
@@ -397,31 +434,13 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     const target = playTargetOf(policy.apps[env.GITHUB_REPOSITORY ?? ''], spec.package);
     const aab = join(config.out, 'android', basename(spec.bundle_artifact));
     const requiredTracks = requiredPlayTracksOf(app);
-    if (requiredTracks && Number(env.GITHUB_RUN_ATTEMPT || 1) > 1) {
-      const prior = await recoverPlayIntent({ config, env, manifest, target, tracks: requiredTracks });
-      if (prior) {
-        if (await sha256File(aab) !== prior.digest.sha256) throw new Error('HUB_PLAY_RECOVERY_REFUSED staged bundle differs from retained intent');
-        const reconciliation = await withPlayEdit(target.package, () => reconcileRequired({ pkg: target.package, tracks: requiredTracks, code: Number(config.androidCode), sha256: prior.digest.sha256, token: env.PLAY_TOKEN, fetchImpl, publication: { deadline: playOrderDeadline({ env, reserveMs: 0 }), ...publication } }), { env, log });
-        if (reconciliation) {
-        const tracks = reconciliation.tracks;
-        const name = prior.intent.bundle.name;
-        await copyFile(prior.file, join(config.out, 'android', name));
-        await writeFile(join(config.out, 'android', `${name}.sha256`), `${prior.digest.sha256}  ${name}\n`);
-        const intentBytes = await readFile(join(prior.directory, 'play-intent.json'));
-        await writeFile(join(config.out, 'android', 'play-intent.json'), intentBytes);
-        const digestFile = `${name}.sha256`;
-        const hasRelease = Boolean(loadPolicy().policy.delivery?.release);
-        const retained = hasRelease
-          ? { via: 'release', name, sha256_file: digestFile, fallback: { artifact: 'play-bundle', store: 'big-chungus', retention_days: 14 } }
-          : { via: 'big-chungus', artifact: 'play-bundle', store: 'big-chungus', retention_days: 14, reason: 'the policy runs no release lane for this app', name, sha256_file: digestFile };
-        await setOutputs({ play_bundle: name }, env);
-        const result = { state: 'reconciled', uploaded: false, package: target.package, track: config.track, versionCode: Number(config.androidCode), tracks, availability: 'confirmed_published', bundle: { ...prior.intent.bundle, play_sha256: reconciliation.play_sha256 }, prior_attempt: prior.attempt, intent_sha256: digestOf(intentBytes).sha256, retained };
-        await writeReceipt(join(config.out, 'android'), buildReceipt({ lane: 'android-play', config, env, version: config.version, androidCode: config.androidCode, play: result, artifacts: [{ name, sha256: prior.digest.sha256 }], notes: ['Required tracks reconciled from fresh Play reads; no second upload.'] }), env);
-        return result;
-        }
-        }
+    const { committed: recovered, intent: prior } = await priorPlay({ config, env, manifest, target, tracks: requiredTracks });
+    if (prior) {
+      if (await sha256File(aab) !== prior.digest.sha256) throw new Error('HUB_PLAY_RECOVERY_REFUSED staged bundle differs from retained intent');
+      const reconciliation = await withPlayEdit(target.package, () => reconcileRequired({ pkg: target.package, tracks: requiredTracks, code: Number(config.androidCode), sha256: prior.digest.sha256, token: env.PLAY_TOKEN, fetchImpl, publication: { deadline: publicationDeadline(env), ...publication } }), { env, log });
+      if (reconciliation) return keepReconciled({ config, env, log, target, prior, reconciliation });
+      log(`HUB_PLAY_RETRY ${target.package} versionCode=${config.androidCode}: Play never took this run's bundle; uploading the retained bytes`);
     }
-    const recovered = requiredTracks ? null : await recoverPlay({ config, env, manifest, target });
     if (recovered) {
       if (await sha256File(aab) !== recovered.digest.sha256) throw new Error('HUB_PLAY_RECOVERY_REFUSED staged bundle differs from retained committed bytes');
       const name = recovered.receipt.play.bundle.name;
@@ -480,10 +499,14 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
         status: config.playStatusExplicit ? config.playStatus : undefined,
         fetchImpl,
         log,
-        publication: { deadline: playOrderDeadline({ env, reserveMs: 0 }), ...publication },
+        publication: { deadline: publicationDeadline(env), ...publication },
         beforeUpload: retainIntent,
       }), { env, log });
       if (uploaded.state !== 'superseded') markPlayUploaded({ pkg: target.package, code: uploaded.versionCode, env });
+    } catch (error) {
+      // Committed, only not published yet: a rerun has nothing left to upload, so later uploads must not wait for it.
+      if (error.play?.state === 'committed_unverified') markPlayUploaded({ pkg: target.package, code: config.androidCode, env });
+      throw error;
     } finally {
       clearPlayOrder({ pkg: target.package, env, log });
     }
@@ -507,10 +530,7 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     if (digest.sha256 !== uploaded.bundle.sha256) throw new Error(`retained copy of ${name} has sha256=${digest.sha256}, the upload had ${uploaded.bundle.sha256}`);
     const digestFile = `${name}.sha256`;
     await writeFile(join(config.out, 'android', digestFile), `${digest.sha256}  ${name}\n`);
-    const hasRelease = Boolean(loadPolicy().policy.delivery?.release);
-    const retained = hasRelease
-      ? { via: 'release', name, sha256_file: digestFile, fallback: { artifact: 'play-bundle', store: 'big-chungus', retention_days: 14 } }
-      : { via: 'big-chungus', artifact: 'play-bundle', store: 'big-chungus', retention_days: 14, reason: 'the policy runs no release lane for this app', name, sha256_file: digestFile };
+    const { retained, hasRelease } = bundleCustody(name);
     log(`HUB_PLAY_BUNDLE_RETAINED ${name} sha256=${digest.sha256} bytes=${digest.bytes}${hasRelease ? ' (for the private Release)' : ' (run artifact: the policy runs no release lane)'}`);
     await setOutputs({ play_bundle: name }, env);
     await writeReceipt(join(config.out, 'android'), buildReceipt({
@@ -542,6 +562,7 @@ export function releaseArguments({ tag, repo, sha, title, notes, assets, verifyT
 export function release(config, { env = process.env, home = homedir(), fetchImpl = fetch, s3Factory = null } = {}) {
   return guarded('android-release', join(config.out, 'android'), config, env, async track => {
     track.stage = 'deliver';
+    track.receipt = { version: config.version, androidCode: config.androidCode };
     const done = await releaseLane(config, { env, home, fetchImpl, s3Factory });
     const playBundle = done.play_bundle ? { ...done.play_bundle, tag: done.tag } : undefined;
     await writeReceipt(join(config.out, 'android'), buildReceipt({ lane: 'android-release', config, env, version: config.version, androidCode: config.androidCode, notes: [`${done.updated ? 'updated' : 'published'} the private Release ${done.tag}${playBundle ? `; the exact uploaded Play bundle ${playBundle.name} rides it` : ''}`], ...(playBundle ? { play_bundle: playBundle } : {}) }), env);

@@ -102,11 +102,15 @@ export function bundleFileName(slug, version, code) {
   return `${slug}-${version}-${code}.aab`;
 }
 
-// Empty or malformed responses are not proof that a version code is unspent.
-function requiredListings(bundles, apks) {
-  const valid = x => x && typeof x === 'object' && !Array.isArray(x) && (artifactCode(x.versionCode) || editCode(x.versionCode));
-  if (!Array.isArray(bundles?.bundles) || !Array.isArray(apks?.apks) || !bundles.bundles.every(valid) || !apks.apks.every(valid)) throw new Error('HUB_PLAY_RECOVERY_REFUSED malformed Play artifact listing');
-  const all = [...bundles.bundles, ...apks.apks];
+// Empty or malformed responses are not proof that a version code is unspent. Google leaves an empty repeated field out of
+// its JSON, and an app that ships only bundles has no APKs: an APK answer without `apks` is an empty list, while any other
+// shape there is unreadable. The bundle list must be present, since a required-track app always has bundles on Play.
+export function requiredListings(bundles, apks) {
+  const record = x => x !== null && typeof x === 'object' && !Array.isArray(x);
+  const valid = x => record(x) && (artifactCode(x.versionCode) || editCode(x.versionCode));
+  const apkList = record(apks) && !Object.hasOwn(apks, 'apks') ? [] : apks?.apks;
+  if (!Array.isArray(bundles?.bundles) || !Array.isArray(apkList) || !bundles.bundles.every(valid) || !apkList.every(valid)) throw new Error('HUB_PLAY_RECOVERY_REFUSED malformed Play artifact listing');
+  const all = [...bundles.bundles, ...apkList];
   if (new Set(all.map(x => String(x.versionCode))).size !== all.length) throw new Error('HUB_PLAY_RECOVERY_REFUSED duplicate Play artifact code');
   return all;
 }
@@ -133,6 +137,7 @@ async function waitPublication({ call, base, code, results, sleep = ms => new Pr
           if (now() >= end) throw new Error('publication deadline reached');
           const lifecycle = await call('GET', `${base}/tracks/${item.track}/releases`, { signal: signal() });
           Object.assign(item, publicationEvidence(item.track, code, observed, lifecycle));
+          delete item.read_error;
         } finally { if (now() < end) try { await call('DELETE', `${base}/edits/${edit}`, { signal: signal() }); } catch {} }
       } catch (error) {
         if (error.status && error.status !== 429 && error.status < 500) throw error;
@@ -161,9 +166,10 @@ export async function reconcileRequired({ pkg, tracks, code, sha256, token, fetc
     finally { try { await call('DELETE', `${base}/edits/${edit}`); } catch {} }
     const matches = all.filter(b => Number(b.versionCode) === code);
     if (!matches.length && all.every(b => Number(b.versionCode) < code)) return null;
-    if (matches.length !== 1 || matches[0].sha256 !== sha256) throw new Error('bundle identity unknown');
+    const playSha256 = String(matches[0]?.sha256 ?? '').toLowerCase();
+    if (matches.length !== 1 || playSha256 !== sha256) throw new Error('bundle identity unknown');
     const results = tracks.map(track => ({ track, versionCode: code, availability: 'unknown' }));
-    try { return { tracks: await waitPublication({ call, base, code, results, ...publication }), play_sha256: matches[0].sha256 }; }
+    try { return { tracks: await waitPublication({ call, base, code, results, ...publication }), play_sha256: playSha256 }; }
     catch (error) { error.play = { state: 'committed_unverified', tracks: results }; throw error; }
   } catch (error) {
     if (!String(error.message).includes('HUB_PLAY_')) error.message = `HUB_PLAY_RECOVERY_REFUSED ${error.message}`;
@@ -331,7 +337,7 @@ export function accessAdvice(status, { pkg, account }) {
 // whatever happens. Never commits. Returns { edit, max, edit_deleted }.
 export const PROBE_REQUEST_MS = 60_000;
 
-export async function probeAccess({ pkg, token, account = '', fetchImpl = fetch, log = console.log, requestMs = PROBE_REQUEST_MS }) {
+export async function probeAccess({ pkg, token, account = '', fetchImpl = fetch, log = console.log, requestMs = PROBE_REQUEST_MS, requiredTracks = null }) {
   if (!token) throw probeDenied(`${pkg}: PLAY_TOKEN is empty; the keyless auth step before plan did not run or failed. Nothing was bumped`);
   if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(pkg)) throw probeDenied(`"${pkg}" is not a package name`);
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
@@ -362,7 +368,14 @@ export async function probeAccess({ pkg, token, account = '', fetchImpl = fetch,
   let max = null;
   let editDeleted = false;
   try {
-    max = highestVersionCode(await call('GET', `${api}/${pkg}/edits/${edit}/bundles`), await call('GET', `${api}/${pkg}/edits/${edit}/apks`));
+    const bundles = await call('GET', `${api}/${pkg}/edits/${edit}/bundles`), apks = await call('GET', `${api}/${pkg}/edits/${edit}/apks`);
+    // MOBI-131: the upload of a required-track app refuses a listing it cannot read in full. Meet that here, in a dry run too,
+    // before a version is spent.
+    if (requiredTracks) {
+      try { requiredListings(bundles, apks); }
+      catch (error) { throw probeRefuse(`${pkg}: ${error.message}; the upload would refuse it too. Nothing was bumped`); }
+    }
+    max = highestVersionCode(bundles, apks);
   } finally {
     try { await call('DELETE', `${api}/${pkg}/edits/${edit}`); editDeleted = true; }
     catch (error) { if (max !== null) throw probeRefuse(`${pkg}: the probe's edit ${edit} was read but could not be deleted (${String(error?.message ?? error).replace(/^HUB_PLAY_ACCESS_REFUSED /, '').slice(0, 300)}); it was never committed and expires on its own. Nothing was bumped`); }

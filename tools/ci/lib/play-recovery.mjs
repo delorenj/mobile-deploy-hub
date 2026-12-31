@@ -45,6 +45,10 @@ export async function recoverPlay({ config, env, manifest, target }) {
   const entries = await readdir(root, { withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
   const names = entries.filter(entry => entry.isDirectory()).map(entry => entry.name);
   const candidates = names.filter(name => /^play-recovery-\d+$/.test(name)).map(name => ({ name, receiptDir: join(root, name), bundleDir: join(root, name) }));
+  const required = requiredPlayTracksOf(loadPolicy().policy.apps[env.GITHUB_REPOSITORY]);
+  // A failed required-track upload keeps its bundle (play-bundle) with no commit receipt: its transaction intent decides the
+  // rerun (priorPlay), so a bare play-bundle there is neither proof of a commit nor a reason to refuse.
+  if (!candidates.length && required) return null;
   if (!candidates.length && names.includes('android-out') && !names.includes('play-bundle')) {
     let legacy;
     try { legacy = JSON.parse(await readFile(join(root, 'android-out', 'hub-receipt-android-play.json'), 'utf8')); }
@@ -74,7 +78,6 @@ export async function recoverPlay({ config, env, manifest, target }) {
       && /^[0-9a-f]{64}$/.test(play.bundle.sha256 ?? '') && play.bundle.play_sha256 === play.bundle.sha256;
     if (!valid) throw new Error('HUB_PLAY_RECOVERY_REFUSED prior Play commit receipt does not match this run, attempt, package, track and plan');
     if (play.state === 'reconciled') {
-      const required = requiredPlayTracksOf(loadPolicy().policy.apps[env.GITHUB_REPOSITORY]);
       const prior = canonicalId(play.prior_attempt);
       let intentBytes, intent;
       try { intentBytes = await readFile(join(candidate.receiptDir, 'play-intent.json')); intent = JSON.parse(intentBytes); }
@@ -91,8 +94,16 @@ export async function recoverPlay({ config, env, manifest, target }) {
           || play.availability !== 'confirmed_published' || !Array.isArray(tracks) || tracks.length !== required.length
           || tracks.some((item, i) => item.track !== required[i] || canonicalId(item.versionCode) !== code || item.observed_status !== 'completed' || item.lifecycle !== 'RELEASE_LIFECYCLE_STATE_PUBLISHED' || item.availability !== 'confirmed_published')
           || !['release', 'big-chungus'].includes(play.retained?.via) || play.retained.name !== name || play.retained.sha256_file !== `${name}.sha256`) throw new Error('HUB_PLAY_RECOVERY_REFUSED invalid reconciled Play evidence');
-    } else if (play.state !== undefined || typeof play.edit !== 'string' || !play.edit.length) {
-      throw new Error('HUB_PLAY_RECOVERY_REFUSED invalid Play commit state');
+    } else {
+      const hasPublication = Object.hasOwn(play, 'tracks');
+      if (play.state !== undefined || typeof play.edit !== 'string' || !play.edit.length
+          || ['uploaded', 'prior_attempt', 'intent_sha256'].some(key => Object.hasOwn(play, key))
+          || (required && hasPublication && (play.availability !== 'confirmed_published' || !Array.isArray(play.tracks)
+            || play.tracks.length !== required.length || play.tracks.some((item, i) => item.track !== required[i]
+              || canonicalId(item.versionCode) !== code || item.observed_status !== 'completed'
+              || item.lifecycle !== 'RELEASE_LIFECYCLE_STATE_PUBLISHED' || item.availability !== 'confirmed_published')))) {
+        throw new Error('HUB_PLAY_RECOVERY_REFUSED invalid Play commit state');
+      }
     }
     let bytes, recorded;
     try { bytes = await readFile(join(candidate.bundleDir, basename(name))); recorded = (await readFile(join(candidate.bundleDir, `${name}.sha256`), 'utf8')).trim(); }
@@ -103,6 +114,17 @@ export async function recoverPlay({ config, env, manifest, target }) {
   }
   if (recovered.some(item => item.digest.sha256 !== recovered[0].digest.sha256)) throw new Error('HUB_PLAY_RECOVERY_REFUSED conflicting prior committed bundles');
   return recovered.sort((a, b) => b.attempt - a.attempt)[0];
+}
+
+// What an earlier attempt of this run left for its Play upload; the android lane and the play command must agree on it.
+// `committed` is a finished upload, reused with its own receipts as they are, so a Release that attempt half published still
+// matches byte for byte. A required-track app counts as finished only once every track was confirmed; short of that its
+// `intent` sends the play command back to Play (reconcileRequired) before anything is uploaded again.
+export async function priorPlay({ config, env, manifest, target, tracks = null }) {
+  const committed = await recoverPlay({ config, env, manifest, target });
+  if (!tracks) return { committed, intent: null };
+  if (committed?.receipt.play.availability === 'confirmed_published') return { committed, intent: null };
+  return { committed: null, intent: Number(env.GITHUB_RUN_ATTEMPT || 1) > 1 ? await recoverPlayIntent({ config, env, manifest, target, tracks }) : null };
 }
 
 export async function retainedReleaseAssets(recovery, config, env, assets, appReceiptName = null) {

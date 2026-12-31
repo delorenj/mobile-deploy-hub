@@ -8,7 +8,9 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 ## v1.2.111
 
-- MOBI-131: required Play tracks receive one bundle and code in one edit, and both must be confirmed published. A failed attempt can safely rerun the same version: Play readback distinguishes an unspent code from a committed matching bundle, and publication waits are bounded. Reconciled evidence retains the exact bundle and intent for Release recovery.
+- MOBI-131: required Play tracks receive one bundle and code in one edit, and both must be confirmed published. A failed attempt can safely rerun the same version: Play readback distinguishes an unspent code from a committed matching bundle, and publication waits are bounded. Reconciled evidence retains the exact bundle and intent for Release recovery. Only Green In Between requires more than one track; every other app's Play path is unchanged.
+- MOBI-131: for an app with required tracks, the dry run checks that Play's artifact listing is readable, so a bad listing stops before a version bump.
+- Fixed for every app: a failed Play or Release step wrote its receipt without the version, and Release-only recovery (`tools/recover-release.mjs`) then refused the run with `android receipt provenance mismatch`. Both receipts now name the version and code.
 - MOBI-132: the Play listing tools support an ordinary app's age form and initial screenshots.
 
 ## v1.2.109

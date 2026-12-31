@@ -241,7 +241,7 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
     if (config.play) {
       const target = playTargetOf(app, manifest.android.package);
       if (env.GITHUB_ACTIONS === 'true' || env.PLAY_TOKEN) {
-        playAccess = { package: target.package, ...await withPlayEdit(target.package, () => probeAccess({ pkg: target.package, token: env.PLAY_TOKEN ?? '', account: env.HUB_PLAY_SA ?? '', fetchImpl: playFetch, log }), { env, log, timeoutMs: 10 * 60_000 }) };
+        playAccess = { package: target.package, ...await withPlayEdit(target.package, () => probeAccess({ pkg: target.package, requiredTracks: requiredPlayTracksOf(app), token: env.PLAY_TOKEN ?? '', account: env.HUB_PLAY_SA ?? '', fetchImpl: playFetch, log }), { env, log, timeoutMs: 10 * 60_000 }) };
       } else if (!config.dryRun) {
         // MOBI-70(b) review: a real plan spends a version, so it never goes ahead without the proof, wherever it runs.
         throw refuse('play-access', `HUB_PLAY_ACCESS_REFUSED ${target.package}: a real --play plan needs PLAY_TOKEN for the access probe, and this local plan has none. Deploy through the hub workflow (mise run deploy). Nothing was bumped`);

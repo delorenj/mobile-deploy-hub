@@ -8,7 +8,8 @@ import { loadPolicy } from './lib/policy.mjs';
 import { digestOf } from './lib/play.mjs';
 import { restore, retain } from './lib/run-evidence.mjs';
 import { recoverPlay } from './lib/play-recovery.mjs';
-import { play } from './commands/android.mjs';
+import { RELEASE_RESERVE_MS } from './lib/github-release.mjs';
+import { play, publicationDeadline, PLAY_PUBLICATION_RESERVE_MS } from './commands/android.mjs';
 import { hermetic, makeBundle } from './test-fixtures.mjs';
 hermetic();
 
@@ -91,7 +92,7 @@ for (const mode of ['ok', 'duplicate', 'pending', 'put-internal', 'put-alpha', '
     const recoveryDir = join(f.out, 'recovery-42-3/play-recovery-2');
     const receiptFile = join(recoveryDir, 'hub-receipt-android-play.json');
     const originalReceipt = await readFile(receiptFile, 'utf8');
-    for (const mutation of [r => { r.play.state = 'mystery'; }, r => { r.play.tracks[1].lifecycle = 'RELEASE_LIFECYCLE_STATE_IN_REVIEW'; }, r => { r.play.intent_sha256 = '0'.repeat(64); }]) {
+    for (const mutation of [r => { r.play.state = 'mystery'; }, r => { delete r.play.state; r.play.edit = 'invented-edit'; r.play.tracks[1].lifecycle = 'RELEASE_LIFECYCLE_STATE_IN_REVIEW'; r.play.availability = 'unknown'; }, r => { r.play.tracks[1].lifecycle = 'RELEASE_LIFECYCLE_STATE_IN_REVIEW'; }, r => { r.play.intent_sha256 = '0'.repeat(64); }]) {
       const r = JSON.parse(originalReceipt); mutation(r); await writeFile(receiptFile, JSON.stringify(r));
       await assert.rejects(recoverPlay({ config: f.config, env: env3, manifest, target }), /HUB_PLAY_RECOVERY_REFUSED/);
     }
@@ -199,6 +200,11 @@ test('transient publication errors retry within the deadline', async t => {
   };
   await play(f.config, { env: f.env, fetchImpl, publication: fast(), log() {} });
   assert.equal(reads, 2);
+});
+
+test('publication deadline reserves time for receipt and evidence handoff', () => {
+  assert.equal(publicationDeadline({ HUB_JOB_TIMEOUT_MINUTES: '45' }, () => 1000), 1000 + 45 * 60_000 - PLAY_PUBLICATION_RESERVE_MS);
+  assert.ok(PLAY_PUBLICATION_RESERVE_MS > RELEASE_RESERVE_MS, 'a late publication still leaves the Release time to upload');
 });
 
 test('publication deadline preserves track evidence and rerun advice', async t => {
