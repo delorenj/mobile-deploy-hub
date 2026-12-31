@@ -31,7 +31,7 @@ import { holdsOf, releaseReservation, withLock } from '../lib/lock.mjs';
 import { editionApkName, editionLane, isPublicEdition } from '../lib/editions.mjs';
 import { editionsOf, loadManifest } from '../lib/manifest.mjs';
 import { editionPinOf, loadPolicy, playTracksOf, requiredPlayTracksOf, tagOf } from '../lib/policy.mjs';
-import { bundleFileName, deployPlayStatuses, digestOf, playHookEnv, reconcileRequired, uploadBundle, withPlayEdit } from '../lib/play.mjs';
+import { bundleFileName, confirmUploaded, deployPlayStatuses, digestOf, playHookEnv, reconcileRequired, uploadBundle, withPlayEdit } from '../lib/play.mjs';
 import { clearPlayOrder, markPlayUploaded, notePlayOrder, playOrderDeadline, playUploaded, waitForLowerCodes } from '../lib/play-order.mjs';
 import { playTargetOf } from '../lib/policy.mjs';
 import { dropApk, s26OnLan } from '../lib/quickdrop.mjs';
@@ -435,10 +435,16 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     const requiredTracks = requiredPlayTracksOf(app);
     if (config.playStatusExplicit && !deployPlayStatuses.includes(config.playStatus)) throw new Error(`HUB_PLAY_STATUS_REFUSED a deploy releases as ${deployPlayStatuses.join(' or ')}, not ${config.playStatus}; no Play edit was made`);
     if (requiredTracks && !playTracksOf(app).includes(config.track)) throw new Error('HUB_PLAY_TRACK_REFUSED track is not permitted by policy');
+    // A confirmation sleep owns no edit. Each read obtains the same package lock as uploads/probes,
+    // with a deadline-capped acquisition; after acquisition the reader checks the deadline again.
+    const publicationOptions = {
+      deadline: publicationDeadline(env), ...publication,
+      withReadEdit: (fn, end) => withPlayEdit(target.package, fn, { env, log, timeoutMs: Math.max(1, Math.min(60_000, end - (publication.now ?? Date.now)())) }),
+    };
     const { committed: recovered, intent: prior } = await priorPlay({ config, env, manifest, target, tracks: requiredTracks });
     if (prior) {
       if (await sha256File(aab) !== prior.digest.sha256) throw new Error('HUB_PLAY_RECOVERY_REFUSED staged bundle differs from retained intent');
-      const reconciliation = await withPlayEdit(target.package, () => reconcileRequired({ pkg: target.package, tracks: requiredTracks, code: Number(config.androidCode), sha256: prior.digest.sha256, token: env.PLAY_TOKEN, fetchImpl, publication: { deadline: publicationDeadline(env), ...publication } }), { env, log });
+      const reconciliation = await reconcileRequired({ pkg: target.package, tracks: requiredTracks, code: Number(config.androidCode), sha256: prior.digest.sha256, token: env.PLAY_TOKEN, fetchImpl, publication: publicationOptions });
       if (reconciliation) return keepReconciled({ config, env, log, target, prior, reconciliation });
       log(`HUB_PLAY_RETRY ${target.package} versionCode=${config.androidCode}: Play never took this run's bundle; uploading the retained bytes`);
     }
@@ -500,10 +506,15 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
         status: config.playStatusExplicit ? config.playStatus : undefined,
         fetchImpl,
         log,
-        publication: { deadline: publicationDeadline(env), ...publication },
+        publication: publicationOptions,
         beforeUpload: retainIntent,
+        deferConfirmation: Boolean(requiredTracks),
       }), { env, log });
       if (uploaded.state !== 'superseded') markPlayUploaded({ pkg: target.package, code: uploaded.versionCode, env });
+      if (uploaded.state === 'committed_unverified') {
+        clearPlayOrder({ pkg: target.package, env, log });
+        uploaded = await confirmUploaded({ pkg: target.package, token: env.PLAY_TOKEN, uploaded, fetchImpl, publication: publicationOptions });
+      }
     } catch (error) {
       // Committed, only not published yet: a rerun has nothing left to upload, so later uploads must not wait for it.
       if (error.play?.state === 'committed_unverified') markPlayUploaded({ pkg: target.package, code: config.androidCode, env });

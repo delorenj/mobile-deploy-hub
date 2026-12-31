@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parseConfig } from './lib/config.mjs';
 import { loadPolicy } from './lib/policy.mjs';
-import { digestOf } from './lib/play.mjs';
+import { digestOf, probeAccess, withPlayEdit } from './lib/play.mjs';
+import { withLock } from './lib/lock.mjs';
 import { restore, retain } from './lib/run-evidence.mjs';
 import { recoverPlay } from './lib/play-recovery.mjs';
 import { RELEASE_RESERVE_MS } from './lib/github-release.mjs';
@@ -219,6 +220,71 @@ test('a hanging publication body is bounded and remains unknown', async t => {
   await assert.rejects(play(f.config, { env: f.env, fetchImpl, publication: { deadline: start + 80, requestMs: 20 }, log() {} }), /HUB_PLAY_PUBLICATION_UNKNOWN/);
   assert.ok(Date.now() - start < 1000); assert.equal(aborted, true);
   assert.equal(api.calls.filter(c => c.path.includes('/upload/')).length, 1);
+});
+
+for (const rerun of [false, true]) for (const bound of [660_000, 1_200_000]) test(`${rerun ? 'rerun' : 'upload'} reads near ${bound}ms bound and confirms same code`, async t => {
+  const f = await setup(); t.after(f.cleanup); let env = f.env;
+  if (rerun) {
+    await assert.rejects(play(f.config, { env, fetchImpl: fake(f.digest, 'pending').fetchImpl, publication: fast(), log() {} }));
+    env = { ...env, GITHUB_RUN_ATTEMPT: '2' }; restore({ env, into: join(f.out, 'recovery-42-2') });
+  }
+  const api = fake(f.digest, rerun ? 'reconcile' : 'ok'); let time = 0; const reads = [];
+  const fetchImpl = async (url, init) => {
+    if (init.method === 'GET' && url.endsWith('/tracks/alpha/releases')) {
+      reads.push(time);
+      if (time < bound - 50_000) return new Response(JSON.stringify({ releases: [{ track: 'alpha', activeArtifacts: [{ versionCode: 42 }], releaseLifecycleState: 'RELEASE_LIFECYCLE_STATE_IN_REVIEW' }] }));
+    }
+    return api.fetchImpl(url, init);
+  };
+  const options = { now: () => time, sleep: async ms => { time += ms; }, ...(bound === 660_000 ? { deadline: bound } : {}) };
+  const result = await play(f.config, { env, fetchImpl, publication: options, log() {} });
+  assert.equal(reads.at(-1), bound - 15_000);
+  assert.deepEqual(result.tracks.map(x => [x.versionCode, x.availability]), [[42, 'confirmed_published'], [42, 'confirmed_published']]);
+  assert.equal(api.calls.filter(c => c.path.includes('/upload/')).length, rerun ? 0 : 1);
+  assert.equal(api.calls.filter(c => c.path.endsWith(':commit')).length, rerun ? 0 : 1);
+});
+
+test('confirmation cannot succeed when lifecycle response finishes at the deadline', async t => {
+  const f = await setup(); t.after(f.cleanup); const api = fake(f.digest); let time = 0;
+  const fetchImpl = async (url, init) => {
+    if (init.method === 'GET' && url.endsWith('/tracks/alpha/releases')) time = 1000;
+    return api.fetchImpl(url, init);
+  };
+  await assert.rejects(play(f.config, { env: f.env, fetchImpl, publication: { now: () => time, sleep: async ms => { time += ms; }, deadline: 1000 }, log() {} }), /HUB_PLAY_PUBLICATION_UNKNOWN/);
+});
+
+for (const rerun of [false, true]) test(`the package lock is free during ${rerun ? 'reconciliation' : 'confirmation'} sleeps but serializes open read edits`, async t => {
+  const f = await setup(); t.after(f.cleanup); let env = f.env;
+  if (rerun) {
+    await assert.rejects(play(f.config, { env, fetchImpl: fake(f.digest, 'pending').fetchImpl, publication: fast(), log() {} }));
+    env = { ...env, GITHUB_RUN_ATTEMPT: '2' }; restore({ env, into: join(f.out, 'recovery-42-2') });
+  }
+  const api = fake(f.digest, rerun ? 'reconcile' : 'ok'); let time = 0, blockRead, enteredRead;
+  const readEntered = new Promise(resolve => { enteredRead = resolve; });
+  const readBlock = new Promise(resolve => { blockRead = resolve; }); t.after(() => blockRead());
+  let gate = false, slept = false, probeDone = false;
+  const lock = (name, fn, options) => withLock(name, fn, { ...options, pollMs: 5 });
+  const fetchImpl = async (url, init) => {
+    if (gate && init.method === 'GET' && url.endsWith('/tracks/alpha')) { enteredRead(); await readBlock; }
+    if (init.method === 'GET' && url.endsWith('/tracks/alpha/releases') && time === 0) return new Response(JSON.stringify({ releases: [{ track: 'alpha', activeArtifacts: [{ versionCode: 42 }], releaseLifecycleState: 'RELEASE_LIFECYCLE_STATE_IN_REVIEW' }] }));
+    return api.fetchImpl(url, init);
+  };
+  const running = play(f.config, { env, fetchImpl, publication: { now: () => time, sleep: async ms => {
+    if (!slept) {
+      slept = true;
+      await withPlayEdit(appPolicy.android.store_package, async () => {
+        await probeAccess({ pkg: appPolicy.android.store_package, token: 'fake', fetchImpl: api.fetchImpl, log() {} }); probeDone = true;
+      }, { env: f.env, lock, timeoutMs: 100, log() {} });
+      gate = true;
+    }
+    time += ms;
+  } }, log() {} });
+  await readEntered;
+  let waiterRan = false;
+  await assert.rejects(withPlayEdit(appPolicy.android.store_package, async () => { waiterRan = true; }, { env: f.env, lock, timeoutMs: 40, log() {} }), /gave up/);
+  assert.equal(waiterRan, false); assert.equal(probeDone, true);
+  blockRead(); await running;
+  assert.equal(api.calls.filter(c => c.path.includes('/upload/')).length, rerun ? 0 : 1);
 });
 
 test('the default publication window ends with pending evidence, not success', async t => {

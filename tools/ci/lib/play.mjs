@@ -122,6 +122,8 @@ export function requiredListings(bundles, apks) {
 export const PLAY_PUBLICATION_WAIT_MS = 20 * 60_000;
 const PLAY_PUBLICATION_REQUEST_MS = 60_000;
 const publicationDelays = [0, 15, 30, 60, 120, 180, 180, 180, 180, 180, 60].map(seconds => seconds * 1000);
+// Start the final poll 15 seconds before the bound, leaving a bounded window for reads and edit deletion.
+const PLAY_PUBLICATION_FINAL_RESERVE_MS = 15_000;
 async function boundedPublicationCall(call, method, url, options, ms) {
   const controller = new AbortController();
   let timer;
@@ -134,36 +136,46 @@ async function boundedPublicationCall(call, method, url, options, ms) {
 }
 
 // Read only outstanding tracks; keep the last evidence in the failure receipt.
-async function waitPublication({ call, base, code, results, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now, deadline = null, requestMs = PLAY_PUBLICATION_REQUEST_MS }) {
+async function waitPublication({ call, base, code, results, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now, deadline = null, requestMs = PLAY_PUBLICATION_REQUEST_MS, withReadEdit = fn => fn() }) {
   const end = Math.min(now() + PLAY_PUBLICATION_WAIT_MS, deadline ?? Infinity);
-  for (const delay of publicationDelays) {
-    if (delay) {
+  let finalRead = false;
+  for (let index = 0; ; index++) {
+    if (index) {
       const remaining = end - now();
-      if (remaining <= 0 || delay > remaining) break;
-      await sleep(delay);
+      if (remaining <= 0) break;
+      const delay = publicationDelays[index] ?? Infinity;
+      const finalDelay = remaining - PLAY_PUBLICATION_FINAL_RESERVE_MS;
+      if (delay >= finalDelay) {
+        if (finalRead || finalDelay <= 0) break;
+        finalRead = true;
+        await sleep(finalDelay);
+      } else await sleep(delay);
     }
     if (now() >= end) break;
     for (const item of results.filter(r => r.availability !== 'confirmed_published')) {
       if (now() >= end) break;
       const read = (method, url, options = {}) => boundedPublicationCall(call, method, url, options, Math.max(1, Math.min(requestMs, end - now())));
       try {
-        const edit = (await read('POST', `${base}/edits`, { body: '{}' }))?.id;
-        if (typeof edit !== 'string' || !/^[A-Za-z0-9_-]+$/.test(edit)) throw new Error('invalid readback edit');
-        try {
-          const observed = await read('GET', `${base}/edits/${edit}/tracks/${item.track}`);
+        await withReadEdit(async () => {
           if (now() >= end) throw new Error('publication deadline reached');
-          const lifecycle = await read('GET', `${base}/tracks/${item.track}/releases`);
-          if (now() >= end) throw new Error('publication deadline reached');
-          Object.assign(item, publicationEvidence(item.track, code, observed, lifecycle));
-          delete item.read_error;
-        } finally { if (now() < end) try { await read('DELETE', `${base}/edits/${edit}`); } catch {} }
+          const edit = (await read('POST', `${base}/edits`, { body: '{}' }))?.id;
+          if (typeof edit !== 'string' || !/^[A-Za-z0-9_-]+$/.test(edit)) throw new Error('invalid readback edit');
+          try {
+            const observed = await read('GET', `${base}/edits/${edit}/tracks/${item.track}`);
+            if (now() >= end) throw new Error('publication deadline reached');
+            const lifecycle = await read('GET', `${base}/tracks/${item.track}/releases`);
+            if (now() >= end) throw new Error('publication deadline reached');
+            Object.assign(item, publicationEvidence(item.track, code, observed, lifecycle));
+            delete item.read_error;
+          } finally { if (now() < end) try { await read('DELETE', `${base}/edits/${edit}`); } catch {} }
+        }, end);
       } catch (error) {
         if (error.status && error.status !== 429 && error.status < 500) throw error;
         item.read_error = String(error.message).slice(0, 200);
       }
       if (item.observed_status === 'draft' || item.observed_status === 'halted' || item.lifecycle === 'RELEASE_LIFECYCLE_STATE_NOT_APPROVED') throw new Error(`HUB_PLAY_PUBLICATION_UNKNOWN ${item.track}: ${item.observed_status} / ${item.lifecycle}; publication stopped`);
     }
-    if (results.every(item => item.availability === 'confirmed_published')) return results;
+    if (now() < end && results.every(item => item.availability === 'confirmed_published')) return results;
   }
   throw new Error(`HUB_PLAY_PUBLICATION_UNKNOWN ${results.map(x => `${x.track}: ${x.observed_status ?? 'unknown'} / ${x.lifecycle ?? x.read_error ?? 'unknown'}`).join(', ')}; rerun with --failed to re-read Play and finish once Google publishes`);
 }
@@ -183,11 +195,13 @@ export async function reconcileRequired({ pkg, tracks, code, sha256, token, fetc
       if (now() >= end) throw new Error('publication deadline reached');
       return boundedPublicationCall(call, method, url, options, Math.max(1, Math.min(publication.requestMs ?? PLAY_PUBLICATION_REQUEST_MS, end - now())));
     };
-    const edit = (await read('POST', `${base}/edits`, { body: '{}' }))?.id;
-    if (typeof edit !== 'string' || !/^[A-Za-z0-9_-]+$/.test(edit)) throw new Error('invalid readback edit');
-    let all;
-    try { all = requiredListings(await read('GET', `${base}/edits/${edit}/bundles`), await read('GET', `${base}/edits/${edit}/apks`)); }
-    finally { if (now() < end) try { await read('DELETE', `${base}/edits/${edit}`); } catch {} }
+    const all = await (publication.withReadEdit ?? (fn => fn()))(async () => {
+      const edit = (await read('POST', `${base}/edits`, { body: '{}' }))?.id;
+      if (typeof edit !== 'string' || !/^[A-Za-z0-9_-]+$/.test(edit)) throw new Error('invalid readback edit');
+      try { return requiredListings(await read('GET', `${base}/edits/${edit}/bundles`), await read('GET', `${base}/edits/${edit}/apks`)); }
+      finally { if (now() < end) try { await read('DELETE', `${base}/edits/${edit}`); } catch {} }
+    }, end);
+    if (now() >= end) throw new Error('publication deadline reached');
     const matches = all.filter(b => Number(b.versionCode) === code);
     if (!matches.length && all.every(b => Number(b.versionCode) < code)) return null;
     const playSha256 = String(matches[0]?.sha256 ?? '').toLowerCase();
@@ -201,7 +215,24 @@ export async function reconcileRequired({ pkg, tracks, code, sha256, token, fetc
   }
 }
 
-export async function uploadBundle({ pkg, track = 'internal', requiredTracks = null, aab, token, expectedCode, expectedSha256, status, fetchImpl = fetch, log = console.log, publication = {}, beforeUpload = async () => {} }) {
+// Confirm a just-committed upload after its edit lock has been released. The caller supplies per-read locking.
+export async function confirmUploaded({ pkg, token, uploaded, fetchImpl = fetch, publication = {} }) {
+  const call = async (method, url, { body, signal } = {}) => {
+    const response = await fetchImpl(url, { method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body, signal });
+    if (!response.ok) { const error = new Error(`Play ${method} ${new URL(url).pathname}:${response.status} ${(await response.text()).slice(0, 600)}`); error.status = response.status; throw error; }
+    return response.status === 204 ? null : response.json();
+  };
+  try {
+    await waitPublication({ call, base: `${api}/${pkg}`, code: uploaded.versionCode, results: uploaded.tracks, ...publication });
+    const { state, ...confirmed } = uploaded;
+    return confirmed;
+  } catch (error) {
+    error.play = { state: 'committed_unverified', package: pkg, versionCode: uploaded.versionCode, tracks: uploaded.tracks, bundle: uploaded.bundle };
+    throw error;
+  }
+}
+
+export async function uploadBundle({ pkg, track = 'internal', requiredTracks = null, aab, token, expectedCode, expectedSha256, status, fetchImpl = fetch, log = console.log, publication = {}, beforeUpload = async () => {}, deferConfirmation = false }) {
   if (!token) throw new Error('PLAY_TOKEN is empty; the keyless auth step did not run or failed');
   if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(pkg)) throw new Error(`"${pkg}" is not a package name`);
   const defaulted = status === undefined || status === '';
@@ -285,6 +316,7 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
       progress.state = 'commit_unknown';
       await call('POST', `${api}/${pkg}/edits/${edit}:commit`);
       progress.state = 'committed_unverified';
+      if (deferConfirmation) return { state: 'committed_unverified', edit, versionCode: code, track, status: 'completed', tracks: progress.tracks, bundle: { ...progress.bundle, play_sha1: playSha1 || null } };
       await waitPublication({ call, base: `${api}/${pkg}`, code, results: progress.tracks, ...publication });
       progress.state = 'confirmed_published';
       return { edit, versionCode: code, track, status: 'completed', tracks: progress.tracks, bundle: { ...progress.bundle, play_sha1: playSha1 || null } };
