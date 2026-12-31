@@ -6,6 +6,11 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.116
+
+- MOBI-113: an Android phone that is found and then drops off adb before its installed version is read is now pending, like a phone that is away. The plan bumps, the other platforms ship, and the catch-up installs later. Before, the whole deploy went red before any build (Tower run 50027041058).
+- A phone that drops once and comes back within 15 seconds is read again and installed as usual. A version read that fails while the phone still answers stops the run as before.
+
 ## v1.2.115
 
 - v1.2.114 was tagged but not proven: Green In Between's dry run was green, but it had waited behind that app's own real deploy while its `main` moved. The plan builds main's newest tip, so the receipt named a later commit than the one dispatched, and the release refused it (`wrong dispatched commit`). `v1` went back to v1.2.112. Everything of v1.2.113 below ships here.

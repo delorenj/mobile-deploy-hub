@@ -1360,6 +1360,50 @@ test('an away S26 is pending, not a stop: the plan still bumps, and the lane pub
   } finally { await f.cleanup(); }
 });
 
+// MOBI-113: found over wireless adb, then gone before the version read (Tower run 50027041058, exit 255). `dumpsys` is what the
+// fake phone does on that read; the phone leaves `adb devices` when the read touches `gone`.
+const droppingPhone = (host, dumpsys) => script(join(host.env.HUB_ADB), `[ "$1" = devices ] && [ -f "${host.state}/gone" ] && { echo "$*" >> "${host.state}/calls.log"; printf 'List of devices attached\\n'; exit 0; }
+case "$*" in *"dumpsys package"*) echo "$*" >> "${host.state}/calls.log"; ${dumpsys} ;; esac
+${fakeAdb(host.state)}`);
+
+test('an S26 that is found and then drops off before its version is read is pending in the plan and the lane, never a red deploy', async () => {
+  for (const [name, dumpsys] of [
+    ['leaves adb', state => `touch "${state}/gone"; exit 255`],
+    ['drops on every read', () => 'exit 255'],
+    ['is gone before the read', () => `echo "adb: device '$2' not found" >&2; exit 1`],
+  ]) {
+    const f = await gitFixture();
+    try {
+      const host = await laneHost(f);
+      await host.installApk('io.example.app 0.2.1 4');
+      await droppingPhone(host, dumpsys(host.state));
+      const logs = [];
+      const planned = await plan(host.configure('plan'), { env: host.env, home: f.root, fetchImpl: noLatest, log: line => logs.push(line) });
+      assert.deepEqual([planned.version, planned.s26], ['0.2.2', 'away'], name);
+      assert.ok(logs.some(line => /^HUB_S26_PENDING /.test(line)), logs.join('\n'));
+      await rm(join(host.state, 'gone'), { force: true });
+      const out = host.outputs();
+      const lane = await quiet(() => android(host.configure('android', ['--version', out.version, '--android-code', out.android_code, '--build-sha', out.build_sha, '--bump-patch', out.bump_patch]), { env: host.env, home: f.root, smoke: async () => {} }));
+      assert.deepEqual([lane.delivery.status, lane.delivery.verified], ['pending', false], name);
+      assert.doesNotMatch(host.adbCalls(), /\binstall\b/, name);
+    } finally { await f.cleanup(); }
+  }
+});
+
+test('an S26 that drops once and comes back is read, and a version read that fails while the phone answers still stops the plan', async () => {
+  const f = await gitFixture();
+  try {
+    const host = await laneHost(f);
+    await host.installApk('io.example.app 0.2.1 4');
+    await droppingPhone(host, `[ -f "${host.state}/once" ] || { touch "${host.state}/once"; exit 255; }`);
+    const planned = await quiet(() => plan(host.configure('plan'), { env: host.env, home: f.root, fetchImpl: noLatest }));
+    assert.equal(planned.s26, 'present');
+    assert.deepEqual(readJson(join(f.out, 'plan/hub-receipt-plan.json')).devices.s26, { versionCode: 4, versionName: '0.2.1' });
+    await droppingPhone(host, 'echo "java.lang.SecurityException: Permission Denial" >&2; exit 1');
+    await assert.rejects(quiet(() => plan(host.configure('plan'), { env: host.env, home: f.root, fetchImpl: noLatest })), /Permission Denial/);
+  } finally { await f.cleanup(); }
+});
+
 // Story 3.1 (FR-9, AD-13): under a live Lease on `adb` the plan never takes the lock and never touches the adb server; it Peeks.
 const leaseOnS26 = async (host, device) => {
   const lease = await acquireLease('adb', { holder: 'agent-a', why: 'device proof', forMs: 30 * 60_000, id: 'peek', env: host.env, log: () => {} });
