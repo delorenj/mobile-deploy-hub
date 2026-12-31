@@ -15,6 +15,9 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { withLock } from './lock.mjs';
 
+// MOBI-12 (owner, 2026-12-31): a Play deploy releases as a draft or to everyone on its track, never as a staged rollout.
+export const deployPlayStatuses = Object.freeze(['draft', 'completed']);
+
 const api = 'https://androidpublisher.googleapis.com/androidpublisher/v3/applications';
 // Play's edit versionCodes are decimal int64 strings; ReleaseSummary artifacts are
 // documented integers. Accept only canonical positive scalars, never JS coercion.
