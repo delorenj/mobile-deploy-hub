@@ -166,7 +166,8 @@ export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPa
       const detectedModel = modelMatch ? modelMatch[1].trim() : null;
       const detectedManufacturer = manufacturerMatch ? manufacturerMatch[1].trim() : null;
       const detectedSerial = serialMatch ? serialMatch[1].trim() : null;
-      if (detectedSerial && detectedSerial !== identity.serial && (resolvedEndpoint || redactForeign)) {
+      if ((resolvedEndpoint && detectedSerial !== identity.serial)
+          || (redactForeign && detectedSerial && detectedSerial !== identity.serial)) {
         return { verified: false, details: {}, errors: ['device verification failed: connected device identity changed'] };
       }
       

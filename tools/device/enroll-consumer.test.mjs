@@ -148,6 +148,47 @@ test('MOBI-97: endpoint resolution fails closed without leaking unrelated identi
   }
 });
 
+test('MOBI-97: resolved endpoint requires a fresh serial before exposing readback', async () => {
+  const endpoint = '198.51.100.10:5555';
+  for (const serialProperty of ['', '[ro.serialno]: []\n', '[ro.serialno]: [   ]\n', '[ro.serialno]: [PRIVATEFOREIGNSERIAL]\n']) {
+    let reads = 0;
+    const run = async (_bin, args) => {
+      if (args[0] === 'devices') return `${endpoint}\tdevice\n`;
+      assert.equal(args[1], endpoint);
+      return ++reads === 1 ? `[ro.serialno]: [${SERIAL}]\n[ro.product.model]: [SM-S948U]\n`
+        : `${serialProperty}[ro.product.model]: [PRIVATEFOREIGNMODEL]\n[ro.product.manufacturer]: [PRIVATEFOREIGNMAKER]\n`;
+    };
+    const s = scratch({ verify: requested => verifyDeviceIdentity(requested, { adbPath: 'fake', run }) });
+    try {
+      assert.equal((await handle(command({ kind: 'tablet' }), s.deps)).why, 'failed');
+      assert.equal(reads, 2);
+      assert.equal(s.writes.length, 0);
+      assert.equal(s.replies().at(-1).data.error.code, 'device_unreachable');
+      assert.deepEqual(s.facts(), []);
+      const journal = readFileSync(join(s.root, 'state/journal.json'), 'utf8');
+      assert.doesNotMatch(JSON.stringify([s.replies(), s.facts(), s.logs, s.writes]) + journal, /PRIVATEFOREIGN|198\.51\.100/);
+    } finally { s.cleanup(); }
+  }
+});
+
+test('MOBI-97: a resolved endpoint with matching serial still reports a real model mismatch', async () => {
+  const endpoint = '198.51.100.10:5555';
+  let reads = 0;
+  const run = async (_bin, args) => {
+    if (args[0] === 'devices') return `${endpoint}\tdevice\n`;
+    reads++;
+    return `[ro.serialno]: [${SERIAL}]\n[ro.product.model]: [WrongModel]\n`;
+  };
+  const s = scratch({ verify: requested => verifyDeviceIdentity(requested, { adbPath: 'fake', run }) });
+  try {
+    assert.equal((await handle(command(), s.deps)).why, 'failed');
+    assert.equal(reads, 2);
+    assert.equal(s.writes.length, 0);
+    assert.equal(s.replies().at(-1).data.error.code, 'identity_mismatch');
+    assert.deepEqual(s.facts().map(f => f.data.mismatches), [[{ field: 'model', expected: 'SM-S948U', observed: 'WrongModel' }]]);
+  } finally { s.cleanup(); }
+});
+
 test('MOBI-60: a new android device is verified, registered, announced, then confirmed, in that order, and acked', async () => {
   const s = scratch();
   try {
