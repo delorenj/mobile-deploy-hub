@@ -108,6 +108,12 @@ async function fixture(t) {
   });
   return { root, options, env, ownerPath, owner, device, calls, http, control, save, backup, backupDir, state, writeRunner, wda, shot, writes };
 }
+// Gone, or a zombie nobody has reaped yet. Asked with one read: the process can vanish between two.
+function ended(pid) {
+  try { return /\) Z /.test(readFileSync(`/proc/${pid}/stat`, 'utf8')); }
+  catch (error) { if (['ENOENT', 'ESRCH'].includes(error.code)) return true; throw error; }
+}
+
 test('actual wdaMain, Lease, fine identity fence and real IPC cover identity loss at dispatch', async t => {
   const f = await fixture(t); await f.backup(); const runner = f.writeRunner();
   runner.supervisor = { pid: 4242, start: 'mac:1700000000:123456' };
@@ -474,9 +480,9 @@ test('runner process group teardown kills descendants, not unrelated jobs', asyn
   const script = `const {spawn}=require('node:child_process'); const fs=require('node:fs'); const p=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'}); fs.writeFileSync(process.argv[1],String(p.pid)); console.log('ready'); setInterval(()=>{},1000);`;
   await assert.rejects(guarded(fence, signal => command(process.execPath, ['-e', script, childFile], { signal, onOutput: () => f.owner({ lease_id: 'l-new' }) })), /Lease/);
   const pid = Number(readFileSync(childFile));
-  for (let i = 0; i < 300 && processStart(pid) && !/\) Z /.test(readFileSync(`/proc/${pid}/stat`, 'utf8')); i++) await sleep(10);
+  for (let i = 0; i < 300 && !ended(pid); i++) await sleep(10);
   // A zombie has no executable and cannot perform device work until reaped by init.
-  if (processStart(pid)) assert.match(readFileSync(`/proc/${pid}/stat`, 'utf8'), /\) Z /);
+  assert(ended(pid), 'the process still runs');
   assert(processStart(process.pid), 'fixture process outside detached group survived');
 });
 
@@ -489,8 +495,8 @@ test('launcher death tears down a descendant retaining stdout before the deadlin
   assert(Date.now() - start < 3000, 'must not wait for inherited pipes until the command deadline');
   const pid = Number(readFileSync(childFile));
   // The kill is sent before the command rejects, but a busy machine can take a moment to deliver it (it read 'R' once).
-  for (let i = 0; i < 300 && processStart(pid) && !/\) Z /.test(readFileSync(`/proc/${pid}/stat`, 'utf8')); i++) await sleep(10);
-  if (processStart(pid)) assert.match(readFileSync(`/proc/${pid}/stat`, 'utf8'), /\) Z /);
+  for (let i = 0; i < 300 && !ended(pid); i++) await sleep(10);
+  assert(ended(pid), 'the process still runs');
 });
 
 // These run unchanged CLIs/watchdog in a private network namespace; no Mac,
