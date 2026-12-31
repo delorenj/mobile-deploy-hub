@@ -523,6 +523,10 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     } finally {
       clearPlayOrder({ pkg: target.package, env, log });
     }
+    // Whatever fails from here on, the failure receipt still says what Play took. A success receipt replaces this.
+    if (uploaded.state !== 'superseded') {
+      track.receipt.play = { state: uploaded.tracks ? 'confirmed_published' : 'committed', package: target.package, track: uploaded.track, status: uploaded.status, versionCode: uploaded.versionCode, edit: uploaded.edit, ...(uploaded.tracks ? { tracks: uploaded.tracks } : {}), availability: uploaded.tracks ? 'confirmed_published' : 'unverified', bundle: uploaded.bundle };
+    }
     if (uploaded.state === 'superseded') {
       const result = { ...uploaded, order: { waited_ms: ordered.waited_ms, timed_out: ordered.timed_out, ahead: ordered.ahead.map(note => note.code) } };
       await setOutputs({ play_bundle: '' }, env);

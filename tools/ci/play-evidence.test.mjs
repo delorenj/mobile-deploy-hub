@@ -120,6 +120,26 @@ test('the upload is checked byte for byte: Play stores the same sha256/sha1 the 
   } finally { await f.cleanup(); }
 });
 
+test('MOBI-12: the failure receipt of the real play command keeps the upload Play accepted, before and after the commit', async () => {
+  const f = await fixture();
+  try {
+    const sha = createHash('sha256').update(await readFile(join(f.out, 'android/App.aab'))).digest('hex');
+    await writeFile(join(f.out, 'android/hub-receipt-android.json'), JSON.stringify({ lane: 'android', play: { sha256: sha } }));
+    const config = f.configure('play', ['--dry-run', 'false', '--play', 'true', '--track', 'alpha']);
+    const env = { ...f.env, GITHUB_RUN_ATTEMPT: '1', PLAY_TOKEN: 'tok' };
+    const api = playApi();
+    const receipt = () => readJson(join(f.out, 'android/hub-receipt-android-play.json'));
+    await assert.rejects(play(config, { env, fetchImpl: (url, init) => (init.method === 'PUT' ? new Response('no', { status: 500 }) : api.fetchImpl(url, init)) }), /Play PUT/);
+    const before = await receipt();
+    assert.deepEqual([before.outcome, before.play.state, before.play.versionCode, before.play.bundle.play_sha256, before.play.tracks[0].requested_status], ['failure', 'uploaded', 4, sha, 'draft']);
+    // The commit went through and the hub's own next step failed: its retained name is taken by a folder.
+    await mkdir(join(f.out, 'android/example-app-0.3.0-4.aab'), { recursive: true });
+    await assert.rejects(play(config, { env, fetchImpl: api.fetchImpl }));
+    const after = await receipt();
+    assert.deepEqual([after.outcome, after.play.state, after.play.status, after.play.availability, after.play.bundle.sha256], ['failure', 'committed', 'draft', 'unverified', sha]);
+  } finally { await f.cleanup(); }
+});
+
 test('the real play command recovers a prior committed bundle without a second upload', async () => {
   const f = await fixture();
   try {

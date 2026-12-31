@@ -22,8 +22,8 @@ import { latestKey, parseLatest } from '../lib/latest.mjs';
 import { editionsOf, loadManifest } from '../lib/manifest.mjs';
 import { liveLease } from '../lib/lock.mjs';
 import { macEstimate, tailscaleStatus } from '../lib/metered.mjs';
-import { appFor, bundleSplitOf, editionPinOf, groupsLabel, playTracksOf, requiredTargets, testflightPolicyOf } from '../lib/policy.mjs';
-import { deployPlayStatuses } from '../lib/play.mjs';
+import { appFor, bundleSplitOf, editionPinOf, groupsLabel, playTracksOf, requiredPlayTracksOf, requiredTargets, testflightPolicyOf } from '../lib/policy.mjs';
+import { deployPlayStatuses, playReleaseOf } from '../lib/play.mjs';
 import { androidLockOf, devicesForApp, findAndroid, targetAdb, targetMarker } from '../lib/android-target.mjs';
 import { buildReceipt, setOutputs, writeReceipt } from '../lib/receipt.mjs';
 import { jobWriter, probe, readObject } from '../lib/s3.mjs';
@@ -63,6 +63,9 @@ export function checkRun({ policy, config, env, read }) {
   if (config.play && !playTracksOf(app).includes(config.track)) throw refusal('play track', `${repo} requested Play track ${config.track}; policy allows ${playTracksOf(app).join(', ')} (apps.<repo>.android.play_tracks). Nothing was spent`);
   // MOBI-12: every path into the hub meets these here, before a version or a Play request is spent.
   if (config.play && config.playStatusExplicit && !deployPlayStatuses.includes(config.playStatus)) throw refusal('play status', `${repo} requested Play status ${config.playStatus}; a deploy may use ${deployPlayStatuses.join(' or ')} (no staged rollout). Nothing was spent`);
+  // The same combinations plan refuses, for a caller dispatched on GitHub as for the front door.
+  if (config.play && requiredPlayTracksOf(app) && config.playStatusExplicit && config.playStatus !== 'completed') throw refusal('play status', `${repo} requested Play status ${config.playStatus}; its policy requires a completed release on ${requiredPlayTracksOf(app).join(' and ')} (apps.<repo>.android.play_required_tracks). Leave play_status empty or say completed. Nothing was spent`);
+  if (config.play && (config.platform === 'ios' || !app.lanes.includes('android'))) throw refusal('play', `a Play deploy needs the Android lane (platform both or android), and ${config.platform === 'ios' ? 'platform ios leaves it out' : `${repo} has none`}. Nothing was spent`);
   const caller = checkCaller({ policy, env, read });
   if (!config.dryRun) {
     if (!releaseRef.test(env.HUB_REF ?? '')) throw refusal('hub_ref main', `a real run uses released hub code (a vX.Y.Z tag), not ${env.HUB_REF || 'an unknown ref'}; callers pin @v1`);
@@ -171,6 +174,10 @@ export async function gate(config, {
   return guarded('gate', out, config, env, async track => {
     track.stage = 'preflight';
     const { app, caller } = checkRun({ policy, config, env, read: callerReader(config, env) });
+    if (config.play) {
+      const release = playReleaseOf({ track: config.track, requiredTracks: requiredPlayTracksOf(app), playStatus: config.playStatus, playStatusExplicit: config.playStatusExplicit });
+      log(`HUB_PLAY_RELEASE tracks=${release.tracks.join(',')} status=${release.status} (decided by ${release.by})${release.status === 'draft' ? ': a draft reaches no tester' : ''}`);
+    }
     const devices = devicesForApp(loadDevices(env), app);
     const manifest = await checkManifest({ policy, app, config });
     checkBundleSplit({ policy, repo: env.GITHUB_REPOSITORY ?? '', app, manifest, log });

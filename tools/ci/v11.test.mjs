@@ -17,7 +17,8 @@ import * as hub from './hub.mjs';
 import { hermetic, sampleLatest } from './test-fixtures.mjs';
 import { acquireLease, listReservations, updateLease } from './lib/lock.mjs';
 import { readEvents } from './lib/events.mjs';
-import { gate } from './hub.mjs';
+import { checkRun, gate } from './hub.mjs';
+import { playReleaseOf } from './lib/play.mjs';
 
 hermetic(); // offline and outside any workflow job, on every host (test-fixtures.mjs)
 
@@ -221,6 +222,41 @@ test('MOBI-12: Tower may request Play alpha as a draft or completed; every other
   try {
     await assert.rejects(gate(other.configure(['--play', 'true', '--track', 'alpha']), other.deps()), /HUB_GATE_REFUSED play track: .*policy allows internal /, 'the grant is Tower\'s alone');
   } finally { await other.cleanup(); }
+});
+
+test('MOBI-12: the gate refuses a Play run without Android, and a draft where policy requires completed, before anything is read or spent', async () => {
+  const f = await gateFixture();
+  try {
+    const custom = JSON.parse(readFileSync(policyFile, 'utf8'));
+    custom.apps[f.env.GITHUB_REPOSITORY].android.play_required_tracks = ['internal', 'alpha'];
+    const required = join(f.root, 'required.json');
+    await writeFile(required, JSON.stringify(custom));
+    let reads = 0;
+    const offline = more => f.deps({ fetchImpl: async () => { reads++; throw new Error('unexpected network'); }, ...more });
+    for (const dry of ['true', 'false']) {
+      await assert.rejects(gate(f.configure(['--play', 'true', '--platform', 'ios', '--dry-run', dry]), offline()), /HUB_GATE_REFUSED play: .*needs the Android lane.*platform ios leaves it out\. Nothing was spent/);
+      for (const track of ['internal', 'alpha']) await assert.rejects(gate(f.configure(['--play', 'true', '--track', track, '--play-status', 'draft', '--dry-run', dry]), offline({ policyFile: required })), /HUB_GATE_REFUSED play status: .*requires a completed release on internal and alpha.*Nothing was spent/, track);
+    }
+    assert.equal(reads, 0);
+    assert.deepEqual(f.s3.writes, []);
+    // An omitted status is told apart: a draft on this app's own default, completed on both tracks where policy requires them.
+    const said = async (extra, more) => { f.logs.length = 0; await gate(f.configure(['--play', 'true', ...extra]), f.deps(more)); return f.logs.filter(line => line.startsWith('HUB_PLAY_RELEASE')); };
+    assert.deepEqual(await said(['--track', 'alpha']), ['HUB_PLAY_RELEASE tracks=alpha status=draft (decided by the track default): a draft reaches no tester']);
+    assert.deepEqual(await said(['--track', 'alpha', '--play-status', 'completed']), ['HUB_PLAY_RELEASE tracks=alpha status=completed (decided by the caller)']);
+    for (const extra of [[], ['--track', 'alpha'], ['--track', 'alpha', '--play-status', 'completed']]) assert.deepEqual(await said(extra, { policyFile: required }), ['HUB_PLAY_RELEASE tracks=internal,alpha status=completed (decided by policy play_required_tracks)']);
+  } finally { await f.cleanup(); }
+});
+
+test('MOBI-12: the shipped policy releases Green In Between completed on both tracks, and an iOS run without Play still passes', () => {
+  const { policy } = loadPolicy();
+  const repo = 'delorenj/green-in-between';
+  const env = { GITHUB_REPOSITORY: repo, GITHUB_WORKFLOW_REF: `${repo}/.github/workflows/deploy.yml@refs/heads/main`, GITHUB_REF: 'refs/heads/main', HUB_REF: 'v1.1.0' };
+  const run = extra => checkRun({ policy, env, read: () => template, config: parseConfig(['gate', '--manifest', policy.callers.manifest, ...extra], env) });
+  const { app } = run(['--play', 'true', '--track', 'alpha']);
+  assert.deepEqual(playReleaseOf({ track: 'alpha', requiredTracks: app.android.play_required_tracks }), { tracks: ['internal', 'alpha'], status: 'completed', by: 'policy play_required_tracks' });
+  assert.throws(() => run(['--play', 'true', '--track', 'alpha', '--play-status', 'draft']), /HUB_GATE_REFUSED play status/);
+  assert.throws(() => run(['--play', 'true', '--platform', 'ios']), /HUB_GATE_REFUSED play:/);
+  assert.equal(run(['--platform', 'ios', '--track', 'alpha', '--play-status', 'draft']).app, app, 'the Play choices of a run without Play decide nothing');
 });
 
 test('MOBI-12: track and status travel front door -> caller -> workflow -> gate, plan and Play, and are sent only when named', () => {

@@ -67,6 +67,17 @@ export function defaultPlayStatus(track) {
   return track === 'internal' ? 'completed' : 'draft';
 }
 
+// What a Play deploy will release, and who decided the status. An app whose policy requires tracks (play_required_tracks)
+// always gets a completed release on every one of them, whichever allowed track was named; only the others follow the
+// track's own default. The gate prints this, so an omitted status never reads as a draft and then publishes.
+export function playReleaseOf({ track, requiredTracks = null, playStatus, playStatusExplicit = false }) {
+  if (requiredTracks) return { tracks: [...requiredTracks], status: 'completed', by: 'policy play_required_tracks' };
+  return { tracks: [track], status: playStatusExplicit ? playStatus : defaultPlayStatus(track), by: playStatusExplicit ? 'the caller' : 'the track default' };
+}
+
+// Google answered no: nothing it was asked to do happened. A timeout, a 429, a 5xx or a lost connection proves neither way.
+const refusedByPlay = error => error?.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
+
 // Google's text (HTTP 400, also seen at the :commit step): "Only releases with status draft may be created on draft app."
 export function isDraftAppRefusal(error) {
   return /only\s+releases\s+with\s+status\s+draft\s+may\s+be\s+created\s+on\s+draft\s+app/i.test(String(error?.message ?? error));
@@ -238,7 +249,14 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
   const defaulted = status === undefined || status === '';
   if (requiredTracks && (!Array.isArray(requiredTracks) || requiredTracks.length !== 2 || new Set(requiredTracks).size !== 2 || requiredTracks.some(t => !['internal', 'alpha'].includes(t)) || (!defaulted && status !== 'completed') || !Number.isSafeInteger(expectedCode) || expectedCode <= 0)) throw new Error('HUB_PLAY_REQUIRED_REFUSED required tracks need internal and alpha, completed status and planned code');
   let released = defaulted ? defaultPlayStatus(track) : status;
-  const progress = requiredTracks ? { state: 'not_submitted', package: pkg, versionCode: expectedCode, tracks: requiredTracks.map(name => ({ track: name, versionCode: expectedCode, edit_assigned: false, availability: 'unknown' })) } : null;
+  // How far Play got, for the failure receipt of every upload: a bundle Play took, a track it was assigned to and a commit are
+  // three different facts, and none of them says a tester can install it.
+  const progress = { state: 'not_submitted', package: pkg, track, versionCode: expectedCode, tracks: (requiredTracks ?? [track]).map(name => ({ track: name, versionCode: expectedCode, edit_assigned: false, availability: 'unknown' })) };
+  const step = async (unknown, refused, fn) => {
+    progress.state = unknown;
+    try { return await fn(); } catch (error) { if (refusedByPlay(error)) progress.state = refused; throw error; }
+  };
+  const commit = () => step('commit_unknown', 'uploaded', () => call('POST', `${api}/${pkg}/edits/${edit}:commit`));
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
   const call = async (method, url, { body, contentType, signal } = {}) => {
     const response = await fetchImpl(url, { method, headers: contentType ? { ...headers, 'Content-Type': contentType } : headers, body, signal });
@@ -250,6 +268,7 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
   const digest = digestOf(bytes);
   if (expectedSha256 && digest.sha256 !== expectedSha256) throw new Error('HUB_PLAY_BUNDLE_REFUSED changed after retained intent; no edit made');
   const edit = (await call('POST', `${api}/${pkg}/edits`, { body: '{}' })).id;
+  progress.edit = edit;
   log(`PLAY_EDIT ${edit}`);
   try {
     const bundles = await call('GET', `${api}/${pkg}/edits/${edit}/bundles`);
@@ -292,7 +311,7 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
       return { state: 'superseded', uploaded: false, package: pkg, track, planned_code: expectedCode, superseding_code: evidence.code, evidence: { source: 'play-edit-track-and-bundles', release_status: evidence.status }, edit };
     }
     if (requiredTracks) await beforeUpload();
-    const uploaded = await call('POST', `${upload}/${pkg}/edits/${edit}/bundles?uploadType=media`, { body: bytes, contentType: 'application/octet-stream' });
+    const uploaded = await step('upload_unknown', 'not_submitted', () => call('POST', `${upload}/${pkg}/edits/${edit}/bundles?uploadType=media`, { body: bytes, contentType: 'application/octet-stream' }));
     const code = Number(uploaded.versionCode);
     if (!Number.isSafeInteger(code) || code <= max) throw new Error(`uploaded versionCode ${uploaded.versionCode} is not above the Console maximum ${max}`);
     if (expectedCode !== undefined && code !== expectedCode) throw new Error(`the bundle carries versionCode ${code} but the presets say ${expectedCode}`);
@@ -300,44 +319,53 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
     // Play received are not the bytes the hub hashed and retains, so the lane fails here — before any track/commit.
     const playSha256 = String(uploaded.sha256 ?? '').toLowerCase();
     const playSha1 = String(uploaded.sha1 ?? '').toLowerCase();
+    progress.bundle = { sha256: digest.sha256, sha1: digest.sha1, bytes: digest.bytes, play_sha256: playSha256 || null };
     if (playSha256 !== digest.sha256 || (playSha1 && playSha1 !== digest.sha1)) {
       throw new Error(`HUB_PLAY_BUNDLE_MISMATCH ${pkg} versionCode=${code}: the hub hashed sha256=${digest.sha256} sha1=${digest.sha1} of the exact ${digest.bytes}-byte AAB it sent, but Play stored sha256=${playSha256 || '(absent)'} sha1=${playSha1 || '(absent)'}; the edit is deleted and nothing was committed`);
     }
     log(`HUB_PLAY_BUNDLE_VERIFIED ${pkg} versionCode=${code} sha256=${digest.sha256} play_sha256=${playSha256} bytes=${digest.bytes}`);
     log(`PLAY_UPLOADED versionCode=${code}`);
+    progress.state = 'uploaded';
+    progress.versionCode = code;
+    for (const item of progress.tracks) item.versionCode = code;
     if (requiredTracks) {
-      progress.state = 'uploaded';
-      progress.bundle = { sha256: digest.sha256, sha1: digest.sha1, bytes: digest.bytes, play_sha256: playSha256 };
       for (const item of progress.tracks) {
         await call('PUT', `${api}/${pkg}/edits/${edit}/tracks/${item.track}`, { body: JSON.stringify({ track: item.track, releases: [{ versionCodes: [String(code)], status: 'completed' }] }) });
         item.edit_assigned = true;
         item.requested_status = 'completed';
       }
-      progress.state = 'commit_unknown';
-      await call('POST', `${api}/${pkg}/edits/${edit}:commit`);
+      await commit();
       progress.state = 'committed_unverified';
       if (deferConfirmation) return { state: 'committed_unverified', edit, versionCode: code, track, status: 'completed', tracks: progress.tracks, bundle: { ...progress.bundle, play_sha1: playSha1 || null } };
       await waitPublication({ call, base: `${api}/${pkg}`, code, results: progress.tracks, ...publication });
       progress.state = 'confirmed_published';
       return { edit, versionCode: code, track, status: 'completed', tracks: progress.tracks, bundle: { ...progress.bundle, play_sha1: playSha1 || null } };
     }
-    const assign = state => call('PUT', `${api}/${pkg}/edits/${edit}/tracks/${track}`, { body: JSON.stringify({ track, releases: [{ versionCodes: [String(code)], status: state }] }) });
+    const assign = async state => {
+      const [item] = progress.tracks;
+      item.requested_status = state;
+      item.edit_assigned = false;
+      await call('PUT', `${api}/${pkg}/edits/${edit}/tracks/${track}`, { body: JSON.stringify({ track, releases: [{ versionCodes: [String(code)], status: state }] }) });
+      item.edit_assigned = true;
+    };
     try {
       await assign(released);
-      await call('POST', `${api}/${pkg}/edits/${edit}:commit`);
+      await commit();
     } catch (error) {
       if (!defaulted || released !== 'completed' || !isDraftAppRefusal(error)) throw error;
       released = 'draft';
       log(`PLAY_DRAFT_APP ${pkg} track=${track} versionCode=${code} Google refuses a completed release on a draft app; released as draft, roll out in Play Console`);
       await assign(released);
-      await call('POST', `${api}/${pkg}/edits/${edit}:commit`);
+      await commit();
     }
     log(`PLAY_COMMITTED ${pkg} track=${track} status=${released} versionCode=${code}`);
     return { edit, versionCode: code, track, status: released, bundle: { sha256: digest.sha256, sha1: digest.sha1, bytes: digest.bytes, play_sha256: playSha256, play_sha1: playSha1 || null } };
   } catch (error) {
-    if (progress) error.play = error.play ? { ...error.play, transaction: progress } : progress;
+    // A single-track code block (blocked_by_existing_code) already says nothing was uploaded.
+    if (!error.play) error.play = progress;
+    else if (requiredTracks) error.play = { ...error.play, transaction: progress };
     // A committed edit is no longer open. Do not let a redundant cleanup hang after confirmation expires.
-    if (progress?.state !== 'committed_unverified') try { await call('DELETE', `${api}/${pkg}/edits/${edit}`); log(`PLAY_EDIT_DELETED ${edit}`); } catch { /* the edit expires on its own */ }
+    if (progress.state !== 'committed_unverified') try { await call('DELETE', `${api}/${pkg}/edits/${edit}`); progress.edit_deleted = true; log(`PLAY_EDIT_DELETED ${edit}`); } catch { /* the edit expires on its own */ }
     throw error;
   }
 }

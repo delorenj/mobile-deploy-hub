@@ -385,6 +385,27 @@ test('play upload never softens an explicit completed and never swallows another
   assert.ok(failedRetry.api.calls.some(call => call.method === 'DELETE'));
 });
 
+test('MOBI-12: a failed single-track upload says how far Play got: taken, assigned, commit refused or commit unknown', async () => {
+  const sha256 = createHash('sha256').update('aab').digest('hex');
+  const upload = await playRun({ failOn: 'POST bundles' }, { track: 'alpha', expectedCode: 5 });
+  assert.deepEqual([upload.error.play.state, upload.error.play.versionCode, upload.error.play.bundle], ['upload_unknown', 5, undefined], 'a 500 to the upload proves neither way');
+
+  const assign = (await playRun({ failOn: 'PUT alpha' }, { track: 'alpha', status: 'completed', expectedCode: 5 })).error.play;
+  assert.deepEqual([assign.state, assign.package, assign.track, assign.versionCode, assign.edit, assign.edit_deleted], ['uploaded', 'io.example.app', 'alpha', 5, 'E1', true]);
+  assert.deepEqual([assign.bundle.sha256, assign.bundle.play_sha256, assign.bundle.bytes], [sha256, sha256, 3]);
+  assert.deepEqual(assign.tracks, [{ track: 'alpha', versionCode: 5, edit_assigned: false, availability: 'unknown', requested_status: 'completed' }]);
+
+  const lost = (await playRun({ failOn: 'POST E1' }, { track: 'alpha' })).error.play;
+  assert.deepEqual([lost.state, lost.tracks[0].edit_assigned, lost.tracks[0].requested_status], ['commit_unknown', true, 'draft']);
+
+  const refused = (await playRun({ refuse: { when: 'POST E1' } }, { track: 'internal', status: 'completed' })).error.play;
+  assert.deepEqual([refused.state, refused.tracks[0].edit_assigned], ['uploaded', true], 'Google said no, so nothing was released');
+
+  const retry = (await playRun({ refuse: { when: 'PUT internal', always: true } }, { track: 'internal' })).error.play;
+  assert.deepEqual([retry.state, retry.tracks[0].requested_status, retry.tracks[0].edit_assigned], ['uploaded', 'draft', false], 'the receipt names the status last asked for');
+  assert.ok([assign, lost, refused, retry].every(item => !/confirmed|published/.test(JSON.stringify(item))), 'no failure claims a tester can install it');
+});
+
 test('play upload refuses a versionCode at or below the Console maximum and deletes its edit', async () => {
   const f = await fixture();
   try {

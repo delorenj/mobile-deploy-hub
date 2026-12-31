@@ -159,7 +159,8 @@ export function parseConfig(argv, env = process.env) {
     platform: oneOf('platform', raw.platform || 'both', platforms),
     channel: oneOf('android channel', raw.channel || 'sideload', channels),
     track,
-    // Empty means the hub decides: completed on the internal track, draft on every other. playStatusExplicit marks a caller's own value.
+    // Empty means the hub decides: completed on the internal track, draft on every other, and completed on every track of an app
+    // whose policy requires tracks (playReleaseOf; this parser has no policy). playStatusExplicit marks a caller's own value.
     playStatus: oneOf('play status', raw.playStatus || defaultPlayStatus(track), playStatuses),
     playStatusExplicit: Boolean(raw.playStatus),
     build,

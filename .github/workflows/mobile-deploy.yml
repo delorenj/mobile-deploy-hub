@@ -91,7 +91,7 @@ on:
         type: string
         default: internal
       play_status:
-        description: Play release status; empty lets the hub decide (completed on the internal track, draft elsewhere; an internal app never published falls back to draft)
+        description: Play release status; empty lets the hub decide (completed on every track the app's policy requires; otherwise completed on internal and draft elsewhere; an internal app never published falls back to draft). The gate prints the answer as HUB_PLAY_RELEASE
         type: string
         default: ''
       play_readback:

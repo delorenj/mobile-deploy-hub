@@ -6,6 +6,13 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.117
+
+- MOBI-12: the gate now prints what a Play deploy will release, before anything is spent: `HUB_PLAY_RELEASE tracks=internal,alpha status=completed (decided by policy play_required_tracks)`. Green In Between always releases completed on both of its tracks; the inputs' help text said an omitted status means a draft on alpha.
+- The gate itself refuses a Play deploy that leaves Android out, and a draft for an app whose policy requires completed. Before, a run dispatched on GitHub got past the gate and was refused by plan.
+- When a Play upload to a single track fails, its receipt now says how far Play got (nothing taken, taken, commit unknown, released) with the versionCode and digests. Before, it kept only the error text.
+- No track, status or app grant changes, and no app has to copy its `deploy.yml` again.
+
 ## v1.2.116
 
 - MOBI-113: an Android phone that is found and then drops off adb before its installed version is read is now pending, like a phone that is away. The plan bumps, the other platforms ship, and the catch-up installs later. Before, the whole deploy went red before any build (Tower run 50027041058).

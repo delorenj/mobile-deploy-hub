@@ -37,6 +37,8 @@ on:
         description: The Play track for play=true; the hub's policy refuses a track the app is not allowed (internal is the default)
         type: string
         default: internal
+      # An app whose hub policy requires tracks (play_required_tracks) always releases completed on every one of them,
+      # never a draft. The gate prints what a run will release: HUB_PLAY_RELEASE.
       play_status:
         description: The Play release status for play=true, draft or completed; empty lets the hub decide (completed on internal, draft elsewhere)
         type: string
