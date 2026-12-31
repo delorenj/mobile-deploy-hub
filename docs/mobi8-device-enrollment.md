@@ -79,8 +79,8 @@ installed release (`hosts:install` renders, restarts and reads it back). It pull
    a missing or unreadable registered schema, a crash, a timeout: `bb verify-envelope` exit 2 or anything but PASS/FAIL) logs `HUB_ENROLL_VALIDATOR <command_id>: <why>`, records nothing and naks,
    so the command waits in the stream; a missing verifier is never a pass.
 1. **Refuses at once**, with no `pending`, what it cannot run: unknown keys or a bad request (`invalid_request`), a command older than
-   900 s (`failed expired`, retryable; the bound Bloodbank's `streams.json` declares), iOS (`unavailable platform_unavailable`; MOBI-82
-   owns the pairing journey) and another host (`unavailable host_unavailable`).
+   900 s (`failed expired`, retryable; the bound Bloodbank's `streams.json` declares), iOS (`unavailable platform_unavailable`:
+   the pairing below is Android only) and another host (`unavailable host_unavailable`).
 2. Publishes **`pending`**, then runs `enrollDevice` with `verify` (the read-only adb identity check) and `via: control-surface`.
 3. Answers **`confirmed`** with `device_id`, `already_enrolled` and produced fact IDs, or **`failed`** with a typed error.
    A successful verification of an enrolled resource produces `device.verified`, and a new record also produces `device.enrolled`.
@@ -130,6 +130,40 @@ exits 78; the unit's `RestartPreventExitStatus=78` keeps it stopped instead of r
 3. `systemctl --user restart mobile-deploy-hub-enroll.service` and check `journalctl --user -u mobile-deploy-hub-enroll -n 20` for
    `HUB_ENROLL_READY`.
 
+## Pairing a phone first (MOBI-82)
+
+A phone this host's adb has never seen is paired over Wireless debugging, then enrolled. These are two commands, and enrolling did not
+change.
+
+**Not running yet.** Nothing here is deployed and no real phone has been paired this way. The tests use a fake adb server.
+
+1. On the phone, open Wireless debugging, then "Pair device with pairing code". It shows six digits and advertises a pairing service
+   named `adb-<serial>-<suffix>` with an address and a port.
+2. The caller sends the code with `bb-emit --secret-stdin` or `--secret-tty` and the command `bloodbank.project.device.pair`. The scope
+   names the service (`resource.id`), `address` and `port`. The code travels over an encrypted connection straight into the memory of
+   Bloodbank's ingress; the stored command holds only a one-time handle.
+3. `tools/device/pair-adapter.py` checks that adb lists exactly one pairing service with that name, at that address and port. It checks when
+   the code arrives and again just before use. Then it asks the adb server to pair, once.
+4. The reply is `success`, or `execution_uncertain` for everything else that got as far as adb: a wrong or expired code, another phone
+   answering, adb never answering. Look at the phone, or at `adb devices`. If it is not there, open the dialog again and send a **new**
+   command with the new code. A command never runs twice, and a restart does not repeat one.
+5. Enroll it: `hub-device enroll ... --serial <serial> --verify`, or `bloodbank.project.device.enroll`.
+
+The handle, its binding, expiry and single use, the journal and the replies are Bloodbank's
+([README](https://github.com/delorenj/bloodbank/blob/main/services/ephemeral-ingress/README.md),
+[contract](https://github.com/delorenj/bloodbank/blob/main/docs/contracts/ephemeral-secret-ingress.md)). The hub owns only the adapter. It
+talks to adb's socket and starts no program, so the code is in no argv, and it cannot start an adb server that would end with the service.
+
+### Turning it on
+
+Bloodbank's activation gates come first. The live broker has no TLS and no login per caller today, and `service.py` refuses to start
+without TLS. Then, on big-chungus:
+
+- Copy `pair-adapter.py` from a hub release. The unit is `bloodbank-ephemeral-mobile-deploy-hub-pair.service`: `KillMode=mixed`, a
+  `TimeoutStopSec` above `operation_seconds`, enough `LimitMEMLOCK`, and `PYTHONDONTWRITEBYTECODE=1` so nothing is written into the release.
+- In its configuration: `"consumer": "mobile-deploy-hub-pair"`, `"operation_seconds": 60`, `"settings": {"adb_port": 5037}`.
+- Pair one real phone and record the result before telling Holocene (HOLOC-83) that it works.
+
 ## Files
 
 - `tools/device/hub-device.mjs`: the `enroll` verb (`enrollCommand`) and its flags. `enroll` takes an Android phone by `--serial`;
@@ -139,9 +173,14 @@ exits 78; the unit's `RestartPreventExitStatus=78` keeps it stopped instead of r
   the JetStream client (vendored from pilot).
 - `tools/device/enroll-validation.mjs`: name, identity and input rules, the read-only adb identity check, capabilities.
 - `tools/device/enroll-events.mjs`: the event envelopes and `emitBloodbankEvent`, which never throws.
+- `tools/device/pair-adapter.py`: pairs a phone for Bloodbank's ephemeral ingress (MOBI-82).
 - `tools/device/enroll.test.mjs`: hermetic tests through `main()` (an in-process Hub API, no adb, no bb-emit, no real registry).
 
 ## Tests
 
 `node --test tools/device/enroll.test.mjs tools/device/enroll-consumer.test.mjs`. The consumer tests run the real enrollment path
 against an in-process Hub API and hold every reply and fact they build to `bb-emit --check` when a Bloodbank checkout is present. The adb read and the emitter are the two seams `main` takes as `enroll: {verify, emit}`.
+
+`node --test tools/device/pair-adapter.test.mjs` runs the adapter against a fake adb server. Its last test sends codes through Bloodbank's real
+ingress (`pair-journey.py`, with a private TLS broker) and enrolls the phone it paired. That test skips without a Bloodbank checkout
+(`HUB_BLOODBANK`, default `~/code/33GOD/bloodbank`), nats-py, nats-server or openssl.
