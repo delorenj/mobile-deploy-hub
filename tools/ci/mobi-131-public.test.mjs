@@ -178,6 +178,73 @@ test('publication lag retries only outstanding track and then succeeds', async t
   assert.equal(api.calls.filter(c => c.path.endsWith('/tracks/internal/releases')).length, 1);
 });
 
+test('publication beyond the former cutoff succeeds on the same code without another upload', async t => {
+  const f = await setup(); t.after(f.cleanup); const api = fake(f.digest); let time = 0; const reads = [];
+  const fetchImpl = async (url, init) => {
+    if (init.method === 'GET' && url.endsWith('/tracks/alpha/releases')) {
+      reads.push(time);
+      if (time < 11 * 60_000) return new Response(JSON.stringify({ releases: [{ track: 'alpha', activeArtifacts: [{ versionCode: 42 }], releaseLifecycleState: 'RELEASE_LIFECYCLE_STATE_IN_REVIEW' }] }));
+    }
+    return api.fetchImpl(url, init);
+  };
+  const result = await play(f.config, { env: f.env, fetchImpl, publication: { now: () => time, sleep: async ms => { time += ms; } }, log() {} });
+  assert.ok(reads.at(-1) > 600_000);
+  assert.deepEqual(result.tracks.map(x => [x.versionCode, x.availability]), [[42, 'confirmed_published'], [42, 'confirmed_published']]);
+  assert.equal(api.calls.filter(c => c.path.includes('/upload/')).length, 1);
+  assert.equal(api.calls.filter(c => c.path.endsWith(':commit')).length, 1);
+  assert.equal(api.calls.filter(c => c.path.endsWith('/tracks/internal/releases')).length, 1);
+});
+
+test('deadline retains unknown when other-version publication appears', async t => {
+  const f = await setup(); t.after(f.cleanup); const api = fake(f.digest); let time = 0;
+  const fetchImpl = async (url, init) => {
+    if (init.method === 'GET' && url.endsWith('/tracks/alpha/releases')) return new Response(JSON.stringify({ releases: [{ track: 'alpha', activeArtifacts: [{ versionCode: 43 }], releaseLifecycleState: published }] }));
+    return api.fetchImpl(url, init);
+  };
+  await assert.rejects(play(f.config, { env: f.env, fetchImpl, publication: { now: () => time, sleep: async ms => { time += ms; }, deadline: 200_000 }, log() {} }), /HUB_PLAY_PUBLICATION_UNKNOWN/);
+  assert.ok(time <= 200_000);
+  assert.equal(api.calls.filter(c => c.path.includes('/upload/')).length, 1);
+});
+
+test('a hanging publication body is bounded and remains unknown', async t => {
+  const f = await setup(); t.after(f.cleanup); const api = fake(f.digest); let aborted = false;
+  const fetchImpl = async (url, init) => {
+    if (init.method === 'GET' && url.endsWith('/tracks/alpha/releases')) {
+      init.signal.addEventListener('abort', () => { aborted = true; });
+      return { ok: true, status: 200, json: () => new Promise(() => {}) };
+    }
+    return api.fetchImpl(url, init);
+  };
+  const start = Date.now();
+  await assert.rejects(play(f.config, { env: f.env, fetchImpl, publication: { deadline: start + 80, requestMs: 20 }, log() {} }), /HUB_PLAY_PUBLICATION_UNKNOWN/);
+  assert.ok(Date.now() - start < 1000); assert.equal(aborted, true);
+  assert.equal(api.calls.filter(c => c.path.includes('/upload/')).length, 1);
+});
+
+test('the default publication window ends with pending evidence, not success', async t => {
+  const f = await setup(); t.after(f.cleanup); const api = fake(f.digest, 'pending'); let time = 0;
+  await assert.rejects(play(f.config, { env: f.env, fetchImpl: api.fetchImpl, publication: { now: () => time, sleep: async ms => { time += ms; } }, log() {} }), /HUB_PLAY_PUBLICATION_UNKNOWN/);
+  assert.ok(time > 600_000 && time <= 20 * 60_000);
+  assert.equal(api.calls.filter(c => c.path.includes('/upload/')).length, 1);
+});
+
+test('rerun identity listing that hangs is bounded and never uploads', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  await assert.rejects(play(f.config, { env: f.env, fetchImpl: fake(f.digest, 'pending').fetchImpl, publication: fast(), log() {} }));
+  const env2 = { ...f.env, GITHUB_RUN_ATTEMPT: '2' }; restore({ env: env2, into: join(f.out, 'recovery-42-2') });
+  const api = fake(f.digest, 'reconcile'); let aborted = false;
+  const fetchImpl = async (url, init) => {
+    if (init.method === 'GET' && url.endsWith('/bundles')) {
+      init.signal.addEventListener('abort', () => { aborted = true; });
+      return new Promise(() => {});
+    }
+    return api.fetchImpl(url, init);
+  };
+  await assert.rejects(play(f.config, { env: env2, fetchImpl, publication: { requestMs: 20 }, log() {} }), /HUB_PLAY_RECOVERY_REFUSED/);
+  assert.equal(aborted, true);
+  assert.equal(api.calls.some(c => c.path.includes('/upload/') || c.path.endsWith(':commit') || c.method === 'PUT'), false);
+});
+
 test('rejected publication stops without sleeping', async t => {
   const f = await setup(); t.after(f.cleanup); let sleeps = 0;
   await assert.rejects(play(f.config, { env: f.env, fetchImpl: fake(f.digest, 'rejected-internal').fetchImpl, publication: { now: () => 0, sleep: async () => { sleeps++; } }, log() {} }), /publication stopped/);

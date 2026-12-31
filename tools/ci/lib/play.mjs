@@ -118,11 +118,25 @@ export function requiredListings(bundles, apks) {
   return all;
 }
 
+// Confirmation is read-only and bounded even if a transport or response body ignores AbortSignal.
+export const PLAY_PUBLICATION_WAIT_MS = 20 * 60_000;
+const PLAY_PUBLICATION_REQUEST_MS = 60_000;
+const publicationDelays = [0, 15, 30, 60, 120, 180, 180, 180, 180, 180, 60].map(seconds => seconds * 1000);
+async function boundedPublicationCall(call, method, url, options, ms) {
+  const controller = new AbortController();
+  let timer;
+  try {
+    return await Promise.race([
+      call(method, url, { ...options, signal: controller.signal }),
+      new Promise((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('publication read timed out')); }, ms); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
 // Read only outstanding tracks; keep the last evidence in the failure receipt.
-async function waitPublication({ call, base, code, results, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now, deadline = null }) {
-  const end = Math.min(now() + 600_000, deadline ?? Infinity);
-  const delays = [0, 15000, 30000, 60000, 120000, 180000, 180000];
-  for (const delay of delays) {
+async function waitPublication({ call, base, code, results, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now, deadline = null, requestMs = PLAY_PUBLICATION_REQUEST_MS }) {
+  const end = Math.min(now() + PLAY_PUBLICATION_WAIT_MS, deadline ?? Infinity);
+  for (const delay of publicationDelays) {
     if (delay) {
       const remaining = end - now();
       if (remaining <= 0 || delay > remaining) break;
@@ -131,17 +145,18 @@ async function waitPublication({ call, base, code, results, sleep = ms => new Pr
     if (now() >= end) break;
     for (const item of results.filter(r => r.availability !== 'confirmed_published')) {
       if (now() >= end) break;
-      const signal = () => AbortSignal.timeout(Math.max(1, Math.min(60_000, end - now())));
+      const read = (method, url, options = {}) => boundedPublicationCall(call, method, url, options, Math.max(1, Math.min(requestMs, end - now())));
       try {
-        const edit = (await call('POST', `${base}/edits`, { body: '{}', signal: signal() }))?.id;
+        const edit = (await read('POST', `${base}/edits`, { body: '{}' }))?.id;
         if (typeof edit !== 'string' || !/^[A-Za-z0-9_-]+$/.test(edit)) throw new Error('invalid readback edit');
         try {
-          const observed = await call('GET', `${base}/edits/${edit}/tracks/${item.track}`, { signal: signal() });
+          const observed = await read('GET', `${base}/edits/${edit}/tracks/${item.track}`);
           if (now() >= end) throw new Error('publication deadline reached');
-          const lifecycle = await call('GET', `${base}/tracks/${item.track}/releases`, { signal: signal() });
+          const lifecycle = await read('GET', `${base}/tracks/${item.track}/releases`);
+          if (now() >= end) throw new Error('publication deadline reached');
           Object.assign(item, publicationEvidence(item.track, code, observed, lifecycle));
           delete item.read_error;
-        } finally { if (now() < end) try { await call('DELETE', `${base}/edits/${edit}`, { signal: signal() }); } catch {} }
+        } finally { if (now() < end) try { await read('DELETE', `${base}/edits/${edit}`); } catch {} }
       } catch (error) {
         if (error.status && error.status !== 429 && error.status < 500) throw error;
         item.read_error = String(error.message).slice(0, 200);
@@ -162,11 +177,17 @@ export async function reconcileRequired({ pkg, tracks, code, sha256, token, fetc
     return response.status === 204 ? null : response.json();
   };
   try {
-    const edit = (await call('POST', `${base}/edits`, { body: '{}' }))?.id;
+    const end = publication.deadline ?? Infinity;
+    const now = publication.now ?? Date.now;
+    const read = (method, url, options = {}) => {
+      if (now() >= end) throw new Error('publication deadline reached');
+      return boundedPublicationCall(call, method, url, options, Math.max(1, Math.min(publication.requestMs ?? PLAY_PUBLICATION_REQUEST_MS, end - now())));
+    };
+    const edit = (await read('POST', `${base}/edits`, { body: '{}' }))?.id;
     if (typeof edit !== 'string' || !/^[A-Za-z0-9_-]+$/.test(edit)) throw new Error('invalid readback edit');
     let all;
-    try { all = requiredListings(await call('GET', `${base}/edits/${edit}/bundles`), await call('GET', `${base}/edits/${edit}/apks`)); }
-    finally { try { await call('DELETE', `${base}/edits/${edit}`); } catch {} }
+    try { all = requiredListings(await read('GET', `${base}/edits/${edit}/bundles`), await read('GET', `${base}/edits/${edit}/apks`)); }
+    finally { if (now() < end) try { await read('DELETE', `${base}/edits/${edit}`); } catch {} }
     const matches = all.filter(b => Number(b.versionCode) === code);
     if (!matches.length && all.every(b => Number(b.versionCode) < code)) return null;
     const playSha256 = String(matches[0]?.sha256 ?? '').toLowerCase();
@@ -283,7 +304,8 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
     return { edit, versionCode: code, track, status: released, bundle: { sha256: digest.sha256, sha1: digest.sha1, bytes: digest.bytes, play_sha256: playSha256, play_sha1: playSha1 || null } };
   } catch (error) {
     if (progress) error.play = error.play ? { ...error.play, transaction: progress } : progress;
-    try { await call('DELETE', `${api}/${pkg}/edits/${edit}`); log(`PLAY_EDIT_DELETED ${edit}`); } catch { /* the edit expires on its own */ }
+    // A committed edit is no longer open. Do not let a redundant cleanup hang after confirmation expires.
+    if (progress?.state !== 'committed_unverified') try { await call('DELETE', `${api}/${pkg}/edits/${edit}`); log(`PLAY_EDIT_DELETED ${edit}`); } catch { /* the edit expires on its own */ }
     throw error;
   }
 }
