@@ -9,7 +9,8 @@ const isObject = value => value !== null && typeof value === 'object' && !Array.
 export const levels = Object.freeze(['NONE', 'INFREQUENT_OR_MILD', 'FREQUENT_OR_INTENSE']);
 const bool = Object.freeze(['true', 'false']);
 // Every age rating question, with its allowed answers. The file must answer all of them: a default left in App Store
-// Connect (it ships "advertising: yes") is how a wrong rating gets submitted.
+// Connect (it ships "advertising: yes") is how a wrong rating gets submitted. An app outside the Kids category answers
+// kidsAgeBand with null.
 export const ageRatingQuestions = Object.freeze({
   advertising: bool, alcoholTobaccoOrDrugUseOrReferences: levels, contests: levels, gambling: bool, gamblingSimulated: levels,
   gunsOrOtherWeapons: levels, healthOrWellnessTopics: bool, kidsAgeBand: ['FIVE_AND_UNDER', 'SIX_TO_EIGHT', 'NINE_TO_ELEVEN'],
@@ -92,6 +93,7 @@ export function parseListing(source) {
   if ('ageRating' in file) {
     for (const [question, allowed] of Object.entries(ageRatingQuestions)) {
       if (!(question in file.ageRating)) fail(`ageRating.${question} is not answered; every age rating question needs a deliberate answer`);
+      if (question === 'kidsAgeBand' && file.ageRating[question] === null) continue;
       if (!allowed.includes(String(file.ageRating[question]))) fail(`ageRating.${question} must be one of ${allowed.join(', ')}`);
     }
   }
@@ -292,6 +294,8 @@ export function snapshotToListing(actual, { locale, previous = {} } = {}) {
       if (value === undefined || value === null || value === '' || (Array.isArray(value) && !value.length)) continue;
       out[key] = value;
     }
+    // A rating pulled back whole keeps the "not a kids app" answer, or the file would not parse again.
+    if (group === 'ageRating' && Object.keys(out).length && !('kidsAgeBand' in out)) out.kidsAgeBand = null;
     if (Object.keys(out).length) file[group] = out;
   }
   if (previous.exportCompliance) file.exportCompliance = previous.exportCompliance;
