@@ -15,7 +15,8 @@ import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { accessFor } from '../lib/access.mjs';
-import { androidLockOf, devicesForApp, findAndroid, phoneTargetOf, targetAdb, targetLabel, targetMarker } from '../lib/android-target.mjs';
+import { findInstalled } from '../lib/android-installed.mjs';
+import { androidLockOf, devicesForApp, phoneTargetOf, targetAdb, targetLabel, targetMarker } from '../lib/android-target.mjs';
 import { checkBundleIdentity, verifyPlayBundle } from '../lib/aab.mjs';
 import { apkIdentity, verifySigner } from '../lib/android.mjs';
 import { hookEnvironment } from '../lib/config.mjs';
@@ -202,8 +203,9 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
       const deliver = async () => {
       const adb = targetAdb({ env, home, devices });
       let id;
+      let before;
       try {
-        id = await findAndroid(adb, devices, { waitMs: Number(env.HUB_ADB_LANE_WAIT_MS) || 30_000 });
+        ({ id, installed: before } = await findInstalled(adb, devices, spec.package, { waitMs: Number(env.HUB_ADB_LANE_WAIT_MS) || 30_000 }));
       } catch (error) {
         if (!notOnAdb(error)) throw error;
         delivery.reason = devices.android.resource ? `not on adb port ${devices.android.adb_port}` : "not on big-chungus's adb";
@@ -226,7 +228,6 @@ async function androidLane(config, manifest, { env, home, track, policy, log, qu
           throw error;
         }
       };
-      const before = adb.installed(id, spec.package);
       const was = before ? `${before.versionName} (${before.versionCode})` : 'nothing';
       if (before && before.versionCode > planned) throw new Error(`${label} has versionCode ${before.versionCode}, above the planned ${planned}; Android would refuse the update (the hub never downgrades)`);
       if (before && before.versionCode === planned) {

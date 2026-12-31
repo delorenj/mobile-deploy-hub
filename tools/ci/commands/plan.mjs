@@ -28,7 +28,8 @@ import { buildReceipt, setOutputs, writeReceipt } from '../lib/receipt.mjs';
 import { jobWriter, readObject } from '../lib/s3.mjs';
 import { parseVersionInfo } from '../lib/version.mjs';
 import { checkCaller, refusal } from '../lib/caller.mjs';
-import { androidLockOf, devicesForApp, findAndroid, targetAdb, targetLabel, targetMarker } from '../lib/android-target.mjs';
+import { findInstalled } from '../lib/android-installed.mjs';
+import { androidLockOf, devicesForApp, targetAdb, targetLabel, targetMarker } from '../lib/android-target.mjs';
 import { defaultGroups, groupsLabel, iosVersionOf, playTargetOf, requiredPlayTracksOf, tagOnlyOf, tagPrefixOf, testflightPolicyOf } from '../lib/policy.mjs';
 import { probeAccess, withPlayEdit } from '../lib/play.mjs';
 import { notePlayOrder } from '../lib/play-order.mjs';
@@ -295,8 +296,7 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
         try {
           phone = await withLock(lock, async () => {
             const adb = targetAdb({ env, home, devices });
-            const id = await findAndroid(adb, devices, { waitMs: Number(env.HUB_ADB_WAIT_MS) || policy.devices.android_wait_s * 1000 });
-            return adb.installed(id, manifest.android.package);
+            return (await findInstalled(adb, devices, manifest.android.package, { waitMs: Number(env.HUB_ADB_WAIT_MS) || policy.devices.android_wait_s * 1000 })).installed;
           }, { env, timeoutMs: 20 * 60_000, yieldToLease: true });
           s26 = 'present';
           notes.push(`${name}: ${phone ? `${manifest.android.package} ${phone.versionName} (${phone.versionCode}) installed` : `${manifest.android.package} not installed`}`);
@@ -306,7 +306,7 @@ export async function plan(config, { env = process.env, home = homedir(), fetchI
           } else {
             if (!notOnAdb(error)) throw error;
             s26 = 'away';
-            log(`${marker}_PENDING ${label} is not on its adb server after ${policy.devices.android_wait_s}s; the bump goes ahead and the delivery will be pending`);
+            log(`${marker}_PENDING ${label} ${error.reason === 'dropped' ? 'keeps dropping off its adb server' : `is not on its adb server after ${policy.devices.android_wait_s}s`}; the bump goes ahead and the delivery will be pending`);
             notes.push(`${label}: away (pending); the build is published for a later install`);
           }
         }
