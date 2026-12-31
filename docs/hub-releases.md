@@ -6,6 +6,12 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.118
+
+- Everything in v1.2.117. Its release run was cut off when the terminal on big-chungus crashed, after Tower and Green In Between had passed and before the other apps ran, so this release runs all of them again.
+- MOBI-97: a phone that adb knows only by its Wi-Fi address and port can now be enrolled. Before, the check ahead of enrollment accepted it and the enrollment itself refused it. The hub reads at most eight phones that are already connected and allowed, reads the chosen one again before it writes, and never connects or pairs one.
+- When that phone cannot be identified, the answer no longer names the make or model of another phone.
+
 ## v1.2.117
 
 - MOBI-99: an Android tablet can be enrolled as a `tablet`, over the bus (`data.kind`) or with `hub-device registry add --kind tablet`. It is leased by name, by id or with `--match kind=tablet`; `lease phone` never hands one out. A command that names no kind works as before. Naming the other kind for a device already enrolled is refused with both kinds in the answer, and nothing is written.
