@@ -10,6 +10,8 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 - MOBI-113: an Android phone that is found and then drops off adb before its installed version is read is now pending, like a phone that is away. The plan bumps, the other platforms ship, and the catch-up installs later. Before, the whole deploy went red before any build (Tower run 50027041058).
 - A phone that drops once and comes back within 15 seconds is read again and installed as usual. A version read that fails while the phone still answers stops the run as before.
+- MOBI-103: when a newer build has replaced the one a catch-up installed, the hub now keeps on disk whether that install was already announced. A repeated report sends nothing, also when the first send's outcome is unknown.
+- A bus that refuses the connection, or a missing `bb-emit`, now counts as certainly not sent, so the next catch-up pass sends the event. Before, one refused send blocked that app's catch-ups on that phone until someone reconciled it by hand.
 
 ## v1.2.115
 

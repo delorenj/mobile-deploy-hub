@@ -403,4 +403,4 @@ location: tools/catchup/catchup.mjs record, moved-pointer event branch
 source_spec: MOBI-102 (separate pre-existing verified-scheduled transaction observation)
 severity: medium
 reason: An independent private fixture observed an event accepted by the emitter followed by an uncertain error for a verified scheduled journal; a later moved-pointer record emitted the old event again. The best-effort moved-pointer branch predates MOBI-102 and the observation is not an unknown-smoke fence failure. Add a discriminating hermetic regression and independently design durable event-outcome fencing before changing that branch.
-status: open
+status: done 2026-12-31

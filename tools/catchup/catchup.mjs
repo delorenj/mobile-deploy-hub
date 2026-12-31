@@ -1584,6 +1584,38 @@ export function transition(device, facts, { maxFailures, now }) {
   return { change: { failures, reason: `catch-up attempt ${failures} of ${maxFailures} failed at ${stage}: ${why}`.slice(0, 300) }, event: false };
 }
 
+// MOBI-103: a build whose pointer has moved on has no block left to carry the event_pending mark, so what became of its event lives on
+// disk. `state` is null (never sent, or the bus refused it for certain), 'started' (handed to the bus, outcome unknown: never repeated)
+// or 'sent'. An Android build the catch-up settled itself already has that answer in its transaction, live or superseded; both records
+// are read and the furthest one wins, so a send that began before the pointer moved is never repeated after it. Every other report (the
+// iPad, a manual record) has only the file under `moved-events`. Called under the s3-<slug> lock.
+function movedEventFence(ctx, facts, block) {
+  const target = facts.platform === 'android' ? lockOf('android', appOf(ctx, facts.slug)) : 'ios';
+  const outcome = facts.status === 'crashed' ? 'crashed' : 'installed';
+  const id = createHash('sha256').update(JSON.stringify([target, facts.slug, facts.platform, block.version, buildOf(block, facts.platform), block.sha256, block.run.repo, block.run.id, outcome])).digest('hex');
+  const path = join(lockDir(ctx.env), 'moved-events', `${id}.json`);
+  const transactions = facts.platform === 'android' ? settledTransactions(ctx, { target, slug: facts.slug, block, outcome }) : [];
+  const own = readRecovery(path);
+  if (own && (own.schema !== 1 || own.id !== id || ![null, 'started', 'sent'].includes(own.event))) throw new Error('invalid moved-event record; refusing to send');
+  const states = [own?.event, ...transactions.map(journal => journal.event)];
+  return {
+    state: states.includes('sent') ? 'sent' : states.includes('started') ? 'started' : null,
+    save(event) {
+      saveRecovery(path, { schema: 1, id, target, slug: facts.slug, platform: facts.platform, version: block.version, build: buildOf(block, facts.platform), sha256: block.sha256, run: block.run, outcome, event, at: ctx.now().toISOString() });
+    },
+  };
+}
+
+// The Android transactions that settled this exact build with this outcome: the target's one live slot and the superseded ones beside it.
+function settledTransactions(ctx, { target, slug, block, outcome }) {
+  const settled = journal => (['verified', 'scheduled-verified'].includes(journal.result) ? 'installed' : journal.result === 'scheduled-failed' ? journal.failure?.kind : null);
+  const live = recoveryFile(ctx, { target, slug });
+  let names = [];
+  try { names = readdirSync(dirname(live)).filter(name => /^history-[a-f0-9]{64}\.json$/.test(name)); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  return [live, ...names.map(name => join(dirname(live), name))].map(readRecovery)
+    .filter(journal => journal?.request?.target === target && journal.request.slug === slug && journal.request.sha256 === block.sha256 && journal.request.code === block.code && String(journal.request.run_id) === block.run.id && settled(journal) === outcome);
+}
+
 export async function record(ctx, facts, { locked = false, expectedBlock = null } = {}) {
   const app = ctx.settings.apps.find(entry => entry.slug === facts.slug);
   if (!app) throw new Error(`${facts.slug} is not an app in the policy`);
@@ -1617,14 +1649,28 @@ export async function record(ctx, facts, { locked = false, expectedBlock = null 
       };
       const device = facts.status === 'crashed' ? { status: 'crashed', reason: facts.reason } : { status: 'installed', by: facts.by };
       const event = await eventFor(ctx, { name: facts.name ?? latest.name, slug: facts.slug, platform: facts.platform, block: old, device, hubRef: facts.hub_ref ?? null });
-      try {
-        ctx.emit(event);
-        ctx.log(`HUB_CATCHUP_REPORTED ${where}: ${event.type} sent: ${event.data.summary}`);
+      const fence = movedEventFence(ctx, facts, old);
+      if (fence.state === 'sent') {
+        ctx.log(`HUB_CATCHUP_REPORTED ${where}: ${event.type} was already sent; not repeated`);
         return { moved: true, sent: true };
-      } catch (error) {
-        ctx.log(`HUB_CATCHUP_REPORTED ${where}: ${event.type} not sent (${oneLine(error).slice(0, 160)})`);
+      }
+      if (fence.state === 'started') {
+        ctx.log(`HUB_CATCHUP_REPORTED ${where}: ${event.type} outcome unknown; manual reconciliation required, not repeated`);
         return { moved: true, sent: false };
       }
+      // The intent is durable before the send: if it cannot be written, record throws and nothing is sent.
+      fence.save('started');
+      try {
+        ctx.emit(event);
+        fence.save('sent');
+      } catch (error) {
+        const refused = error?.knownNotSent === true;
+        if (refused) fence.save(null);
+        ctx.log(`HUB_CATCHUP_REPORTED ${where}: ${event.type} ${refused ? 'not sent' : 'outcome unknown; manual reconciliation required'} (${oneLine(error).slice(0, 160)})`);
+        return { moved: true, sent: false };
+      }
+      ctx.log(`HUB_CATCHUP_REPORTED ${where}: ${event.type} sent: ${event.data.summary}`);
+      return { moved: true, sent: true };
     }
     const next = transition(block.device, facts, { maxFailures: ctx.settings.maxFailures, now: ctx.now() });
     if (next && !ctx.settings.events) {

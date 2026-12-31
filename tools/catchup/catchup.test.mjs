@@ -17,7 +17,7 @@ import { immediateFatalSmoke } from '../ci/launch-smoke-fixture.mjs';
 import { hubOwnedTarget, signerMigrationGuidance } from '../ci/lib/signer-migration.mjs';
 import { appPage, deviceLine } from '../ci/lib/pages.mjs';
 import { isAnonymous } from '../ci/lib/access.mjs';
-import { bbEmitPath, uuidv5 } from '../ci/lib/announce.mjs';
+import { bbEmit, bbEmitPath, uuidv5 } from '../ci/lib/announce.mjs';
 import { loadDevices } from '../ci/lib/devices.mjs';
 import { acquireLease, releaseLease, withLock } from '../ci/lib/lock.mjs';
 import { readEvents } from '../ci/lib/events.mjs';
@@ -1017,6 +1017,82 @@ test('record leaves a newer pointer alone, and still reports the install it was 
     const skipped = await record(host.ctx, { ...facts, status: 'skipped', reason: 'ahead' });
     assert.deepEqual([skipped.moved, skipped.sent], [true, false]);
   } finally { host.cleanup(); }
+});
+
+// MOBI-103 (DW-40): with the pointer moved on there is no block to mark, so the outcome of the send is kept on disk.
+const movedFacts = (over = {}) => ({ slug, platform: 'android', version: '0.2.2', build: '4', status: 'installed', by: 'catch-up', sha256: sha(apkText()), commit, run: { id: runId, attempt: 1 }, ...over });
+const movedPointer = host => publish(host.s3, { latest: latestDoc({ android: androidBlock({ version: '0.2.3', code: 5 }), ios: iosBlock({ version: '0.2.3', build: '5' }), id: '37950000000' }) });
+
+test('MOBI-103: a moved record sends each outcome once; an accepted send that then failed is never repeated, on Android or iOS', async () => {
+  for (const platform of ['android', 'ios']) {
+    const accepted = [];
+    let fail = true;
+    const host = linuxHost({ emit: event => { accepted.push(event); if (fail) throw new Error('bb-emit --strict timed out'); } });
+    try {
+      movedPointer(host);
+      const facts = movedFacts({ platform });
+      assert.deepEqual(await record(host.ctx, facts), { moved: true, sent: false });
+      fail = false;
+      assert.deepEqual(await record(host.ctx, facts), { moved: true, sent: false });
+      assert.equal(accepted.length, 1, `${platform}: the unknown send is not repeated`);
+      assert.equal(host.lines(/outcome unknown; manual reconciliation required, not repeated/).length, 1);
+      const other = movedFacts({ platform, run: { id: '37949999999', attempt: 1 } });
+      assert.deepEqual(await record(host.ctx, other), { moved: true, sent: true }, 'another run is another event');
+      assert.deepEqual(await record(host.ctx, other), { moved: true, sent: true });
+      assert.equal(accepted.length, 2, `${platform}: a sent event is not repeated`);
+      assert.deepEqual(await record(host.ctx, { ...other, status: 'crashed', reason: 'java.lang.Error' }), { moved: true, sent: true });
+      assert.equal(accepted.length, 3, 'a later crash is its own event');
+    } finally { host.cleanup(); }
+  }
+});
+
+test('MOBI-103: a moved record the bus refused for certain is sent by the next record', async () => {
+  const host = linuxHost();
+  try {
+    movedPointer(host);
+    host.bus.down = true;
+    assert.deepEqual(await record(host.ctx, movedFacts()), { moved: true, sent: false });
+    host.bus.down = false;
+    assert.deepEqual(await record(host.ctx, movedFacts()), { moved: true, sent: true });
+    assert.equal(host.events.length, 1);
+  } finally { host.cleanup(); }
+});
+
+test('MOBI-103: a send that began in the Android transaction is not repeated once the pointer moves, live or superseded', async () => {
+  for (const superseded of [false, true]) {
+    const accepted = [];
+    const host = linuxHost({ emit: event => { accepted.push(event); throw new Error('bb-emit --strict timed out'); } });
+    try {
+      publish(host.s3, { latest: latestDoc(), apk: apkText() });
+      host.phone.install(apkText({ version: '0.2.1', code: 3 }));
+      await androidPass(host.ctx);
+      const dir = join(host.env.HUB_LOCK_DIR, 'recovery');
+      const live = join(dir, `${sha(JSON.stringify(['adb', slug]))}.json`);
+      const journal = JSON.parse(readFileSync(live, 'utf8'));
+      assert.deepEqual([journal.result, journal.event, accepted.length], ['scheduled-verified', 'started', 1]);
+      if (superseded) { writeFileSync(join(dir, `history-${journal.id}.json`), JSON.stringify(journal)); rmSync(live); }
+      movedPointer(host);
+      const { run, commit: built, sha256 } = journal.observed_block;
+      assert.deepEqual(await record(host.ctx, movedFacts({ sha256, commit: built, run })), { moved: true, sent: false });
+      assert.equal(accepted.length, 1, superseded ? 'superseded' : 'live');
+    } finally { host.cleanup(); }
+  }
+});
+
+test('MOBI-103: only a refused connection or a missing bb-emit is known not sent', () => {
+  const home = mkdtempSync(join(tmpdir(), 'hub-notsent-'));
+  try {
+    const bin = join(home, 'bb-emit');
+    const event = { type: 'bloodbank.project.deployment.completed', data: {}, correlation: uuidv5('x'), env: { PATH: process.env.PATH, HUB_BB_EMIT: bin }, home };
+    const failure = runner => { try { bbEmit({ ...event, runner }); } catch (error) { return error.knownNotSent === true; } return 'sent'; };
+    const said = why => () => ({ ok: false, stdout: '', stderr: `bb-emit: publish FAILED (${why}); --strict: NOT published, exiting 1 (caller fails too)` });
+    assert.equal(failure(said('unused')), true, 'no bb-emit');
+    script(bin, 'exit 1');
+    assert.equal(failure(said('[Errno 111] Connection refused')), true);
+    assert.equal(failure(said('timed out')), false);
+    assert.equal(failure(said('[Errno 104] Connection reset by peer')), false);
+    assert.equal(failure(() => ({ ok: false, timedOut: true })), false);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 // Story 2.3 (AD-15): the catch-up stands in the Queue as a hub-job. It waits behind a deploy job's hold and a waiter ahead of it,
