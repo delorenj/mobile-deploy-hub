@@ -84,21 +84,36 @@ export function activityStarts(lines, { user, uid, pkg, component }) {
   return [...new Set(found)];
 }
 
-// Join a newly created activity record to its later finish, never just a same-package finish.
-function interruptedActivity(lines, { user, pkg, component }) {
+// Match a created activity to the exact record observed on top after dispatch.
+function interruptedActivity(lines, { user, pkg, component, record, task }) {
+  if (!record || !Number.isSafeInteger(task)) return false;
   const full = value => value.replace(/\/\./, `/${pkg}.`);
   const created = new Set();
+  const finished = new Set();
   for (const line of lines) {
-    const match = /\bam_(create|finish)_activity\s*:\s*\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([^,\]]+)\s*,\s*([^,\]]+)(?:,[^\]]*)?\]/.exec(line);
+    const match = /\b(?:wm|am)_(create|finish)_activity\s*:\s*\[\s*(\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*([^,\]]+)\s*,\s*([^,\]]+)(?:,[^\]]*)?\]/.exec(line);
     if (!match) continue;
-    const [, kind, eventUser, record, task, name, reason] = match;
+    const [, kind, eventUser, token, eventTask, name, reason] = match;
     const candidate = componentOf(name);
     if (Number(eventUser) !== user || !candidate || full(candidate) !== full(component)) continue;
-    const key = `${record}:${task}`;
+    const key = `${token}:${eventTask}`;
     if (kind === 'create') created.add(key);
-    else if (created.has(key) && /^(?:back|clear-task-all)$/.test(reason.trim())) return true;
+    else if (created.has(key) && /^(?:back|clear-task-all)$/.test(reason.trim())) finished.add(key);
   }
-  return false;
+  const target = `${record}:${task}`;
+  return created.size === 1 && created.has(target) && finished.has(target);
+}
+
+function foregroundIdentity(output, user, component) {
+  const match = resumedRecord(output);
+  if (!match || Number(match[1]) !== user || match[2] !== component || !/^[0-9a-f]+$/i.test(match[0].match(/ActivityRecord\{(\S+)/)?.[1] ?? '')) return null;
+  const task = foregroundTaskOf(output);
+  if (task === null) return null;
+  const hex = match[0].match(/ActivityRecord\{([0-9a-f]+)/i)[1];
+  const token = BigInt(`0x${hex}`);
+  if (token > 0xffffffffn) return null;
+  // Android writes System.identityHashCode as a signed Java int.
+  return { record: String(BigInt.asIntN(32, token)), task };
 }
 
 const refused = output => /\b(?:Error|Exception|Permission Denial|SecurityException)\b/i.test(output);
@@ -199,27 +214,29 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
     if (!Number.isSafeInteger(uid) || uid < 10000 || Math.floor(uid / 100000) !== selected) throw fault('package UID unavailable for selected user');
     const snapshot = () => call(['logcat', '-b', 'crash', '-d', '-v', 'epoch', '-v', 'uid']);
     const baseline = snapshot();
-    const eventSnapshot = () => call(['logcat', '-b', 'events', '-d', '-v', 'epoch', 'am_proc_start:I', 'am_create_activity:I', 'am_finish_activity:I', '*:S']);
-    const eventBaseline = eventSnapshot();
+    const crashDelta = after => {
+      const lines = newLogLines(baseline, after);
+      if (lines.some(line => /\bF\s+(?:libc|DEBUG)\s*:|\b(?:Fatal signal|Abort message:|signal \d+ \(SIG)/i.test(line))) throw fault('native fatal or ambiguous crash evidence during launch');
+      return lines;
+    };
+    const eventSnapshot = () => call(['logcat', '-b', 'events', '-d', '-v', 'epoch', 'am_proc_start:I', 'am_create_activity:I', 'am_finish_activity:I', 'wm_create_activity:I', 'wm_finish_activity:I', '*:S']);
     beforeDispatch();
+    const eventBaseline = eventSnapshot();
     launched = true;
     let startResult = '';
     let startError = null;
     try { startResult = call(['shell', 'am', 'start', '-W', '--user', String(selected), '-n', phoneWord(resolved)]); } catch (error) { startError = error; }
     const starts = activityStarts(newLogLines(eventBaseline, eventSnapshot()), { user: selected, uid, pkg, component: resolved });
-    const crashLines = newLogLines(baseline, snapshot());
-    // A deferred interruption needs a fresh activity lifecycle pair and a readable crash
-    // snapshot even when the process disappeared before its identity could be read.
+    const crashLines = crashDelta(snapshot());
+    let launchRecord = null;
     const deferInterruption = async () => {
       await sleep(500);
       const events = newLogLines(eventBaseline, eventSnapshot());
-      const crashes = newLogLines(baseline, snapshot());
-      if (!interruptedActivity(events, { user: selected, pkg, component: resolved })) return;
-      const pids = new Set(crashes.map(line => /^\s*\d+(?:\.\d+)?\s+\S+\s+(\d+)\s+\d+\s+\w\s+AndroidRuntime\s*:\s*FATAL EXCEPTION:/.exec(line)?.[1]).filter(Boolean));
-      for (const pid of pids) {
-        const crash = firstCrash(crashes, pkg, uid, pid);
-        if (crash) throw fault('fatal exception may belong to interrupted launch; crash evidence is ambiguous');
-      }
+      const crashes = crashDelta(snapshot());
+      if (!interruptedActivity(events, { user: selected, pkg, component: resolved, ...launchRecord })) return;
+      // Crash-buffer content is not necessarily Java: native tombstones, partial
+      // records and unknown formats cannot establish absence of a crash.
+      if (crashes.length) throw fault('crash evidence is ambiguous after interrupted launch');
       throw Object.assign(fault('launched activity interrupted by back or clear-task-all; launch proof deferred'), { deferred: true });
     };
     if (starts.length > 1) throw fault('multiple launched process starts are ambiguous');
@@ -229,10 +246,12 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
     }
     if (startError) throw startError;
     if (!/^Status:\s*ok\s*$/mi.test(startResult) || /\b(?:Error|Exception|Permission Denial|SecurityException)\b/i.test(startResult)) throw fault(`launcher refused or did not report success: ${oneLine(startResult) || 'empty output'}`);
-    const focused = foregroundOf(call(DUMPS.resumed));
+    const focusedDump = call(DUMPS.resumed);
+    const focused = foregroundOf(focusedDump);
+    launchRecord = foregroundIdentity(focusedDump, selected, resolved);
     if (!focused || focused.user !== selected || focused.component !== resolved) {
       const lateStarts = activityStarts(newLogLines(eventBaseline, eventSnapshot()), { user: selected, uid, pkg, component: resolved });
-      const lateLines = newLogLines(baseline, snapshot());
+      const lateLines = crashDelta(snapshot());
       if (lateStarts.length === 1) {
         const crash = firstCrash(lateLines, pkg, uid, lateStarts[0]);
         if (crash) throw fatalFault(crash);
@@ -254,14 +273,14 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
     let identity = null;
     do {
       const next = snapshot();
-      const crash = firstCrash(newLogLines(baseline, next), pkg, uid, launchedPid);
+      const crash = firstCrash(crashDelta(next), pkg, uid, launchedPid);
       if (crash) throw fatalFault(crash);
       let pids;
       try { pids = call(['shell', 'pidof', pkg]).trim().split(/\s+/).filter(Boolean); }
       catch { pids = []; }
       if (pids.length !== 1 || !/^\d+$/.test(pids[0])) {
         await sleep(500);
-        const late = firstCrash(newLogLines(baseline, snapshot()), pkg, uid, launchedPid);
+        const late = firstCrash(crashDelta(snapshot()), pkg, uid, launchedPid);
         if (late) throw fatalFault(late);
         await deferInterruption();
         throw fault('launch process missing or ambiguous');
@@ -278,10 +297,10 @@ export async function launchSmoke({ adb, id, pkg, user = null, now = () => perfo
       identity = current;
       const left = end - now();
       if (left <= 0) {
-        const finalCrash = firstCrash(newLogLines(baseline, snapshot()), pkg, uid, launchedPid);
+        const finalCrash = firstCrash(crashDelta(snapshot()), pkg, uid, launchedPid);
         if (finalCrash) throw fatalFault(finalCrash);
         const events = newLogLines(eventBaseline, eventSnapshot());
-        if (interruptedActivity(events, { user: selected, pkg, component: resolved })) await deferInterruption();
+        if (interruptedActivity(events, { user: selected, pkg, component: resolved, ...launchRecord })) await deferInterruption();
         break;
       }
       await sleep(Math.min(500, left));

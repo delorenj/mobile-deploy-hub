@@ -39,7 +39,12 @@ function fixture(options = {}) {
     if (cmd === DUMPS.resumed.join(' ')) { fgReads++; const reads = fgReads - (options.updateReads ?? 0); return foreground(reads === 1 ? prior : reads === 2 ? (options.noFocus ? prior : component) : (options.badRestore ? 'io.other/.Screen' : prior)); }
     if (cmd.includes('resolve-activity')) return options.noLauncher ? 'No activity found' : `${component}\n`;
     if (cmd.includes('list packages -U')) return `package:${pkg} uid:${uid}\n`;
-    if (cmd.startsWith('logcat -b events')) { eventReads++; return eventReads === 1 ? (options.eventBefore ?? '') : (options.eventAfter ?? options.eventBefore ?? ''); }
+    if (cmd.startsWith('logcat -b events')) {
+      eventReads++;
+      const text = eventReads === 1 ? (options.eventBefore ?? '') : (options.eventAfter ?? options.eventBefore ?? '');
+      const enabled = new Set(args.filter(arg => arg.endsWith(':I')).map(arg => arg.slice(0, -2)));
+      return text.split('\n').filter(line => enabled.has(/\b((?:am|wm)_\w+):/.exec(line)?.[1])).join('\n');
+    }
     if (cmd.startsWith('logcat ')) {
       logReads++;
       if (options.timeout && logReads === 2) { clock = 27000; throw new Error('adb timed out'); }
@@ -72,11 +77,11 @@ test('MOBI-135 waits out the update screen before recording and restoring foregr
 });
 
 test('MOBI-135 fresh activity lifecycle interruptions defer only with non-crash evidence', async () => {
-  const create = '1700000001.000 1000 200 200 I am_create_activity: [0,123,7,io.example.app/.Main,android.intent.action.MAIN,NULL,NULL,0]';
-  const finish = reason => `1700000002.000 1000 200 200 I am_finish_activity: [0,123,7,io.example.app/.Main,${reason}]`;
+  const create = '1700000001.000 1000 200 200 I wm_create_activity: [0,43981,1,io.example.app/.Main,android.intent.action.MAIN,NULL,NULL,0]';
+  const finish = reason => `1700000002.000 1000 200 200 I wm_finish_activity: [0,43981,1,io.example.app/.Main,${reason}]`;
   for (const reason of ['back', 'clear-task-all']) {
     const eventAfter = `${create}\n${finish(reason)}`;
-    for (const missing of [{ noFocus: true }, { processDump: '' }, { noTop: true }, { noPid: true }]) {
+    for (const missing of [{ processDump: '' }, { noTop: true }, { noPid: true }]) {
       const f = fixture({ ...missing, eventAfter });
       await assert.rejects(f.run(), e => e.deferred === true && /interrupted/.test(e.message));
       assert.ok(f.calls.some(c => c.args.join(' ').includes("-n 'com.launcher/.Home'")));
@@ -84,22 +89,31 @@ test('MOBI-135 fresh activity lifecycle interruptions defer only with non-crash 
     const live = fixture({ eventAfter });
     await assert.rejects(live.run(), e => e.deferred === true && /interrupted/.test(e.message));
     assert.equal(live.elapsed(), observationMs + 500);
-    await assert.rejects(fixture({ eventAfter, noFocus: true, badRestore: true }).run(), e => !e.deferred && /restoration failed/.test(e.message));
+    await assert.rejects(fixture({ eventAfter, noTop: true, badRestore: true }).run(), e => !e.deferred && /restoration failed/.test(e.message));
     const procStart = '1700000001.000 1000 200 200 I am_proc_start: [0,42,10123,io.example.app,activity,io.example.app/.Main]';
     await assert.rejects(fixture({ eventAfter: `${procStart}\n${eventAfter}`, noFocus: true, log: fatal }).run(), e => e.crashed && /VerifyError/.test(e.exception));
-    await assert.rejects(fixture({ eventAfter, noFocus: true, log: fatal.split('\n')[0] }).run(), e => !e.deferred && /crash evidence is ambiguous/.test(e.message));
+    await assert.rejects(fixture({ eventAfter, noTop: true, log: fatal.split('\n')[0] }).run(), e => !e.deferred && /crash evidence is ambiguous/.test(e.message));
+    const native = '1700000002.000 10123 42 42 F libc: Fatal signal 11 (SIGSEGV), code 1, pid 42 (io.example.app)';
+    for (const log of [native, 'malformed crash buffer']) await assert.rejects(fixture({ eventAfter, noTop: true, log }).run(), e => !e.deferred && /crash evidence/.test(e.message));
     await assert.rejects(fixture({ eventAfter, noFocus: true, fail: 'logcat -b crash' }).run(), e => !e.deferred);
     await assert.rejects(fixture({ eventAfter, noFocus: true, start: 'Error: Activity not started' }).run(), e => !e.deferred && /launcher refused/.test(e.message));
   }
   const variants = [
     { eventBefore: `${create}\n${finish('back')}`, eventAfter: `${create}\n${finish('back')}` },
     { eventAfter: finish('back') },
-    { eventAfter: `${create}\n${finish('back').replace('[0,123,7', '[0,124,7')}` },
-    { eventAfter: `${create}\n${finish('back').replace('[0,123,7', '[10,123,7')}` },
+    { eventAfter: `${create}\n${finish('back').replace('[0,43981,1', '[0,124,1')}` },
+    { eventAfter: `${create}\n${finish('back').replace('[0,43981,1', '[10,43981,1')}` },
     { eventAfter: `${create}\n${finish('back').replace('/.Main', '/.Other')}` },
     { eventAfter: `${create}\n${finish('crash')}` },
   ];
-  for (const variant of variants) await assert.rejects(fixture({ ...variant, noFocus: true }).run(), e => !e.deferred && /foreground/.test(e.message));
+  for (const variant of variants) await assert.rejects(fixture({ ...variant, noTop: true }).run(), e => !e.deferred && /identity unavailable/.test(e.message));
+  const legacy = `${create}\n${finish('back')}`.replaceAll('wm_', 'am_');
+  await assert.rejects(fixture({ eventAfter: legacy, noTop: true }).run(), e => e.deferred === true);
+  const badOnly = `${create.replace('[0,43981,1', '[0,123,7')}\n${finish('back').replace('[0,43981,1', '[0,123,7')}`;
+  await assert.rejects(fixture({ eventAfter: badOnly, noTop: true }).run(), e => !e.deferred && /identity unavailable/.test(e.message));
+  const competing = `${create}\n${finish('back')}\n${create.replace('[0,43981,1', '[0,123,7')}`;
+  await assert.rejects(fixture({ eventAfter: competing, noTop: true }).run(), e => !e.deferred && /identity unavailable/.test(e.message));
+  await assert.rejects(fixture({ eventAfter: `${create}\n${finish('back')}`, noFocus: true }).run(), e => !e.deferred && /foreground/.test(e.message));
 });
 
 test('MOBI-101 dispatch hook follows preflight and precedes the first launch', async () => {
@@ -112,6 +126,13 @@ test('MOBI-101 dispatch hook follows preflight and precedes the first launch', a
   const f = fixture(); let dispatches = 0;
   await f.run(() => { assert.equal(f.calls.some(c => c.args.includes('start')), false); dispatches++; });
   assert.equal(dispatches, 1);
+  const preDispatch = '1700000001.000 1000 200 200 I wm_create_activity: [0,43981,1,io.example.app/.Main,android.intent.action.MAIN,NULL,NULL,0]\n1700000002.000 1000 200 200 I wm_finish_activity: [0,43981,1,io.example.app/.Main,back]';
+  const evidence = { eventBefore: '', eventAfter: '' };
+  const prior = fixture(evidence);
+  assert.equal((await prior.run(() => { evidence.eventBefore = preDispatch; evidence.eventAfter = preDispatch; assert.equal(prior.calls.some(c => c.args[0] === 'logcat' && c.args[2] === 'events'), false); })).status, 'passed');
+  const missingEvidence = { eventBefore: '', eventAfter: '', noTop: true };
+  const missing = fixture(missingEvidence);
+  await assert.rejects(missing.run(() => { missingEvidence.eventBefore = preDispatch; missingEvidence.eventAfter = preDispatch; }), e => !e.deferred && /identity unavailable/.test(e.message));
 });
 
 test('healthy process observes full window and restores launcher or another app on same target', async () => {
