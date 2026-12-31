@@ -16,18 +16,23 @@ export async function recoverPlayIntent({ config, env, manifest, target, tracks 
   const root = join(config.out, `recovery-${run}-${attempt}`);
   const entries = await readdir(root, { withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
   const names = entries.filter(e => e.isDirectory() && /^play-intent-[1-9]\d*$/.test(e.name)).map(e => e.name);
-  if (names.length !== 1) throw new Error('HUB_PLAY_RECOVERY_REFUSED missing or ambiguous prior transaction intent');
-  const dir = join(root, names[0]);
-  let intent, bytes, recorded;
+  if (!names.length) throw new Error('HUB_PLAY_RECOVERY_REFUSED missing or ambiguous prior transaction intent');
   const name = bundleFileName(manifest.project.slug, config.version, config.androidCode);
-  try {
-    intent = JSON.parse(await readFile(join(dir, 'play-intent.json'), 'utf8'));
-    bytes = await readFile(join(dir, name));
-    recorded = (await readFile(join(dir, `${name}.sha256`), 'utf8')).trim();
-  } catch { throw new Error('HUB_PLAY_RECOVERY_REFUSED incomplete transaction intent'); }
-  const prior = canonicalId(intent.run_attempt), digest = digestOf(bytes);
-  if (intent.schema !== 1 || intent.state !== 'prepared_unknown' || intent.repo !== env.GITHUB_REPOSITORY || canonicalId(intent.run_id) !== run || !prior || Number(prior) >= Number(attempt) || names[0] !== `play-intent-${prior}` || intent.dispatch_sha !== env.GITHUB_SHA || !config.buildSha || intent.build_sha !== config.buildSha || intent.version !== config.version || canonicalId(intent.versionCode) !== code || intent.package !== target.package || JSON.stringify(intent.tracks) !== JSON.stringify(tracks) || intent.bundle?.name !== name || intent.bundle.bytes !== digest.bytes || intent.bundle.sha256 !== digest.sha256 || recorded !== `${digest.sha256}  ${name}`) throw new Error('HUB_PLAY_RECOVERY_REFUSED transaction intent does not match this run and bundle');
-  return { intent, file: join(dir, name), digest, attempt: Number(prior), candidate: names[0], directory: dir };
+  const recovered = [];
+  for (const candidate of names) {
+    const dir = join(root, candidate);
+    let intent, bytes, recorded;
+    try {
+      intent = JSON.parse(await readFile(join(dir, 'play-intent.json'), 'utf8'));
+      bytes = await readFile(join(dir, name));
+      recorded = (await readFile(join(dir, `${name}.sha256`), 'utf8')).trim();
+    } catch { throw new Error('HUB_PLAY_RECOVERY_REFUSED incomplete transaction intent'); }
+    const prior = canonicalId(intent.run_attempt), digest = digestOf(bytes);
+    if (intent.schema !== 1 || intent.state !== 'prepared_unknown' || intent.repo !== env.GITHUB_REPOSITORY || canonicalId(intent.run_id) !== run || !prior || Number(prior) >= Number(attempt) || candidate !== `play-intent-${prior}` || intent.dispatch_sha !== env.GITHUB_SHA || !config.buildSha || intent.build_sha !== config.buildSha || intent.version !== config.version || canonicalId(intent.versionCode) !== code || intent.package !== target.package || JSON.stringify(intent.tracks) !== JSON.stringify(tracks) || intent.bundle?.name !== name || intent.bundle.bytes !== digest.bytes || intent.bundle.sha256 !== digest.sha256 || recorded !== `${digest.sha256}  ${name}`) throw new Error('HUB_PLAY_RECOVERY_REFUSED transaction intent does not match this run and bundle');
+    recovered.push({ intent, file: join(dir, name), digest, attempt: Number(prior), candidate, directory: dir });
+  }
+  if (recovered.some(item => item.digest.sha256 !== recovered[0].digest.sha256 || item.digest.bytes !== recovered[0].digest.bytes)) throw new Error('HUB_PLAY_RECOVERY_REFUSED conflicting prior transaction intents');
+  return recovered.sort((a, b) => b.attempt - a.attempt)[0];
 }
 
 export async function recoverPlay({ config, env, manifest, target }) {
