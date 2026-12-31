@@ -46,8 +46,9 @@ export function fakeWire({ listed = [], serials = {}, fail = null, hang = false,
 
 // A real adb-protocol server on a free loopback port. `requests` lists every request frame received, in order. `host:track-devices-l`
 // is answered OKAY plus the current listing and the socket is kept open: `push(next)` sends the (new) listing to every open track
-// socket, and `dropTracks()` closes them all.
-export async function fakeAdbServer({ listed = [], serials = {} } = {}) {
+// socket, and `dropTracks()` closes them all. `also(request)` answers what this server does not know: a string is sent as an OKAY
+// payload, null closes the socket without an answer, and undefined leaves the request refused.
+export async function fakeAdbServer({ listed = [], serials = {}, also = () => undefined } = {}) {
   const requests = [];
   const sockets = new Set();
   const tracks = new Set();
@@ -69,6 +70,9 @@ export async function fakeAdbServer({ listed = [], serials = {} } = {}) {
       }
       if (request.startsWith('host:transport:')) { transport = request.slice('host:transport:'.length); socket.write('OKAY'); return; }
       if (request === 'shell:getprop ro.serialno' && transport !== null) { socket.end(`OKAY${read(serials)[transport] ?? ''}\r\n`); return; }
+      const text = also(request);
+      if (text === null) { socket.destroy(); return; }
+      if (text !== undefined) { socket.end(`OKAY${hex4(Buffer.byteLength(text))}${text}`); return; }
       fail(`unsupported request ${request}`);
     };
     socket.on('data', chunk => {
