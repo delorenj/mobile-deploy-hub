@@ -1,4 +1,4 @@
-# GIB Play dual-track contract (hub v1.2.111)
+# GIB Play dual-track contract (hub v1.2.112)
 
 For a normal GIB deploy, `mise run deploy` already enables Play by default; follow the dry run with `mise run deploy --dry-run false`. Explicit `--play false` and iOS-only deployments do not upload. The hub policy, not an app hook or caller-selected track, requires both `internal` and `alpha` for `io.lasertoast.gib`. Existing package and upload-certificate checks remain in force. No production/open testing track is authorized.
 

@@ -486,12 +486,18 @@ function findFile(dir, name) {
 
 // This file is distributed alone. The fixed host entrypoint runs installed hub
 // code; request data travels on stdin, never inside a remote shell command.
-export function externalEvidence(repo, id, job = 'announce', { spawn = spawnSync } = {}) {
+const installedReader = ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', 'big-chungus', '.local/share/mise/installs/node/24/bin/node', '.local/share/mobile-deploy-hub/current/tools/ci/external-reader.mjs'];
+// `command` is another reader to run instead (the release runs its own: tools/release.mjs, releaseCompletion); `onRefusal` gets the
+// first line of what a failed reader said.
+export function externalEvidence(repo, id, job = 'announce', { spawn = spawnSync, command = installedReader, onRefusal = () => {} } = {}) {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(repo ?? '') || !/^[1-9][0-9]{0,19}$/.test(String(id ?? '')) || job !== 'announce') throw Error('invalid evidence request');
-  const child = spawn('ssh', ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', 'big-chungus', '.local/share/mise/installs/node/24/bin/node', '.local/share/mobile-deploy-hub/current/tools/ci/external-reader.mjs'], {
+  const child = spawn(command[0], command.slice(1), {
     input: JSON.stringify({ repo, run: String(id), job }), encoding: 'utf8', timeout: 90_000, maxBuffer: 2 * 1024 * 1024,
   });
-  if (child.error || child.status !== 0) throw Error('private evidence reader unavailable');
+  if (child.error || child.status !== 0) {
+    onRefusal((String(child.stderr ?? '').trim().split('\n')[0] || child.error?.message || `exit ${child.status}`).replace(/[^\x20-\x7e]/g, '?').slice(0, 300));
+    throw Error('private evidence reader unavailable');
+  }
   const value = JSON.parse(child.stdout);
   if (value?.kind === 'legacy' && Object.keys(value).length === 1) return value;
   const receipt = value?.receipt;

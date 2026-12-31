@@ -36,7 +36,7 @@ import { randomUUID } from 'node:crypto';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deploy, finishByHand, parseArguments, readCompletion, realGh, realGit, unknownStatus } from './deploy.mjs';
+import { deploy, externalEvidence, finishByHand, parseArguments, readCompletion, realGh, realGit, unknownStatus } from './deploy.mjs';
 import { loadPolicy, requiredTargets, strictCompletion } from './ci/lib/policy.mjs';
 import { parseManifest } from './ci/lib/manifest.mjs';
 
@@ -367,11 +367,22 @@ export function validateReleaseCompletion(proof, { policy, repo, manifest, run, 
   return proof;
 }
 
+// A release reads its own dry runs with its own reader. Every other deploy reads through the installed hub, which `hosts:install` moves
+// only after the release: until then it is the previous one, and it refuses a run whose policy has a key it does not know (v1.2.111) or
+// whose workflow it misreads (v1.2.108).
+export const releaseReader = [process.execPath, join(hubRoot, 'tools/ci/external-reader.mjs')];
+export function releaseCompletion(gh, repo, id, scratch, { log = console.log, spawn } = {}) {
+  return readCompletion(gh, repo, id, scratch, (...request) => externalEvidence(...request, {
+    command: releaseReader, spawn, onRefusal: why => log(`RELEASE_READER_REFUSED ${repo} run ${id}: ${why}`),
+  }));
+}
+
 export async function releaseDryRun({ policy, repo, hubRef }, {
   deployImpl = deploy, gh = realGh, git = realGit, log = console.log,
-  scratch = () => mkdtempSync(join(tmpdir(), 'hub-release-proof-')), completionReader = readCompletion,
+  scratch = () => mkdtempSync(join(tmpdir(), 'hub-release-proof-')), spawn,
+  completionReader = (ghOf, repoOf, id, dir) => releaseCompletion(ghOf, repoOf, id, dir, { log, spawn }),
 } = {}) {
-  const result = await deployImpl(parseArguments(['--dry-run', 'true', '--dry-handoff', 'true', '--repo', repo, '--hub-ref', hubRef]), { gh, git, log });
+  const result = await deployImpl(parseArguments(['--dry-run', 'true', '--dry-handoff', 'true', '--repo', repo, '--hub-ref', hubRef]), { gh, git, log, completionReader });
   if (result.status !== 0) return result;
   try {
     const run = result.run;

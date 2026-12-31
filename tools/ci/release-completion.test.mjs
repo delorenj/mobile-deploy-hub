@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { releaseDryRun } from '../release.mjs';
+import { unknownStatus } from '../deploy.mjs';
 import { completionOf, testflightOf } from './lib/completion.mjs';
 import { loadPolicy } from './lib/policy.mjs';
 import { hermetic } from './test-fixtures.mjs';
@@ -165,4 +167,42 @@ test('released policy refuses green app dry runs without completion evidence', a
     assert.equal(result.status, 1, appRepo);
   }
   assert.deepEqual(seen, repos);
+});
+
+// v1.2.111: Tower's dry run was green, but the release read it through the installed hub (still v1.2.110), which refused the new policy
+// key, so the release stopped with no verdict. The deploy that settles the run gets the release's reader too.
+const readThrough = async answer => {
+  const spawned = [];
+  const logs = [];
+  const gh = args => {
+    if (args[0] === 'api' && args.at(-1).includes(`/contents/${policy.callers.manifest}`)) return JSON.stringify(manifestFor());
+    throw new Error(`unexpected gh ${args.join(' ')}`);
+  };
+  const spawn = (cmd, args, options) => { spawned.push({ cmd, args, input: JSON.parse(options.input) }); return answer; };
+  const result = await releaseDryRun({ policy, repo, hubRef: 'v1' }, {
+    gh, git: () => { throw new Error('no git calls expected'); }, log: line => logs.push(line), spawn,
+    deployImpl: async (options, deps) => {
+      const settled = deps.completionReader(gh, repo, run.databaseId);
+      return { run, status: settled?.verdict === 'COMPLETE' ? 0 : unknownStatus };
+    },
+  });
+  return { result, spawned, logs };
+};
+
+test('a release reads its dry runs with its own reader, never the installed hub', async () => {
+  const { result, spawned, logs } = await readThrough({ status: 0, stdout: JSON.stringify({ kind: 'private', receipt: proofFor(), producerAttempt: 1 }), stderr: '' });
+  assert.equal(result.status, 0);
+  assert.equal(spawned.length, 2, 'once to settle the run, once for the release proof');
+  for (const call of spawned) {
+    assert.equal(call.cmd, process.execPath);
+    assert.deepEqual(call.args, [fileURLToPath(new URL('./external-reader.mjs', import.meta.url))]);
+    assert.deepEqual(call.input, { repo, run: String(run.databaseId), job: 'announce' });
+  }
+  assert.match(logs.at(-1), /RELEASE_COMPLETION .*required targets checked/);
+});
+
+test('a reader that refuses a release dry run says why', async () => {
+  const { result, logs } = await readThrough({ status: 1, stdout: '', stderr: 'policy.json: apps.x.android has unknown key "play_required_tracks"\nsecond line' });
+  assert.equal(result.status, unknownStatus);
+  assert.deepEqual(logs, [`RELEASE_READER_REFUSED ${repo} run ${run.databaseId}: policy.json: apps.x.android has unknown key "play_required_tracks"`]);
 });
