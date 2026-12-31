@@ -381,7 +381,7 @@ export function rearmPlayOrder({ config, manifest, policy, env = process.env, lo
 // The Play upload and the Release run as later steps of the android job. Each writes its own receipt (lane android-play,
 // android-release), so a failure there is reported at stage deliver while the android lane's receipt keeps the S26's
 // real delivery (installed or pending).
-export async function play(config, { env = process.env, fetchImpl, policyFile, log = console.log, order = {} } = {}) {
+export async function play(config, { env = process.env, fetchImpl, policyFile, log = console.log, order = {}, publication = {} } = {}) {
   return guarded('android-play', join(config.out, 'android'), config, env, async track => {
     track.stage = 'deliver';
     if (config.dryRun) throw new Error('refusing to contact Play on a dry run');
@@ -399,17 +399,21 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     const requiredTracks = requiredPlayTracksOf(app);
     if (requiredTracks && Number(env.GITHUB_RUN_ATTEMPT || 1) > 1) {
       const prior = await recoverPlayIntent({ config, env, manifest, target, tracks: requiredTracks });
-      if (await sha256File(aab) !== prior.digest.sha256) throw new Error('HUB_PLAY_RECOVERY_REFUSED staged bundle differs from retained intent');
-      const tracks = await withPlayEdit(target.package, () => reconcileRequired({ pkg: target.package, tracks: requiredTracks, code: Number(config.androidCode), sha256: prior.digest.sha256, token: env.PLAY_TOKEN, fetchImpl }), { env, log });
-      const name = prior.intent.bundle.name;
-      await copyFile(prior.file, join(config.out, 'android', name));
-      await writeFile(join(config.out, 'android', `${name}.sha256`), `${prior.digest.sha256}  ${name}\n`);
-      await setOutputs({ play_bundle: name, play_recovered: 'true' }, env);
-      const result = { state: 'reconciled', uploaded: false, package: target.package, track: config.track, versionCode: Number(config.androidCode), tracks, availability: 'confirmed_published', bundle: prior.intent.bundle, prior_attempt: prior.attempt };
-      await writeReceipt(join(config.out, 'android'), buildReceipt({ lane: 'android-play', config, env, version: config.version, androidCode: config.androidCode, play: result, artifacts: [{ name, sha256: prior.digest.sha256 }], notes: ['Required tracks reconciled from fresh Play reads; no second upload.'] }), env);
-      return result;
+      if (prior) {
+        if (await sha256File(aab) !== prior.digest.sha256) throw new Error('HUB_PLAY_RECOVERY_REFUSED staged bundle differs from retained intent');
+        const tracks = await withPlayEdit(target.package, () => reconcileRequired({ pkg: target.package, tracks: requiredTracks, code: Number(config.androidCode), sha256: prior.digest.sha256, token: env.PLAY_TOKEN, fetchImpl, publication: { deadline: playOrderDeadline({ env, reserveMs: 0 }), ...publication } }), { env, log });
+        if (tracks) {
+        const name = prior.intent.bundle.name;
+        await copyFile(prior.file, join(config.out, 'android', name));
+        await writeFile(join(config.out, 'android', `${name}.sha256`), `${prior.digest.sha256}  ${name}\n`);
+        await setOutputs({ play_bundle: name, play_recovered: 'true' }, env);
+        const result = { state: 'reconciled', uploaded: false, package: target.package, track: config.track, versionCode: Number(config.androidCode), tracks, availability: 'confirmed_published', bundle: prior.intent.bundle, prior_attempt: prior.attempt };
+        await writeReceipt(join(config.out, 'android'), buildReceipt({ lane: 'android-play', config, env, version: config.version, androidCode: config.androidCode, play: result, artifacts: [{ name, sha256: prior.digest.sha256 }], notes: ['Required tracks reconciled from fresh Play reads; no second upload.'] }), env);
+        return result;
+        }
+        }
     }
-    const recovered = await recoverPlay({ config, env, manifest, target });
+    const recovered = requiredTracks ? null : await recoverPlay({ config, env, manifest, target });
     if (recovered) {
       if (await sha256File(aab) !== recovered.digest.sha256) throw new Error('HUB_PLAY_RECOVERY_REFUSED staged bundle differs from retained committed bytes');
       const name = recovered.receipt.play.bundle.name;
@@ -440,7 +444,7 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     if (!stagedSha) throw new Error(`HUB_PLAY_BUNDLE_REFUSED missing-stage: the android lane's receipt under ${join(config.out, 'android')} names no staged bundle sha256 for ${basename(spec.bundle_artifact)}; refusing to upload bytes nobody staged and checked`);
     const here = await sha256File(aab);
     if (here !== stagedSha) throw new Error(`HUB_PLAY_BUNDLE_REFUSED changed: the android lane staged sha256=${stagedSha} for ${basename(spec.bundle_artifact)} but this step reads sha256=${here}; the bundle changed between jobs`);
-    if (requiredTracks) {
+    const retainIntent = async () => {
       const name = bundleFileName(manifest.project.slug, config.version, config.androidCode);
       const bytes = await readFile(aab);
       const digest = digestOf(bytes);
@@ -449,7 +453,7 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
       await writeFile(join(config.out, 'android', 'play-intent.json'), JSON.stringify({ schema: 1, state: 'prepared_unknown', repo: env.GITHUB_REPOSITORY, run_id: env.GITHUB_RUN_ID, run_attempt: env.GITHUB_RUN_ATTEMPT, dispatch_sha: env.GITHUB_SHA, build_sha: config.buildSha, version: config.version, versionCode: String(config.androidCode), package: target.package, tracks: requiredTracks, bundle: { name, bytes: digest.bytes, sha256: digest.sha256 } }, null, 2) + '\n');
       retainRunEvidence({ env, kind: 'play-intent', from: join(config.out, 'android') });
       await setOutputs({ play_bundle: name }, env);
-    }
+    };
     // MOBI-79: a lower code of this app that another run planned earlier goes to Play first (bounded; lib/play-order.mjs). The
     // wait holds no lock, and this run's own note is cleared however the upload ends, so a later run never waits on it.
     let uploaded;
@@ -468,6 +472,8 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
         status: config.playStatusExplicit ? config.playStatus : undefined,
         fetchImpl,
         log,
+        publication: { deadline: playOrderDeadline({ env, reserveMs: 0 }), ...publication },
+        beforeUpload: retainIntent,
       }), { env, log });
       if (uploaded.state !== 'superseded') markPlayUploaded({ pkg: target.package, code: uploaded.versionCode, env });
     } finally {

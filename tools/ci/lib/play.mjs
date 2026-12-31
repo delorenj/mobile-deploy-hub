@@ -102,33 +102,73 @@ export function bundleFileName(slug, version, code) {
   return `${slug}-${version}-${code}.aab`;
 }
 
-export async function reconcileRequired({ pkg, tracks, code, sha256, token, fetchImpl = fetch }) {
-  if (!token || !Number.isSafeInteger(code) || code <= 0 || !/^[0-9a-f]{64}$/.test(sha256) || !Array.isArray(tracks) || tracks.length !== 2 || new Set(tracks).size !== 2 || tracks.some(t => !['internal', 'alpha'].includes(t))) throw new Error('HUB_PLAY_RECOVERY_REFUSED invalid reconciliation identity');
-  const base = `${api}/${pkg}`;
-  const call = async (method, path, body) => {
-    const response = await fetchImpl(`${base}${path}`, { method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, ...(body ? { body } : {}), signal: AbortSignal.timeout(60_000) });
-    if (!response.ok) throw new Error(`HUB_PLAY_RECOVERY_REFUSED Play read ${method} ${path}: ${response.status}`);
-    return response.status === 204 ? null : response.json();
-  };
-  const edit = (await call('POST', '/edits', '{}'))?.id;
-  if (typeof edit !== 'string' || !/^[A-Za-z0-9_-]+$/.test(edit)) throw new Error('HUB_PLAY_RECOVERY_REFUSED invalid readback edit');
-  try {
-    const bundles = await call('GET', `/edits/${edit}/bundles`);
-    if (!Array.isArray(bundles?.bundles)) throw new Error('HUB_PLAY_RECOVERY_REFUSED missing bundle listing');
-    const matches = bundles.bundles.filter(b => b && typeof b === 'object' && !Array.isArray(b) && (b.versionCode === code || b.versionCode === String(code)));
-    if (matches.length !== 1 || matches[0].sha256 !== sha256) throw new Error('HUB_PLAY_RECOVERY_REFUSED bundle identity unknown');
-    const results = [];
-    for (const track of tracks) {
-      const observed = await call('GET', `/edits/${edit}/tracks/${track}`);
-      const lifecycle = await call('GET', `/tracks/${track}/releases`);
-      results.push({ track, versionCode: code, ...publicationEvidence(track, code, observed, lifecycle) });
-    }
-    if (results.some(item => item.availability !== 'confirmed_published')) throw new Error('HUB_PLAY_RECOVERY_REFUSED required publication unknown');
-    return results;
-  } finally { try { await call('DELETE', `/edits/${edit}`); } catch { /* read edit expires */ } }
+// Empty or malformed responses are not proof that a version code is unspent.
+function requiredListings(bundles, apks) {
+  const valid = x => x && typeof x === 'object' && !Array.isArray(x) && (artifactCode(x.versionCode) || editCode(x.versionCode));
+  if (!Array.isArray(bundles?.bundles) || !Array.isArray(apks?.apks) || !bundles.bundles.every(valid) || !apks.apks.every(valid)) throw new Error('HUB_PLAY_RECOVERY_REFUSED malformed Play artifact listing');
+  const all = [...bundles.bundles, ...apks.apks];
+  if (new Set(all.map(x => String(x.versionCode))).size !== all.length) throw new Error('HUB_PLAY_RECOVERY_REFUSED duplicate Play artifact code');
+  return all;
 }
 
-export async function uploadBundle({ pkg, track = 'internal', requiredTracks = null, aab, token, expectedCode, expectedSha256, status, fetchImpl = fetch, log = console.log }) {
+// Read only outstanding tracks; keep the last evidence in the failure receipt.
+async function waitPublication({ call, base, code, results, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now, deadline = null }) {
+  const end = Math.min(now() + 600_000, deadline ?? Infinity);
+  const delays = [0, 15000, 30000, 60000, 120000, 180000, 180000];
+  for (const delay of delays) {
+    if (delay) {
+      const remaining = end - now();
+      if (remaining <= 0 || delay > remaining) break;
+      await sleep(delay);
+    }
+    if (now() >= end) break;
+    for (const item of results.filter(r => r.availability !== 'confirmed_published')) {
+      try {
+        const edit = (await call('POST', `${base}/edits`, { body: '{}', signal: AbortSignal.timeout(60_000) }))?.id;
+        if (typeof edit !== 'string' || !/^[A-Za-z0-9_-]+$/.test(edit)) throw new Error('invalid readback edit');
+        try {
+          const observed = await call('GET', `${base}/edits/${edit}/tracks/${item.track}`, { signal: AbortSignal.timeout(60_000) });
+          const lifecycle = await call('GET', `${base}/tracks/${item.track}/releases`, { signal: AbortSignal.timeout(60_000) });
+          Object.assign(item, publicationEvidence(item.track, code, observed, lifecycle));
+        } finally { try { await call('DELETE', `${base}/edits/${edit}`, { signal: AbortSignal.timeout(60_000) }); } catch {} }
+      } catch (error) {
+        if (error.status && error.status !== 429 && error.status < 500) throw error;
+        item.read_error = String(error.message).slice(0, 200);
+      }
+      if (item.observed_status === 'draft' || item.observed_status === 'halted' || item.lifecycle === 'RELEASE_LIFECYCLE_STATE_NOT_APPROVED') throw new Error(`HUB_PLAY_PUBLICATION_UNKNOWN ${item.track}: ${item.observed_status} / ${item.lifecycle}; publication stopped`);
+    }
+    if (results.every(item => item.availability === 'confirmed_published')) return results;
+  }
+  throw new Error(`HUB_PLAY_PUBLICATION_UNKNOWN ${results.map(x => `${x.track}: ${x.observed_status ?? 'unknown'} / ${x.lifecycle ?? x.read_error ?? 'unknown'}`).join(', ')}; rerun with --failed to re-read Play and finish once Google publishes`);
+}
+
+export async function reconcileRequired({ pkg, tracks, code, sha256, token, fetchImpl = fetch, publication = {} }) {
+  if (!token || !Number.isSafeInteger(code) || code <= 0 || !/^[0-9a-f]{64}$/.test(sha256) || !Array.isArray(tracks) || tracks.length !== 2 || new Set(tracks).size !== 2 || tracks.some(t => !['internal', 'alpha'].includes(t))) throw new Error('HUB_PLAY_RECOVERY_REFUSED invalid reconciliation identity');
+  const base = `${api}/${pkg}`;
+  const call = async (method, url, { body, signal } = {}) => {
+    const response = await fetchImpl(url, { method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body, signal: signal ?? AbortSignal.timeout(60_000) });
+    if (!response.ok) { const error = new Error(`HUB_PLAY_RECOVERY_REFUSED Play read ${method}: ${response.status}`); error.status = response.status; throw error; }
+    return response.status === 204 ? null : response.json();
+  };
+  try {
+    const edit = (await call('POST', `${base}/edits`, { body: '{}' }))?.id;
+    if (typeof edit !== 'string' || !/^[A-Za-z0-9_-]+$/.test(edit)) throw new Error('invalid readback edit');
+    let all;
+    try { all = requiredListings(await call('GET', `${base}/edits/${edit}/bundles`), await call('GET', `${base}/edits/${edit}/apks`)); }
+    finally { try { await call('DELETE', `${base}/edits/${edit}`); } catch {} }
+    const matches = all.filter(b => Number(b.versionCode) === code);
+    if (!matches.length && all.every(b => Number(b.versionCode) < code)) return null;
+    if (matches.length !== 1 || matches[0].sha256 !== sha256) throw new Error('bundle identity unknown');
+    const results = tracks.map(track => ({ track, versionCode: code, availability: 'unknown' }));
+    try { return await waitPublication({ call, base, code, results, ...publication }); }
+    catch (error) { error.play = { state: 'committed_unverified', tracks: results }; throw error; }
+  } catch (error) {
+    if (!String(error.message).includes('HUB_PLAY_')) error.message = `HUB_PLAY_RECOVERY_REFUSED ${error.message}`;
+    throw error;
+  }
+}
+
+export async function uploadBundle({ pkg, track = 'internal', requiredTracks = null, aab, token, expectedCode, expectedSha256, status, fetchImpl = fetch, log = console.log, publication = {}, beforeUpload = async () => {} }) {
   if (!token) throw new Error('PLAY_TOKEN is empty; the keyless auth step did not run or failed');
   if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(pkg)) throw new Error(`"${pkg}" is not a package name`);
   const defaulted = status === undefined || status === '';
@@ -138,7 +178,7 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
   const call = async (method, url, { body, contentType, signal } = {}) => {
     const response = await fetchImpl(url, { method, headers: contentType ? { ...headers, 'Content-Type': contentType } : headers, body, signal });
-    if (!response.ok) throw new Error(`Play ${method} ${new URL(url).pathname}:${response.status} ${(await response.text()).slice(0, 600)}`);
+    if (!response.ok) { const error = new Error(`Play ${method} ${new URL(url).pathname}:${response.status} ${(await response.text()).slice(0, 600)}`); error.status = response.status; throw error; }
     return response.status === 204 ? null : response.json();
   };
 
@@ -149,7 +189,9 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
   log(`PLAY_EDIT ${edit}`);
   try {
     const bundles = await call('GET', `${api}/${pkg}/edits/${edit}/bundles`);
-    const max = highestVersionCode(bundles, await call('GET', `${api}/${pkg}/edits/${edit}/apks`));
+    const apks = await call('GET', `${api}/${pkg}/edits/${edit}/apks`);
+    if (requiredTracks) requiredListings(bundles, apks);
+    const max = highestVersionCode(bundles, apks);
     if (expectedCode !== undefined && expectedCode <= max) {
       const blocked = codeBlocked({ pkg, track, planned: expectedCode, max, bundles: bundles?.bundles ?? [], digest });
       if (requiredTracks) throw blocked;
@@ -185,6 +227,7 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
       log(`HUB_PLAY_SUPERSEDED ${pkg} track=${track} planned=${expectedCode} newer=${evidence.code} status=${evidence.status}: nothing uploaded`);
       return { state: 'superseded', uploaded: false, package: pkg, track, planned_code: expectedCode, superseding_code: evidence.code, evidence: { source: 'play-edit-track-and-bundles', release_status: evidence.status }, edit };
     }
+    if (requiredTracks) await beforeUpload();
     const uploaded = await call('POST', `${upload}/${pkg}/edits/${edit}/bundles?uploadType=media`, { body: bytes, contentType: 'application/octet-stream' });
     const code = Number(uploaded.versionCode);
     if (!Number.isSafeInteger(code) || code <= max) throw new Error(`uploaded versionCode ${uploaded.versionCode} is not above the Console maximum ${max}`);
@@ -209,18 +252,7 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
       progress.state = 'commit_unknown';
       await call('POST', `${api}/${pkg}/edits/${edit}:commit`);
       progress.state = 'committed_unverified';
-      const verifyEdit = (await call('POST', `${api}/${pkg}/edits`, { body: '{}', signal: AbortSignal.timeout(60_000) })).id;
-      if (typeof verifyEdit !== 'string' || !verifyEdit) throw new Error('HUB_PLAY_PUBLICATION_UNKNOWN missing readback edit');
-      try {
-        for (const item of progress.tracks) {
-          const observed = await call('GET', `${api}/${pkg}/edits/${verifyEdit}/tracks/${item.track}`, { signal: AbortSignal.timeout(60_000) });
-          const lifecycle = await call('GET', `${api}/${pkg}/tracks/${item.track}/releases`, { signal: AbortSignal.timeout(60_000) });
-          Object.assign(item, publicationEvidence(item.track, code, observed, lifecycle));
-        }
-      } finally {
-        try { await call('DELETE', `${api}/${pkg}/edits/${verifyEdit}`, { signal: AbortSignal.timeout(60_000) }); } catch { /* read-only edit expires */ }
-      }
-      if (progress.tracks.some(item => item.availability !== 'confirmed_published')) throw new Error('HUB_PLAY_PUBLICATION_UNKNOWN required track publication not confirmed');
+      await waitPublication({ call, base: `${api}/${pkg}`, code, results: progress.tracks, ...publication });
       progress.state = 'confirmed_published';
       return { edit, versionCode: code, track, status: 'completed', tracks: progress.tracks, bundle: { ...progress.bundle, play_sha1: playSha1 || null } };
     }

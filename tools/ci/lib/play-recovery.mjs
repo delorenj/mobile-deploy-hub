@@ -16,7 +16,7 @@ export async function recoverPlayIntent({ config, env, manifest, target, tracks 
   const root = join(config.out, `recovery-${run}-${attempt}`);
   const entries = await readdir(root, { withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
   const names = entries.filter(e => e.isDirectory() && /^play-intent-[1-9]\d*$/.test(e.name)).map(e => e.name);
-  if (!names.length) throw new Error('HUB_PLAY_RECOVERY_REFUSED missing or ambiguous prior transaction intent');
+  if (!names.length) return null; // Only a fresh Play listing can establish that uploading is safe.
   const name = bundleFileName(manifest.project.slug, config.version, config.androidCode);
   const recovered = [];
   for (const candidate of names) {

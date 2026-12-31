@@ -32,7 +32,7 @@ async function run(opts = {}) {
   try {
     const aab = join(dir, 'app.aab'); await writeFile(aab, 'one bundle');
     const api = fake(opts);
-    try { return { value: await uploadBundle({ pkg: 'io.lasertoast.gib', aab, token: 'fake', expectedCode: 42, requiredTracks: tracks, fetchImpl: api.fetchImpl, log() {} }), calls: api.calls }; }
+    try { return { value: await uploadBundle({ pkg: 'io.lasertoast.gib', aab, token: 'fake', expectedCode: 42, requiredTracks: tracks, fetchImpl: api.fetchImpl, publication: { now: () => 0, sleep: async () => {} }, log() {} }), calls: api.calls }; }
     catch (error) { return { error, calls: api.calls }; }
   } finally { await rm(dir, { recursive: true, force: true }); }
 }

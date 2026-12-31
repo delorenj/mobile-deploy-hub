@@ -15,6 +15,7 @@ const repo = 'delorenj/green-in-between';
 const appPolicy = loadPolicy().policy.apps[repo];
 const tracks = ['internal', 'alpha'];
 const published = 'RELEASE_LIFECYCLE_STATE_PUBLISHED';
+const fast = () => { let time = 0; return { now: () => time, sleep: async ms => { time += ms; } }; };
 async function setup() {
   const root = await mkdtemp(join(tmpdir(), 'mobi131-public-'));
   const cwd = join(root, 'app'), out = join(root, 'out'), bin = join(root, 'bin');
@@ -62,19 +63,21 @@ function fake(digest, mode = 'ok') {
 }
 for (const mode of ['ok', 'duplicate', 'pending', 'put-internal', 'put-alpha', 'commit-lost', 'blocked-same', 'blocked-other', 'blocked-newer', ...tracks.flatMap(t => ['array', 'string-artifact', 'review', 'rejected', 'capped', 'http', 'draft', 'partial', 'halted', 'missing', 'bad-code'].map(m => `${m}-${t}`))]) test(`public GIB Play ${mode}`, async t => {
   const f = await setup(); t.after(f.cleanup); const api = fake(f.digest, mode);
-  if (mode === 'ok') { const result = await play(f.config, { env: f.env, fetchImpl: api.fetchImpl, log() {} }); assert.deepEqual(result.tracks.map(x => x.availability), ['confirmed_published', 'confirmed_published']); }
-  else await assert.rejects(play(f.config, { env: f.env, fetchImpl: api.fetchImpl, log() {} }));
+  if (mode === 'ok') { const result = await play(f.config, { env: f.env, fetchImpl: api.fetchImpl, publication: fast(), log() {} }); assert.deepEqual(result.tracks.map(x => x.availability), ['confirmed_published', 'confirmed_published']); }
+  else await assert.rejects(play(f.config, { env: f.env, fetchImpl: api.fetchImpl, publication: fast(), log() {} }));
   const receipt = JSON.parse(await readFile(join(f.out, 'android/hub-receipt-android-play.json'), 'utf8'));
   assert.equal(receipt.outcome, mode === 'ok' ? 'success' : 'failure');
   const saved = join(f.env.HUB_RUN_EVIDENCE_ROOT, repo, '42', 'play-intent-1');
-  assert.equal(digestOf(await readFile(join(saved, 'green-in-between-1.2.3-42.aab'))).sha256, f.digest.sha256);
-  assert.match(await readFile(f.output, 'utf8'), /play_bundle=green-in-between-1.2.3-42.aab/);
+  if (!mode.startsWith('blocked')) {
+    assert.equal(digestOf(await readFile(join(saved, 'green-in-between-1.2.3-42.aab'))).sha256, f.digest.sha256);
+    assert.match(await readFile(f.output, 'utf8'), /play_bundle=green-in-between-1.2.3-42.aab/);
+  }
   if (mode.startsWith('blocked')) { assert.equal(receipt.play.state, 'blocked_by_existing_code'); assert.equal(receipt.play.same_bundle, mode === 'blocked-same'); assert.equal(receipt.play.transaction.state, 'not_submitted'); assert.equal(api.calls.some(c => c.path.includes('/upload/')), false); }
   if (mode === 'pending') {
     const env2 = { ...f.env, GITHUB_RUN_ATTEMPT: '2' };
     restore({ env: env2, into: join(f.out, 'recovery-42-2') });
     const api2 = fake(f.digest, 'reconcile');
-    const result = await play(f.config, { env: env2, fetchImpl: api2.fetchImpl, log() {} });
+    const result = await play(f.config, { env: env2, fetchImpl: api2.fetchImpl, publication: fast(), log() {} });
     assert.equal(result.state, 'reconciled'); assert.equal(result.uploaded, false);
     assert.equal(api2.calls.some(c => c.path.includes('/upload/') || c.method === 'PUT' || c.path.endsWith(':commit')), false);
   }
@@ -88,21 +91,57 @@ test('policy, bundle and staged-digest refusals occur before Play or intent rete
     if (mode === 'wrong-package') await writeFile(join(f.out, 'android/App.aab'), makeBundle({ package: 'io.other.app', versionCode: 42 }));
     if (mode === 'wrong-signer') await writeFile(join(f.root, 'bin/keytool'), '#!/bin/sh\nprintf "Signer #1:\\nSHA256: 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\\n"\n');
     if (mode === 'wrong-digest') await writeFile(join(f.out, 'android/hub-receipt-android.json'), JSON.stringify({ lane: 'android', play: { sha256: '0'.repeat(64) } }));
-    await assert.rejects(play(f.config, { env: f.env, fetchImpl: api.fetchImpl, log() {} }), undefined, mode);
+    await assert.rejects(play(f.config, { env: f.env, fetchImpl: api.fetchImpl, publication: fast(), log() {} }), undefined, mode);
     assert.equal(api.calls.length, 0, mode);
   }
 });
 
-test('rerun refuses absent or altered prior intent before any Play call', async t => {
+test('rerun refuses a committed code without intent and altered intent before Play', async t => {
   const f = await setup(); t.after(f.cleanup);
   const env2 = { ...f.env, GITHUB_RUN_ATTEMPT: '2' };
   const api = fake(f.digest, 'reconcile');
-  await assert.rejects(play(f.config, { env: env2, fetchImpl: api.fetchImpl, log() {} }), /missing or ambiguous prior transaction intent/);
-  assert.equal(api.calls.length, 0);
-  await assert.rejects(play(f.config, { env: f.env, fetchImpl: fake(f.digest, 'pending').fetchImpl, log() {} }));
+  await assert.rejects(play(f.config, { env: env2, fetchImpl: api.fetchImpl, publication: fast(), log() {} }), /HUB_PLAY_CODE_BLOCKED/);
+  assert.equal(api.calls.some(c => c.path.includes('/upload/')), false);
+  api.calls.length = 0;
+  await assert.rejects(play(f.config, { env: f.env, fetchImpl: fake(f.digest, 'pending').fetchImpl, publication: fast(), log() {} }));
   const root = join(f.out, 'recovery-42-2');
   restore({ env: env2, into: root });
   await writeFile(join(root, 'play-intent-1', 'green-in-between-1.2.3-42.aab'), 'not the retained AAB');
-  await assert.rejects(play(f.config, { env: env2, fetchImpl: api.fetchImpl, log() {} }), /transaction intent does not match/);
+  await assert.rejects(play(f.config, { env: env2, fetchImpl: api.fetchImpl, publication: fast(), log() {} }), /transaction intent does not match/);
   assert.equal(api.calls.length, 0);
+});
+
+
+test('missing intent retries only after Play proves the code is unspent', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  const env2 = { ...f.env, GITHUB_RUN_ATTEMPT: '2' }, api = fake(f.digest);
+  await play(f.config, { env: env2, fetchImpl: api.fetchImpl, publication: fast(), log() {} });
+  assert.equal(api.calls.filter(c => c.path.includes('/upload/')).length, 1);
+});
+
+test('retained intent with unspent code uploads the same bytes', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  await assert.rejects(play(f.config, { env: f.env, fetchImpl: fake(f.digest, 'commit-lost').fetchImpl, publication: fast(), log() {} }));
+  const env2 = { ...f.env, GITHUB_RUN_ATTEMPT: '2' }; restore({ env: env2, into: join(f.out, 'recovery-42-2') });
+  const api = fake(f.digest);
+  await play(f.config, { env: env2, fetchImpl: api.fetchImpl, publication: fast(), log() {} });
+  assert.equal(api.calls.filter(c => c.path.includes('/upload/')).length, 1);
+  assert.equal(digestOf(await readFile(join(f.env.HUB_RUN_EVIDENCE_ROOT, repo, '42', 'play-intent-2', 'green-in-between-1.2.3-42.aab'))).sha256, f.digest.sha256);
+});
+
+test('publication lag retries only outstanding track and then succeeds', async t => {
+  const f = await setup(); t.after(f.cleanup); const api = fake(f.digest); let alphaReads = 0;
+  const fetchImpl = async (url, init) => {
+    if (init.method === 'GET' && url.endsWith('/tracks/alpha/releases') && alphaReads++ === 0) return new Response(JSON.stringify({ releases: [{ track: 'alpha', activeArtifacts: [{ versionCode: 42 }], releaseLifecycleState: 'RELEASE_LIFECYCLE_STATE_IN_REVIEW' }] }));
+    return api.fetchImpl(url, init);
+  };
+  await play(f.config, { env: f.env, fetchImpl, publication: fast(), log() {} });
+  assert.equal(alphaReads, 2);
+  assert.equal(api.calls.filter(c => c.path.endsWith('/tracks/internal/releases')).length, 1);
+});
+
+test('rejected publication stops without sleeping', async t => {
+  const f = await setup(); t.after(f.cleanup); let sleeps = 0;
+  await assert.rejects(play(f.config, { env: f.env, fetchImpl: fake(f.digest, 'rejected-internal').fetchImpl, publication: { now: () => 0, sleep: async () => { sleeps++; } }, log() {} }), /publication stopped/);
+  assert.equal(sleeps, 0);
 });
