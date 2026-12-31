@@ -6,6 +6,10 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.114
+
+- v1.2.113 was tagged but not proven: Holocene's own new Android code failed its release build check during the dry runs, so `v1` went back to v1.2.112. Holocene is fixed on its `main`. Everything of v1.2.113 below ships here, with no other hub change.
+
 ## v1.2.113
 
 - MOBI-12: a Play deploy can name its track and release status: `mise run deploy --platform android --play true --track alpha --play-status completed`. Left out, neither is sent and the old defaults stand (internal, completed).
