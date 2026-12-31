@@ -209,7 +209,7 @@ const isOtherHost = ({ host }) => host !== 'linux';
 // included: release, `withoutRetired` and status still need them). `device` is the record's `name` (the word a caller types), `deploy`
 // whether deploys install to it, `name` its display name and `serial` and `model` its identity (null when it has none).
 export const phonesOf = resources => resources
-  .filter(resource => isAndroidDevice(resource) && resource.host === 'linux')
+  .filter(resource => isAndroidDevice(resource) && !isOtherHost(resource))
   .map(resource => ({ device: resource.name, lock: resource.lock, deploy: resource.deploy_target === true, name: resource.display_name ?? resource.name, serial: resource.identity?.serial ?? null, model: resource.identity?.model ?? null }));
 
 // The phones this tool can lease, in the order `phone` prefers them: a projection of the Registry seed (tools/registry/seed.mjs),
