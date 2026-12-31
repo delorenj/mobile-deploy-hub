@@ -6,6 +6,7 @@ import { loadDevices } from '../ci/lib/devices.mjs';
 import { readRegistry, registryState } from '../registry/store.mjs';
 import { loadQaDevices, seed } from '../registry/seed.mjs';
 import { viewRecord, viewPools } from '../registry/view.mjs';
+import { isAndroidDevice } from '../registry/match.mjs';
 import { lockActivity, createContext, hostKey, laneReachability, phonesOf, statusView } from './claims.mjs';
 import { DEFAULT_POOL, MAX_POOL, PROFILES, hostPool } from './emulator.mjs';
 
@@ -76,7 +77,7 @@ export async function collectFarmSnapshot({ env = process.env, now = Date.now, s
     if (registry) {
       declared.registry = { revision: registry.rev ?? null, source: registry.source, resources: registry.resources.map(record => {
         const served = viewRecord(record, { audience: 'service', held: Boolean(record.retired_at || record.seed_missing) });
-        return served ? { ...served, availability: { available: false, held: 'unknown', observation: observation('unknown', null, record.kind === 'phone' ? 'adb' : record.kind === 'ios-lane' ? 'devicectl' : null, 'not-observed') } } : null;
+        return served ? { ...served, availability: { available: false, held: 'unknown', observation: observation('unknown', null, isAndroidDevice(record) ? 'adb' : record.kind === 'ios-lane' ? 'devicectl' : null, 'not-observed') } } : null;
       }).filter(Boolean), pools: settings ? viewPools(registry, settings) : [] };
       declared.sources.registry = registryReading();
     }
@@ -154,7 +155,7 @@ export async function collectFarmSnapshot({ env = process.env, now = Date.now, s
       const phone = view.phones.find(row => row.lock === record.lock);
       const lane = view.locks.find(row => row.lock === record.lock);
       const reach = phone?.reachability ?? lane?.reachability ?? null;
-      const source = record.kind === 'phone' ? 'adb' : record.kind === 'ios-lane' ? 'devicectl' : null;
+      const source = isAndroidDevice(record) ? 'adb' : record.kind === 'ios-lane' ? 'devicectl' : null;
       const unsupportedLane = record.kind === 'ios-lane' && key === 'mac' && !supportsLane(record);
       const laneSeen = supportsLane(record) && key === 'mac' && laneReading !== null;
       const failedRead = [...readErrors.values()].find(error => error.lock === record.lock
@@ -166,7 +167,7 @@ export async function collectFarmSnapshot({ env = process.env, now = Date.now, s
         : laneSeen ? observation(laneReading, laneReading === 'unknown' ? null : new Date(now()).toISOString(), source, laneReading === 'unknown' ? 'not-observed' : null, laneReading === 'unknown' ? null : 0, laneReading === 'unknown')
         : record.kind !== 'ios-lane' && reach && key === record.host && farmStatus ? observation(reach.state, reach.checked_at, source, reach.state === 'unknown' ? 'not-observed' : null, reach.age_ms, reach.stale)
         : observation('unknown', null, source, key !== record.host ? 'other-host-not-observed' : 'not-observed');
-      const held = failedRead || unsupportedLane || key !== record.host || !farmStatus || (record.kind === 'phone' && !phone)
+      const held = failedRead || unsupportedLane || key !== record.host || !farmStatus || (isAndroidDevice(record) && !phone)
         ? 'unknown' : phone?.held ?? (lane ? lane.kind : view.reservations.some(r => r.lock === record.lock && r.blocking && !r.stale) ? 'reserved' : 'free');
       // A declaration alone is never availability, and stale observations are not current.
       const queued = view.waiters.some(w => !w.stale && (w.lock === record.lock || Object.hasOwn(w.positions ?? {}, record.lock)));

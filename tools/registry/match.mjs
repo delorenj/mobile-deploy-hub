@@ -7,6 +7,11 @@
 
 const usage = message => Object.assign(new Error(message), { code: 'HUB_USAGE' });
 
+// The kinds that are one Android device read and leased over adb (MOBI-99). A tablet is leased, watched and served like a phone; the only
+// difference is that the `phone` word and its Pool never hand one out (name it, or ask for `kind=tablet`).
+export const ANDROID_KINDS = Object.freeze(['phone', 'tablet']);
+export const isAndroidDevice = record => ANDROID_KINDS.includes(record?.kind);
+
 const KEY = /^[a-z][a-z0-9_]*$/;
 const DECIMAL = /^-?\d+(\.\d+)?$/;
 const OPS = ['>=', '<=', '='];

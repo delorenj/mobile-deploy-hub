@@ -7,10 +7,10 @@
 // names rules of lock.mjs (`isSlug`, `NAME_MAX`, `reservedBy`, `checkActor`) and the matcher's one live/retired rule. Its errors are
 // coded (`code`, `status`, `reason`; `holder` on a duplicate) and carry no `exit`: the API's one table (claims.mjs) maps the code.
 import { NAME_MAX, checkActor, isSlug, reservedBy } from '../ci/lib/lock.mjs';
-import { retirement } from './match.mjs';
+import { ANDROID_KINDS, isAndroidDevice, retirement } from './match.mjs';
 
 // What a runtime register may create. The emulator Pool is seeded only.
-export const REGISTER_KINDS = Object.freeze(['phone', 'ios-lane']);
+export const REGISTER_KINDS = Object.freeze([...ANDROID_KINDS, 'ios-lane']);
 export const IDENTITY_KEYS = Object.freeze(['serial', 'model', 'udid', 'profile']);
 // What a capability key may never be: QA's user list, and the facets the matcher reads off the record itself.
 export const FORBIDDEN_CAPABILITIES = Object.freeze(['allowed_users', 'id', 'name', 'kind', 'host', 'model', 'deploy_target']);
@@ -19,7 +19,8 @@ const BODY_KEYS = Object.freeze(['kind', 'name', 'display_name', 'request_id', '
 export const DISPLAY_NAME_MAX = 80;
 // A register's optional request id (MOBI-60): a lowercase uuid the writer chose before asking. A register whose request id a record already
 // carries is that same add asked again: it answers that record and writes nothing, so a writer that lost the answer (a crash, a timeout)
-// can ask again without a second record or a refusal. The Bloodbank enroll consumer uses the command_id.
+// can ask again without a second record or a refusal. The Bloodbank enroll consumer uses the command_id. The same request id with another
+// kind is not that add: it is HUB_USAGE 400 `kind-conflict` (a kind never changes, so the old answer would hide the difference; MOBI-99).
 const REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // What an edit may carry. The immutable keys pass the body check and are always refused by the plan (AD-28): by presence, never by value.
 export const IMMUTABLE_KEYS = Object.freeze(['id', 'lock', 'kind', 'host', 'identity']);
@@ -39,7 +40,7 @@ const nameError = (status, reason, message) => coded('HUB_REGISTRY_NAME', status
 
 function checkIdentity(identity, kind) {
   if (identity === undefined) {
-    if (kind === 'phone') throw usage('no-model', 'a phone needs identity.model');
+    if (isAndroidDevice({ kind })) throw usage('no-model', `a ${kind} needs identity.model`);
     return null;
   }
   if (!isObject(identity)) throw usage('bad-identity', 'identity must be an object');
@@ -47,7 +48,7 @@ function checkIdentity(identity, kind) {
     if (!IDENTITY_KEYS.includes(key)) throw usage('bad-identity', `identity has no key "${key}" (${IDENTITY_KEYS.join(', ')})`);
     if (!nonEmpty(value)) throw usage('bad-identity', `identity.${key} must be a non-empty string`);
   }
-  if (kind === 'phone' && !nonEmpty(identity.model)) throw usage('no-model', 'a phone needs identity.model');
+  if (isAndroidDevice({ kind }) && !nonEmpty(identity.model)) throw usage('no-model', `a ${kind} needs identity.model`);
   return { ...identity };
 }
 
@@ -137,6 +138,7 @@ export function planRegister(current, input, { now = Date.now } = {}) {
   const { name } = input;
   if (input.request_id !== undefined) {
     const asked = resources.find(record => record.request_id === input.request_id);
+    if (asked && asked.kind !== input.kind) throw usage('kind-conflict', `this request already registered ${asked.id} as a ${asked.kind}, not a ${input.kind}`);
     if (asked) return { record: asked, resources: [...resources], replay: true };
   }
   const reserved = reservedBy(name);

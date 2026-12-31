@@ -25,7 +25,9 @@ test('every refusal of the body carries its code, status and reason', () => {
   const usage = (body, reason) => failsWith(() => check(body), { code: 'HUB_USAGE', status: 400, reason });
   usage(null, 'bad-body');
   usage({ ...BODY, extra: 1 }, 'bad-body');
-  usage({ ...BODY, kind: 'tablet' }, 'bad-kind');
+  usage({ ...BODY, kind: 'watch' }, 'bad-kind');
+  usage({ ...BODY, kind: 'tablet', identity: { serial: 'x' } }, 'no-model');
+  usage({ ...BODY, kind: 'tablet', identity: undefined }, 'no-model');
   usage({ ...BODY, host: 'toString' }, 'bad-host');
   usage({ ...BODY, host: 'linux', kind: 'ios-lane' }, 'bad-host');
   usage({ ...BODY, identity: { serial: 'x' } }, 'no-model');
@@ -263,4 +265,13 @@ test('MOBI-60: a register with a request id keeps it, and the same request id as
   assert.deepEqual(again.resources, first.resources);
   failsWith(() => plan(first.resources), { code: 'HUB_REGISTRY_NAME', reason: 'taken' });
   for (const bad of ['nope', RID.toUpperCase(), 7]) usageOf(() => check({ ...BODY, request_id: bad }), 'bad-request-id');
+});
+
+test('MOBI-99: a tablet registers with the same record as a phone but its kind, and a request id asked again as the other kind is refused', () => {
+  const RID = '4f6d8e2a-1b3c-4d5e-8f70-a1b2c3d4e5f6';
+  const phone = plan([]).record;
+  const first = plan([], { kind: 'tablet', request_id: RID });
+  assert.deepEqual(first.record, { ...phone, kind: 'tablet', request_id: RID });
+  assert.equal(plan(first.resources, { kind: 'tablet', request_id: RID }).replay, true);
+  failsWith(() => plan(first.resources, { kind: 'phone', request_id: RID }), { code: 'HUB_USAGE', status: 400, reason: 'kind-conflict' });
 });

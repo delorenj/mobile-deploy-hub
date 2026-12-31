@@ -8,6 +8,8 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 ## v1.2.117
 
+- MOBI-99: an Android tablet can be enrolled as a `tablet`, over the bus (`data.kind`) or with `hub-device registry add --kind tablet`. It is leased by name, by id or with `--match kind=tablet`; `lease phone` never hands one out. A command that names no kind works as before. Naming the other kind for a device already enrolled is refused with both kinds in the answer, and nothing is written.
+- `hub-device lease phone` and `run phone` no longer fall through to a dedicated QA phone when the S24 and the S26 are both held. The Hub API's own lease already kept to the Pool's members.
 - MOBI-12: the gate now prints what a Play deploy will release, before anything is spent: `HUB_PLAY_RELEASE tracks=internal,alpha status=completed (decided by policy play_required_tracks)`. Green In Between always releases completed on both of its tracks; the inputs' help text said an omitted status means a draft on alpha.
 - The gate itself refuses a Play deploy that leaves Android out, and a draft for an app whose policy requires completed. Before, a run dispatched on GitHub got past the gate and was refused by plan.
 - When a Play upload to a single track fails, its receipt now says how far Play got: nothing taken, taken, unknown, or released. Once Play has answered the upload it also carries both digests. Before, it kept only the error text.

@@ -134,6 +134,13 @@ test('the seed is a seed() result or a resources array, and a runtime Resource n
   assert.deepEqual(discover({ seed: withQa, host: 'linux', adb }).devices, []);
 });
 
+test('MOBI-99: a registered tablet is not listed as an unregistered device', async () => {
+  const adb = await ask(fakeWire({ listed: [{ id: 'ZY22TAB', state: 'device' }] }));
+  const tablet = { id: 'res-tab', lock: 'res-tab', name: 'tab', words: [], kind: 'tablet', host: 'linux', identity: { serial: 'ZY22TAB', model: 'SM-X910' }, capabilities: {} };
+  assert.equal(discover({ seed: registry.resources, host: 'linux', adb }).devices.length, 1);
+  assert.deepEqual(discover({ seed: [...registry.resources, tablet], host: 'linux', adb }).devices, []);
+});
+
 const IPAD = { identifier: 'IPAD-ID', hardwareProperties: { udid: devices.ios.udid, productType: devices.ios.model }, connectionProperties: { pairingState: 'paired' } };
 const IPHONE = { identifier: 'IPHONE-ID', hardwareProperties: { udid: '00008110-0001', productType: 'iPhone15,2' }, connectionProperties: { pairingState: 'unpaired' } };
 

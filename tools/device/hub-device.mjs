@@ -190,7 +190,7 @@ function setup(parsed, { needForWhy, fleet, env, policy = null, context }) {
   if (flags.for !== undefined) forMs = parseDuration(flags.for, '--for');
   else if (needForWhy) throw usage('--for <duration> is required');
   else forMs = 3_600_000;
-  const bounded = claims.checkBounds(resolved, { forMs, forText: flags.for, fleet, policy });
+  const bounded = claims.checkBounds(resolved, { forMs, forText: flags.for, policy }); // over the Pool's own members: the whole fleet would hand out a tablet or a QA phone
   const why = flags.why ?? (needForWhy ? null : `run ${(parsed.command ?? []).join(' ').slice(0, 80)}`);
   if (!why) throw usage('--why <text> is required');
   const waitMs = flags.wait !== undefined ? parseDuration(flags.wait, '--wait') : 120_000;

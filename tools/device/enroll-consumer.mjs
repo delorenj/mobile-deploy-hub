@@ -11,6 +11,9 @@
 // Registry request id and fact causation. A verified-write marker is durable before POST. An ambiguous send stays unresolved and is
 // reconciled or retried with that exact request id and body, without re-verifying a phone that may have left. Publications use bb-emit
 // --ack; a nak retries while the command remains in the seven-day stream. Conflicting correlation content receives invalid_request.
+// The optional data.kind (phone or tablet, MOBI-99) is kept by the Registry for good: a command that names the other kind for a device it
+// already has is answered kind_conflict with both kinds, also when it reuses the idempotency key (which leaves the kind out) or the
+// correlation of the enrollment that succeeded. A command that names none keeps the stored kind.
 // A command older than COMMAND_MAX_AGE_MS cannot start. Legacy in-flight writes without a verification marker stay unresolved unless found.
 //
 // Before anything is recorded each command is held to Bloodbank's whole check (`bb verify-envelope --schema`: the naming contract plus the
@@ -26,9 +29,9 @@ import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { bbEmit, emittedIds } from '../ci/lib/announce.mjs';
-import { retirement } from '../registry/match.mjs';
+import { ANDROID_KINDS, retirement } from '../registry/match.mjs';
 import * as claims from './claims.mjs';
-import { enrollDevice, enrollmentBody, findRequested } from './enroll.mjs';
+import { enrollDevice, enrollmentBody, findRequested, kindConflict } from './enroll.mjs';
 import { createEnrollmentEvent, createVerificationEvent } from './enroll-events.mjs';
 import { Journal, stateDir } from './enroll-journal.mjs';
 import { Nats } from './lib/nats.mjs';
@@ -44,7 +47,7 @@ export const DURABLE = 'mobile-deploy-hub-enroll';
 export const SUBJECT = 'bloodbank.cmd.project.device.enroll';
 export const COMMAND_MAX_AGE_MS = 900_000; // declared in bloodbank compose/nats/streams.json (staleness)
 export const RETRY_MS = 30_000;
-export const COMMAND_KEYS = Object.freeze(['platform', 'device_name', 'display_name', 'model', 'serial', 'udid', 'host', 'why', 'requested_by']);
+export const COMMAND_KEYS = Object.freeze(['platform', 'device_name', 'display_name', 'model', 'serial', 'udid', 'kind', 'host', 'why', 'requested_by']);
 const NAME = /^[A-Za-z0-9_-]{1,64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
@@ -102,7 +105,7 @@ const failed = (code, message, retryable) => ({ state: 'failed', error: { code, 
 const KNOWN_FIELDS = new Set([
   'specversion', 'id', 'type', 'kind', 'source', 'subject', 'time', 'datacontenttype', 'dataschema', 'schemaref', 'domain', 'producer', 'service',
   'actor', 'agent_id', 'correlationid', 'causationid', 'command_id', 'idempotency_key', 'delivery', 'ordering_key', 'traceparent', 'tracestate',
-  'data', 'platform', 'device_name', 'model', 'serial', 'udid', 'display_name', 'host', 'why', 'requested_by',
+  'data', 'platform', 'device_name', 'model', 'serial', 'udid', 'kind', 'display_name', 'host', 'why', 'requested_by',
 ]);
 
 // Where Bloodbank's refusal points, in fixed words: a JSON Schema refusal names its location only while every step is a known field name,
@@ -172,6 +175,7 @@ function refusal(envelope, { now, hostKey }, started) {
       return failed('invalid_request', `invalid data.${key}`, false);
     }
   }
+  if (data.kind !== undefined && !ANDROID_KINDS.includes(data.kind)) return failed('invalid_request', 'invalid data.kind', false);
   if (data.platform === 'android' && data.udid !== undefined) return failed('invalid_request', 'android cannot include udid', false);
   if (data.platform === 'ios' && data.serial !== undefined) return failed('invalid_request', 'ios cannot include serial', false);
   if (typeof data.platform === 'string' && ['serial', 'udid'].every(key => data[key] === undefined || typeof data[key] === 'string')) {
@@ -257,6 +261,12 @@ function deviceMismatches(data, verification) {
   return out;
 }
 
+// The device is in the Registry as the other kind: nothing is written, and the answer carries both.
+const conflictOutcome = ({ stored, requested: asked }) => ({
+  outcome: { state: 'failed', error: { code: 'kind_conflict', message: `the Registry keeps this device as a ${stored}; retire it and enroll it again to make it a ${asked}`, retryable: false, stored_kind: stored, requested_kind: asked } },
+  facts: [],
+});
+
 const retiredOutcome = () => ({ outcome: failed('registry_refused', 'the device this command enrolled has since been retired in the Registry', false), facts: [] });
 
 // The marker is committed before the POST, not after a timeout: a crash while sending is ambiguous too.
@@ -268,6 +278,7 @@ async function run(envelope, deps, entry, save) {
   const request = {
     name: data.device_name, identity: { model: data.model, serial: data.serial }, host: hostKey, holder: data.requested_by,
     why: data.why ?? `enrolled over Bloodbank for ${data.requested_by}`, via: 'control-surface', verify: true, request_id: requestId,
+    ...(data.kind !== undefined ? { kind: data.kind } : {}),
     ...(data.display_name !== undefined ? { display_name: data.display_name } : {}),
   };
   const complete = (resource, already, verified) => {
@@ -286,6 +297,8 @@ async function run(envelope, deps, entry, save) {
       const mismatch = mismatchFact(entry.command_id, 'registry', differs, { deviceId: resource.id, host: hostKey, deviceName: data.device_name, now });
       return { outcome: failed('identity_mismatch', 'the verified device differs from the Registry identity or host', false), facts: [...mismatch, ...(local ? [verifiedFact(resource, false, now)] : [])] };
     }
+    const conflict = kindConflict(data.kind, resource);
+    if (conflict) return conflictOutcome(conflict);
     return {
       outcome: { state: 'confirmed', device_id: resource.id, already_enrolled: already },
       facts: [...(already ? [] : [enrolledFact(resource, now)]), ...(verified ? [verifiedFact(resource, true, now)] : [])],
@@ -341,7 +354,19 @@ async function run(envelope, deps, entry, save) {
     return { outcome: failed(mismatch ? 'identity_mismatch' : 'device_unreachable', mismatch ? 'device identity did not match' : 'device identity could not be read', !mismatch), facts };
   }
   const ours = result.resource.request_id === requestId;
-  return complete(result.resource, result.outcome === 'already' && !ours, result.verification?.verified === true || entry.verified_before_write === true);
+  // A kind_conflict is an existing record too: `complete` answers an identity difference first, then the kind.
+  return complete(result.resource, ['already', 'kind_conflict'].includes(result.outcome) && !ours, result.verification?.verified === true || entry.verified_before_write === true);
+}
+
+// Another command under the correlation of an enrollment that succeeded: when it names the same device (the idempotency key, which leaves the
+// kind out) but the other kind, its answer is the conflict with what the Registry holds now, never a bare "correlation taken". A Registry
+// that cannot be read throws, and the command waits.
+function correlatedKindConflict(envelope, entry, deps) {
+  if (envelope.data.kind === undefined || entry.state !== 'done' || entry.outcome?.state !== 'confirmed') return null;
+  if (!Object.values(entry.replies ?? {}).some(sent => sent.data?.idempotency_key === envelope.idempotency_key)) return null;
+  const resource = deps.registryList().find(record => record.id === entry.outcome.device_id && retirement(record) === null);
+  const conflict = resource ? kindConflict(envelope.data.kind, resource) : null;
+  return conflict ? conflictOutcome(conflict).outcome : null;
 }
 
 // A reply carries the command id in the spelling its record keeps (causation uses the same), so an upper-cased resend stays valid.
@@ -491,7 +516,8 @@ export async function handle(envelope, deps) {
       const previous = entry.replies[id];
       if (previous && previous.fingerprint !== print) return { verdict: 'ack', why: 'command_id reused with other content' };
       if (!previous) {
-        entry.replies[id] = { fingerprint: print, data: { ...replyBase(envelope, deps.hostKey, id), ...failed('invalid_request', 'correlation already belongs to another request', false), timestamp: new Date(now()).toISOString() }, published: false };
+        const refused = correlatedKindConflict(envelope, entry, deps) ?? failed('invalid_request', 'correlation already belongs to another request', false);
+        entry.replies[id] = { fingerprint: print, data: { ...replyBase(envelope, deps.hostKey, id), ...refused, timestamp: new Date(now()).toISOString() }, published: false };
         journal.put(key, entry);
       }
       if (!entry.replies[id].published) {
@@ -499,7 +525,7 @@ export async function handle(envelope, deps) {
         entry.replies[id].published = true;
         journal.put(key, entry);
       }
-      return { verdict: 'ack', why: 'invalid_request' };
+      return { verdict: 'ack', why: entry.replies[id].data.error.code };
     }
     if (entry.state !== 'done') {
       let decided = null;
