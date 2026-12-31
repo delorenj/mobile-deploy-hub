@@ -74,7 +74,8 @@ test('format, declared resources and profiles stay separate from observations an
 });
 
 test('registered Android tablet capability limits are declarations, not inferred reachability', async () => {
-  const tablet = { id: 'res-tablet', lock: 'res-tablet', name: 'tablet', kind: 'phone', host: 'linux', identity: { model: 'fixture-tablet', serial: 'fixture-tablet-id' }, capabilities: { platform: 'android', form_factor: 'tablet', api: 34, ram_mb: 4096 }, deploy_target: false };
+  for (const kind of ['phone', 'tablet']) {
+  const tablet = { id: 'res-tablet', lock: 'res-tablet', name: 'tablet', kind, host: 'linux', identity: { model: 'fixture-tablet', serial: 'fixture-tablet-id' }, capabilities: { platform: 'android', form_factor: 'tablet', api: 34, ram_mb: 4096 }, deploy_target: false };
   const input = { ...registry, resources: [...registry.resources, tablet] };
   const before = structuredClone(input);
   const view = await readFarmSnapshot(fixture(empty, { readRegistry: () => input }));
@@ -83,6 +84,9 @@ test('registered Android tablet capability limits are declarations, not inferred
   assert.equal(served.availability.available, false);
   assert.equal(served.availability.observation.state, 'unknown');
   assert.deepEqual(input, before, 'source declarations are not mutated');
+  const live = await readFarmSnapshot(fixture({ ...empty, phones: [phone('tablet', 'reachable')].map(row => ({ ...row, lock: 'res-tablet', resource: 'res-tablet' })) }, { readRegistry: () => input }));
+  assert.equal(live.registry.resources.find(row => row.id === 'res-tablet').availability.observation.state, 'reachable', kind);
+  }
 });
 
 test('status vocabulary, availability and reachability cover free, held, unauthorized, offline, absent, unknown and stale', async () => {

@@ -36,11 +36,12 @@ import { eventDir, eventsEnd } from '../ci/lib/events.mjs';
 import { noteReachability } from '../ci/lib/lock.mjs';
 import { sleep as realSleep } from '../ci/lib/pause.mjs';
 import { hostKey as realHostKey, phoneReadings, phonesOf } from '../device/claims.mjs';
+import { isAndroidDevice } from '../registry/match.mjs';
 import { foldSince, isReachability, present, receive, serve, sinceOf, stamp } from '../registry/reachability.mjs';
 import { openReader } from './history.mjs';
 
 const MONTH_FILE = /^(\d{4}-(?:0[1-9]|1[0-2]))\.jsonl$/;
-const defaultOwn = (records, key) => records.filter(record => record.kind === 'phone' && record.host === key);
+const defaultOwn = (records, key) => records.filter(record => isAndroidDevice(record) && record.host === key);
 
 const oneLine = value => String(value?.message ?? value).replace(/\s+/g, ' ').trim();
 

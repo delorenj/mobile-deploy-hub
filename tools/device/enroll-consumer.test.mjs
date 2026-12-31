@@ -11,6 +11,7 @@ import { loadDevices } from '../ci/lib/devices.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
 import { ROUTES, handle as api } from '../hub-api/routes.mjs';
+import { registryPath } from '../registry/store.mjs';
 import * as claims from './claims.mjs';
 import { enrollDevice } from './enroll.mjs';
 import { replyId } from './enroll-consumer.mjs';
@@ -1045,6 +1046,7 @@ test('MOBI-60 contract: every reply and fact the consumer builds passes bb-emit 
     ['verified failure', async s => { await enrollDevice({ name: 'pixel-lab', identity: { model: 'SM-S948U', serial: SERIAL }, host: 'linux', holder: 'tester', why: 'x', via: 'cli' }, s.context); s.deps.enroll = (r, seams) => enrollDevice(r, s.context, { ...seams, verify: async () => ({ verified: false, details: {}, errors: ['model mismatch'] }) }); await handle(command(), s.deps); }],
     ['correlation replay', async s => { const other = 'b8f1f7d1-2244-4d22-8a01-112233445566'; const third = 'b8f1f7d1-2244-4d22-8a01-112233445577'; await handle(command({ serial: 'OTHER999' }), s.deps); await handle(command({ serial: 'OTHER999' }, { id: other, command_id: other }), s.deps); await handle(command({ serial: 'OTHER999', model: 'Other' }, { id: third, command_id: third }), s.deps); }],
     ['collision', async s => { await enrollDevice({ name: 'old-pixel', identity: { model: 'SM-S948U', serial: SERIAL }, host: 'linux', holder: 'tester', why: 'x', via: 'cli' }, s.context); await handle(command(), s.deps); }],
+    ['kind conflict', async s => { await handle(command({ kind: 'phone' }), s.deps); await handle(again(1, { kind: 'tablet' }), s.deps); await handle(again(2, { kind: 'tablet' }, CORR), s.deps); }],
     ['ios', s => handle(command({ platform: 'ios', serial: undefined }), s.deps)],
     ['expired', s => { s.tick(COMMAND_MAX_AGE_MS + 1000); return handle(command(), s.deps); }],
     ['pairing code', s => handle(command({ pairing_code: '1' }), s.deps)],
@@ -1080,4 +1082,93 @@ test('MOBI-60 contract: every reply and fact the consumer builds passes bb-emit 
     } finally { s.cleanup(); }
   }
   assert.ok(checked >= 12, `checked ${checked}`);
+});
+
+// MOBI-99: the optional data.kind. Another command is a new id, and unless it says otherwise a new correlation.
+const again = (n, data = {}, correlationid = `0b8a6c1e-5d2f-4c3a-9e7b-00000000000${n}`) => {
+  const id = `b8f1f7d1-2244-4d22-8a01-00000000000${n}`;
+  return command(data, { id, command_id: id, correlationid });
+};
+const registryBytes = s => readFileSync(registryPath(s.env), 'utf8');
+const kindOf = s => claims.registryList({ audience: 'local' }, s.context).resources.find(record => record.name === 'pixel-lab').kind;
+
+test('MOBI-99: a tablet is written once, read back from the Registry file, and an identical or a kindless repeat keeps it', async () => {
+  const s = scratch();
+  try {
+    assert.equal((await handle(command({ kind: 'tablet' }), s.deps)).why, 'confirmed');
+    assert.equal(s.writes[0].kind, 'tablet');
+    assert.equal(kindOf(s), 'tablet');
+    const before = registryBytes(s);
+    assert.equal(JSON.parse(before).resources.find(record => record.name === 'pixel-lab').kind, 'tablet');
+    for (const repeat of [again(1, { kind: 'tablet' }), again(2)]) {
+      assert.equal((await handle(repeat, s.deps)).why, 'confirmed');
+      assert.equal(s.replies().at(-1).data.already_enrolled, true);
+    }
+    assert.equal(registryBytes(s), before);
+    assert.equal(s.writes.length, 1);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-99: with no kind a new device is a phone, and an explicit phone is the same device', async () => {
+  const s = scratch();
+  try {
+    await handle(command(), s.deps);
+    assert.equal(s.writes[0].kind, 'phone');
+    assert.equal((await handle(again(1, { kind: 'phone' }), s.deps)).why, 'confirmed');
+    assert.equal(kindOf(s), 'phone');
+    assert.equal(s.writes.length, 1);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-99: the other kind is kind_conflict with both kinds and no write, on a new correlation, on the same one, and on redelivery', async () => {
+  for (const [stored, requested] of [['phone', 'tablet'], ['tablet', 'phone']]) {
+    const s = scratch();
+    try {
+      await handle(command({ kind: stored }), s.deps);
+      const before = registryBytes(s);
+      const facts = s.facts().length;
+      for (const conflict of [again(1, { kind: requested }), again(2, { kind: requested }, CORR)]) {
+        assert.equal(conflict.idempotency_key, KEY, 'the key leaves the kind out');
+        const answer = await handle(conflict, s.deps);
+        assert.equal(answer.verdict, 'ack');
+        const { data } = s.replies().at(-1);
+        assert.equal(data.command_id, conflict.command_id);
+        assert.equal(data.state, 'failed');
+        assert.deepEqual({ ...data.error, message: 'x' }, { code: 'kind_conflict', message: 'x', retryable: false, stored_kind: stored, requested_kind: requested });
+        assert.equal(Object.hasOwn(data, 'device_id') || Object.hasOwn(data, 'already_enrolled'), false);
+        const count = s.published.length;
+        await handle(conflict, s.deps);
+        assert.equal(s.published.length, count, 'a redelivery says nothing new');
+      }
+      assert.equal(s.facts().length, facts);
+      assert.equal(registryBytes(s), before);
+      assert.equal(s.writes.length, 1);
+    } finally { s.cleanup(); }
+  }
+});
+
+test('MOBI-99: under a used correlation, other content is still a taken correlation even with another kind', async () => {
+  const s = scratch();
+  try {
+    await handle(command(), s.deps);
+    assert.equal((await handle(again(1, { kind: 'tablet', serial: 'OTHER999' }, CORR), s.deps)).why, 'invalid_request');
+    assert.equal(s.replies().at(-1).data.error.message, 'correlation already belongs to another request');
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-99: a kind outside phone and tablet is refused before anything runs', async () => {
+  for (const kind of ['ios-lane', 'Tablet', '', null, 7]) {
+    const s = scratch();
+    try {
+      await handle(command({ kind }), s.deps);
+      assert.deepEqual(s.replies().map(reply => [reply.data.state, reply.data.error.code, reply.data.error.message]), [['failed', 'invalid_request', 'invalid data.kind']]);
+      assert.equal(s.writes.length + s.verified.length, 0);
+    } finally { s.cleanup(); }
+  }
+});
+
+test('MOBI-99 contract: the real Bloodbank check takes both kinds and refuses any other', { skip: !existsSync(BB) && 'no bloodbank checkout' }, () => {
+  const verify = bloodbankVerifier({ env: { PATH: process.env.PATH, HUB_BB: BB } });
+  for (const kind of ['phone', 'tablet']) assert.deepEqual(verify(command({ kind })), { ok: true });
+  assert.equal(verify(command({ kind: 'watch' })).ok, false);
 });

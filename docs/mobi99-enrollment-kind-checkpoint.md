@@ -1,6 +1,6 @@
 # MOBI-99 source checkpoint: Bloodbank contract dependency
 
-Status: blocked before implementation. This is not a feature candidate and does not satisfy MOBI-99.
+Status: resolved on 2026-12-31. Bloodbank took the optional `data.kind` and the `kind_conflict` reply in BB-88 (`633aac3`, `2e6468c`), and the hub implements them: see `kind` in `docs/mobi8-device-enrollment.md`. The text below is the record of the block as it was on 2026-12-12.
 
 The shared enrollment path is `tools/device/enroll-consumer.mjs` → `tools/device/enroll.mjs` → the Hub API and `tools/registry/changes.mjs`. The consumer calls the installed Bloodbank `bb verify-envelope --schema` before accepting a command. This repository does not vendor the Bloodbank enrollment schema or validator. On the inspected Bloodbank checkout at `dc9a59fa7817cc857ce33a8102af7c6f86935e29`, both the JSON Schema and the stdlib publisher/consumer validator close the command payload. An omitted kind validates; either `data.kind: "phone"` or `data.kind: "tablet"` is rejected by the real verifier. A conflict reply is also contract-blocked: the reply error schema excludes `kind_conflict` and closes the error object.
 

@@ -20,7 +20,7 @@ import { loadPolicy } from '../ci/lib/policy.mjs';
 import { trackDevices as realTrackDevices } from '../device/adb-wire.mjs';
 import { createLeaseWaits, exitCodeOf, hostKey as realHostKey, phoneReadings, phonesOf, withoutDeployIdentity } from '../device/claims.mjs';
 import { observeHost, observeOffThread } from '../device/observe-thread.mjs';
-import { retirement } from '../registry/match.mjs';
+import { isAndroidDevice, retirement } from '../registry/match.mjs';
 import { recoverRegistry, applySeed, readRegistry } from '../registry/store.mjs';
 import { createChangeFeed, hubPaths } from './changes.mjs';
 import { createReadings, deviceCtx } from './readings.mjs';
@@ -241,7 +241,7 @@ export async function startHubApi({ policy, env: given = process.env, log = defa
   const pending = createPending({ env, policy: resolved, now, hostId, host: () => keyOf({ env }), log: log.err });
   const records = () => {
     const key = keyOf({ env });
-    return readRegistry({ env, devices, qaDevices, warn: () => {} }).resources.filter(record => retirement(record) === null && record.kind === 'phone' && record.host === key);
+    return readRegistry({ env, devices, qaDevices, warn: () => {} }).resources.filter(record => retirement(record) === null && isAndroidDevice(record) && record.host === key);
   };
   const track = createTrack({ env, now, hostKey: keyOf, records, snapshot, readings, open: trackDevices !== undefined ? trackDevices : faked ? null : realTrackDevices, log: log.err });
   // The one stream (Story 8.4, tools/hub-api/stream.mjs): `GET /stream`'s hub. Its keepalive is the policy's, owned by each open connection.

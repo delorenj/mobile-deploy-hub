@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { canonical, match, parseQuery } from './match.mjs';
+import { ANDROID_KINDS, canonical, isAndroidDevice, match, parseQuery } from './match.mjs';
 import { seed } from './seed.mjs';
 import { loadPhoneDevices as loadDevices } from '../ci/phone-fixtures.mjs';
 import { loadPolicy } from '../ci/lib/policy.mjs';
@@ -188,4 +188,10 @@ test('match is pure: the registry and the request are not changed, and the same 
 test('match.mjs imports nothing', () => {
   const source = readFileSync(fileURLToPath(new URL('./match.mjs', import.meta.url)), 'utf8');
   assert.deepEqual(source.match(/^import .*$/gm) ?? [], []);
+});
+
+test('MOBI-99: isAndroidDevice is phone and tablet, and nothing else', () => {
+  assert.deepEqual(ANDROID_KINDS, ['phone', 'tablet']);
+  assert.deepEqual(['phone', 'tablet', 'ios-lane', 'emulator-pool', undefined].map(kind => isAndroidDevice({ kind })), [true, true, false, false, false]);
+  assert.equal(isAndroidDevice(null), false);
 });

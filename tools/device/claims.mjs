@@ -36,7 +36,7 @@ import { createAsyncAdb } from './async-adb.mjs';
 import { GATE, LEASE_ID, MAX_POOL, PROFILES, doomed, emulatorStatus, exportsOf as emulatorExports, forceReleaseSlot, hostPool, isEmulatorLease, isEmulatorLock, isEmulatorSlot, provision, readRecord, reap, releaseEmulator as releaseEmulatorLease, resolveImage, slotHolding, teardownNow } from './emulator.mjs';
 import { offThread } from './emulator-thread.mjs';
 import { REACHABILITY, discover as discoverDevices, phoneReachability, present, queryAdb, readIpad, stamp } from '../registry/reachability.mjs';
-import { match, canonical, parseQuery, retirement, visibility } from '../registry/match.mjs';
+import { match, canonical, isAndroidDevice, parseQuery, retirement, visibility } from '../registry/match.mjs';
 import { readRegistry, readRegistryFile } from '../registry/store.mjs';
 import { deployTargetIds, loadQaDevices, seed } from '../registry/seed.mjs';
 import { viewPools, viewRecord } from '../registry/view.mjs';
@@ -205,11 +205,11 @@ export function createContext({ env = process.env, sleep = realSleep, now = Date
 // A phone this CLI cannot lease: it lives on a host that is not `linux`. (Destructured, so claims.mjs keeps its one record-host comparison, `isLocal`.)
 const isOtherHost = ({ host }) => host !== 'linux';
 
-// The fleet entries of a list of Registry records: every phone on the `linux` host, in the list's order (retired and seed-missing ones
+// The fleet entries of a list of Registry records: every phone and Android tablet on the `linux` host, in the list's order (retired and seed-missing ones
 // included: release, `withoutRetired` and status still need them). `device` is the record's `name` (the word a caller types), `deploy`
 // whether deploys install to it, `name` its display name and `serial` and `model` its identity (null when it has none).
 export const phonesOf = resources => resources
-  .filter(({ kind, host }) => kind === 'phone' && host === 'linux')
+  .filter(resource => isAndroidDevice(resource) && resource.host === 'linux')
   .map(resource => ({ device: resource.name, lock: resource.lock, deploy: resource.deploy_target === true, name: resource.display_name ?? resource.name, serial: resource.identity?.serial ?? null, model: resource.identity?.model ?? null }));
 
 // The phones this tool can lease, in the order `phone` prefers them: a projection of the Registry seed (tools/registry/seed.mjs),
@@ -376,9 +376,9 @@ export function matchTarget(text, { forMs, emulators = false } = {}, ctx) {
   const members = [];
   const excluded = [...found.excluded];
   for (const record of found.members) {
-    const phone = record.kind === 'phone' ? ctx.fleet.find(entry => entry.lock === record.lock) : null;
+    const phone = isAndroidDevice(record) ? ctx.fleet.find(entry => entry.lock === record.lock) : null;
     if (phone) members.push(phone);
-    else excluded.push({ id: record.id, why: record.kind === 'phone' ? (isOtherHost(record) ? `is a phone on ${record.host}; hub-device leases a phone on linux` : 'is known only from the QA file; hub-device cannot lease it yet') : `is ${/^[aeiou]/.test(record.kind) ? 'an' : 'a'} ${record.kind}; --match takes a phone` });
+    else excluded.push({ id: record.id, why: isAndroidDevice(record) ? (isOtherHost(record) ? `is a ${record.kind} on ${record.host}; hub-device leases a ${record.kind} on linux` : 'is known only from the QA file; hub-device cannot lease it yet') : `is ${/^[aeiou]/.test(record.kind) ? 'an' : 'a'} ${record.kind}; --match takes a phone` });
   }
   if (members.length === 0) {
     const reason = excluded.map(({ id, why }) => `${id} ${why}`).join('; ');

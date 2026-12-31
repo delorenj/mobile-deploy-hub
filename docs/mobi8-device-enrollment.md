@@ -58,7 +58,14 @@ bb-emit --type bloodbank.project.device.enroll --kind command --strict \
 Command data (closed: any other key, a pairing code or secret reference supplied as a separate field included, is refused `invalid_request`
 and not stored; permitted strings are not generically classified as secrets, so producers must never put pairing material in them): `platform`
 (`android`|`ios`), `device_name` (a Registry slug), `model`, `serial` (Android), `udid` (iOS), optional `display_name` (at most 80,
-kept on the Registry record), `host`, `why`, `requested_by`.
+kept on the Registry record), `kind`, `host`, `why`, `requested_by`.
+
+`kind` (MOBI-99) is `phone` or `tablet`; anything else is `invalid_request`. The Registry keeps it for good. Left out, a new device is a
+`phone` and an enrolled one keeps the kind it has. A command that names the other kind for an enrolled device is answered `failed` with
+`error {code: kind_conflict, message, retryable: false, stored_kind, requested_kind}`: nothing is written and no fact is sent. The
+idempotency key does not include the kind, so this also holds for a command that reuses the key, under a new correlation or under the one
+that enrolled the device. To change a kind, retire the device and enroll it again. `hub-device enroll` always enrolls a phone; from the
+command line a tablet is `hub-device registry add --kind tablet`.
 
 The consumer is `tools/device/enroll-consumer.mjs`, run on big-chungus by the user unit `mobile-deploy-hub-enroll.service` from the
 installed release (`hosts:install` renders, restarts and reads it back). It pulls the durable `mobile-deploy-hub-enroll` on

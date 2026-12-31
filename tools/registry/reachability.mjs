@@ -8,6 +8,7 @@
 // The deploy path never imports this directory (tools/deploy-path.test.mjs).
 import { idMatchesSerial } from '../ci/lib/adb.mjs';
 import { inspectIpad } from '../ci/lib/devicectl.mjs';
+import { isAndroidDevice } from './match.mjs';
 
 export const REACHABILITY = Object.freeze({
   reachable: 'reachable',
@@ -136,7 +137,7 @@ export function discover({ seed, host, adb, ipads } = {}) {
     })) : [];
     return { format: 1, port: null, devices, host: 'mac', via: 'devicectl', note: answered ? null : NO_DEVICECTL };
   }
-  const serials = resources.filter(resource => resource?.kind === 'phone' && typeof resource.identity?.serial === 'string').map(resource => resource.identity.serial);
+  const serials = resources.filter(resource => isAndroidDevice(resource) && typeof resource.identity?.serial === 'string').map(resource => resource.identity.serial);
   const read = adb.serials ?? new Map();
   const devices = [];
   for (const entry of adb.listed ?? []) {

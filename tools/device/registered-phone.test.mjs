@@ -54,14 +54,15 @@ function scratch({ qa = [] } = {}) {
     const code = await main(argv, { env, stdout: line => out.push(line), stderr: line => err.push(line), policy, qaDevices: () => qa, fetchImpl, hostKey: () => 'linux', inventory: serverUp, adbWire: wire, adbFactory: adbWith(...ALL), ...extra });
     return { code, out, err };
   };
-  const register = async (name, identity = {}, ...more) => {
-    const argv = ['registry', 'add', '--kind', 'phone', '--name', name, '--holder', 'tester', ...Object.entries(identity).flatMap(([key, value]) => [`--${key}`, value]), ...more];
+  const register = async (name, identity = {}, ...more) => registerAs('phone', name, identity, ...more);
+  const registerAs = async (kind, name, identity = {}, ...more) => {
+    const argv = ['registry', 'add', '--kind', kind, '--name', name, '--holder', 'tester', ...Object.entries(identity).flatMap(([key, value]) => [`--${key}`, value]), ...more];
     const result = await cli(argv);
     assert.equal(result.code, 0, result.err.join('\n'));
     return result;
   };
   const owner = lock => { try { return JSON.parse(readFileSync(join(env.HUB_LOCK_DIR, `${lock}.lock/owner.json`), 'utf8')); } catch { return null; } };
-  return { root, env, cli, register, owner, events: () => [...readEvents({ env })], cleanup: () => rmSync(root, { recursive: true, force: true }) };
+  return { root, env, cli, register, registerAs, owner, events: () => [...readEvents({ env })], cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 let counter = 0;
@@ -313,4 +314,36 @@ test('matchTarget says why a phone on another host is not leasable here', () => 
   ];
   const ctx = { env: {}, fleet: [], registry: () => ({ format: 1, rev: 1, resources, pools: {} }), policy };
   assert.throws(() => claims.matchTarget('kind=phone', {}, ctx), error => error.code === 'HUB_NO_MATCH' && /res-far is a phone on mac; hub-device leases a phone on linux/.test(error.reason));
+});
+
+test('MOBI-99: lease phone never falls through to a QA phone when both seeded phones are held', async () => {
+  const s = scratch({ qa: qaFile() });
+  try {
+    await s.registerAs('tablet', 'tab', { model: PIXEL.model, serial: PIXEL.serial }); // the first write imports the QA phone
+    for (const lock of ['s24', 'adb']) await acquireLease(lock, { holder: 'other', why: 'held', forMs: 600_000, env: s.env, log: () => {}, pollMs: 5 });
+    assert.equal((await s.cli(leaseArgs('phone'))).code, 76);
+    assert.equal(s.owner('res-pixel-qa'), null);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-99: a tablet is leased by name, by id and by kind=tablet on its own lock, is listed by status, and the phone Pool never takes it', async () => {
+  const s = scratch();
+  try {
+    await s.registerAs('tablet', 'tab', { model: PIXEL.model, serial: PIXEL.serial });
+    for (const args of [leaseArgs('tab'), leaseArgs('res-tab'), leaseArgs(null, '--match', 'kind=tablet')]) {
+      const taken = await s.cli(args);
+      assert.equal(taken.code, 0, taken.err.join('\n'));
+      assert.equal(s.owner('res-tab').lease_id, args[args.indexOf('--id') + 1]);
+      assert.equal((await s.cli(['release', args[args.indexOf('--id') + 1]])).code, 0);
+      assert.equal(s.owner('res-tab'), null);
+    }
+    const status = JSON.parse((await s.cli(['status', '--json'])).out.join('\n'));
+    const row = status.phones.find(phone => phone.device === 'tab');
+    assert.equal(row.resource, 'res-tab');
+    assert.equal(row.reachability.state, 'reachable');
+    for (const lock of ['s24', 'adb']) await acquireLease(lock, { holder: 'other', why: 'held', forMs: 600_000, env: s.env, log: () => {}, pollMs: 5 });
+    const busy = await s.cli(leaseArgs('phone'));
+    assert.equal(busy.code, 76, `with both phones held the Pool is busy, not a tablet: ${busy.out.join('\n')}`);
+    assert.equal(s.owner('res-tab'), null);
+  } finally { s.cleanup(); }
 });
