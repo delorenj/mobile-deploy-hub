@@ -6,6 +6,11 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.111
+
+- MOBI-131: required Play tracks receive one bundle and code in one edit, and both must be confirmed published. A failed attempt can safely rerun the same version: Play readback distinguishes an unspent code from a committed matching bundle, and publication waits are bounded. Reconciled evidence retains the exact bundle and intent for Release recovery.
+- MOBI-132: the Play listing tools support an ordinary app's age form and initial screenshots.
+
 ## v1.2.109
 
 - Fixed: the authenticated completion reader (`tools/ci/external-handoff.mjs`, run on big-chungus by every `mise run deploy` and by the release) refused every run as `ambiguous hub action pin`, because the workflow's header comment names the `actions/hub@<tag>` pattern in prose. Full-line comments are no longer counted, the comment no longer spells the pattern, and a test now parses the shipped workflow itself. v1.2.108's Tower dry run (50827476415) was green but read as `DEPLOY_UNKNOWN`, so that release stopped before GIB and Gruvato.

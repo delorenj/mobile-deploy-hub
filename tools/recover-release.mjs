@@ -163,7 +163,7 @@ export async function recover({ repo, runId, dryRun = true }, { gh, policyInfo =
       const bundleProof = android.artifacts?.filter(x => x.name === basename(manifest.android.bundle_artifact)) ?? [];
       if (bundleProof.length !== 1 || bundleProof[0].sha256 !== item.sha256) fail('Android and Play bundle digests differ');
       assets.push(recovered.file, `${recovered.file}.sha256`);
-      playNote = `\nPlay bundle: ${item.name} sha256 ${item.sha256} (${item.bytes} bytes; Play's sha256 matched at upload).`;
+      playNote = `\nPlay bundle: ${item.name} sha256 ${item.sha256} (${item.bytes} bytes; Play's sha256 matched ${play.play.state === 'reconciled' ? 'on readback' : 'at upload'}).`;
     } else if (android.play) fail('Play receipt missing');
     if (new Set(assets.map(file => basename(file))).size !== assets.length) fail('duplicate Release asset names');
     const saved = await readNotes(policy, notesKey(app.slug, version));

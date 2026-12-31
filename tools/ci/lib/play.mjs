@@ -163,7 +163,7 @@ export async function reconcileRequired({ pkg, tracks, code, sha256, token, fetc
     if (!matches.length && all.every(b => Number(b.versionCode) < code)) return null;
     if (matches.length !== 1 || matches[0].sha256 !== sha256) throw new Error('bundle identity unknown');
     const results = tracks.map(track => ({ track, versionCode: code, availability: 'unknown' }));
-    try { return await waitPublication({ call, base, code, results, ...publication }); }
+    try { return { tracks: await waitPublication({ call, base, code, results, ...publication }), play_sha256: matches[0].sha256 }; }
     catch (error) { error.play = { state: 'committed_unverified', tracks: results }; throw error; }
   } catch (error) {
     if (!String(error.message).includes('HUB_PLAY_')) error.message = `HUB_PLAY_RECOVERY_REFUSED ${error.message}`;

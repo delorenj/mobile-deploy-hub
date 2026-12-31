@@ -3,6 +3,7 @@ import { readdir, readFile, copyFile } from 'node:fs/promises';
 import { join, basename, relative, isAbsolute } from 'node:path';
 import { sha256File } from './receipt.mjs';
 import { digestOf, bundleFileName } from './play.mjs';
+import { loadPolicy, requiredPlayTracksOf } from './policy.mjs';
 
 const canonicalId = value => {
   if (typeof value === 'string') return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) ? value : null;
@@ -69,9 +70,30 @@ export async function recoverPlay({ config, env, manifest, target }) {
       && receipt.version === config.version && canonicalId(receipt.android_code) === code
       && (!config.buildSha || receipt.sha === config.buildSha)
       && play?.package === target.package && play.track === config.track && canonicalId(play.versionCode) === code
-      && typeof play.edit === 'string' && play.edit.length > 0 && play.bundle?.name === name
+      && play.bundle?.name === name
       && /^[0-9a-f]{64}$/.test(play.bundle.sha256 ?? '') && play.bundle.play_sha256 === play.bundle.sha256;
     if (!valid) throw new Error('HUB_PLAY_RECOVERY_REFUSED prior Play commit receipt does not match this run, attempt, package, track and plan');
+    if (play.state === 'reconciled') {
+      const required = requiredPlayTracksOf(loadPolicy().policy.apps[env.GITHUB_REPOSITORY]);
+      const prior = canonicalId(play.prior_attempt);
+      let intentBytes, intent;
+      try { intentBytes = await readFile(join(candidate.receiptDir, 'play-intent.json')); intent = JSON.parse(intentBytes); }
+      catch { throw new Error('HUB_PLAY_RECOVERY_REFUSED missing or invalid reconciled intent'); }
+      const tracks = play.tracks;
+      if (!required || play.uploaded !== false || Object.hasOwn(play, 'edit') || !prior || Number(prior) >= attempt
+          || play.intent_sha256 !== digestOf(intentBytes).sha256
+          || intent.schema !== 1 || intent.state !== 'prepared_unknown' || intent.repo !== env.GITHUB_REPOSITORY
+          || canonicalId(intent.run_id) !== runId || canonicalId(intent.run_attempt) !== prior
+          || intent.dispatch_sha !== env.GITHUB_SHA || intent.build_sha !== config.buildSha || intent.version !== config.version
+          || canonicalId(intent.versionCode) !== code || intent.package !== target.package
+          || JSON.stringify(intent.tracks) !== JSON.stringify(required) || intent.bundle?.name !== name
+          || intent.bundle.bytes !== play.bundle.bytes || intent.bundle.sha256 !== play.bundle.sha256
+          || play.availability !== 'confirmed_published' || !Array.isArray(tracks) || tracks.length !== required.length
+          || tracks.some((item, i) => item.track !== required[i] || canonicalId(item.versionCode) !== code || item.observed_status !== 'completed' || item.lifecycle !== 'RELEASE_LIFECYCLE_STATE_PUBLISHED' || item.availability !== 'confirmed_published')
+          || !['release', 'big-chungus'].includes(play.retained?.via) || play.retained.name !== name || play.retained.sha256_file !== `${name}.sha256`) throw new Error('HUB_PLAY_RECOVERY_REFUSED invalid reconciled Play evidence');
+    } else if (play.state !== undefined || typeof play.edit !== 'string' || !play.edit.length) {
+      throw new Error('HUB_PLAY_RECOVERY_REFUSED invalid Play commit state');
+    }
     let bytes, recorded;
     try { bytes = await readFile(join(candidate.bundleDir, basename(name))); recorded = (await readFile(join(candidate.bundleDir, `${name}.sha256`), 'utf8')).trim(); }
     catch { throw new Error('HUB_PLAY_RECOVERY_REFUSED retained Play bundle or digest is missing'); }

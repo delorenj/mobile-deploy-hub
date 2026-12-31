@@ -401,13 +401,21 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
       const prior = await recoverPlayIntent({ config, env, manifest, target, tracks: requiredTracks });
       if (prior) {
         if (await sha256File(aab) !== prior.digest.sha256) throw new Error('HUB_PLAY_RECOVERY_REFUSED staged bundle differs from retained intent');
-        const tracks = await withPlayEdit(target.package, () => reconcileRequired({ pkg: target.package, tracks: requiredTracks, code: Number(config.androidCode), sha256: prior.digest.sha256, token: env.PLAY_TOKEN, fetchImpl, publication: { deadline: playOrderDeadline({ env, reserveMs: 0 }), ...publication } }), { env, log });
-        if (tracks) {
+        const reconciliation = await withPlayEdit(target.package, () => reconcileRequired({ pkg: target.package, tracks: requiredTracks, code: Number(config.androidCode), sha256: prior.digest.sha256, token: env.PLAY_TOKEN, fetchImpl, publication: { deadline: playOrderDeadline({ env, reserveMs: 0 }), ...publication } }), { env, log });
+        if (reconciliation) {
+        const tracks = reconciliation.tracks;
         const name = prior.intent.bundle.name;
         await copyFile(prior.file, join(config.out, 'android', name));
         await writeFile(join(config.out, 'android', `${name}.sha256`), `${prior.digest.sha256}  ${name}\n`);
-        await setOutputs({ play_bundle: name, play_recovered: 'true' }, env);
-        const result = { state: 'reconciled', uploaded: false, package: target.package, track: config.track, versionCode: Number(config.androidCode), tracks, availability: 'confirmed_published', bundle: prior.intent.bundle, prior_attempt: prior.attempt };
+        const intentBytes = await readFile(join(prior.directory, 'play-intent.json'));
+        await writeFile(join(config.out, 'android', 'play-intent.json'), intentBytes);
+        const digestFile = `${name}.sha256`;
+        const hasRelease = Boolean(loadPolicy().policy.delivery?.release);
+        const retained = hasRelease
+          ? { via: 'release', name, sha256_file: digestFile, fallback: { artifact: 'play-bundle', store: 'big-chungus', retention_days: 14 } }
+          : { via: 'big-chungus', artifact: 'play-bundle', store: 'big-chungus', retention_days: 14, reason: 'the policy runs no release lane for this app', name, sha256_file: digestFile };
+        await setOutputs({ play_bundle: name }, env);
+        const result = { state: 'reconciled', uploaded: false, package: target.package, track: config.track, versionCode: Number(config.androidCode), tracks, availability: 'confirmed_published', bundle: { ...prior.intent.bundle, play_sha256: reconciliation.play_sha256 }, prior_attempt: prior.attempt, intent_sha256: digestOf(intentBytes).sha256, retained };
         await writeReceipt(join(config.out, 'android'), buildReceipt({ lane: 'android-play', config, env, version: config.version, androidCode: config.androidCode, play: result, artifacts: [{ name, sha256: prior.digest.sha256 }], notes: ['Required tracks reconciled from fresh Play reads; no second upload.'] }), env);
         return result;
         }
@@ -581,7 +589,7 @@ async function releaseLane(config, { env, home, fetchImpl, s3Factory }) {
     if (privateRepo) {
       assets.push(file, fileDigestFile);
       playBundle = { name, sha256: digest.sha256, bytes, retained: 'release' };
-      playBundleNote = `\nPlay bundle: ${name} sha256 ${digest.sha256} (${bytes} bytes; Play's sha256 matched at upload).`;
+      playBundleNote = `\nPlay bundle: ${name} sha256 ${digest.sha256} (${bytes} bytes; Play's sha256 matched ${playReceipt.play.state === 'reconciled' ? 'on readback' : 'at upload'}).`;
       console.log(`HUB_RELEASE_PLAY_BUNDLE ${name} sha256=${digest.sha256} bytes=${bytes}: the exact uploaded AAB rides the private Release ${repo}`);
     } else {
       playBundleHeld = true;

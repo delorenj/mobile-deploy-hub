@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { parseConfig } from './lib/config.mjs';
 import { loadPolicy } from './lib/policy.mjs';
 import { digestOf } from './lib/play.mjs';
-import { restore } from './lib/run-evidence.mjs';
+import { restore, retain } from './lib/run-evidence.mjs';
+import { recoverPlay } from './lib/play-recovery.mjs';
 import { play } from './commands/android.mjs';
 import { hermetic, makeBundle } from './test-fixtures.mjs';
 hermetic();
@@ -80,6 +81,27 @@ for (const mode of ['ok', 'duplicate', 'pending', 'put-internal', 'put-alpha', '
     const result = await play(f.config, { env: env2, fetchImpl: api2.fetchImpl, publication: fast(), log() {} });
     assert.equal(result.state, 'reconciled'); assert.equal(result.uploaded, false);
     assert.equal(api2.calls.some(c => c.path.includes('/upload/') || c.method === 'PUT' || c.path.endsWith(':commit')), false);
+    retain({ env: env2, kind: 'play-recovery', from: join(f.out, 'android') });
+    const env3 = { ...f.env, GITHUB_RUN_ATTEMPT: '3' };
+    restore({ env: env3, into: join(f.out, 'recovery-42-3') });
+    const manifest = JSON.parse(await readFile(join(f.config.cwd, 'mobile-deploy.json')));
+    const target = { package: appPolicy.android.store_package };
+    const recovered = await recoverPlay({ config: f.config, env: env3, manifest, target });
+    assert.equal(recovered.receipt.play.state, 'reconciled');
+    const recoveryDir = join(f.out, 'recovery-42-3/play-recovery-2');
+    const receiptFile = join(recoveryDir, 'hub-receipt-android-play.json');
+    const originalReceipt = await readFile(receiptFile, 'utf8');
+    for (const mutation of [r => { r.play.state = 'mystery'; }, r => { r.play.tracks[1].lifecycle = 'RELEASE_LIFECYCLE_STATE_IN_REVIEW'; }, r => { r.play.intent_sha256 = '0'.repeat(64); }]) {
+      const r = JSON.parse(originalReceipt); mutation(r); await writeFile(receiptFile, JSON.stringify(r));
+      await assert.rejects(recoverPlay({ config: f.config, env: env3, manifest, target }), /HUB_PLAY_RECOVERY_REFUSED/);
+    }
+    await writeFile(receiptFile, originalReceipt);
+    const savedIntent = await readFile(join(recoveryDir, 'play-intent.json'));
+    await writeFile(join(recoveryDir, 'play-intent.json'), '{}');
+    await assert.rejects(recoverPlay({ config: f.config, env: env3, manifest, target }), /HUB_PLAY_RECOVERY_REFUSED/);
+    await writeFile(join(recoveryDir, 'play-intent.json'), savedIntent);
+    await writeFile(join(recoveryDir, 'green-in-between-1.2.3-42.aab'), 'tampered');
+    await assert.rejects(recoverPlay({ config: f.config, env: env3, manifest, target }), /HUB_PLAY_RECOVERY_REFUSED/);
   }
 });
 
@@ -127,6 +149,21 @@ test('retained intent with unspent code uploads the same bytes', async t => {
   await play(f.config, { env: env2, fetchImpl: api.fetchImpl, publication: fast(), log() {} });
   assert.equal(api.calls.filter(c => c.path.includes('/upload/')).length, 1);
   assert.equal(digestOf(await readFile(join(f.env.HUB_RUN_EVIDENCE_ROOT, repo, '42', 'play-intent-2', 'green-in-between-1.2.3-42.aab'))).sha256, f.digest.sha256);
+});
+
+test('third attempt accepts two consistent intents and refuses conflicts', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  await assert.rejects(play(f.config, { env: f.env, fetchImpl: fake(f.digest, 'commit-lost').fetchImpl, publication: fast(), log() {} }));
+  const env2 = { ...f.env, GITHUB_RUN_ATTEMPT: '2' };
+  restore({ env: env2, into: join(f.out, 'recovery-42-2') });
+  await assert.rejects(play(f.config, { env: env2, fetchImpl: fake(f.digest, 'commit-lost').fetchImpl, publication: fast(), log() {} }));
+  const env3 = { ...f.env, GITHUB_RUN_ATTEMPT: '3' };
+  restore({ env: env3, into: join(f.out, 'recovery-42-3') });
+  const api = fake(f.digest, 'reconcile');
+  assert.equal((await play(f.config, { env: env3, fetchImpl: api.fetchImpl, publication: fast(), log() {} })).state, 'reconciled');
+  const dir = join(f.out, 'recovery-42-3/play-intent-1');
+  await writeFile(join(dir, 'green-in-between-1.2.3-42.aab'), 'different');
+  await assert.rejects(play(f.config, { env: env3, fetchImpl: api.fetchImpl, publication: fast(), log() {} }), /HUB_PLAY_RECOVERY_REFUSED/);
 });
 
 test('publication lag retries only outstanding track and then succeeds', async t => {
