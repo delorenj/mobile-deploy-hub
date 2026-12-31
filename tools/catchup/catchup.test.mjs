@@ -422,6 +422,10 @@ test('MOBI-117: no record without a newer build of ours read on the target, and 
     host.phone.away();
     await assert.rejects(host.supersede());
     host.phone.back();
+    const read = host.ctx.adb.sha256;
+    host.ctx.adb.sha256 = () => null;
+    await assert.rejects(host.supersede(), /could not be read completely/);
+    host.ctx.adb.sha256 = read;
     await assert.rejects(host.supersede({ ...host.journal.request, run_id: '1' }), /journal binding/);
     assert.ok(!existsSync(host.file));
     const { record: good } = await host.supersede();
@@ -1128,6 +1132,23 @@ test('MOBI-103: a moved record sends each outcome once; an accepted send that th
       assert.equal(accepted.length, 2, `${platform}: a sent event is not repeated`);
       assert.deepEqual(await record(host.ctx, { ...other, status: 'crashed', reason: 'java.lang.Error' }), { moved: true, sent: true });
       assert.equal(accepted.length, 3, 'a later crash is its own event');
+    } finally { host.cleanup(); }
+  }
+});
+
+test('MOBI-103: an event sent while its build was current is not repeated after the pointer moves; another run attempt is its own event', async () => {
+  for (const platform of ['android', 'ios']) {
+    const host = linuxHost();
+    try {
+      const latest = latestDoc({ ios: iosBlock() });
+      publish(host.s3, { latest });
+      const facts = movedFacts({ platform, by: 'manual', sha256: latest[platform].sha256 });
+      assert.equal((await record(host.ctx, facts)).sent, true);
+      movedPointer(host);
+      assert.deepEqual(await record(host.ctx, facts), { moved: true, sent: true });
+      assert.equal(host.events.length, 1, platform);
+      assert.deepEqual(await record(host.ctx, { ...facts, run: { id: runId, attempt: 2 } }), { moved: true, sent: true });
+      assert.deepEqual(host.events.map(event => event.data.run.attempt), [1, 2]);
     } finally { host.cleanup(); }
   }
 });

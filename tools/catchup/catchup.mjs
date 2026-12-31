@@ -1547,6 +1547,10 @@ async function flushEvent(ctx, slug, latest, platform) {
     ctx.log(`HUB_CATCHUP_REPORTED ${slug} ${platform}: ${event.type} ${unknown ? 'outcome unknown; manual reconciliation required' : `not sent (${oneLine(error).slice(0, 160)}); the next S26 pass sends it`}`);
     return false;
   }
+  // The same report may be repeated after the pointer moves on, when only this record still says the event went out.
+  if (['installed', 'crashed'].includes(block.device.status)) {
+    try { movedEventFence(ctx, { slug, platform, status: block.device.status }, block).save('sent'); } catch (error) { ctx.log(`HUB_CATCHUP_REPORTED ${slug} ${platform}: the sent event was not noted (${oneLine(error).slice(0, 160)})`); }
+  }
   const { event_pending: _sent, ...device } = block.device;
   const next = validateLatest({ ...latest, [platform]: { ...block, device } });
   await ctx.store.writeLatest(slug, next);
@@ -1593,11 +1597,11 @@ export function transition(device, facts, { maxFailures, now }) {
 // disk. `state` is null (never sent, or the bus refused it for certain), 'started' (handed to the bus, outcome unknown: never repeated)
 // or 'sent'. An Android build the catch-up settled itself already has that answer in its transaction, live or superseded; both records
 // are read and the furthest one wins, so a send that began before the pointer moved is never repeated after it. Every other report (the
-// iPad, a manual record) has only the file under `moved-events`. Called under the s3-<slug> lock.
+// iPad, a manual record) has only the file under `moved-events`, which a send for the current pointer writes too. Called under the s3-<slug> lock.
 function movedEventFence(ctx, facts, block) {
   const target = facts.platform === 'android' ? lockOf('android', appOf(ctx, facts.slug)) : 'ios';
   const outcome = facts.status === 'crashed' ? 'crashed' : 'installed';
-  const id = createHash('sha256').update(JSON.stringify([target, facts.slug, facts.platform, block.version, buildOf(block, facts.platform), block.sha256, block.run.repo, block.run.id, outcome])).digest('hex');
+  const id = createHash('sha256').update(JSON.stringify([target, facts.slug, facts.platform, block.version, buildOf(block, facts.platform), block.sha256, block.run.repo, String(block.run.id), block.run.attempt, outcome])).digest('hex');
   const path = join(lockDir(ctx.env), 'moved-events', `${id}.json`);
   const transactions = facts.platform === 'android' ? settledTransactions(ctx, { target, slug: facts.slug, block, outcome }) : [];
   const own = readRecovery(path);
@@ -1618,7 +1622,7 @@ function settledTransactions(ctx, { target, slug, block, outcome }) {
   let names = [];
   try { names = readdirSync(dirname(live)).filter(name => /^history-[a-f0-9]{64}\.json$/.test(name)); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   return [live, ...names.map(name => join(dirname(live), name))].map(readRecovery)
-    .filter(journal => journal?.request?.target === target && journal.request.slug === slug && journal.request.sha256 === block.sha256 && journal.request.code === block.code && String(journal.request.run_id) === block.run.id && settled(journal) === outcome);
+    .filter(journal => journal?.request?.target === target && journal.request.slug === slug && journal.request.sha256 === block.sha256 && journal.request.code === block.code && String(journal.request.run_id) === String(block.run.id) && journal.request.attempt === block.run.attempt && settled(journal) === outcome);
 }
 
 export async function record(ctx, facts, { locked = false, expectedBlock = null } = {}) {

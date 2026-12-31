@@ -68,9 +68,10 @@ export async function supersedeUnknown(ctx, r, provenance, { latestProblems }) {
     const pkg = app.android.package;
     const target = r.target === 'adb' ? ctx.devices.android : ctx.devices.android_targets[r.target];
     const adb = r.target === 'adb' ? ctx.adb : ctx.targetAdb(target);
+    // targetFind has proven the device is the declared one; the id it answers with is a transport, not always the serial.
     const discover = () => (r.target === 'adb' ? ctx.findPhone() : ctx.targetFind({ ...target, resource: r.target }, adb));
     const device = await discover();
-    need(device && (r.target === 'adb' || device === r.serial), 'the target is not connected; a replacement cannot be read');
+    need(device, 'the target is not connected; a replacement cannot be read');
     const read = () => {
       const installed = adb.installed(device, pkg);
       const base = installed && adb.baseApk(device, pkg, r.user);
@@ -80,6 +81,7 @@ export async function supersedeUnknown(ctx, r, provenance, { latestProblems }) {
     const replacement = read();
     need(newer(replacement, r) && replacement.sha256 !== r.sha256, `the target runs ${replacement.version} (${replacement.code}), which is not newer than the unknown attempt`);
     need(replacement.signer_sha256 === r.signer_sha256, 'the installed build has another signer');
+    need(/^[a-f0-9]{64}$/.test(replacement.sha256 ?? '') && /^\d+:\d+:\d+:.+:.+$/.test(replacement.generation), 'the installed build could not be read completely');
     need(JSON.stringify(read()) === JSON.stringify(replacement) && await discover() === device, 'the target changed while it was read');
     const again = await unknownAssessment(ctx, r, provenance, { latestProblems });
     need(again.recovery_id === seen.recovery_id && again.journal_sha256 === seen.journal_sha256, 'the journal changed');
