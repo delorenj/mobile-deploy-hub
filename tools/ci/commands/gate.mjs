@@ -176,7 +176,7 @@ export async function gate(config, {
     const { app, caller } = checkRun({ policy, config, env, read: callerReader(config, env) });
     if (config.play) {
       const release = playReleaseOf({ track: config.track, requiredTracks: requiredPlayTracksOf(app), playStatus: config.playStatus, playStatusExplicit: config.playStatusExplicit });
-      log(`HUB_PLAY_RELEASE tracks=${release.tracks.join(',')} status=${release.status} (decided by ${release.by})${release.status === 'draft' ? ': a draft reaches no tester' : ''}`);
+      log(`HUB_PLAY_RELEASE tracks=${release.tracks.join(',')} status=${release.status} (decided by ${release.by})${release.status === 'draft' ? ': a draft reaches no tester' : release.by === 'the track default' ? '; a draft instead if Google says the app was never published' : ''}`);
     }
     const devices = devicesForApp(loadDevices(env), app);
     const manifest = await checkManifest({ policy, app, config });

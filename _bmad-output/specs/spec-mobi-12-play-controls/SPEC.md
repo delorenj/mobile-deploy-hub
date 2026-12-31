@@ -23,10 +23,10 @@ Play publishing supported a track and a release status inside the hub, but `mise
   - **success:** `checkRun` in the gate refuses a track outside `play_tracks`, a status other than `draft` or `completed`, `draft` for an app with `play_required_tracks`, and Play without the Android lane. Plan and the Play step keep their own checks.
 - **CAP-3**
   - **intent:** The status an operator did not name is never a surprise.
-  - **success:** The gate prints `HUB_PLAY_RELEASE` with the tracks, the status and who decided it. An app with required tracks releases `completed` on all of them; any other app releases `completed` on internal and `draft` elsewhere.
+  - **success:** The gate prints `HUB_PLAY_RELEASE` with the tracks, the status and who decided it. An app with required tracks releases `completed` on all of them; any other app asks for `completed` on internal and `draft` elsewhere, and an internal release falls back to `draft` when Google says the app was never published. The gate's line says so.
 - **CAP-4**
   - **intent:** A receipt tells an accepted upload, a release and tester availability apart, on success and on failure.
-  - **success:** A failed upload's receipt carries `play.state` (`not_submitted`, `upload_unknown`, `uploaded`, `commit_unknown`, `committed`), the versionCode, the digests and the requested status. No failure and no draft claims a tester can install the build.
+  - **success:** A failed upload's receipt carries `play.state` (`not_submitted`, `upload_unknown`, `uploaded`, `commit_unknown`, `committed`), and, as far as the upload got, the digests Play answered with and the status asked for per track. An unanswered step is recorded as unknown. No failure and no draft claims a tester can install the build.
 
 ## The policy that is live
 
@@ -36,7 +36,7 @@ Play publishing supported a track and a release status inside the hub, but `mise
 |---|---|---|---|
 | Tower of Lost Things | internal, alpha | none | completed on internal, draft on alpha |
 | Green In Between | internal, alpha | internal, alpha | completed on both, always |
-| every other app | internal | none | completed |
+| every other app | internal | none | completed (draft if the app was never published) |
 
 ## Constraints
 

@@ -393,7 +393,7 @@ test('MOBI-12: a failed single-track upload says how far Play got: taken, assign
   const assign = (await playRun({ failOn: 'PUT alpha' }, { track: 'alpha', status: 'completed', expectedCode: 5 })).error.play;
   assert.deepEqual([assign.state, assign.package, assign.track, assign.versionCode, assign.edit, assign.edit_deleted], ['uploaded', 'io.example.app', 'alpha', 5, 'E1', true]);
   assert.deepEqual([assign.bundle.sha256, assign.bundle.play_sha256, assign.bundle.bytes], [sha256, sha256, 3]);
-  assert.deepEqual(assign.tracks, [{ track: 'alpha', versionCode: 5, edit_assigned: false, availability: 'unknown', requested_status: 'completed' }]);
+  assert.deepEqual(assign.tracks, [{ track: 'alpha', versionCode: 5, edit_assigned: null, availability: 'unknown', requested_status: 'completed' }]);
 
   const lost = (await playRun({ failOn: 'POST E1' }, { track: 'alpha' })).error.play;
   assert.deepEqual([lost.state, lost.tracks[0].edit_assigned, lost.tracks[0].requested_status], ['commit_unknown', true, 'draft']);
@@ -402,7 +402,7 @@ test('MOBI-12: a failed single-track upload says how far Play got: taken, assign
   assert.deepEqual([refused.state, refused.tracks[0].edit_assigned], ['uploaded', true], 'Google said no, so nothing was released');
 
   const retry = (await playRun({ refuse: { when: 'PUT internal', always: true } }, { track: 'internal' })).error.play;
-  assert.deepEqual([retry.state, retry.tracks[0].requested_status, retry.tracks[0].edit_assigned], ['uploaded', 'draft', false], 'the receipt names the status last asked for');
+  assert.deepEqual([retry.state, retry.tracks[0].requested_status, retry.tracks[0].edit_assigned], ['uploaded', 'draft', false], 'Google refused the assignment, and the receipt names the status last asked for');
   assert.ok([assign, lost, refused, retry].every(item => !/confirmed|published/.test(JSON.stringify(item))), 'no failure claims a tester can install it');
 });
 

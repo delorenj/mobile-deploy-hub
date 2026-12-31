@@ -256,6 +256,15 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
     progress.state = unknown;
     try { return await fn(); } catch (error) { if (refusedByPlay(error)) progress.state = refused; throw error; }
   };
+  // edit_assigned is null while Google has not answered: a lost response proves neither way.
+  const assignTrack = async (item, status) => {
+    item.requested_status = status;
+    item.edit_assigned = null;
+    try {
+      await call('PUT', `${api}/${pkg}/edits/${edit}/tracks/${item.track}`, { body: JSON.stringify({ track: item.track, releases: [{ versionCodes: [String(item.versionCode)], status }] }) });
+      item.edit_assigned = true;
+    } catch (error) { if (refusedByPlay(error)) item.edit_assigned = false; throw error; }
+  };
   const commit = () => step('commit_unknown', 'uploaded', () => call('POST', `${api}/${pkg}/edits/${edit}:commit`));
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
   const call = async (method, url, { body, contentType, signal } = {}) => {
@@ -329,11 +338,7 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
     progress.versionCode = code;
     for (const item of progress.tracks) item.versionCode = code;
     if (requiredTracks) {
-      for (const item of progress.tracks) {
-        await call('PUT', `${api}/${pkg}/edits/${edit}/tracks/${item.track}`, { body: JSON.stringify({ track: item.track, releases: [{ versionCodes: [String(code)], status: 'completed' }] }) });
-        item.edit_assigned = true;
-        item.requested_status = 'completed';
-      }
+      for (const item of progress.tracks) await assignTrack(item, 'completed');
       await commit();
       progress.state = 'committed_unverified';
       if (deferConfirmation) return { state: 'committed_unverified', edit, versionCode: code, track, status: 'completed', tracks: progress.tracks, bundle: { ...progress.bundle, play_sha1: playSha1 || null } };
@@ -341,13 +346,7 @@ export async function uploadBundle({ pkg, track = 'internal', requiredTracks = n
       progress.state = 'confirmed_published';
       return { edit, versionCode: code, track, status: 'completed', tracks: progress.tracks, bundle: { ...progress.bundle, play_sha1: playSha1 || null } };
     }
-    const assign = async state => {
-      const [item] = progress.tracks;
-      item.requested_status = state;
-      item.edit_assigned = false;
-      await call('PUT', `${api}/${pkg}/edits/${edit}/tracks/${track}`, { body: JSON.stringify({ track, releases: [{ versionCodes: [String(code)], status: state }] }) });
-      item.edit_assigned = true;
-    };
+    const assign = state => assignTrack(progress.tracks[0], state);
     try {
       await assign(released);
       await commit();

@@ -242,6 +242,7 @@ test('MOBI-12: the gate refuses a Play run without Android, and a draft where po
     // An omitted status is told apart: a draft on this app's own default, completed on both tracks where policy requires them.
     const said = async (extra, more) => { f.logs.length = 0; await gate(f.configure(['--play', 'true', ...extra]), f.deps(more)); return f.logs.filter(line => line.startsWith('HUB_PLAY_RELEASE')); };
     assert.deepEqual(await said(['--track', 'alpha']), ['HUB_PLAY_RELEASE tracks=alpha status=draft (decided by the track default): a draft reaches no tester']);
+    assert.deepEqual(await said([]), ['HUB_PLAY_RELEASE tracks=internal status=completed (decided by the track default); a draft instead if Google says the app was never published']);
     assert.deepEqual(await said(['--track', 'alpha', '--play-status', 'completed']), ['HUB_PLAY_RELEASE tracks=alpha status=completed (decided by the caller)']);
     for (const extra of [[], ['--track', 'alpha'], ['--track', 'alpha', '--play-status', 'completed']]) assert.deepEqual(await said(extra, { policyFile: required }), ['HUB_PLAY_RELEASE tracks=internal,alpha status=completed (decided by policy play_required_tracks)']);
   } finally { await f.cleanup(); }

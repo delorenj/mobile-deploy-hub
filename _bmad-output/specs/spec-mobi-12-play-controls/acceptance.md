@@ -11,5 +11,5 @@ Companion of `SPEC.md`. Every row is checked by the hub's own test suite (`mise 
 
 ## Known limits
 
-- The caller template's own input description still reads "draft elsewhere". That text is part of the caller hash, so changing it would ask every app to copy the file again. A comment above it (comments are not hashed), the hub workflow's description, the README and the gate's `HUB_PLAY_RELEASE` line carry the full rule.
+- The caller template's own input description still reads "draft elsewhere". That text is part of the caller hash, so changing it would ask every app to copy the file again. A comment above it (comments are not hashed), the hub workflow's description, the README and the gate's `HUB_PLAY_RELEASE` line carry the full rule. Someone who reads only the dispatch form still sees the short version.
 - A single-track deploy is not read back from Google, so its availability stays `unverified`.
