@@ -404,11 +404,31 @@ test('MOBI-117: a replaced unknown attempt is recorded once as superseded, touch
   } finally { host.cleanup(); }
 });
 
-test('MOBI-117: no record without a newer build of ours read on the target, and a damaged or mismatched record settles nothing', async () => {
+test('MOBI-117: a target rolled back to an older build is recorded as that, and the next build then goes in', async () => {
+  const host = await unknownHost({ version: '0.2.1', code: 3 });
+  try {
+    await androidPass(host.ctx);
+    assert.match(host.phone.installed(), / 0\.2\.1 3 /, 'fenced before the record');
+    host.phone.clearCalls();
+    const { record: saved, created } = await host.supersede();
+    assert.deepEqual([created, saved.outcome, saved.smoke_verified, saved.replacement.version, saved.replacement.code], [true, 'rolled back, outcome unknown', false, '0.2.1', 3]);
+    assert.deepEqual(readFileSync(host.path), host.bytes, 'the journal is untouched');
+    assert.doesNotMatch(host.phone.calls(), /install |am start|monkey|force-stop/, 'the phone is only read');
+    writeFileSync(host.file, JSON.stringify({ ...saved, outcome: 'superseded, outcome unknown' }));
+    assert.equal(dispositionOf(host.ctx, host.path, host.journal), null, 'an older build never counts as superseding');
+    writeFileSync(host.file, JSON.stringify(saved));
+    await androidPass(host.ctx);
+    assert.match(host.phone.installed(), / 0\.2\.4 6 /);
+    assert.deepEqual(JSON.parse(readFileSync(join(host.env.HUB_LOCK_DIR, 'recovery', `history-${host.journal.id}.json`), 'utf8')), host.journal);
+  } finally { host.cleanup(); }
+});
+
+test('MOBI-117: no record while the target may still run the attempt or another build than ours, and a damaged or mismatched record settles nothing', async () => {
   for (const [name, runs, why] of [
-    ['the same build', { version: '0.2.2', code: 4 }, /not newer/],
-    ['an older build', { version: '0.2.1', code: 3 }, /not newer/],
-    ['a higher version with a lower code', { version: '0.2.3', code: 2 }, /not newer/],
+    ['the same build', { version: '0.2.2', code: 4 }, /neither newer nor older/],
+    ['a higher version with a lower code', { version: '0.2.3', code: 2 }, /neither newer nor older/],
+    ['a lower version with a higher code', { version: '0.2.1', code: 5 }, /neither newer nor older/],
+    ['an older build with another signer', { version: '0.2.1', code: 3, signerSha: foreignSigner }, /another signer/],
     ['another signer', { version: '0.2.3', code: 5, signerSha: foreignSigner }, /another signer/],
   ]) {
     const host = await unknownHost(runs);

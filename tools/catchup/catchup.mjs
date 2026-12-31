@@ -544,7 +544,7 @@ export function assertNoUnknownSmoke(ctx, slug, extraTarget = null, { replacing 
   for (const target of targets) {
     const path = recoveryFile(ctx, { target, slug });
     const journal = readRecovery(path);
-    // An unknown attempt a newer build has replaced, and that says so in a supported record, fences nothing (MOBI-117).
+    // An unknown attempt whose build is gone from the device, and that says so in a supported record, fences nothing (MOBI-117).
     if (!journal || (journal.request?.target === target && journal.request.slug === slug && dispositionOf(ctx, path, journal))) continue;
     const states = ['smoke-started', 'scheduled-smoke-started', 'verified', 'scheduled-verified', 'scheduled-failed', 'scheduled-install-started', 'scheduled-install-observed', 'qa-active', 'qa-verified', 'qa-complete', 'qa-failed'];
     if (journal.schema !== 1 || !states.includes(journal.result)) throw new Error('invalid Android transaction; refusing mutation');

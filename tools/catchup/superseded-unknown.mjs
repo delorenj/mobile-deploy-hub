@@ -1,5 +1,6 @@
-// MOBI-117: the one supported way out of an Android attempt whose outcome is unknown, once a newer build has replaced it on the device.
-// The disposition says exactly that: "superseded, outcome unknown". It never says the attempt worked or failed, never edits the journal,
+// MOBI-117: the one supported way out of an Android attempt whose outcome is unknown, once its build is gone from the device.
+// The disposition says exactly that: "superseded, outcome unknown" when a newer build is read there, "rolled back, outcome unknown" when an
+// older one is (an emulator started from an older snapshot; Android itself never goes back). It never says the attempt worked or failed, never edits the journal,
 // the pointer or a failed receipt, and never installs or launches anything: the device is only read. It binds the journal by its digest,
 // so a journal that changes afterwards is fenced again.
 import { createHash, randomUUID } from 'node:crypto';
@@ -10,7 +11,7 @@ import { smokeOperationMs } from '../ci/lib/launch-smoke.mjs';
 import { lockDir } from '../ci/lib/lock.mjs';
 import { fields, recoveryId, unknownAssessment } from './unknown-assessment.mjs';
 
-export const outcome = 'superseded, outcome unknown';
+export const outcomes = { newer: 'superseded, outcome unknown', older: 'rolled back, outcome unknown' };
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const need = (yes, message) => { if (!yes) throw Object.assign(new Error(`superseded unknown: ${message}`), { code: 'HUB_UNKNOWN_REFUSED' }); };
 const sameRequest = (a, b) => Boolean(a && b) && Object.keys(a).length === fields.length && fields.every(key => a[key] === b[key]);
@@ -22,7 +23,12 @@ function regular(path) {
   try { need(fstatSync(fd).isFile(), 'not a regular file'); return readFileSync(fd); } finally { closeSync(fd); }
 }
 const syncDir = path => { const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY); try { fsyncSync(fd); } finally { closeSync(fd); } };
-const newer = (replacement, r) => /^\d+\.\d+\.\d+$/.test(replacement?.version ?? '') && Number.isSafeInteger(replacement.code) && replacement.code > r.code && compareRelease('android', replacement, r) > 0;
+// Version and code must both say it, in the same direction. The attempt's own build, or one the two disagree about, settles nothing.
+function outcomeOf(found, r) {
+  if (!/^\d+\.\d+\.\d+$/.test(found?.version ?? '') || !Number.isSafeInteger(found.code)) return null;
+  const order = compareRelease('android', found, r);
+  return found.code > r.code && order > 0 ? outcomes.newer : found.code < r.code && order < 0 ? outcomes.older : null;
+}
 
 // The saved disposition for one attempt, or null. Anything that does not hold together throws: it settles nothing.
 function saved(env, id) {
@@ -31,8 +37,8 @@ function saved(env, id) {
   let value;
   try { value = JSON.parse(raw); } catch { need(false, 'disposition JSON invalid'); }
   const { request: r, replacement: to } = value ?? {};
-  need(value?.schema === 1 && value.outcome === outcome && value.smoke_verified === false && value.recovery_id === id && /^[a-f0-9]{64}$/.test(value.journal_sha256 ?? '') && r && recoveryId(r) === id, 'disposition invalid');
-  need(newer(to, r) && to.target === r.target && to.serial === r.serial && to.user === r.user && to.signer_sha256 === r.signer_sha256 && /^[a-f0-9]{64}$/.test(to.sha256 ?? '') && to.sha256 !== r.sha256, 'disposition replacement invalid');
+  need(value?.schema === 1 && Object.values(outcomes).includes(value.outcome) && value.smoke_verified === false && value.recovery_id === id && /^[a-f0-9]{64}$/.test(value.journal_sha256 ?? '') && r && recoveryId(r) === id, 'disposition invalid');
+  need(outcomeOf(to, r) === value.outcome && to.target === r.target && to.serial === r.serial && to.user === r.user && to.signer_sha256 === r.signer_sha256 && /^[a-f0-9]{64}$/.test(to.sha256 ?? '') && to.sha256 !== r.sha256, 'disposition replacement invalid');
   return value;
 }
 
@@ -79,7 +85,8 @@ export async function supersedeUnknown(ctx, r, provenance, { latestProblems }) {
       return { target: r.target, serial: r.serial, user: r.user, package: pkg, version: installed.versionName, code: installed.versionCode, sha256: adb.sha256(device, base), signer_sha256: adb.installedSigner(device, pkg, r.user), base, generation: adb.smokeCall(device, ['shell', 'stat', '-c', '%d:%i:%s:%y:%z', base], smokeOperationMs).trim() };
     };
     const replacement = read();
-    need(newer(replacement, r) && replacement.sha256 !== r.sha256, `the target runs ${replacement.version} (${replacement.code}), which is not newer than the unknown attempt`);
+    const outcome = outcomeOf(replacement, r);
+    need(outcome && replacement.sha256 !== r.sha256, `the target runs ${replacement.version} (${replacement.code}), which is neither newer nor older than the unknown attempt`);
     need(replacement.signer_sha256 === r.signer_sha256, 'the installed build has another signer');
     need(/^[a-f0-9]{64}$/.test(replacement.sha256 ?? '') && /^\d+:\d+:\d+:.+:.+$/.test(replacement.generation), 'the installed build could not be read completely');
     need(JSON.stringify(read()) === JSON.stringify(replacement) && await discover() === device, 'the target changed while it was read');
