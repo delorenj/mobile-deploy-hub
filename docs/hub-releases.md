@@ -14,6 +14,9 @@ A section is plain text read in a terminal: everything after its heading up to t
 - A bus that refuses the connection, or a missing `bb-emit`, now counts as certainly not sent, so the next catch-up pass sends the event. Before, one refused send blocked that app's catch-ups on that phone until someone reconciled it by hand.
 - MOBI-117: `catchup.mjs supersede-android-unknown <request.json>` settles an Android attempt whose outcome is unknown once a newer build of ours is read on that device. It is recorded as `superseded, outcome unknown`, never as a success or a failure, and later installs of that app go through again (docs/android-unknown-assessment.md).
 - MOBI-137: on a dedicated QA phone, a launch check that crashed or never answered no longer keeps every later build of that app out. The S24 had received no new Green In Between, Gruvato or Earshot build since 2026-12-15.
+- MOBI-136: when Google Play is slow to show a new build on a required track, the deploy keeps checking for up to 20 minutes (less when the Android job is close to its own time limit) without uploading again. A rejected build, or one still not shown at the end, stays red.
+- Test record: the full check of 040d223 (everything above except MOBI-136) had 3 failures in 3,430 tests, at host load around 30: `aaos.test.mjs` (MOBI-76 real plan), `ipad-safety.test.mjs` (nested watchdog) and `agent-push.test.mjs` (250 ms push). All three files passed when run alone. An earlier full check of MOBI-113 had 9 load failures (farm-snapshot, ipad-safety, emulator-lease, emulator-force-release), which also passed one file at a time. The full check of 82c04bf, which is 040d223 plus MOBI-136, then passed with no failures (3,440 passed, 2 skipped).
+- Not seen on real devices yet: the MOBI-137 catch-up (the S24 was not connected) and the MOBI-117 command on Holocene 0.2.19 (`emulator-5554` was not connected).
 
 ## v1.2.115
 
