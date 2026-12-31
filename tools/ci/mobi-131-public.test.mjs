@@ -145,3 +145,28 @@ test('rejected publication stops without sleeping', async t => {
   await assert.rejects(play(f.config, { env: f.env, fetchImpl: fake(f.digest, 'rejected-internal').fetchImpl, publication: { now: () => 0, sleep: async () => { sleeps++; } }, log() {} }), /publication stopped/);
   assert.equal(sleeps, 0);
 });
+
+
+test('malformed Play listing refuses without uploading', async t => {
+  const f = await setup(); t.after(f.cleanup); const api = fake(f.digest);
+  const fetchImpl = async (url, init) => init.method === 'GET' && url.endsWith('/apks') ? new Response(JSON.stringify({ apks: [{ versionCode: 'bogus' }] })) : api.fetchImpl(url, init);
+  await assert.rejects(play(f.config, { env: { ...f.env, GITHUB_RUN_ATTEMPT: '2' }, fetchImpl, publication: fast(), log() {} }), /HUB_PLAY_RECOVERY_REFUSED malformed/);
+  assert.equal(api.calls.some(c => c.path.includes('/upload/')), false);
+});
+
+test('transient publication errors retry within the deadline', async t => {
+  const f = await setup(); t.after(f.cleanup); const api = fake(f.digest); let reads = 0;
+  const fetchImpl = async (url, init) => {
+    if (init.method === 'GET' && url.endsWith('/tracks/alpha/releases') && reads++ === 0) return new Response('busy', { status: 429 });
+    return api.fetchImpl(url, init);
+  };
+  await play(f.config, { env: f.env, fetchImpl, publication: fast(), log() {} });
+  assert.equal(reads, 2);
+});
+
+test('publication deadline preserves track evidence and rerun advice', async t => {
+  const f = await setup(); t.after(f.cleanup);
+  await assert.rejects(play(f.config, { env: f.env, fetchImpl: fake(f.digest, 'pending').fetchImpl, publication: { ...fast(), deadline: 1000 }, log() {} }), /alpha: completed \/ RELEASE_LIFECYCLE_STATE_IN_REVIEW.*rerun with --failed/);
+  const receipt = JSON.parse(await readFile(join(f.out, 'android/hub-receipt-android-play.json'), 'utf8'));
+  assert.equal(receipt.play.tracks.find(x => x.track === 'alpha').lifecycle, 'RELEASE_LIFECYCLE_STATE_IN_REVIEW');
+});
