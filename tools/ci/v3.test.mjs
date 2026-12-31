@@ -1369,7 +1369,7 @@ ${fakeAdb(host.state)}`);
 test('an S26 that is found and then drops off before its version is read is pending in the plan and the lane, never a red deploy', async () => {
   for (const [name, dumpsys] of [
     ['leaves adb', state => `touch "${state}/gone"; exit 255`],
-    ['drops on every read', () => 'exit 255'],
+    ['drops on every read', () => 'echo "adb: error: device offline" >&2; exit 255'],
     ['is gone before the read', () => `echo "adb: device '$2' not found" >&2; exit 1`],
   ]) {
     const f = await gitFixture();
@@ -1395,12 +1395,65 @@ test('an S26 that drops once and comes back is read, and a version read that fai
   try {
     const host = await laneHost(f);
     await host.installApk('io.example.app 0.2.1 4');
-    await droppingPhone(host, `[ -f "${host.state}/once" ] || { touch "${host.state}/once"; exit 255; }`);
+    await droppingPhone(host, `[ -f "${host.state}/once" ] || { touch "${host.state}/once"; echo "adb: error: device offline" >&2; exit 255; }`);
     const planned = await quiet(() => plan(host.configure('plan'), { env: host.env, home: f.root, fetchImpl: noLatest }));
     assert.equal(planned.s26, 'present');
     assert.deepEqual(readJson(join(f.out, 'plan/hub-receipt-plan.json')).devices.s26, { versionCode: 4, versionName: '0.2.1' });
     await droppingPhone(host, 'echo "java.lang.SecurityException: Permission Denial" >&2; exit 1');
     await assert.rejects(quiet(() => plan(host.configure('plan'), { env: host.env, home: f.root, fetchImpl: noLatest })), /Permission Denial/);
+  } finally { await f.cleanup(); }
+});
+
+// Both callers must fail immediately on a genuine read fault, even if a later read would work or the phone leaves.
+// A silent exit 255 is ambiguous: a healthy responding phone is not evidence of a lost link.
+test('MOBI-113 read faults fail both plan and Android without retrying the read', async () => {
+  for (const [name, body, expected] of [
+    ['permission then success', state => `[ -f "${state}/once" ] || { touch "${state}/once"; echo "java.lang.SecurityException: Permission Denial" >&2; exit 1; }`, /Permission Denial/],
+    ['permission then disappearance', state => `touch "${state}/gone"; echo "java.lang.SecurityException: Permission Denial" >&2; exit 1`, /Permission Denial/],
+    ['persistent permission', () => 'echo "java.lang.SecurityException: Permission Denial" >&2; exit 1', /Permission Denial/],
+    ['255 I/O fault', () => 'echo "remote shell failure: storage I/O error" >&2; exit 255', /storage I\/O error/],
+    ['link loss then 255 I/O fault', state => `[ -f "${state}/once" ] || { touch "${state}/once"; echo "adb: error: device offline" >&2; exit 255; }; echo "remote shell failure: storage I/O error" >&2; exit 255`, /storage I\/O error/],
+    ['ambiguous 255 with answering phone', () => 'exit 255', /exit 255/],
+  ]) {
+    const f = await gitFixture();
+    try {
+      const host = await laneHost(f);
+      await host.installApk('io.example.app 0.2.1 4');
+      await quiet(() => plan(host.configure('plan'), { env: host.env, home: f.root, fetchImpl: noLatest }));
+      const out = host.outputs();
+      const runLane = () => android(host.configure('android', ['--version', out.version, '--android-code', out.android_code, '--build-sha', out.build_sha, '--bump-patch', out.bump_patch]), { env: host.env, home: f.root, smoke: async () => {} });
+      for (const run of [() => plan(host.configure('plan'), { env: host.env, home: f.root, fetchImpl: noLatest }), runLane]) {
+        await rm(join(host.state, 'once'), { force: true });
+        await rm(join(host.state, 'gone'), { force: true });
+        await droppingPhone(host, body(host.state));
+        const before = host.adbCalls().split('\n').filter(line => line.includes('dumpsys package')).length;
+        await assert.rejects(quiet(run), expected, name);
+        const after = host.adbCalls().split('\n').filter(line => line.includes('dumpsys package')).length;
+        assert.equal(after - before, name === 'link loss then 255 I/O fault' ? 2 : 1, name);
+      }
+      assert.doesNotMatch(host.adbCalls(), /\binstall\b/, name);
+    } finally { await f.cleanup(); }
+  }
+});
+
+test('MOBI-113 transient link loss is retried and read in both plan and Android', async () => {
+  const f = await gitFixture();
+  try {
+    const host = await laneHost(f);
+    await host.installApk('io.example.app 0.2.1 4');
+    const transient = `[ -f "${host.state}/once" ] || { touch "${host.state}/once"; echo "adb: error: device offline" >&2; exit 255; }`;
+    await droppingPhone(host, transient);
+    const planned = await quiet(() => plan(host.configure('plan'), { env: host.env, home: f.root, fetchImpl: noLatest }));
+    assert.equal(planned.s26, 'present');
+    assert.deepEqual(readJson(join(f.out, 'plan/hub-receipt-plan.json')).devices.s26, { versionCode: 4, versionName: '0.2.1' });
+    const out = host.outputs();
+    await rm(join(host.state, 'once'), { force: true });
+    const before = host.adbCalls().split('\n').filter(line => line.includes('dumpsys package')).length;
+    const lane = await quiet(() => android(host.configure('android', ['--version', out.version, '--android-code', out.android_code, '--build-sha', out.build_sha, '--bump-patch', out.bump_patch]), { env: host.env, home: f.root, smoke: async () => {} }));
+    assert.match(lane.delivery.reason, /dry run: would install over 0\.2\.1 \(4\)/);
+    // The wrapper logs both attempts; fakeAdb also logs the successful fallback command.
+    assert.equal(host.adbCalls().split('\n').filter(line => line.includes('dumpsys package')).length - before, 3);
+    assert.doesNotMatch(host.adbCalls(), /\binstall\b/);
   } finally { await f.cleanup(); }
 });
 
