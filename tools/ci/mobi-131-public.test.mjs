@@ -208,17 +208,19 @@ test('deadline retains unknown when other-version publication appears', async t 
 });
 
 test('a hanging publication body is bounded and remains unknown', async t => {
-  const f = await setup(); t.after(f.cleanup); const api = fake(f.digest); let aborted = false;
+  const f = await setup(); t.after(f.cleanup); const api = fake(f.digest); let entered = false, aborted = false;
   const fetchImpl = async (url, init) => {
     if (init.method === 'GET' && url.endsWith('/tracks/alpha/releases')) {
+      entered = true;
       init.signal.addEventListener('abort', () => { aborted = true; });
       return { ok: true, status: 200, json: () => new Promise(() => {}) };
     }
     return api.fetchImpl(url, init);
   };
-  const start = Date.now();
-  await assert.rejects(play(f.config, { env: f.env, fetchImpl, publication: { deadline: start + 80, requestMs: 20 }, log() {} }), /HUB_PLAY_PUBLICATION_UNKNOWN/);
-  assert.ok(Date.now() - start < 1000); assert.equal(aborted, true);
+  await assert.rejects(play(f.config, { env: f.env, fetchImpl, publication: { now: () => 0, deadline: 1000, requestMs: 20 }, log() {} }), /HUB_PLAY_PUBLICATION_UNKNOWN/);
+  assert.equal(entered, true); assert.equal(aborted, true);
+  const receipt = JSON.parse(await readFile(join(f.out, 'android/hub-receipt-android-play.json'), 'utf8'));
+  assert.match(receipt.play.tracks.find(x => x.track === 'alpha').read_error, /publication read timed out/);
   assert.equal(api.calls.filter(c => c.path.includes('/upload/')).length, 1);
 });
 
