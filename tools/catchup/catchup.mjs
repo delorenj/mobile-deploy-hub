@@ -55,6 +55,7 @@ import { presign } from '../ci/lib/sigv4.mjs';
 import { signerMigrationGuidance } from '../ci/lib/signer-migration.mjs';
 import { catchupEvent, sendCatchupEvent } from './report.mjs';
 import { releasedProvenance } from './recovery-provenance.mjs';
+import { dispositionOf, supersedeUnknown } from './superseded-unknown.mjs';
 import { unknownAssessment, readProtectedRequest } from './unknown-assessment.mjs';
 import { qaInstallUsers } from './qa-install-generation.mjs';
 import { createStore, downloadVerified } from './store.mjs';
@@ -540,8 +541,10 @@ function validTransaction(ctx, journal, slug, target) {
 export function assertNoUnknownSmoke(ctx, slug, extraTarget = null) {
   const targets = new Set([lockOf('android', appOf(ctx, slug)), extraTarget].filter(Boolean));
   for (const target of targets) {
-    const journal = readRecovery(recoveryFile(ctx, { target, slug }));
-    if (!journal) continue;
+    const path = recoveryFile(ctx, { target, slug });
+    const journal = readRecovery(path);
+    // An unknown attempt a newer build has replaced, and that says so in a supported record, fences nothing (MOBI-117).
+    if (!journal || (journal.request?.target === target && journal.request.slug === slug && dispositionOf(ctx, path, journal))) continue;
     const states = ['smoke-started', 'scheduled-smoke-started', 'verified', 'scheduled-verified', 'scheduled-failed', 'scheduled-install-started', 'scheduled-install-observed', 'qa-active', 'qa-verified', 'qa-complete', 'qa-failed'];
     if (journal.schema !== 1 || !states.includes(journal.result)) throw new Error('invalid Android transaction; refusing mutation');
     const qa = journal.result.startsWith('qa-');
@@ -551,10 +554,10 @@ export function assertNoUnknownSmoke(ctx, slug, extraTarget = null) {
   }
 }
 function saveRecovery(path, data) { writeDurable(path, `${JSON.stringify(data, null, 2)}\n`); }
-function supersedeRecovery(path, journal, r) {
+function supersedeRecovery(ctx, path, journal, r) {
   if (!journal || (journal.id === recoveryId(r) && recoveryFields.every(key => journal.request?.[key] === r[key]))) return journal;
   const old = journal.request;
-  if (!['verified', 'scheduled-verified', 'scheduled-failed'].includes(journal.result) || journal.event === 'started' || !old || old.target !== r.target || old.slug !== r.slug || old.serial !== r.serial || old.port !== r.port || old.user !== r.user || !Number.isSafeInteger(old.code) || r.code <= old.code) throw new Error('invalid existing receipt or changed binding');
+  if (!(['verified', 'scheduled-verified', 'scheduled-failed'].includes(journal.result) || dispositionOf(ctx, path, journal)) || journal.event === 'started' || !old || old.target !== r.target || old.slug !== r.slug || old.serial !== r.serial || old.port !== r.port || old.user !== r.user || !Number.isSafeInteger(old.code) || r.code <= old.code) throw new Error('invalid existing receipt or changed binding');
   saveRecovery(join(dirname(path), `history-${journal.id}.json`), journal);
   return null;
 }
@@ -573,7 +576,7 @@ async function androidApp(ctx, item, id, { label = 'the S26', user = null, lock 
       if (!declared?.serial) throw new Error('declared target serial unavailable');
       r = { slug: item.app.slug, repo: item.app.repo, version: block.version, code: block.code, key: block.key, sha256: block.sha256, bytes: block.bytes, signer_sha256: block.signer_sha256, commit: block.commit, run_id: String(block.run.id), attempt: block.run.attempt, target: lock, serial: declared.serial, port, user: activeUser };
       path = recoveryFile(ctx, r);
-      journal = supersedeRecovery(path, readRecovery(path), r);
+      journal = supersedeRecovery(ctx, path, readRecovery(path), r);
       if (journal?.result === 'smoke-started' || journal?.result === 'scheduled-smoke-started') throw new Error('smoke outcome unknown; manual reconciliation required');
       if (journal && journal.origin !== 'scheduled' && journal.result !== 'verified') throw new Error('manual recovery transaction exists; refusing scheduled dispatch');
       if (journal?.origin === 'scheduled' && JSON.stringify(journal.observed_block) !== JSON.stringify(block)) throw new Error('scheduled observed generation changed');
@@ -1436,7 +1439,7 @@ export async function recoverAndroid(ctx, request, provenance) {
     if (b.device.event_pending) throw new Error('recovery: an earlier device event is unsent');
     const inflight = await ctx.store.inflight(r.slug);
     if (inflightHolds(inflight, b, ctx.now(), 'android')) throw new Error('recovery: deploy in flight');
-    const prior = supersedeRecovery(receiptFile, readRecovery(receiptFile), r);
+    const prior = supersedeRecovery(ctx, receiptFile, readRecovery(receiptFile), r);
     if (prior && ['smoke-started', 'scheduled-smoke-started', 'scheduled-install-started', 'scheduled-install-observed'].includes(prior.result)) throw new Error('recovery: outcome unknown after smoke or install; manual reconciliation required');
     if (prior?.result === 'scheduled-verified' && (b.device.status !== 'installed' || JSON.stringify(b.device) !== JSON.stringify(prior.settlement_device))) throw new Error('recovery: scheduled receipt does not bind installed device generation');
     if (b.device.status === 'installed' && !((prior?.result === 'verified' && b.device.by === 'manual') || (prior?.result === 'scheduled-verified' && ['manual', 'catch-up'].includes(b.device.by)))) throw new Error('recovery: installed state has no matching recovery receipt');
@@ -2096,7 +2099,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     requireHost('darwin', command);
     return (await iosPass(macContext({ env }))).errors > 0 ? 1 : 0;
   }
-  if (command === 'inspect-android-unknown' || command === 'assess-android-unknown') {
+  if (['inspect-android-unknown', 'assess-android-unknown', 'supersede-android-unknown'].includes(command)) {
     requireHost('linux', command);
     if (rest.length !== 1) { console.error(`HUB_ANDROID_UNKNOWN_REFUSED usage: catchup.mjs ${command} <request.json>`); return 2; }
     const overrides = ['HUB_DEVICES', 'HUB_LOCK_DIR', 'HUB_ADB', 'ANDROID_HOME', 'ANDROID_SDK_ROOT', 'JAVA_HOME', 'ANDROID_ADB_SERVER_PORT', 'ANDROID_ADB_SERVER_ADDRESS', 'ADB_SERVER_SOCKET', 'ANDROID_SERIAL', 'HUB_STAGING', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'BASH_ENV', 'ENV', 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS'];
@@ -2110,6 +2113,10 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     }
     try {
       const provenance = releasedProvenance({ home });
+      if (command === 'supersede-android-unknown') {
+        console.log(`HUB_ANDROID_UNKNOWN_SUPERSEDED ${JSON.stringify(await supersedeUnknown(linuxContext({ env }), request, provenance, { latestProblems }))}`);
+        return 0;
+      }
       const result = await unknownAssessment(linuxContext({ env }), request, provenance, { assess: command === 'assess-android-unknown', latestProblems });
       console.log(`HUB_ANDROID_UNKNOWN_ASSESSMENT ${JSON.stringify(result)}`);
       return 0;
