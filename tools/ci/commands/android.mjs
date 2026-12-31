@@ -427,13 +427,13 @@ export async function play(config, { env = process.env, fetchImpl, policyFile, l
     const manifest = await loadManifest(config.cwd, config.manifest);
     if (!config.play) throw new Error('the play command needs --play true');
     const app = policy.apps[env.GITHUB_REPOSITORY ?? ''];
-    if (app && !playTracksOf(app).includes(config.track)) throw new Error('HUB_PLAY_TRACK_REFUSED track is not permitted by policy');
     const spec = manifest.android;
     if (!spec?.bundle_artifact) throw new Error('the manifest declares no android.bundle_artifact');
     // Edits, bundle upload and track all name the store package; the policy, never the manifest, says which it is.
     const target = playTargetOf(policy.apps[env.GITHUB_REPOSITORY ?? ''], spec.package);
     const aab = join(config.out, 'android', basename(spec.bundle_artifact));
     const requiredTracks = requiredPlayTracksOf(app);
+    if (requiredTracks && !playTracksOf(app).includes(config.track)) throw new Error('HUB_PLAY_TRACK_REFUSED track is not permitted by policy');
     const { committed: recovered, intent: prior } = await priorPlay({ config, env, manifest, target, tracks: requiredTracks });
     if (prior) {
       if (await sha256File(aab) !== prior.digest.sha256) throw new Error('HUB_PLAY_RECOVERY_REFUSED staged bundle differs from retained intent');

@@ -10,6 +10,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { android, play, release } from './commands/android.mjs';
 import { markerChunks } from './external-handoff.mjs';
 import { parseConfig } from './lib/config.mjs';
@@ -28,7 +29,7 @@ const [version, code, run] = ['1.2.3', 42, '42'];
 const [dispatch, build] = ['a'.repeat(40), 'b'.repeat(40)];
 const bundleName = `green-in-between-${version}-${code}.aab`;
 const [published, inReview] = ['RELEASE_LIFECYCLE_STATE_PUBLISHED', 'RELEASE_LIFECYCLE_STATE_IN_REVIEW'];
-const workflow = JSON.parse(execFileSync('ruby', ['-rpsych', '-rjson', '-e', 'puts JSON.generate(Psych.safe_load_file(ARGV.fetch(0)))', '.github/workflows/mobile-deploy.yml'], { encoding: 'utf8' }));
+const workflow = JSON.parse(execFileSync('ruby', ['-rpsych', '-rjson', '-e', 'puts JSON.generate(Psych.safe_load_file(ARGV.fetch(0)))', fileURLToPath(new URL('../../.github/workflows/mobile-deploy.yml', import.meta.url))], { encoding: 'utf8' }));
 const readJson = file => JSON.parse(readFileSync(file, 'utf8'));
 const clock = () => { let time = 0; return { now: () => time, sleep: async ms => { time += ms; } }; };
 
