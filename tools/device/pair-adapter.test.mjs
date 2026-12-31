@@ -1,4 +1,4 @@
-// MOBI-82: pair-adapter.py against a fake adb server (wire-fixtures.mjs), alone and behind Bloodbank's real ingress, then the ordinary
+// MOBI-82: pair-adapter.mjs against a fake adb server (wire-fixtures.mjs), alone and behind Bloodbank's real ingress, then the ordinary
 // enrollment of the phone it paired. No real phone, adb server or shared broker is reached. A live pairing has not been done yet.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,7 +12,9 @@ import { loadPolicy } from '../ci/lib/policy.mjs';
 import { hermetic } from '../ci/test-fixtures.mjs';
 import { ROUTES, handle } from '../hub-api/routes.mjs';
 import { verifyDeviceIdentity } from './enroll-validation.mjs';
+import { createAdbWire } from './adb-wire.mjs';
 import { main } from './hub-device.mjs';
+import { authorize, perform } from './pair-adapter.mjs';
 import { fakeAdbServer } from './wire-fixtures.mjs';
 
 const INGRESS = join(process.env.HUB_BLOODBANK ?? join(homedir(), 'code/33GOD/bloodbank'), 'services/ephemeral-ingress');
@@ -39,84 +41,81 @@ async function phone({ rows = [`${NAME}\t_adb-tls-pairing._tcp\t192.0.2.10:37123
   return Object.assign(state, { port: server.port, close: server.close });
 }
 
-function python(args, input) {
+function run(command, args, input) {
   return new Promise((resolve, reject) => {
-    const child = spawn('python3', ['-B', ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
     const out = { stdout: '', stderr: '' };
     for (const name of ['stdout', 'stderr']) child[name].on('data', chunk => { out[name] += chunk; });
     child.on('error', reject);
     child.on('close', code => resolve({ code, ...out }));
-    child.stdin.end(JSON.stringify(input));
+    child.stdin.end(input);
   });
 }
 
-// One call into the adapter, the way service.py makes it: authorize(caller, scope), then perform(scope, bytearray).
-const DRIVER = `
-import importlib.util, json, sys
-spec = importlib.util.spec_from_file_location("adapter", sys.argv[1])
-adapter = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(adapter)
-adapter.CONNECT_SECONDS = 0.5
-call = json.load(sys.stdin)
-(name, schema, authorize, perform), = adapter.operations(None, {"adb_port": call["port"]})
-try:
-    print(json.dumps(authorize("holocene", call["scope"]) if call["code"] is None else perform(call["scope"], bytearray(call["code"].encode()))))
-except adapter.PairingError as error:
-    print(json.dumps({"refused": str(error)}))
-`;
-async function adapter(port, code = null, at = scope()) {
-  const ran = await python(['-c', DRIVER, here('pair-adapter.py')], { port, code, scope: at });
-  assert.equal(ran.code, 0, ran.stderr);
-  if (code !== null) assert.equal((ran.stdout + ran.stderr).includes(code), false, 'the code is in no message');
-  return JSON.parse(ran.stdout);
+// The program as Bloodbank runs it: one JSON line, then the code. It never prints, whatever happens.
+async function program(port, step, code = '', at = scope()) {
+  const ran = await run(process.execPath, [here('pair-adapter.mjs'), step], `${JSON.stringify({ operation: 'wireless_pair', scope: at, settings: { adb_port: port } })}\n${code}`);
+  assert.equal(ran.stdout + ran.stderr, '');
+  return ran.code;
 }
 
 test('MOBI-82: only the one pairing service adb lists, at exactly that endpoint, may be paired', async () => {
   const open = await phone();
   try {
-    assert.equal(await adapter(open.port), true);
+    assert.equal(await authorize(createAdbWire(open.port), scope()), true);
     for (const other of [
       scope({ resource: { kind: 'android_adb_pairing_service', id: 'adb-QAENROLL002-AbCdEf' } }),
       scope({ parameters: { address: '192.0.2.11', port: 37123 } }),
       scope({ parameters: { address: '192.0.2.10', port: 37124 } }),
       scope({ parameters: { address: '192.0.2.010', port: 37123 } }),
-    ]) assert.equal(await adapter(open.port, null, other), false, JSON.stringify(other));
+    ]) assert.equal(await authorize(createAdbWire(open.port), other), false, JSON.stringify(other));
     for (const rows of [
       [],
       [`${NAME}\t_adb-tls-connect._tcp\t192.0.2.10:37123`],
       [...open.rows, `${NAME}\t_adb-tls-pairing._tcp\t198.51.100.7:37123`],
     ]) {
       open.rows = rows;
-      assert.equal(await adapter(open.port), false, JSON.stringify(rows));
+      assert.equal(await authorize(createAdbWire(open.port), scope()), false, JSON.stringify(rows));
     }
     open.rows = [`${NAME}\t_adb-tls-pairing._tcp.\t192.0.2.10:37123`];
-    assert.equal(await adapter(open.port), true, 'an adb that ends the type with a dot');
+    assert.equal(await authorize(createAdbWire(open.port), scope()), true, 'an adb that ends the type with a dot');
     assert.deepEqual(open.pairings, []);
   } finally { await open.close(); }
-  assert.deepEqual(await adapter(open.port), { refused: 'adb did not answer' }, 'no server is started when there is none');
 });
 
 test('MOBI-82: the code pairs the phone once; every other answer is a failure', async () => {
   const cases = [
-    ['the right code', {}, CODE, null],
-    ['a wrong or expired code', {}, '000000', 'adb did not pair that phone'],
-    ['another phone answered', { answer: 'Successfully paired to 192.0.2.10:37123 [guid=adb-OTHER-AbCdEf]' }, CODE, 'adb did not pair that phone'],
-    ['the answer was lost, and the phone is there', { answer: null }, CODE, null],
-    ['the answer was lost, and the phone is not', { answer: null }, '000000', 'adb never said whether it paired'],
-    ['the answer was lost, and the phone was there before', { answer: null, paired: true }, '000000', 'adb never said whether it paired'],
+    ['the right code', {}, CODE, true],
+    ['a wrong or expired code', {}, '000000', false],
+    ['another phone answered', { answer: 'Successfully paired to 192.0.2.10:37123 [guid=adb-OTHER-AbCdEf]' }, CODE, false],
+    ['the answer was lost, and the phone is there', { answer: null }, CODE, true],
+    ['the answer was lost, and the phone is not', { answer: null }, '000000', false],
+    ['the answer was lost, and the phone was there before', { answer: null, paired: true }, '000000', false],
   ];
-  for (const [label, options, code, refused] of cases) {
+  for (const [label, options, code, paired] of cases) {
     const open = await phone(options);
     try {
-      assert.deepEqual(await adapter(open.port, code), refused === null ? null : { refused }, label);
+      assert.equal(await perform(createAdbWire(open.port), scope(), code, { connectMs: 300 }), paired, label);
       assert.deepEqual(open.pairings, [`host:pair:${code}:192.0.2.10:37123`], label);
     } finally { await open.close(); }
   }
   const open = await phone();
   try {
-    for (const code of ['48291', '4829133', '48291a', '482:13', '４８']) assert.deepEqual(await adapter(open.port, code), { refused: 'a pairing code is six digits' });
+    for (const code of ['', '48291', '4829133', '48291a', '482:13', '482913\n', '４８']) assert.equal(await perform(createAdbWire(open.port), scope(), code), false);
     assert.deepEqual(open.pairings, [], 'nothing else is sent to adb');
   } finally { await open.close(); }
+});
+
+test('MOBI-82: the program answers with its exit code and prints nothing', async () => {
+  const open = await phone();
+  try {
+    assert.equal(await program(open.port, 'authorize'), 0);
+    assert.equal(await program(open.port, 'authorize', '', scope({ parameters: { address: '192.0.2.10', port: 37124 } })), 1);
+    assert.equal(await program(open.port, 'perform', '000000'), 1);
+    assert.equal(await program(open.port, 'perform', CODE), 0);
+    assert.equal(await program(open.port, 'other', CODE), 2);
+  } finally { await open.close(); }
+  for (const step of ['authorize', 'perform']) assert.equal(await program(open.port, step, CODE), 2, 'no server is started when there is none');
 });
 
 // The ordinary enrollment (MOBI-8), with the real identity check reading the same fake adb.
@@ -147,15 +146,15 @@ async function enroll(open) {
 }
 
 test('MOBI-82: a code goes through Bloodbank\'s ingress, pairs the phone once, stays off the bus, and the phone then enrolls', async t => {
-  if (!existsSync(join(INGRESS, 'service.py'))) { t.skip(`no Bloodbank checkout with the ephemeral ingress at ${INGRESS}`); return; }
+  if (!existsSync(join(INGRESS, 'try_program.py'))) { t.skip(`no Bloodbank checkout with the ingress's trial runner at ${INGRESS}`); return; }
   const open = await phone();
   try {
     assert.deepEqual(await enroll(open), [1, 'HUB_DEVICE_UNVERIFIED pixel-lab:'], 'adb does not know the phone yet');
-    const ran = await python([here('pair-journey.py'), INGRESS], { adb_port: open.port, scope: scope(), steps: [
-      { code: '731406', port: 37123 }, // a wrong code
-      { code: '905172', port: 37124 }, // not where adb sees the phone: refused before any command exists
-      { code: CODE, port: 37123 },
-    ] });
+    const ran = await run('python3', [join(INGRESS, 'try_program.py'), process.execPath, here('pair-adapter.mjs')], JSON.stringify({ settings: { adb_port: open.port }, scope: scope(), steps: [
+      { secret: '731406' }, // a wrong code
+      { secret: '905172', parameters: { port: 37124 } }, // not where adb sees the phone: refused before any command exists
+      { secret: CODE },
+    ] }));
     if (ran.code === 77) { t.skip(`the ingress cannot run here: ${ran.stderr.trim().split('\n').at(-1)}`); return; }
     assert.equal(ran.code, 0, ran.stderr);
     const journey = JSON.parse(ran.stdout);

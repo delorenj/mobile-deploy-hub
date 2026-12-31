@@ -152,6 +152,12 @@ export function createAdbWire(port, { signal } = {}) {
     // [{id, state}] for every device this server knows.
     devices: async () => payload(await exchange(port, ['host:devices'], { signal })).split('\n').map(line => line.trim()).filter(Boolean)
       .map(line => { const [id, state] = line.split(/\s+/); return { id, state }; }),
+    // [{name, type, endpoint}] for every adb service this server has discovered on the network; a read-only query, 4s.
+    mdnsServices: async () => payload(await exchange(port, ['host:mdns:services'], { signal, timeout: 4000 })).split('\n').map(line => line.trim().split('\t'))
+      .filter(row => row.length === 3).map(([name, type, endpoint]) => ({ name, type, endpoint })),
+    // Pairs with a phone whose pairing dialog is open, and resolves with what adb says about it, which is `Failed: ...` for a wrong
+    // code. The phone and the server run a key exchange first. An error quotes the request, code included: never print one.
+    pair: async (code, endpoint) => payload(await exchange(port, [`host:pair:${code}:${endpoint}`], { signal, timeout: 30_000 })),
     // [{id, state, model, product, device, transport_id}] with the model details (what status reads); a read-only query, 5s.
     devicesLong: async () => parseDevicesLong(payload(await exchange(port, ['host:devices-l'], { signal, timeout: 5000 }))),
     // Tells the server an emulator listens on adbPort (what the emulator itself does at start); the server sends no reply.

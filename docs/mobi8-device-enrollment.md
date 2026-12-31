@@ -142,7 +142,7 @@ change.
 2. The caller sends the code with `bb-emit --secret-stdin` or `--secret-tty` and the command `bloodbank.project.device.pair`. The scope
    names the service (`resource.id`), `address` and `port`. The code travels over an encrypted connection straight into the memory of
    Bloodbank's ingress; the stored command holds only a one-time handle.
-3. `tools/device/pair-adapter.py` checks that adb lists exactly one pairing service with that name, at that address and port. It checks when
+3. `tools/device/pair-adapter.mjs` checks that adb lists exactly one pairing service with that name, at that address and port. It checks when
    the code arrives and again just before use. Then it asks the adb server to pair, once.
 4. The reply is `success`, or `execution_uncertain` for everything else that got as far as adb: a wrong or expired code, another phone
    answering, adb never answering. Look at the phone, or at `adb devices`. If it is not there, open the dialog again and send a **new**
@@ -151,17 +151,20 @@ change.
 
 The handle, its binding, expiry and single use, the journal and the replies are Bloodbank's
 ([README](https://github.com/delorenj/bloodbank/blob/main/services/ephemeral-ingress/README.md),
-[contract](https://github.com/delorenj/bloodbank/blob/main/docs/contracts/ephemeral-secret-ingress.md)). The hub owns only the adapter. It
-talks to adb's socket and starts no program, so the code is in no argv, and it cannot start an adb server that would end with the service.
+[contract](https://github.com/delorenj/bloodbank/blob/main/docs/contracts/ephemeral-secret-ingress.md)). The hub owns only the adapter, a
+program the ingress runs once per question or effect. It gets the code on its standard input and answers with its exit code. It talks to
+adb's socket and starts no program, so the code is in no argv, and it cannot start an adb server that would end with the service.
 
 ### Turning it on
 
 Bloodbank's activation gates come first. The live broker has no TLS and no login per caller today, and `service.py` refuses to start
 without TLS. Then, on big-chungus:
 
-- Copy `pair-adapter.py` from a hub release. The unit is `bloodbank-ephemeral-mobile-deploy-hub-pair.service`: `KillMode=mixed`, a
-  `TimeoutStopSec` above `operation_seconds`, enough `LimitMEMLOCK`, and `PYTHONDONTWRITEBYTECODE=1` so nothing is written into the release.
-- In its configuration: `"consumer": "mobile-deploy-hub-pair"`, `"operation_seconds": 60`, `"settings": {"adb_port": 5037}`.
+- The unit is `bloodbank-ephemeral-mobile-deploy-hub-pair.service`: `KillMode=mixed`, a `TimeoutStopSec` above `operation_seconds`,
+  `MemorySwapMax=0` and enough `LimitMEMLOCK`. The program `service.py` gets is Node 24 by its full path, then
+  `~/.local/share/mobile-deploy-hub/current/tools/device/pair-adapter.mjs`.
+- In its configuration: `"consumer": "mobile-deploy-hub-pair"`, `"operation_seconds": 60`, `"settings": {"adb_port": 5037}` and
+  `"operations": {"wireless_pair": "https://33god.dev/schemas/bloodbank/project/device.pair.json"}`.
 - Pair one real phone and record the result before telling Holocene (HOLOC-83) that it works.
 
 ## Files
@@ -173,7 +176,7 @@ without TLS. Then, on big-chungus:
   the JetStream client (vendored from pilot).
 - `tools/device/enroll-validation.mjs`: name, identity and input rules, the read-only adb identity check, capabilities.
 - `tools/device/enroll-events.mjs`: the event envelopes and `emitBloodbankEvent`, which never throws.
-- `tools/device/pair-adapter.py`: pairs a phone for Bloodbank's ephemeral ingress (MOBI-82).
+- `tools/device/pair-adapter.mjs`: pairs a phone for Bloodbank's ephemeral ingress (MOBI-82).
 - `tools/device/enroll.test.mjs`: hermetic tests through `main()` (an in-process Hub API, no adb, no bb-emit, no real registry).
 
 ## Tests
@@ -182,5 +185,5 @@ without TLS. Then, on big-chungus:
 against an in-process Hub API and hold every reply and fact they build to `bb-emit --check` when a Bloodbank checkout is present. The adb read and the emitter are the two seams `main` takes as `enroll: {verify, emit}`.
 
 `node --test tools/device/pair-adapter.test.mjs` runs the adapter against a fake adb server. Its last test sends codes through Bloodbank's real
-ingress (`pair-journey.py`, with a private TLS broker) and enrolls the phone it paired. That test skips without a Bloodbank checkout
+ingress (Bloodbank's `try_program.py`, with a private TLS broker) and enrolls the phone it paired. That test skips without a Bloodbank checkout
 (`HUB_BLOODBANK`, default `~/code/33GOD/bloodbank`), nats-py, nats-server or openssl.
