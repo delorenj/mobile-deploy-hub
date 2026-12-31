@@ -203,6 +203,47 @@ test('Play tracks are enforced by the real gate before probes or a bump, with ex
   } finally { await f.cleanup(); }
 });
 
+test('MOBI-12: Tower may request Play alpha as a draft or completed; every other track and a staged rollout refuse before anything is spent', async () => {
+  const f = await gateFixture();
+  try {
+    for (const extra of [[], ['--track', 'internal'], ['--track', 'alpha'], ['--track', 'alpha', '--play-status', 'draft'], ['--track', 'alpha', '--play-status', 'completed']]) {
+      await gate(f.configure(['--play', 'true', ...extra]), f.deps());
+    }
+    const writes = f.s3.writes.length;
+    const offline = f.deps({ fetchImpl: async () => { throw new Error('unexpected network'); } });
+    for (const dry of ['true', 'false']) {
+      for (const track of ['beta', 'production', 'closed-two']) await assert.rejects(gate(f.configure(['--play', 'true', '--track', track, '--play-status', 'completed', '--dry-run', dry]), offline), /HUB_GATE_REFUSED play track: .*policy allows internal, alpha .*Nothing was spent/, track);
+      for (const track of ['internal', 'alpha']) for (const status of ['inProgress', 'halted']) await assert.rejects(gate(f.configure(['--play', 'true', '--track', track, '--play-status', status, '--dry-run', dry]), offline), /HUB_GATE_REFUSED play status: .*draft or completed \(no staged rollout\)\. Nothing was spent/, `${track} ${status}`);
+    }
+    assert.equal(f.s3.writes.length, writes, 'a refusal writes nothing');
+  } finally { await f.cleanup(); }
+  const other = await gateFixture({ repo: 'delorenj/gruvato' });
+  try {
+    await assert.rejects(gate(other.configure(['--play', 'true', '--track', 'alpha']), other.deps()), /HUB_GATE_REFUSED play track: .*policy allows internal /, 'the grant is Tower\'s alone');
+  } finally { await other.cleanup(); }
+});
+
+test('MOBI-12: track and status travel front door -> caller -> workflow -> gate, plan and Play, and are sent only when named', () => {
+  const base = { workflow: 'deploy.yml', dryRun: false, bump: 'patch', platform: 'android', testflight: false, play: true, dryHandoff: false };
+  assert.deepEqual(dispatchArguments(base).filter(value => /^(track|play_status)=/.test(value)), [], 'a caller without the inputs still takes the dispatch');
+  const named = parseArguments(['--play', 'true', '--platform', 'android', '--track', 'alpha', '--play-status', 'completed', '--dry-run', 'false']);
+  assert.deepEqual(dispatchArguments(named).filter(value => /^(track|play_status)=/.test(value)), ['track=alpha', 'play_status=completed']);
+  assert.deepEqual([parseArguments(['--track', '', '--play-status', '']).track, parseArguments([]).playStatus], ['', ''], 'mise passes blanks');
+  assert.throws(() => parseArguments(['--track', 'alpha']), /need --play true/);
+  assert.throws(() => parseArguments(['--play', 'true', '--platform', 'ios', '--track', 'alpha']), /need the Android lane/);
+  assert.throws(() => parseArguments(['--play', 'true', '--track', 'bad/name']), /must be a Play track name/);
+  for (const status of ['inProgress', 'halted', 'live']) assert.throws(() => parseArguments(['--play', 'true', '--play-status', status]), /play-status must be one of draft, completed/);
+  assert.throws(() => parseArguments(['train', '--play', 'true', '--track', 'alpha']), /the train takes no --track/);
+  assert.throws(() => parseArguments(['ship', '--track', 'alpha']), /ship takes no --track/);
+  assert.match(template, /^ {6}track:\n {8}description: [^\n]*\n {8}type: string\n {8}default: internal$/m);
+  for (const input of ['track', 'play_status']) assert.match(template, new RegExp(`^ {6}${input}: \\$\\{\\{ inputs\\.${input} \\}\\}$`, 'm'), input);
+  const workflow = readFileSync(new URL('../../.github/workflows/mobile-deploy.yml', import.meta.url), 'utf8');
+  for (const command of ['gate', 'plan', 'play']) {
+    const step = workflow.slice(workflow.indexOf(`          command: ${command}\n`)).split(/\n {6}- |\n {2}[a-z-]+:\n/)[0];
+    for (const input of ['track', 'play_status']) assert.match(step, new RegExp(`${input}: \\$\\{\\{ inputs\\.${input} \\}\\}`), `${command} ${input}`);
+  }
+});
+
 test('the gate passes a well-formed run and reads the state of things: metered Mac, away S26, S3 probe put and removed', async () => {
   const f = await gateFixture();
   try {

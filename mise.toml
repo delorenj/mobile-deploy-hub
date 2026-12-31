@@ -99,10 +99,12 @@ flag "--bump <bump>" default=""
 flag "--platform <platform>" default="both"
 flag "--testflight <testflight>" default="false"
 flag "--play <play>" default="false"
+flag "--track <track>" default=""
+flag "--play-status <play_status>" default=""
 flag "--dry-handoff <dry_handoff>" default="false"
 flag "--metered <metered>" default="auto"
 '''
-run = 'node tools/deploy.mjs --repo "$usage_repo" --dry-run "$usage_dry_run" --bump "$usage_bump" --platform "$usage_platform" --testflight "$usage_testflight" --play "$usage_play" --dry-handoff "$usage_dry_handoff" --metered "$usage_metered"'
+run = 'node tools/deploy.mjs --repo "$usage_repo" --dry-run "$usage_dry_run" --bump "$usage_bump" --platform "$usage_platform" --testflight "$usage_testflight" --play "$usage_play" --track "$usage_track" --play-status "$usage_play_status" --dry-handoff "$usage_dry_handoff" --metered "$usage_metered"'
 
 # The one command (TOWE-76): recover a red last real run first, else dry run, then the real run on the same commit, then
 # the completion verdict from the run's completion-out artifact. Exit 0 only when every required target is installed or

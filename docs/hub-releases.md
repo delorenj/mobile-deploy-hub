@@ -6,6 +6,13 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.113
+
+- MOBI-12: a Play deploy can name its track and release status: `mise run deploy --platform android --play true --track alpha --play-status completed`. Left out, neither is sent and the old defaults stand (internal, completed).
+- Policy: Tower of Lost Things may use Play `alpha` (closed testing) as well as `internal`, on the owner's word of 2026-12-31. Internal stays its default and it gains no required tracks. No other app, track, open testing or production is granted.
+- The gate now refuses, for every app, a Play status other than `draft` or `completed` (no staged rollout) before anything is spent. A draft's receipt says no tester can install it.
+- The caller template gains two inputs, `track` and `play_status`. Older callers stay accepted and unchanged; an app copies `templates/deploy.yml` once, after `v1` moves, to use them. Rollback caveat: a hub rolled back before this release refuses a caller that already copied the new template.
+
 ## v1.2.112
 
 - v1.2.111 was tagged but never proven: its Tower dry run (52915092752) was green, but the release read it through the installed hub (still v1.2.110), which refused the policy's new key `play_required_tracks`. The release stopped with no verdict and `v1` went back to v1.2.110. Everything of v1.2.111 below ships here.

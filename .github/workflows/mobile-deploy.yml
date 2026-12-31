@@ -146,6 +146,7 @@ jobs:
           testflight: ${{ inputs.testflight }}
           play: ${{ inputs.play }}
           track: ${{ inputs.track }}
+          play_status: ${{ inputs.play_status }}
           channel: ${{ inputs.android_channel }}
           build: ${{ inputs.build }}
           dry_run: ${{ inputs.dry_run }}

@@ -33,6 +33,14 @@ on:
         description: Also upload to Play (apps with android.bundle; the hub refuses the others)
         type: boolean
         default: false
+      track:
+        description: The Play track for play=true; the hub's policy refuses a track the app is not allowed (internal is the default)
+        type: string
+        default: internal
+      play_status:
+        description: The Play release status for play=true, draft or completed; empty lets the hub decide (completed on internal, draft elsewhere)
+        type: string
+        default: ''
       dry_handoff:
         description: On a dry run, also hand the Linux Xcode export to the Mac (apps with ios.export) and build and check the iPad IPA
         type: boolean
@@ -68,6 +76,8 @@ jobs:
       platform: ${{ inputs.platform }}
       testflight: ${{ inputs.testflight }}
       play: ${{ inputs.play }}
+      track: ${{ inputs.track }}
+      play_status: ${{ inputs.play_status }}
       dry_handoff: ${{ inputs.dry_handoff }}
       metered: ${{ inputs.metered }}
       play_readback: ${{ inputs.play_readback }}

@@ -4,7 +4,8 @@
 // way. Self-contained on purpose (node builtins only): it runs from a temp folder, from any machine with gh.
 //
 //   node deploy.mjs [--dry-run true|false] [--bump patch|minor|major] [--platform both|android|ios]
-//                   [--testflight true|false] [--play true|false] [--dry-handoff true|false] [--metered auto|allow]
+//                   [--testflight true|false] [--play true|false] [--track TRACK] [--play-status draft|completed]
+//                   [--dry-handoff true|false] [--metered auto|allow]
 //                   [--workflow deploy.yml] [--hub-ref REF] [--repo owner/repo] [--print]
 //   node deploy.mjs train [--dry-run true|false] [...]     Tower, Green In Between, Gruvato, Navi, Earshot, Shortwave, then Holocene; stops at a red run
 //   node deploy.mjs ship [--bump patch|minor|major] [--metered auto|allow] [--abandon RUN_ID] [--hub-ref REF] [--repo owner/repo]
@@ -35,12 +36,13 @@ export const phone = Object.freeze({ serial: 'R5GL43A7PCH', model: 'SM-S948U', h
 // finished with `gh run rerun <id> --failed`, which keeps the version and the commit.
 export const levels = Object.freeze(['patch', 'minor', 'major']);
 export const meteredModes = Object.freeze(['auto', 'allow']);
+export const playStatuses = Object.freeze(['draft', 'completed']);
 // Existing six-app order, with Holocene appended; a hub test keeps this equal to the policy.
 export const train = Object.freeze(['delorenj/tower-of-lost-things', 'delorenj/green-in-between', 'delorenj/gruvato', 'AutomaticAI-io/navi', 'delorenj/earshot', 'delorenj/shortwave', 'delorenj/holocene']);
-const usage = 'Usage: deploy.mjs [train] [--dry-run true|false] [--bump patch|minor|major] [--platform both|android|ios] [--testflight true|false] [--play true|false] [--dry-handoff true|false] [--metered auto|allow] [--workflow deploy.yml] [--hub-ref REF] [--repo owner/repo] [--print]\n       deploy.mjs ship [--bump patch|minor|major] [--metered auto|allow] [--abandon RUN_ID] [--preflight true|false] [--workflow deploy.yml] [--hub-ref REF] [--repo owner/repo]';
+const usage = 'Usage: deploy.mjs [train] [--dry-run true|false] [--bump patch|minor|major] [--platform both|android|ios] [--testflight true|false] [--play true|false] [--track TRACK] [--play-status draft|completed] [--dry-handoff true|false] [--metered auto|allow] [--workflow deploy.yml] [--hub-ref REF] [--repo owner/repo] [--print]\n       deploy.mjs ship [--bump patch|minor|major] [--metered auto|allow] [--abandon RUN_ID] [--preflight true|false] [--workflow deploy.yml] [--hub-ref REF] [--repo owner/repo]';
 // What ship never takes: it never narrows a run or skips its dry run. TestFlight is opt-in via deploy on the
 // deployed policy; a future explicit completion block may require it for store apps.
-const notForShip = Object.freeze(['--dry-run', '--platform', '--testflight', '--play', '--dry-handoff', '--print']);
+const notForShip = Object.freeze(['--dry-run', '--platform', '--testflight', '--play', '--track', '--play-status', '--dry-handoff', '--print']);
 
 function flag(name, value, fallback) {
   if (value === undefined || value === '') return fallback;
@@ -51,7 +53,7 @@ function flag(name, value, fallback) {
 
 // mise passes every flag, with "" for the ones left unset, so blank means the default.
 export function parseArguments(argv) {
-  const known = ['--dry-run', '--bump', '--platform', '--testflight', '--play', '--dry-handoff', '--metered', '--workflow', '--hub-ref', '--repo', '--abandon', '--preflight'];
+  const known = ['--dry-run', '--bump', '--platform', '--testflight', '--play', '--track', '--play-status', '--dry-handoff', '--metered', '--workflow', '--hub-ref', '--repo', '--abandon', '--preflight'];
   const values = {};
   let print = false;
   let mode = 'deploy';
@@ -71,6 +73,16 @@ export function parseArguments(argv) {
   if (!platforms.includes(platform)) throw new Error(`platform must be one of ${platforms.join(', ')}, got "${platform}"`);
   const bump = values['--bump'] || 'patch';
   if (!levels.includes(bump)) throw new Error(`bump must be one of ${levels.join(', ')}, got "${bump}"`);
+  // MOBI-12: a Play run may name its track and release status. Left out, neither is sent and the hub's defaults stand
+  // (internal, completed). Whether an app may use a track is the gate's policy decision, never this file's.
+  const play = flag('play', values['--play'], false);
+  const track = values['--track'] ?? '';
+  if (track !== '' && !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(track)) throw new Error(`track must be a Play track name, got "${track}"`);
+  const playStatus = values['--play-status'] ?? '';
+  if (playStatus !== '' && !playStatuses.includes(playStatus)) throw new Error(`play-status must be one of ${playStatuses.join(', ')}, got "${playStatus}"`);
+  if (mode === 'train' && (track || playStatus)) throw new Error('the train takes no --track or --play-status: each app has its own Play policy');
+  if ((track || playStatus) && !play) throw new Error('--track and --play-status need --play true');
+  if ((track || playStatus) && platform === 'ios') throw new Error('--track and --play-status need the Android lane (platform both or android)');
   const metered = values['--metered'] || 'auto';
   if (!meteredModes.includes(metered)) throw new Error(`metered must be one of ${meteredModes.join(', ')}, got "${metered}"`);
   const workflow = values['--workflow'] || 'deploy.yml';
@@ -89,7 +101,9 @@ export function parseArguments(argv) {
     bumpGiven: Boolean(values['--bump']),
     platform,
     testflight: flag('testflight', values['--testflight'], false),
-    play: flag('play', values['--play'], false),
+    play,
+    track,
+    playStatus,
     dryHandoff: flag('dry-handoff', values['--dry-handoff'], false),
     metered,
     workflow,
@@ -101,7 +115,7 @@ export function parseArguments(argv) {
   };
 }
 
-export function dispatchArguments({ workflow, dryRun, bump, platform, testflight, play, dryHandoff, metered = 'auto', repo = '' }) {
+export function dispatchArguments({ workflow, dryRun, bump, platform, testflight, play, track = '', playStatus = '', dryHandoff, metered = 'auto', repo = '' }) {
   return [
     'workflow', 'run', workflow, '--ref', 'main',
     ...(repo ? ['--repo', repo] : []),
@@ -110,6 +124,9 @@ export function dispatchArguments({ workflow, dryRun, bump, platform, testflight
     '-f', `bump=${bump}`,
     '-f', `testflight=${testflight}`,
     '-f', `play=${play}`,
+    // Sent only when named: GitHub refuses an input an app's caller does not declare yet.
+    ...(track ? ['-f', `track=${track}`] : []),
+    ...(playStatus ? ['-f', `play_status=${playStatus}`] : []),
     '-f', `dry_handoff=${dryHandoff}`,
     '-f', `metered=${metered}`,
   ];
@@ -380,7 +397,7 @@ export async function deploy(options, {
   }
 
   const after = newestId(before);
-  log(`DEPLOY_DISPATCH ${repo} ${options.dryRun ? 'dry run' : 'REAL run'} bump=${options.bump} platform=${options.platform}${options.testflight ? ' testflight' : ''}${options.play ? ' play' : ''}${options.dryHandoff ? ' dry_handoff' : ''} metered=${options.metered} main=${sha.slice(0, 8)} hub=${options.hubRef || hubRefFrom(workflowText) || '?'} (newest earlier run: ${after || 'none'})`);
+  log(`DEPLOY_DISPATCH ${repo} ${options.dryRun ? 'dry run' : 'REAL run'} bump=${options.bump} platform=${options.platform}${options.testflight ? ' testflight' : ''}${options.play ? ` play${options.track ? `=${options.track}` : ''}${options.playStatus ? `:${options.playStatus}` : ''}` : ''}${options.dryHandoff ? ' dry_handoff' : ''} metered=${options.metered} main=${sha.slice(0, 8)} hub=${options.hubRef || hubRefFrom(workflowText) || '?'} (newest earlier run: ${after || 'none'})`);
   const started = await dispatchRun({ gh, args: dispatch, listRuns: runs, after, sha, sleep, log, pollMs, timeoutMs, retries: options.dryRun ? dispatchRetries : 0 });
   if (started.length === 0) throw new Error(`no new ${options.workflow} run appeared within ${timeoutMs / 1000}s of the dispatch; look at the Actions tab, do not trust an older run`);
   if (started.length > 1) throw new Error(`more than one new run started (${started.map(run => run.url).join(', ')}); another dispatch raced this one, watch the right one by hand: gh run watch <id> --interval 30 --exit-status`);

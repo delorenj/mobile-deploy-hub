@@ -147,6 +147,8 @@ function androidStore(where, android) {
 // Play track policy defaults to internal for an app without an explicit allowlist.
 export const defaultPlayTracks = Object.freeze(['internal']);
 export const playTracksOf = app => app?.android?.play_tracks ?? defaultPlayTracks;
+// MOBI-12 (owner, 2026-12-31): a Play deploy releases as a draft or to everyone on its track, never as a staged rollout.
+export const deployPlayStatuses = Object.freeze(['draft', 'completed']);
 export const requiredPlayTracksOf = app => app?.android?.play_required_tracks ?? null;
 
 // Where the Play upload goes and what its bundle is held to: the policy's store package and upload certificate, else the

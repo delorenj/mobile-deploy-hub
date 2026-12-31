@@ -22,7 +22,7 @@ import { latestKey, parseLatest } from '../lib/latest.mjs';
 import { editionsOf, loadManifest } from '../lib/manifest.mjs';
 import { liveLease } from '../lib/lock.mjs';
 import { macEstimate, tailscaleStatus } from '../lib/metered.mjs';
-import { appFor, bundleSplitOf, editionPinOf, groupsLabel, playTracksOf, requiredTargets, testflightPolicyOf } from '../lib/policy.mjs';
+import { appFor, bundleSplitOf, editionPinOf, groupsLabel, deployPlayStatuses, playTracksOf, requiredTargets, testflightPolicyOf } from '../lib/policy.mjs';
 import { androidLockOf, devicesForApp, findAndroid, targetAdb, targetMarker } from '../lib/android-target.mjs';
 import { buildReceipt, setOutputs, writeReceipt } from '../lib/receipt.mjs';
 import { jobWriter, probe, readObject } from '../lib/s3.mjs';
@@ -60,6 +60,8 @@ export function checkRun({ policy, config, env, read }) {
   if (config.channel !== 'sideload' || config.build !== '') throw refusal('inputs', 'android_channel and build are v2 inputs; leave them at their defaults (v2 removes them)');
   if (!policy.bump.levels.includes(config.bump)) throw refusal('bump', `bump ${config.bump} is not one of ${policy.bump.levels.join(', ')}`);
   if (config.play && !playTracksOf(app).includes(config.track)) throw refusal('play track', `${repo} requested Play track ${config.track}; policy allows ${playTracksOf(app).join(', ')} (apps.<repo>.android.play_tracks). Nothing was spent`);
+  // MOBI-12: every path into the hub meets these here, before a version or a Play request is spent.
+  if (config.play && config.playStatusExplicit && !deployPlayStatuses.includes(config.playStatus)) throw refusal('play status', `${repo} requested Play status ${config.playStatus}; a deploy may use ${deployPlayStatuses.join(' or ')} (no staged rollout). Nothing was spent`);
   const caller = checkCaller({ policy, env, read });
   if (!config.dryRun) {
     if (!releaseRef.test(env.HUB_REF ?? '')) throw refusal('hub_ref main', `a real run uses released hub code (a vX.Y.Z tag), not ${env.HUB_REF || 'an unknown ref'}; callers pin @v1`);
