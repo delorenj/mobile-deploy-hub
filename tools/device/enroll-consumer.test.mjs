@@ -17,7 +17,7 @@ import { enrollDevice } from './enroll.mjs';
 import { replyId } from './enroll-consumer.mjs';
 import { COMMAND_MAX_AGE_MS, CONSUMER_CONFIG, DURABLE, ENROLLED, MISMATCH, bloodbankVerifier, EXIT_JOURNAL_CORRUPT, JOURNAL_CORRUPT, SUBJECT, TYPE, factId, fingerprint, handle, oneLine, poisonOf, refusalReason, serve, uuid5 } from './enroll-consumer.mjs';
 import { findEnrolled } from './enroll.mjs';
-import { verifyDeviceIdentity } from './enroll-validation.mjs';
+import { verifyAndroidIdentity, verifyDeviceIdentity } from './enroll-validation.mjs';
 import { Journal, KEEP_MS } from './enroll-journal.mjs';
 
 hermetic();
@@ -86,6 +86,67 @@ function scratch({ verify, publishFails = () => false, enrollThrows = null } = {
     cleanup: () => rmSync(root, { recursive: true, force: true }),
   };
 }
+
+test('MOBI-97: hostport verification composes with independent consumer enrollment', async () => {
+  const endpoint = '192.0.2.10:5555';
+  const properties = serial => `[ro.serialno]: [${serial}]\n[ro.product.model]: [SM-S948U]\n`;
+  const identity = { serial: SERIAL, model: 'SM-S948U' };
+  const preliminary = await verifyAndroidIdentity(identity, { transportId: endpoint, wire: {
+    devices: async () => [{ id: endpoint, state: 'device' }], shell: async () => properties(SERIAL),
+  } });
+  assert.equal(preliminary.verified, true);
+  const calls = [];
+  const run = async (_bin, args, options) => {
+    calls.push({ args, timeout: options.timeout });
+    if (args[0] === 'devices') return `${endpoint}\tdevice\n192.0.2.11:5555\tdevice\n`;
+    if (args[1] === endpoint) return properties(SERIAL);
+    if (args[1] === '192.0.2.11:5555') return properties('PRIVATEOTHER');
+    throw Error('not found');
+  };
+  const s = scratch({ verify: requested => verifyDeviceIdentity(requested, { adbPath: 'fake', run }) });
+  try {
+    assert.equal((await handle(command({ kind: 'tablet' }), s.deps)).why, 'confirmed');
+    assert.equal(s.writes.length, 1);
+    assert.equal(s.deps.registryList().find(r => r.name === 'pixel-lab').kind, 'tablet');
+    assert.deepEqual(calls.map(c => c.timeout), [10000, 1000, 1000, 10000]);
+    assert.doesNotMatch(JSON.stringify([s.published, s.logs, s.writes]), /PRIVATEOTHER|192\.0\.2/);
+  } finally { s.cleanup(); }
+});
+
+test('MOBI-97: endpoint resolution fails closed without leaking unrelated identities', async () => {
+  const endpoint = '192.0.2.10:5555';
+  const props = (serial, model = 'SM-S948U') => `[ro.serialno]: [${serial}]\n[ro.product.model]: [${model}]\n`;
+  for (const mode of ['stale', 'model', 'missing', 'unauthorized', 'error', 'changed', 'ambiguous', 'overflow', 'direct-mismatch', 'direct-error']) {
+    let reads = 0;
+    const calls = [];
+    const run = async (_bin, args, options) => {
+      calls.push({ args, timeout: options.timeout });
+      if (args[0] === 'devices') {
+        if (mode === 'overflow') return Array.from({ length: 9 }, (_, i) => `host${i}:5555\tdevice`).join('\n');
+        if (mode.startsWith('direct')) return `${SERIAL}\tdevice\n${endpoint}\tdevice`;
+        if (mode === 'unauthorized') return `${endpoint}\tunauthorized`;
+        if (mode === 'ambiguous') return `${endpoint}\tdevice\nhost2:5555\tdevice`;
+        return `${endpoint}\tdevice`;
+      }
+      if (mode === 'direct-error' || mode === 'error') throw Error('PRIVATEOTHER');
+      if (args[1] === SERIAL) return mode === 'direct-mismatch' ? props('PRIVATEOTHER') : Promise.reject(Error('not found'));
+      reads++;
+      if (mode === 'stale' || (mode === 'changed' && reads > 1)) return props('PRIVATEOTHER');
+      if (mode === 'model') return props(SERIAL, 'WrongModel');
+      if (mode === 'missing') return `[ro.serialno]: [${SERIAL}]\n`;
+      return props(SERIAL);
+    };
+    const s = scratch({ verify: requested => verifyDeviceIdentity(requested, { adbPath: 'fake', run }) });
+    try {
+      assert.equal((await handle(command(), s.deps)).why, 'failed', mode);
+      assert.equal(s.writes.length, 0, mode);
+      assert.doesNotMatch(JSON.stringify([s.published, s.logs]), /PRIVATEOTHER|192\.0\.2/, mode);
+      if (mode === 'direct-mismatch' || mode === 'direct-error') assert.equal(calls.length, 2, mode);
+      if (mode === 'overflow') assert.equal(calls.length, 1);
+      assert.ok(calls.every(c => c.timeout <= 10000));
+    } finally { s.cleanup(); }
+  }
+});
 
 test('MOBI-60: a new android device is verified, registered, announced, then confirmed, in that order, and acked', async () => {
   const s = scratch();

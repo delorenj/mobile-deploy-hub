@@ -164,7 +164,7 @@ test('MOBI-8: verifyDeviceIdentity reads one phone by serial (read-only getprop)
   const silent = await verifyDeviceIdentity({ serial: 'QAENROLL001' }, { env, run: async () => '' });
   assert.deepEqual([silent.verified, silent.errors], [false, ['serial mismatch: expected QAENROLL001, detected none']]);
   const broken = await verifyDeviceIdentity({ serial: 'QAENROLL001' }, { env, run: async () => { throw new Error('adb: device offline'); } });
-  assert.deepEqual([broken.verified, broken.errors], [false, ['device verification failed: adb: device offline']]);
+  assert.deepEqual([broken.verified, broken.errors], [false, ['device verification failed: adb read failed']]);
 });
 
 test('MOBI-8: the validation rules: names, identity, capabilities', () => {

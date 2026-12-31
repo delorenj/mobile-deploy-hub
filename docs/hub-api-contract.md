@@ -183,7 +183,7 @@ The age rule: a reader on the service's host computes `age_ms = age_ms_at_receip
 - `observed.model` model read back, or null
 - `observed.manufacturer` manufacturer read back, or null
 
-Discovery and prior verification responses are not verification for a later operation. Enrollment with verification independently reads the phone again; its existing ambiguous-write recovery rules remain unchanged. Consumers should treat this result as point-in-time only.
+Discovery and prior verification responses are not verification for a later operation. Enrollment with verification independently reads the phone again; its existing ambiguous-write recovery rules remain unchanged. When no matching serial or serial-encoded mDNS transport is listed, enrollment can resolve already-connected, authorized host:port transports by fresh property reads: it scans at most eight, with a one-second deadline per scan read, refuses ambiguous matches or read faults, and re-reads the selected transport before writing. It never connects or pairs. If a direct serial/mDNS transport is listed, its mismatch or read failure never triggers endpoint fallback. Consumers should treat the preliminary result as point-in-time only.
 
 ### Status
 

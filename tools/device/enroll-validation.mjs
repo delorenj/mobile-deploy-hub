@@ -110,9 +110,17 @@ export function validateDeviceName(name) {
   return errors;
 }
 
+// Endpoint resolution is bounded and never connects: only already-listed, authorized host:port transports are read.
+const MAX_ENDPOINTS = 8;
+const ENDPOINT_READ_MS = 1_000;
+const isEndpoint = id => {
+  const match = /^([A-Za-z0-9._-]+):(\d{1,5})$/.exec(id);
+  return !!match && id.length <= 128 && Number(match[2]) >= 1 && Number(match[2]) <= 65535;
+};
+
 // Verify device identity through ADB
-// `run` is the seam a test replaces; the real one is bounded and read-only (`getprop` on the named serial, nothing installed or cleared).
-export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPath, run = runBounded } = {}) {
+// `run` is the seam a test replaces; every device read is bounded and read-only.
+export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPath, run = runBounded, redactForeign = true } = {}) {
   const errors = [];
   
   try {
@@ -120,14 +128,34 @@ export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPa
     
     // Only verify serial for now (UDID would require different approach)
     if (identity.serial) {
-      // The adb id that is this phone: its serial over USB, `adb-<serial>-<suffix>` over Wireless debugging (ci/lib/adb.mjs). A list
-      // that cannot be read leaves the serial itself, and the getprop below answers for it.
+      // Prefer direct serial and serial-encoded mDNS. Never fall back after their read fails or mismatches.
       let target = identity.serial;
+      let resolvedEndpoint = false;
+      let attached;
       try {
-        const attached = parseDeviceList(await run(adb, ['devices'], { timeout: 10_000, env })).filter(device => device.state === 'device');
-        target = attached.find(device => device.id === identity.serial)?.id ?? attached.find(device => idMatchesSerial(device.id, identity.serial))?.id ?? identity.serial;
-      } catch { /* the getprop below reports an adb that cannot answer */ }
-      // Get device properties via ADB
+        attached = parseDeviceList(await run(adb, ['devices'], { timeout: 10_000, env }));
+      } catch { /* the direct getprop below reports an adb that cannot answer */ }
+      const direct = attached?.find(device => device.state === 'device' && device.id === identity.serial)
+        ?? attached?.find(device => device.state === 'device' && idMatchesSerial(device.id, identity.serial));
+      if (direct) target = direct.id;
+      else if (attached && !attached.some(device => device.id === identity.serial || idMatchesSerial(device.id, identity.serial)) && identity.model) {
+        const endpoints = attached.filter(device => device.state === 'device' && isEndpoint(device.id));
+        if (endpoints.length > MAX_ENDPOINTS) throw new Error('too many connected endpoints to verify');
+        let match = null;
+        for (const endpoint of endpoints) {
+          // Only serials matching the request may reach comparison results. Other devices' properties stay local.
+          let props;
+          try { props = await run(adb, ['-s', endpoint.id, 'shell', 'getprop'], { timeout: ENDPOINT_READ_MS, env }); }
+          catch { throw new Error('connected endpoint could not be read'); }
+          const serial = /\[ro.serialno\]:\s*\[(.+)\]/.exec(props)?.[1]?.trim();
+          if (serial === identity.serial) {
+            if (match) throw new Error('multiple connected endpoints match the requested serial');
+            match = endpoint.id;
+          }
+        }
+        if (match) { target = match; resolvedEndpoint = true; }
+      }
+      // Read again after resolution, so a changed endpoint cannot authorize the Registry write.
       const properties = await run(adb, ['-s', target, 'shell', 'getprop'], { timeout: 10_000, env });
       
       // Parse properties
@@ -138,6 +166,9 @@ export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPa
       const detectedModel = modelMatch ? modelMatch[1].trim() : null;
       const detectedManufacturer = manufacturerMatch ? manufacturerMatch[1].trim() : null;
       const detectedSerial = serialMatch ? serialMatch[1].trim() : null;
+      if (detectedSerial && detectedSerial !== identity.serial && (resolvedEndpoint || redactForeign)) {
+        return { verified: false, details: {}, errors: ['device verification failed: connected device identity changed'] };
+      }
       
       // Verify serial matches
       if (detectedSerial !== identity.serial) {
@@ -169,7 +200,7 @@ export async function verifyDeviceIdentity(identity, { env, adbPath: customAdbPa
     };
     
   } catch (error) {
-    errors.push(`device verification failed: ${error.message}`);
+    errors.push(`device verification failed: ${redactForeign ? 'adb read failed' : error.message}`);
     return {
       verified: false,
       details: {},
@@ -219,7 +250,7 @@ export async function verifyAndroidIdentity(identity, { env = process.env, wire,
       throw error;
     }
   };
-  const result = await verifyDeviceIdentity(identity, { env, run });
+  const result = await verifyDeviceIdentity(identity, { env, run, redactForeign: false });
   let outcome;
   if (result.verified) outcome = 'verified';
   else if (state === 'unauthorized' || state === 'no') outcome = 'unauthorized';
