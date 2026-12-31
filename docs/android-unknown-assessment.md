@@ -30,7 +30,7 @@ node "$HOME/.local/share/mobile-deploy-hub/current/tools/catchup/catchup.mjs" su
 
 It reads the target twice (version, code, APK sha256, signer, install generation) and refuses unless the installed build is newer than the attempt in both version and code and carries the policy's signer. It installs and launches nothing, and leaves the journal, the pointer and any failed receipt as they are. The record, `recovery-dispositions/<recovery id>.json` beside the journals, says `superseded, outcome unknown` with `smoke_verified: false`: it never says the attempt worked or failed. It is bound to the journal's sha256, so a changed journal or a damaged record is fenced again. Repeating the command returns the first record (`created: false`). The next catch-up pass or deploy then goes ahead and keeps the old journal as `recovery/history-<recovery id>.json`.
 
-A target that is not connected, or that still runs the attempt's own build, cannot be settled this way. The dedicated QA phones' own transactions (`origin: qa`) are not covered.
+A target that is not connected, or that still runs the attempt's own build, cannot be settled this way. The dedicated QA phones need no command: the next newer build replaces a launch check there that crashed or never answered, and the old transaction is kept in `recovery/history-<id>.json` as it was (MOBI-137). An install or event still in doubt stops there too.
 
 ## Read-only transport correlation
 

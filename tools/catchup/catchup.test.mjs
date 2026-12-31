@@ -2394,6 +2394,42 @@ test('MOBI-101: dedicated QA fences ambiguous smoke, install and event dispatche
   }
 });
 
+test('MOBI-137: a newer build replaces a QA launch check that never answered or crashed; the same code and a doubtful install or event stay fenced', async () => {
+  const next = apkText({ version: '0.2.4', code: 6 });
+  const newest = latestDoc({ android: androidBlock({ version: '0.2.4', code: 6, text: next, status: 'installed', by: 'deploy' }), id: '37950000000' });
+  for (const [name, broken, edit, installs] of [
+    ['no answer', Error('launch result timed out'), {}, true],
+    ['crashed', Object.assign(new Error('VerifyError'), { crashed: true, exception: 'java.lang.VerifyError: broken', stage: 'verify' }), {}, true],
+    ['install in doubt', Error('launch result timed out'), { installs: { 0: 'started' } }, false],
+    ['event in doubt', Error('launch result timed out'), { event: 'started' }, false],
+  ]) {
+    const host = linuxHost();
+    try {
+      const works = host.ctx.launchSmoke;
+      publish(host.s3, { latest: latestDoc({ android: androidBlock({ status: 'installed', by: 'deploy' }) }), apk: apkText() });
+      host.qa.install(apkText({ version: '0.2.1', code: 3 }));
+      host.ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); throw broken; };
+      await qaPass(host.ctx);
+      const path = join(host.env.HUB_LOCK_DIR, 'recovery', `${sha(JSON.stringify(['s24', slug]))}.json`);
+      const old = { ...JSON.parse(readFileSync(path, 'utf8')), ...edit };
+      writeFileSync(path, JSON.stringify(old));
+      host.ctx.launchSmoke = works;
+      await qaPass(host.ctx);
+      assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), old, `${name}: the same build is not tried again`);
+      publish(host.s3, { latest: newest, apk: next });
+      await qaPass(host.ctx);
+      if (installs) {
+        assert.equal(host.qa.installed(), next, name);
+        assert.equal(host.qa.stateFile().deliveries[`s24/${slug}`].status, 'installed');
+        assert.deepEqual(JSON.parse(readFileSync(join(host.env.HUB_LOCK_DIR, 'recovery', `history-${old.id}.json`), 'utf8')), old, `${name}: the old attempt is kept as it was`);
+      } else {
+        assert.equal(host.qa.installed(), apkText(), name);
+        assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), old, name);
+      }
+    } finally { host.cleanup(); }
+  }
+});
+
 test('QA: a dedicated phone behind the build is brought to it in place, under its own lock, to its allowed users only, with one event', async () => {
   const host = linuxHost();
   try {

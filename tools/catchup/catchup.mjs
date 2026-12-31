@@ -537,8 +537,9 @@ function validTransaction(ctx, journal, slug, target) {
   return true;
 }
 
-// Call only with the app's S3 lock held, which also serializes intent creation.
-export function assertNoUnknownSmoke(ctx, slug, extraTarget = null) {
+// Call only with the app's S3 lock held, which also serializes intent creation. `replacing` is the newer build a dedicated QA phone is about
+// to get: the phone exists to be installed on, so an older attempt there whose launch check never answered does not keep it out (MOBI-137).
+export function assertNoUnknownSmoke(ctx, slug, extraTarget = null, { replacing = null } = {}) {
   const targets = new Set([lockOf('android', appOf(ctx, slug)), extraTarget].filter(Boolean));
   for (const target of targets) {
     const path = recoveryFile(ctx, { target, slug });
@@ -549,7 +550,7 @@ export function assertNoUnknownSmoke(ctx, slug, extraTarget = null) {
     if (journal.schema !== 1 || !states.includes(journal.result)) throw new Error('invalid Android transaction; refusing mutation');
     const qa = journal.result.startsWith('qa-');
     if (qa !== (journal.origin === 'qa') || (qa && (!journal.smokes || typeof journal.smokes !== 'object' || Array.isArray(journal.smokes) || Object.entries(journal.smokes).some(([user, state]) => !/^\d+$/.test(user) || !['started', 'verified', 'crashed'].includes(state))))) throw new Error('invalid Android transaction; refusing mutation');
-    if (['smoke-started', 'scheduled-smoke-started'].includes(journal.result) || (qa && Object.values(journal.smokes).includes('started'))) throw new Error('smoke outcome unknown; changed binding or mutation refused');
+    if (['smoke-started', 'scheduled-smoke-started'].includes(journal.result) || (qa && Object.values(journal.smokes).includes('started') && !(replacing && target === extraTarget && journal.binding?.code < replacing.code))) throw new Error('smoke outcome unknown; changed binding or mutation refused');
     if (!validTransaction(ctx, journal, slug, target)) throw new Error('invalid Android transaction binding or proof; refusing mutation');
   }
 }
@@ -923,7 +924,8 @@ function qaTransaction(ctx, phone, item) {
   let value = readRecovery(path);
   if (value && (value.origin !== 'qa' || value.id !== id)) {
     const old = value.binding;
-    if (value.origin !== 'qa' || !['qa-complete', 'qa-verified', 'qa-active'].includes(value.result) || Object.values(value.installs ?? {}).includes('started') || Object.values(value.smokes ?? {}).includes('started') || value.event === 'started' || !old || old.target !== binding.target || old.serial !== binding.serial || old.port !== binding.port || JSON.stringify(old.users) !== JSON.stringify(binding.users) || old.code >= binding.code) throw new Error('shared Android transaction exists or binding changed');
+    // A launch check that failed or never answered belongs to the old build; an install or event still in doubt keeps the slot.
+    if (value.origin !== 'qa' || !['qa-complete', 'qa-verified', 'qa-active', 'qa-failed'].includes(value.result) || Object.values(value.installs ?? {}).includes('started') || value.event === 'started' || !old || old.target !== binding.target || old.serial !== binding.serial || old.port !== binding.port || JSON.stringify(old.users) !== JSON.stringify(binding.users) || old.code >= binding.code) throw new Error('shared Android transaction exists or binding changed');
     saveRecovery(join(dirname(path), `history-${value.id}.json`), value);
     value = null;
   }
@@ -1209,7 +1211,7 @@ async function qaPhonePass(ctx, phone) {
         const found = [];
         for (const item of work) {
           const result = await ctx.lock(`s3-${item.app.slug}`, async () => {
-            try { assertNoUnknownSmoke(ctx, item.app.slug, phone.lock); }
+            try { assertNoUnknownSmoke(ctx, item.app.slug, phone.lock, { replacing: item.block }); }
             catch (error) {
               errors += 1;
               ctx.log(`HUB_CATCHUP_ERROR ${item.app.slug} android on the ${phone.name}: ${oneLine(error)}`);
