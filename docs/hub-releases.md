@@ -6,6 +6,11 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.115
+
+- v1.2.114 was tagged but not proven: Green In Between's dry run was green, but it had waited behind that app's own real deploy while its `main` moved. The plan builds main's newest tip, so the receipt named a later commit than the one dispatched, and the release refused it (`wrong dispatched commit`). `v1` went back to v1.2.112. Everything of v1.2.113 below ships here.
+- Fixed for every app: the release accepts a dry run that built a newer commit when that commit descends from the dispatched one and is on `main` (`RELEASE_BUILT_NEWER`). Any other commit, or a comparison GitHub cannot answer, is still refused.
+
 ## v1.2.114
 
 - v1.2.113 was tagged but not proven: Holocene's own new Android code failed its release build check during the dry runs, so `v1` went back to v1.2.112. Holocene is fixed on its `main`. Everything of v1.2.113 below ships here, with no other hub change.
