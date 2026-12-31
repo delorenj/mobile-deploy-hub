@@ -336,7 +336,7 @@ export function remoteTag(name, run = git) {
 
 // Workflow success alone is not proof when the release enables required targets. Derive
 // the expected set independently of completion-out, from policy and the dispatched manifest.
-export function validateReleaseCompletion(proof, { policy, repo, manifest, run, allowEmpty = false }) {
+export function validateReleaseCompletion(proof, { policy, repo, manifest, run, builtOnMain = () => false, allowEmpty = false }) {
   const fail = why => { throw new Error(`release completion-out: ${why}`); };
   const app = policy.apps[repo];
   if (!app || manifest?.project?.slug !== app.slug || app.lanes.some(lane => !manifest[lane])) fail('manifest does not match the policy app');
@@ -346,7 +346,8 @@ export function validateReleaseCompletion(proof, { policy, repo, manifest, run, 
   if (!proof || proof.schema !== 1 || proof.verdict !== 'COMPLETE') fail('a schema 1 COMPLETE verdict is required');
   if (proof.repo !== repo || proof.slug !== app.slug) fail('wrong repository or slug');
   if (!run?.databaseId || String(proof.run?.id) !== String(run.databaseId)) fail('wrong run');
-  if (!/^[0-9a-f]{40}$/.test(run.headSha ?? '') || proof.commit !== run.headSha) fail('wrong dispatched commit');
+  if (!/^[0-9a-f]{40}$/.test(run.headSha ?? '') || !/^[0-9a-f]{40}$/.test(proof.commit ?? '')) fail('wrong dispatched commit');
+  if (proof.commit !== run.headSha && !builtOnMain(run.headSha, proof.commit)) fail('wrong dispatched commit');
   if (proof.dry_run !== true || proof.bumped !== false) fail('release proof must be a dry run with no bump');
   if (proof.failure !== null || !Array.isArray(proof.owed) || proof.owed.length !== 0) fail('the run still has failures or owed targets');
   if (!/^\d+\.\d+\.\d+$/.test(proof.version ?? '')) fail('missing planned version');
@@ -365,6 +366,17 @@ export function validateReleaseCompletion(proof, { policy, repo, manifest, run, 
     }
   }
   return proof;
+}
+
+// The plan builds main's newest tip, not the dispatched commit (bumpTransaction fetches it, and the plan refuses if the manifest
+// changed in between). A run that waited in a queue while its app landed work therefore proves a later commit (v1.2.114, Green In
+// Between). Accept that commit only when it descends from the dispatched one and is on main.
+export function builtOnMain(gh, repo, dispatched, built) {
+  const forward = (base, head, allowed) => {
+    const found = JSON.parse(gh(['api', `repos/${repo}/compare/${base}...${head}`, '--jq', '{status: .status, behind: .behind_by, base: .merge_base_commit.sha}']));
+    return allowed.includes(found.status) && found.behind === 0 && found.base === base;
+  };
+  return forward(dispatched, built, ['ahead']) && forward(built, 'main', ['ahead', 'identical']);
 }
 
 // A release reads its own dry runs with its own reader. Every other deploy reads through the installed hub, which `hosts:install` moves
@@ -390,7 +402,8 @@ export async function releaseDryRun({ policy, repo, hubRef }, {
     const manifest = parseManifest(gh(['api', '-H', 'Accept: application/vnd.github.raw', `repos/${repo}/contents/${policy.callers.manifest}?ref=${run.headSha}`]));
     const proof = completionReader(gh, repo, run.databaseId, scratch);
     if (!proof) throw new Error('release completion-out: authenticated evidence unavailable');
-    validateReleaseCompletion(proof, { policy, repo, manifest, run, allowEmpty: !strictCompletion(policy) });
+    validateReleaseCompletion(proof, { policy, repo, manifest, run, builtOnMain: (dispatched, built) => builtOnMain(gh, repo, dispatched, built), allowEmpty: !strictCompletion(policy) });
+    if (proof.commit !== run.headSha) log(`RELEASE_BUILT_NEWER ${repo} run ${run.databaseId}: main moved ${run.headSha.slice(0, 8)} -> ${proof.commit.slice(0, 8)} before the plan`);
     log(`RELEASE_COMPLETION ${repo} run ${run.databaseId}: required targets checked`);
     return result;
   } catch (error) {

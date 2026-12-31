@@ -33,12 +33,13 @@ function proofFor(store = true) {
   });
 }
 
-async function exercise({ proof = proofFor(), manifest = manifestFor(), usePolicy = policy, download = 'ok', deployStatus = 0, resultRun = run } = {}) {
+async function exercise({ proof = proofFor(), manifest = manifestFor(), usePolicy = policy, download = 'ok', deployStatus = 0, resultRun = run, compare = () => { throw new Error('no comparison expected'); } } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hub-release-test-'));
   const calls = [];
   const logs = [];
   const gh = args => {
     calls.push(args);
+    if (args[0] === 'api' && args[1].includes('/compare/')) return JSON.stringify(compare(args[1].split('/compare/')[1]));
     if (args[0] === 'api') {
       assert.equal(args.at(-1), `repos/${repo}/contents/${policy.callers.manifest}?ref=${run.headSha}`);
       return JSON.stringify(manifest);
@@ -205,4 +206,26 @@ test('a reader that refuses a release dry run says why', async () => {
   const { result, logs } = await readThrough({ status: 1, stdout: '', stderr: 'policy.json: apps.x.android has unknown key "play_required_tracks"\nsecond line' });
   assert.equal(result.status, unknownStatus);
   assert.deepEqual(logs, [`RELEASE_READER_REFUSED ${repo} run ${run.databaseId}: policy.json: apps.x.android has unknown key "play_required_tracks"`]);
+});
+
+test('a run that waited while main moved proves the newer main commit it built, and nothing else', async () => {
+  const [sent, built] = [run.headSha, 'b'.repeat(40)];
+  const proof = { ...proofFor(), commit: built };
+  const forward = { [`${sent}...${built}`]: { status: 'ahead', behind: 0, base: sent }, [`${built}...main`]: { status: 'identical', behind: 0, base: built } };
+  const accepted = await exercise({ proof, compare: range => forward[range] });
+  assert.equal(accepted.result.status, 0);
+  assert.match(accepted.logs.join('\n'), /RELEASE_BUILT_NEWER .*aaaaaaaa -> bbbbbbbb/);
+  const moved = await exercise({ proof, compare: range => ({ ...forward, [`${built}...main`]: { status: 'ahead', behind: 0, base: built } })[range] });
+  assert.equal(moved.result.status, 0, 'main may move again after the plan');
+  for (const [range, wrong] of [
+    [`${sent}...${built}`, { status: 'behind', behind: 2, base: built }],
+    [`${sent}...${built}`, { status: 'diverged', behind: 1, base: 'c'.repeat(40) }],
+    [`${built}...main`, { status: 'diverged', behind: 1, base: sent }],
+  ]) {
+    const { result } = await exercise({ proof, compare: asked => ({ ...forward, [range]: wrong })[asked] });
+    assert.notEqual(result.status, 0);
+    assert.match(result.error, /wrong dispatched commit/);
+  }
+  const unreadable = await exercise({ proof, compare: () => { throw new Error('HTTP 502'); } });
+  assert.notEqual(unreadable.result.status, 0, 'an unreadable comparison is not a pass');
 });
