@@ -123,14 +123,17 @@ async function waitPublication({ call, base, code, results, sleep = ms => new Pr
     }
     if (now() >= end) break;
     for (const item of results.filter(r => r.availability !== 'confirmed_published')) {
+      if (now() >= end) break;
+      const signal = () => AbortSignal.timeout(Math.max(1, Math.min(60_000, end - now())));
       try {
-        const edit = (await call('POST', `${base}/edits`, { body: '{}', signal: AbortSignal.timeout(60_000) }))?.id;
+        const edit = (await call('POST', `${base}/edits`, { body: '{}', signal: signal() }))?.id;
         if (typeof edit !== 'string' || !/^[A-Za-z0-9_-]+$/.test(edit)) throw new Error('invalid readback edit');
         try {
-          const observed = await call('GET', `${base}/edits/${edit}/tracks/${item.track}`, { signal: AbortSignal.timeout(60_000) });
-          const lifecycle = await call('GET', `${base}/tracks/${item.track}/releases`, { signal: AbortSignal.timeout(60_000) });
+          const observed = await call('GET', `${base}/edits/${edit}/tracks/${item.track}`, { signal: signal() });
+          if (now() >= end) throw new Error('publication deadline reached');
+          const lifecycle = await call('GET', `${base}/tracks/${item.track}/releases`, { signal: signal() });
           Object.assign(item, publicationEvidence(item.track, code, observed, lifecycle));
-        } finally { try { await call('DELETE', `${base}/edits/${edit}`, { signal: AbortSignal.timeout(60_000) }); } catch {} }
+        } finally { if (now() < end) try { await call('DELETE', `${base}/edits/${edit}`, { signal: signal() }); } catch {} }
       } catch (error) {
         if (error.status && error.status !== 429 && error.status < 500) throw error;
         item.read_error = String(error.message).slice(0, 200);
