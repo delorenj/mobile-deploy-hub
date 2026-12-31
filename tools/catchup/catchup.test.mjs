@@ -17,7 +17,7 @@ import { immediateFatalSmoke } from '../ci/launch-smoke-fixture.mjs';
 import { hubOwnedTarget, signerMigrationGuidance } from '../ci/lib/signer-migration.mjs';
 import { appPage, deviceLine } from '../ci/lib/pages.mjs';
 import { isAnonymous } from '../ci/lib/access.mjs';
-import { bbEmitPath, uuidv5 } from '../ci/lib/announce.mjs';
+import { bbEmit, bbEmitPath, uuidv5 } from '../ci/lib/announce.mjs';
 import { loadDevices } from '../ci/lib/devices.mjs';
 import { acquireLease, releaseLease, withLock } from '../ci/lib/lock.mjs';
 import { readEvents } from '../ci/lib/events.mjs';
@@ -28,6 +28,7 @@ import {
   androidPass, androidPlan, createQaState, qaPass, qaRetry, catchupWait, compareIos, createJournal, hubWriter, iosRepairsPerDay, inCidr, iosPass, iosPlan, latestProblems, linuxContext,
   loadSettings, macContext, parseRecordArgs, passLimitMs, passReserveMs, readMode, reasonText, record, recordArgs, retry, serviceAccountEnv, settingsFrom, sshRecordCommand, withFallback, writeMode,
 } from './catchup.mjs';
+import { dispositionOf, supersedeUnknown } from './superseded-unknown.mjs';
 import { unknownAssessment } from './unknown-assessment.mjs';
 import { catchupEvent, producer, sendCatchupEvent } from './report.mjs';
 import { presignedFacts } from '../ci/lib/sigv4.mjs';
@@ -347,6 +348,95 @@ test('MOBI-102 actual scheduled exit 255 after intent stays unknown and is asses
     assert.equal(a.record.outcome, 'unknown'); assert.equal(a.created, true); assert.equal(b.created, false); assert.equal(a.sha256, b.sha256);
     await androidPass(host.ctx);
     assert.equal(launches, 1); assert.equal(host.s3.writer.writes.length, beforeWrites); assert.equal(host.events.length, 0); assert.deepEqual(readFileSync(path), bytes);
+  } finally { host.cleanup(); }
+});
+
+// MOBI-117: an unknown attempt on 0.2.2 (4) and a pointer that has moved to 0.2.4 (6). The phone runs what `runs` says.
+async function unknownHost(runs) {
+  const host = linuxHost();
+  publish(host.s3, { latest: latestDoc(), apk: apkText() });
+  host.phone.install(apkText());
+  const launchSmoke = host.ctx.launchSmoke;
+  host.ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); throw Error('adb exit 255 after Starting: Intent'); };
+  await androidPass(host.ctx);
+  host.ctx.launchSmoke = launchSmoke;
+  const path = join(host.env.HUB_LOCK_DIR, 'recovery', `${sha(JSON.stringify(['adb', slug]))}.json`);
+  const bytes = readFileSync(path);
+  const journal = JSON.parse(bytes);
+  const modules = Object.fromEntries(['tools/catchup/catchup.mjs', 'tools/catchup/recovery-provenance.mjs', 'tools/catchup/unknown-assessment.mjs', ...['adb', 'android', 'android-target', 'devices', 'exec', 'latest', 'launch-smoke', 'lock', 'pause', 'policy', 'target-refusal'].map(n => `tools/ci/lib/${n}.mjs`)].map(n => [n, 'a'.repeat(64)]));
+  const provenance = { tag: 'v1.2.116', commit, root: '/fixture/releases/v1.2.116', modules };
+  const next = apkText({ version: '0.2.4', code: 6 });
+  publish(host.s3, { latest: latestDoc({ android: androidBlock({ version: '0.2.4', code: 6, text: next }) }), apk: next });
+  if (runs) host.phone.install(apkText(runs));
+  host.phone.clearCalls();
+  const file = join(host.env.HUB_LOCK_DIR, 'recovery-dispositions', `${journal.id}.json`);
+  return { ...host, path, bytes, journal, file, supersede: (request = journal.request) => supersedeUnknown(host.ctx, request, provenance, { latestProblems }) };
+}
+
+test('MOBI-117: a replaced unknown attempt is recorded once as superseded, touches nothing, and only then lets the next build in', async () => {
+  const host = await unknownHost({ version: '0.2.3', code: 5 });
+  try {
+    await androidPass(host.ctx);
+    assert.match(host.phone.installed(), / 0\.2\.3 5 /, 'fenced before the record');
+    host.phone.clearCalls();
+    const pointer = JSON.stringify(latestOf(host.s3));
+    const answers = await Promise.all([host.supersede(), host.supersede()]);
+    assert.deepEqual(answers.map(answer => answer.created).sort(), [false, true], 'two at once make one record');
+    assert.deepEqual(answers[0].record, answers[1].record);
+    const { record: saved } = answers[0];
+    assert.deepEqual([saved.outcome, saved.smoke_verified, saved.journal_sha256, saved.replacement.version, saved.replacement.code], ['superseded, outcome unknown', false, sha(host.bytes), '0.2.3', 5]);
+    assert.deepEqual(readFileSync(host.path), host.bytes, 'the journal is untouched');
+    assert.equal(JSON.stringify(latestOf(host.s3)), pointer, 'the pointer is untouched');
+    assert.doesNotMatch(host.phone.calls(), /install |am start|monkey|force-stop/, 'the phone is only read');
+    const recorded = readFileSync(host.file);
+    host.phone.away();
+    assert.equal((await host.supersede()).created, false, 'a retry after a lost answer needs no phone');
+    host.phone.back();
+    assert.deepEqual(readFileSync(host.file), recorded);
+
+    await androidPass(host.ctx);
+    assert.match(host.phone.installed(), / 0\.2\.4 6 /);
+    assert.equal(latestOf(host.s3).android.device.status, 'installed');
+    assert.equal(JSON.parse(readFileSync(host.path, 'utf8')).result, 'scheduled-verified');
+    const archived = JSON.parse(readFileSync(join(host.env.HUB_LOCK_DIR, 'recovery', `history-${host.journal.id}.json`), 'utf8'));
+    assert.deepEqual(archived, host.journal, 'the old attempt is kept, still unknown');
+    assert.deepEqual(await host.supersede(), { record: saved, created: false }, 'the same request still gets its answer');
+  } finally { host.cleanup(); }
+});
+
+test('MOBI-117: no record without a newer build of ours read on the target, and a damaged or mismatched record settles nothing', async () => {
+  for (const [name, runs, why] of [
+    ['the same build', { version: '0.2.2', code: 4 }, /not newer/],
+    ['an older build', { version: '0.2.1', code: 3 }, /not newer/],
+    ['a higher version with a lower code', { version: '0.2.3', code: 2 }, /not newer/],
+    ['another signer', { version: '0.2.3', code: 5, signerSha: foreignSigner }, /another signer/],
+  ]) {
+    const host = await unknownHost(runs);
+    try {
+      await assert.rejects(host.supersede(), error => why.test(error.message) && error.code === 'HUB_UNKNOWN_REFUSED', name);
+      assert.ok(!existsSync(host.file), name);
+    } finally { host.cleanup(); }
+  }
+  const host = await unknownHost({ version: '0.2.3', code: 5 });
+  try {
+    host.phone.away();
+    await assert.rejects(host.supersede());
+    host.phone.back();
+    const read = host.ctx.adb.sha256;
+    host.ctx.adb.sha256 = () => null;
+    await assert.rejects(host.supersede(), /could not be read completely/);
+    host.ctx.adb.sha256 = read;
+    await assert.rejects(host.supersede({ ...host.journal.request, run_id: '1' }), /journal binding/);
+    assert.ok(!existsSync(host.file));
+    const { record: good } = await host.supersede();
+    assert.ok(dispositionOf(host.ctx, host.path, host.journal));
+    for (const bad of ['{', JSON.stringify({ ...good, journal_sha256: 'b'.repeat(64) }), JSON.stringify({ ...good, replacement: { ...good.replacement, code: 4 } }), JSON.stringify({ ...good, outcome: 'installed' })]) {
+      writeFileSync(host.file, bad);
+      assert.equal(dispositionOf(host.ctx, host.path, host.journal), null);
+      await androidPass(host.ctx);
+      assert.match(host.phone.installed(), / 0\.2\.3 5 /, 'still fenced');
+      await assert.rejects(host.supersede(), { code: 'HUB_UNKNOWN_REFUSED' });
+    }
   } finally { host.cleanup(); }
 });
 
@@ -1017,6 +1107,99 @@ test('record leaves a newer pointer alone, and still reports the install it was 
     const skipped = await record(host.ctx, { ...facts, status: 'skipped', reason: 'ahead' });
     assert.deepEqual([skipped.moved, skipped.sent], [true, false]);
   } finally { host.cleanup(); }
+});
+
+// MOBI-103 (DW-40): with the pointer moved on there is no block to mark, so the outcome of the send is kept on disk.
+const movedFacts = (over = {}) => ({ slug, platform: 'android', version: '0.2.2', build: '4', status: 'installed', by: 'catch-up', sha256: sha(apkText()), commit, run: { id: runId, attempt: 1 }, ...over });
+const movedPointer = host => publish(host.s3, { latest: latestDoc({ android: androidBlock({ version: '0.2.3', code: 5 }), ios: iosBlock({ version: '0.2.3', build: '5' }), id: '37950000000' }) });
+
+test('MOBI-103: a moved record sends each outcome once; an accepted send that then failed is never repeated, on Android or iOS', async () => {
+  for (const platform of ['android', 'ios']) {
+    const accepted = [];
+    let fail = true;
+    const host = linuxHost({ emit: event => { accepted.push(event); if (fail) throw new Error('bb-emit --strict timed out'); } });
+    try {
+      movedPointer(host);
+      const facts = movedFacts({ platform });
+      assert.deepEqual(await record(host.ctx, facts), { moved: true, sent: false });
+      fail = false;
+      assert.deepEqual(await record(host.ctx, facts), { moved: true, sent: false });
+      assert.equal(accepted.length, 1, `${platform}: the unknown send is not repeated`);
+      assert.equal(host.lines(/outcome unknown; manual reconciliation required, not repeated/).length, 1);
+      const other = movedFacts({ platform, run: { id: '37949999999', attempt: 1 } });
+      assert.deepEqual(await record(host.ctx, other), { moved: true, sent: true }, 'another run is another event');
+      assert.deepEqual(await record(host.ctx, other), { moved: true, sent: true });
+      assert.equal(accepted.length, 2, `${platform}: a sent event is not repeated`);
+      assert.deepEqual(await record(host.ctx, { ...other, status: 'crashed', reason: 'java.lang.Error' }), { moved: true, sent: true });
+      assert.equal(accepted.length, 3, 'a later crash is its own event');
+    } finally { host.cleanup(); }
+  }
+});
+
+test('MOBI-103: an event sent while its build was current is not repeated after the pointer moves; another run attempt is its own event', async () => {
+  for (const platform of ['android', 'ios']) {
+    const host = linuxHost();
+    try {
+      const latest = latestDoc({ ios: iosBlock() });
+      publish(host.s3, { latest });
+      const facts = movedFacts({ platform, by: 'manual', sha256: latest[platform].sha256 });
+      assert.equal((await record(host.ctx, facts)).sent, true);
+      movedPointer(host);
+      assert.deepEqual(await record(host.ctx, facts), { moved: true, sent: true });
+      assert.equal(host.events.length, 1, platform);
+      assert.deepEqual(await record(host.ctx, { ...facts, run: { id: runId, attempt: 2 } }), { moved: true, sent: true });
+      assert.deepEqual(host.events.map(event => event.data.run.attempt), [1, 2]);
+    } finally { host.cleanup(); }
+  }
+});
+
+test('MOBI-103: a moved record the bus refused for certain is sent by the next record', async () => {
+  const host = linuxHost();
+  try {
+    movedPointer(host);
+    host.bus.down = true;
+    assert.deepEqual(await record(host.ctx, movedFacts()), { moved: true, sent: false });
+    host.bus.down = false;
+    assert.deepEqual(await record(host.ctx, movedFacts()), { moved: true, sent: true });
+    assert.equal(host.events.length, 1);
+  } finally { host.cleanup(); }
+});
+
+test('MOBI-103: a send that began in the Android transaction is not repeated once the pointer moves, live or superseded', async () => {
+  for (const superseded of [false, true]) {
+    const accepted = [];
+    const host = linuxHost({ emit: event => { accepted.push(event); throw new Error('bb-emit --strict timed out'); } });
+    try {
+      publish(host.s3, { latest: latestDoc(), apk: apkText() });
+      host.phone.install(apkText({ version: '0.2.1', code: 3 }));
+      await androidPass(host.ctx);
+      const dir = join(host.env.HUB_LOCK_DIR, 'recovery');
+      const live = join(dir, `${sha(JSON.stringify(['adb', slug]))}.json`);
+      const journal = JSON.parse(readFileSync(live, 'utf8'));
+      assert.deepEqual([journal.result, journal.event, accepted.length], ['scheduled-verified', 'started', 1]);
+      if (superseded) { writeFileSync(join(dir, `history-${journal.id}.json`), JSON.stringify(journal)); rmSync(live); }
+      movedPointer(host);
+      const { run, commit: built, sha256 } = journal.observed_block;
+      assert.deepEqual(await record(host.ctx, movedFacts({ sha256, commit: built, run })), { moved: true, sent: false });
+      assert.equal(accepted.length, 1, superseded ? 'superseded' : 'live');
+    } finally { host.cleanup(); }
+  }
+});
+
+test('MOBI-103: only a refused connection or a missing bb-emit is known not sent', () => {
+  const home = mkdtempSync(join(tmpdir(), 'hub-notsent-'));
+  try {
+    const bin = join(home, 'bb-emit');
+    const event = { type: 'bloodbank.project.deployment.completed', data: {}, correlation: uuidv5('x'), env: { PATH: process.env.PATH, HUB_BB_EMIT: bin }, home };
+    const failure = runner => { try { bbEmit({ ...event, runner }); } catch (error) { return error.knownNotSent === true; } return 'sent'; };
+    const said = why => () => ({ ok: false, stdout: '', stderr: `bb-emit: publish FAILED (${why}); --strict: NOT published, exiting 1 (caller fails too)` });
+    assert.equal(failure(said('unused')), true, 'no bb-emit');
+    script(bin, 'exit 1');
+    assert.equal(failure(said('[Errno 111] Connection refused')), true);
+    assert.equal(failure(said('timed out')), false);
+    assert.equal(failure(said('[Errno 104] Connection reset by peer')), false);
+    assert.equal(failure(() => ({ ok: false, timedOut: true })), false);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 // Story 2.3 (AD-15): the catch-up stands in the Queue as a hub-job. It waits behind a deploy job's hold and a waiter ahead of it,
@@ -2228,6 +2411,42 @@ test('MOBI-101: dedicated QA fences ambiguous smoke, install and event dispatche
       publish(host.s3, { latest: latestDoc({ android: androidBlock({ status: 'installed', by: 'deploy' }) }), apk: apkText() });
       host.qa.install(apkText()); await qaPass(host.ctx); await qaPass(host.ctx);
       assert.equal(calls, 1); assert.ok(host.qa.stateFile().deliveries[`s24/${slug}`].event);
+    } finally { host.cleanup(); }
+  }
+});
+
+test('MOBI-137: a newer build replaces a QA launch check that never answered or crashed; the same code and a doubtful install or event stay fenced', async () => {
+  const next = apkText({ version: '0.2.4', code: 6 });
+  const newest = latestDoc({ android: androidBlock({ version: '0.2.4', code: 6, text: next, status: 'installed', by: 'deploy' }), id: '37950000000' });
+  for (const [name, broken, edit, installs] of [
+    ['no answer', Error('launch result timed out'), {}, true],
+    ['crashed', Object.assign(new Error('VerifyError'), { crashed: true, exception: 'java.lang.VerifyError: broken', stage: 'verify' }), {}, true],
+    ['install in doubt', Error('launch result timed out'), { installs: { 0: 'started' } }, false],
+    ['event in doubt', Error('launch result timed out'), { event: 'started' }, false],
+  ]) {
+    const host = linuxHost();
+    try {
+      const works = host.ctx.launchSmoke;
+      publish(host.s3, { latest: latestDoc({ android: androidBlock({ status: 'installed', by: 'deploy' }) }), apk: apkText() });
+      host.qa.install(apkText({ version: '0.2.1', code: 3 }));
+      host.ctx.launchSmoke = async ({ beforeDispatch }) => { beforeDispatch(); throw broken; };
+      await qaPass(host.ctx);
+      const path = join(host.env.HUB_LOCK_DIR, 'recovery', `${sha(JSON.stringify(['s24', slug]))}.json`);
+      const old = { ...JSON.parse(readFileSync(path, 'utf8')), ...edit };
+      writeFileSync(path, JSON.stringify(old));
+      host.ctx.launchSmoke = works;
+      await qaPass(host.ctx);
+      assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), old, `${name}: the same build is not tried again`);
+      publish(host.s3, { latest: newest, apk: next });
+      await qaPass(host.ctx);
+      if (installs) {
+        assert.equal(host.qa.installed(), next, name);
+        assert.equal(host.qa.stateFile().deliveries[`s24/${slug}`].status, 'installed');
+        assert.deepEqual(JSON.parse(readFileSync(join(host.env.HUB_LOCK_DIR, 'recovery', `history-${old.id}.json`), 'utf8')), old, `${name}: the old attempt is kept as it was`);
+      } else {
+        assert.equal(host.qa.installed(), apkText(), name);
+        assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), old, name);
+      }
     } finally { host.cleanup(); }
   }
 });

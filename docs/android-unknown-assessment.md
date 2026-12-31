@@ -20,6 +20,18 @@ The file contains exactly `slug`, `repo`, `version`, `code`, `key`, `sha256`, `b
 
 `HUB_ANDROID_UNKNOWN_ASSESSMENT` with `outcome:unknown` and exit 0 is an assessment, **not success or recovery**. Inspect is advisory and does not acquire a target. Assess uses the existing target FIFO and S3 lock, creates a separate record, and never touches the device. Schema 2 preserves the complete first-observed document and its canonical digest alongside the Android block; repeats validate all three with the full pointer and policy validator and return the original record without rewriting it. The digest detects inconsistency, not coordinated tampering by someone able to rewrite the protected record. Legacy schema 1 has no saved full document: it is returned unchanged only when the fresh current document still hashes to its original digest and contains the same Android block. If it has advanced or otherwise changed, assessment refuses; never reconstruct an earlier document, overwrite the old record, or roll back a pointer. `HUB_ANDROID_UNKNOWN_REFUSED` exit 2 means invalid, unverifiable or conflicting evidence; `HUB_ANDROID_UNKNOWN_ERROR` exit 1 means an operational failure. Stop on either; never repair by editing original state.
 
+## When a newer build has replaced the attempt
+
+An unknown attempt keeps every later install of that app on that target out. Once a newer build of ours runs there, its outcome no longer matters, and one command records that (MOBI-117), with the same private request file:
+
+```sh
+node "$HOME/.local/share/mobile-deploy-hub/current/tools/catchup/catchup.mjs" supersede-android-unknown "$d/request.json"
+```
+
+It reads the target twice (version, code, APK sha256, signer, install generation) and refuses unless the installed build is newer than the attempt in both version and code and carries the policy's signer. It installs and launches nothing, and leaves the journal, the pointer and any failed receipt as they are. The record, `recovery-dispositions/<recovery id>.json` beside the journals, says `superseded, outcome unknown` with `smoke_verified: false`: it never says the attempt worked or failed. It is bound to the journal's sha256, so a changed journal or a damaged record is fenced again. Repeating the command returns the first record (`created: false`). The next catch-up pass or deploy then goes ahead and keeps the old journal as `recovery/history-<recovery id>.json`.
+
+A target that is not connected, or that still runs the attempt's own build, cannot be settled this way. The dedicated QA phones need no command: the next newer build replaces a launch check there that crashed or never answered, and the old transaction is kept in `recovery/history-<id>.json` as it was (MOBI-137). An install or event still in doubt stops there too.
+
 ## Read-only transport correlation
 
 The [MOBI-101 recovery checkpoint](https://s3.delo.sh/projects/mobile-deploy-hub/2026-12-13/mobi101-recovery-checkpoint/README.md) contains the command log, journal snapshot, pointer observation and device-log excerpt. Preserve and hash the original files and any already-existing host ADB and device logs; record their source, collection time, completeness, truncation and clock domain. Verify the request, journal byte hash, recovery ID and original run/attempt/commit against the checkpoint. The pointer snapshot and pre-dispatch installed generation are historical observations, not proof of a completed smoke.

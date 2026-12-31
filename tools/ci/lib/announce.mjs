@@ -240,18 +240,25 @@ export function emittedIds(detail) {
   return null;
 }
 
+// `knownNotSent` marks a failure that certainly put nothing on the bus: there was no bb-emit to run, or the bus refused the connection.
+// A sender that keeps a durable record of the send (the catch-up) may then send again. A timeout or a dropped connection stays unknown.
+const notSent = error => Object.assign(error, { knownNotSent: true });
+
 // --check holds the envelope to its JSON Schema and publishes nothing; --strict publishes and fails on a dead bus.
 // producer: mobile-deploy-hub for a deploy, mobile-deploy-hub-catchup for a catch-up install (G3).
 export function bbEmit({ type, data, correlation, check, env = process.env, home = homedir(), runner = attempt, producer, kind, causation, printIds, id, ack }) {
   const bin = bbEmitPath(env, home);
-  if (!existsSync(bin)) throw new Error(`bb-emit is not installed at ${bin}`);
+  if (!existsSync(bin)) throw notSent(new Error(`bb-emit is not installed at ${bin}`));
   const [program, prefix] = command(bin);
   const clean = {};
   for (const [name, value] of Object.entries(env)) if (!isCredentialVariable(name)) clean[name] = value;
   const result = runner(program, [...prefix, ...emitArgs({ type, correlation, check, producer, kind, causation, printIds, id, ack })], { env: clean, input: JSON.stringify(data), timeout: 30_000 });
   const detail = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim();
   if (result.timedOut) throw new Error(`bb-emit ${check ? '--check' : '--strict'} timed out`);
-  if (!result.ok) throw new Error(`bb-emit ${check ? '--check' : '--strict'} refused the ${type} event:\n${detail.split('\n').slice(-6).join('\n')}`);
+  if (!result.ok) {
+    const error = new Error(`bb-emit ${check ? '--check' : '--strict'} refused the ${type} event:\n${detail.split('\n').slice(-6).join('\n')}`);
+    throw /^bb-emit: publish FAILED \(\[Errno 111\] /m.test(detail) ? notSent(error) : error;
+  }
   return detail;
 }
 
