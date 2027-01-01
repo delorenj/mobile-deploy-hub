@@ -1,10 +1,10 @@
 // MOBI-95: the hub keeps the current build and nothing older (lib/retention.mjs, policy delivery.s3, the Mac outbox).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dropRunFolder, githubRunState, handoffExpiryMs, maxRunFolderAgeMs, pruneHandoffFolders, pruneRunFolders, rerunWindowMs, retireHandoffFolder, sweepBudgetMs, sweepLookups, touchRunFolder } from './lib/retention.mjs';
+import { dropRunFolder, githubRunState, handoffExpiryMs, maxRunFolderAgeMs, pruneHandoffFolders, pruneRunFolders, removeWithin, rerunWindowMs, retireHandoffFolder, sweepBudgetMs, sweepLookups, touchRunFolder } from './lib/retention.mjs';
 import { pruneStaging } from './commands/common.mjs';
 import { keepInOutbox } from './commands/ios.mjs';
 
@@ -259,6 +259,46 @@ test('v2 sweep never holds the device lock past its limits, and later lanes reac
     assert.equal(removed.length, 1);
     assert.equal(paths.filter(path => existsSync(join(root, path, 'export/build.tgz'))).length, 24);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('v2 sweep checks its time while it looks and while it removes, and a later lane finishes', () => {
+  const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const path = `.v2/other-app/7/1/${id}`;
+  const root = tree([path]);
+  const outside = tree(['untouched/1']);
+  const old = Date.now() - handoffExpiryMs - 1000;
+  const logs = [];
+  const done = { status: 'completed', conclusion: 'success', createdMs: old, endedMs: old };
+  // A clock that moves on by 1 ms every time it is read: the budget is how many checks the sweep may make.
+  const ticking = () => { let t = 0; return () => t++; };
+  let asked = 0;
+  const sweep = extra => pruneHandoffFolders({ root, apps: ['other/app'], env, log: line => logs.push(line), stateOf: () => { asked++; return done; }, ...extra });
+  try {
+    for (let i = 0; i < 300; i++) writeFileSync(join(root, path, `export/file-${i}`), 'x');
+    symlinkSync(join(outside, 'untouched/1'), join(root, path, 'link'));
+    for (let run = 1000; run < 1500; run++) mkdirSync(join(root, `.v2/other-app/${run}/1`), { recursive: true });
+    aged(root, [path]);
+
+    // 500 empty run folders and time for 100 checks: it stops looking, asks nobody and removes nothing.
+    assert.deepEqual(sweep({ clock: ticking(), budgetMs: 100 }), []);
+    assert.equal(asked, 0);
+    assert.ok(logs.some(line => line.includes('still looking')));
+    assert.equal(readdirSync(join(root, path, 'export')).length, 301);
+    for (let run = 1000; run < 1500; run++) rmSync(join(root, `.v2/other-app/${run}`), { recursive: true });
+
+    // Time for 100 checks and 301 files: the real remover stops part way, and the folder keeps its age.
+    assert.deepEqual(sweep({ clock: ticking(), budgetMs: 100 }), []);
+    const rest = readdirSync(join(root, path, 'export')).length;
+    assert.ok(rest > 200 && rest < 301, `${rest} files are left`);
+    assert.ok(logs.some(line => line.includes('out of time')));
+    assert.ok(statSync(join(root, path)).mtimeMs <= old + 1000);
+
+    // The next lane with enough time takes the rest, and a link is removed without touching what it points at.
+    assert.deepEqual(sweep({}), [`other-app/7/1/${id}`]);
+    assert.equal(existsSync(join(root, path)), false);
+    assert.ok(existsSync(join(outside, 'untouched/1/export/build.tgz')));
+    assert.equal(removeWithin(join(outside, 'untouched/1'), () => 0), false);
+  } finally { rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
 });
 
 test('collector host login drops job tokens without modifying caller env', () => {
