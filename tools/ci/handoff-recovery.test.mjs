@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { saveRecovery, readRecovery } from './lib/handoff-recovery.mjs';
+import { saveRecovery, readRecovery, snapshotRecovery } from './lib/handoff-recovery.mjs';
 
 const env = { GITHUB_REPOSITORY: 'owner/app', GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', GITHUB_SHA: 'a'.repeat(40), HUB_REF: 'v1.2.98' };
 const config = { buildSha: 'b'.repeat(40), version: '1.2.3', dryRun: false, testflight: true };
@@ -45,6 +45,23 @@ test('a forged manifest cannot override an independent receipt', async () => {
     writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
     await assert.rejects(readRecovery(args), /digest mismatch/);
     await assert.rejects(saveRecovery({ ...args, files: ['../escape'] }), /name/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('prototype snapshot selects carried producer bytes and rejects tampering', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hub-recovery-snapshot-'));
+  try {
+    const out = join(root, 'out'); mkdirSync(out);
+    writeFileSync(join(out, 'device.tgz'), 'exact-export');
+    const receipt = receiptFor({ 'device.tgz': 'exact-export' });
+    const args = { root: join(root, 'recovery'), env, config, out, files: ['device.tgz'], receipt };
+    await saveRecovery(args);
+    const result = await snapshotRecovery({ ...args, env: { ...env, GITHUB_RUN_ATTEMPT: '2' }, scratch: root });
+    assert.equal(result.attempt, 1);
+    assert.equal(readFileSync(join(result.dir, 'device.tgz'), 'utf8'), 'exact-export');
+    writeFileSync(join(args.root, 'owner-app/123/1/device.tgz'), 'tampered');
+    assert.equal(readFileSync(join(result.dir, 'device.tgz'), 'utf8'), 'exact-export');
+    await assert.rejects(snapshotRecovery({ ...args, scratch: root }), /digest mismatch/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
