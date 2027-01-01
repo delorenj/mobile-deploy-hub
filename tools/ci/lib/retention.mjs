@@ -1,7 +1,7 @@
 // Handoff retention uses GitHub's run identity and terminal state; age alone never proves safety.
 // Linux staging retains its separate rule.
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, opendirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -63,43 +63,87 @@ export function dropHandoffGeneration(root, env, attempt, id, log = () => {}) {
 }
 
 // The sweep runs while its caller holds the shared mac-ios lock, so all of it is bounded: this many GitHub reads and this much
-// time, checked before every folder it looks at and every file it removes. What it does not reach is left for a later lane.
+// time. Folders are read a few entries at a time, and the clock is checked before each such read, before every folder it looks
+// into, every GitHub read, every file it removes and every folder it removes. One file operation that has started cannot be stopped.
 export const sweepLookups = 10;
 export const sweepBudgetMs = 60_000;
+const entriesAtOnce = 32;
 const generationName = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-// The published generations in one run folder, as `<attempt>/<id>` with the time each was last written.
-function generationsOf(runPath, remaining) {
+class OutOfTime extends Error {}
+const inTime = remaining => { if (remaining() <= 0) throw new OutOfTime('the sweep is out of time'); };
+
+function someEntries(dir) {
+  const entries = [];
+  while (entries.length < entriesAtOnce) {
+    const entry = dir.readSync();
+    if (!entry) break;
+    entries.push(entry);
+  }
+  return entries;
+}
+
+function* entriesOf(path, remaining) {
+  inTime(remaining);
+  const dir = opendirSync(path, { bufferSize: entriesAtOnce });
+  try {
+    for (let entries = someEntries(dir); entries.length; inTime(remaining), entries = someEntries(dir)) yield* entries;
+  } finally { dir.closeSync(); }
+}
+
+// The published generations in one run folder, as `<attempt>/<id>` with the time each was last written, or none as soon as one of
+// them is too new: then the run has not expired.
+function expiredGenerations(runPath, writtenBefore, remaining) {
   const found = [];
-  for (const attempt of readdirSync(runPath, { withFileTypes: true })) {
+  for (const attempt of entriesOf(runPath, remaining)) {
+    inTime(remaining);
     if (!attempt.isDirectory() || !/^[1-9]\d*$/.test(attempt.name)) continue;
     const attemptPath = join(runPath, attempt.name);
     if (!realDirectory(attemptPath)) continue;
-    for (const generation of readdirSync(attemptPath, { withFileTypes: true })) {
-      if (remaining() <= 0) return [];
+    for (const generation of entriesOf(attemptPath, remaining)) {
+      inTime(remaining);
       if (!generation.isDirectory() || !generationName.test(generation.name)) continue;
-      found.push({ name: `${attempt.name}/${generation.name}`, writtenMs: lstatSync(join(attemptPath, generation.name)).mtimeMs });
+      const writtenMs = lstatSync(join(attemptPath, generation.name)).mtimeMs;
+      if (writtenMs > writtenBefore) return [];
+      found.push({ name: `${attempt.name}/${generation.name}`, writtenMs });
     }
   }
   return found;
 }
 
-// Removes a folder file by file, never through a symlink, and stops when the time is up: false means some of it is still there.
+// Removes a folder piece by piece, never through a symlink, and stops when the time is up: false means some of it is still there.
+// It opens the folder again for every few entries, because a listing that is still open may skip some once others are removed.
 export function removeWithin(path, remaining) {
-  for (const entry of readdirSync(path, { withFileTypes: true })) {
+  for (;;) {
     if (remaining() <= 0) return false;
-    const child = join(path, entry.name);
-    if (!entry.isDirectory()) unlinkSync(child);
-    else if (!removeWithin(child, remaining)) return false;
+    const dir = opendirSync(path, { bufferSize: entriesAtOnce });
+    let entries;
+    try { entries = someEntries(dir); } finally { dir.closeSync(); }
+    if (!entries.length) break;
+    for (const entry of entries) {
+      if (remaining() <= 0) return false;
+      const child = join(path, entry.name);
+      if (!entry.isDirectory()) unlinkSync(child);
+      else if (!removeWithin(child, remaining)) return false;
+    }
   }
+  if (remaining() <= 0) return false;
   rmdirSync(path);
   return true;
+}
+
+// Taking files out makes a folder look new. Whatever stopped the removal, its age goes back, so a later lane finishes the job.
+function restoreAge(path, writtenMs, label, log) {
+  try { if (realDirectory(path)) utimesSync(path, new Date(writtenMs), new Date(writtenMs)); }
+  catch (error) { log(`::warning::handoff retention could not put back the age of ${label}, so it waits until it is old again: ${error.message}`); }
 }
 
 // Caller holds mac-ios. Only immutable, uniquely published generations are
 // eligible. Unfenced legacy paths and in-progress incoming copies are untouched.
 // GitHub is asked only about a run that could be removed: one that still holds a generation, all of them older than the expiry. A
 // run was alive when its generation was written, so a newer one proves the run has not expired; the age alone never removes anything.
+// Each lane lists the run folders, starts at a different one and deals with each fully before the next. So a lane that runs out
+// of time keeps what it has done, and no folder (slow to read, or of a run GitHub will not show us) hides the others for good.
 export function pruneHandoffFolders({ root, apps = [], env = process.env, now = Date.now(), stateOf = (full, run, timeoutMs) => githubRunState(full, run, env, spawnSync, { handoff: true, hostLogin: true, timeoutMs }), remove = removeWithin, log = () => {}, lookups = sweepLookups, budgetMs = sweepBudgetMs, clock = () => performance.now() }) {
   const removed = [];
   const started = clock();
@@ -115,54 +159,56 @@ export function pruneHandoffFolders({ root, apps = [], env = process.env, now = 
     identities.set(key, identities.has(key) ? null : full);
   }
   const self = runFolderOf(env);
-  const candidates = [];
-  for (const [repo, full] of identities) {
-    if (remaining() <= 0) break;
-    try {
-      if (!full || !realDirectory(join(base, repo))) continue;
-      for (const entry of readdirSync(join(base, repo), { withFileTypes: true })) {
-        if (remaining() <= 0) break;
-        const run = entry.name;
-        if (!entry.isDirectory() || !/^\d+$/.test(run) || (full === self?.full && run === self.run)) continue;
-        try {
-          const runPath = join(base, repo, run);
-          if (!realDirectory(runPath)) continue;
-          const generations = generationsOf(runPath, remaining);
-          if (generations.length && generations.every(({ writtenMs }) => writtenMs <= now - handoffExpiryMs)) candidates.push({ repo, full, run, generations });
-        } catch (error) { log(`::warning::handoff retention skipped ${repo}/${run}: ${error.message}`); }
-      }
-    } catch (error) { log(`::warning::handoff retention skipped ${repo}: ${error.message}`); }
-  }
-  if (remaining() <= 0) { log('HUB_RETENTION sweep stopped at its time limit while it was still looking; a later lane goes on'); return removed; }
-  // Each lane starts at a different place, so runs GitHub will not show us cannot use up every sweep and hide the rest.
-  const first = candidates.length && self ? Number(BigInt(self.run) % BigInt(candidates.length)) : 0;
-  const queue = [...candidates.slice(first), ...candidates.slice(0, first)];
-  for (const [index, { repo, full, run, generations }] of queue.entries()) {
-    if (index >= lookups || remaining() <= 0) {
-      log(`HUB_RETENTION sweep stopped at its limit; ${queue.length - index} old run folders wait for a later lane`);
-      break;
-    }
-    let state;
-    try { state = stateOf(full, run, Math.max(1, Math.min(30_000, Math.ceil(remaining())))); } catch (error) { log(`::warning::handoff state unknown ${full}/${run}: ${error.message}`); continue; }
-    if (!state) { log(`::warning::handoff state unknown ${full}/${run}; check host gh Actions read access`); continue; }
-    if (state.status !== 'completed' || typeof state.conclusion !== 'string' || !Number.isFinite(state.createdMs) || !Number.isFinite(state.endedMs) || state.createdMs > now - handoffExpiryMs || state.endedMs > now - handoffExpiryMs) continue;
-    for (const { name, writtenMs } of generations) {
-      if (remaining() <= 0) break;
+  const expired = now - handoffExpiryMs;
+  const skip = (what, error) => {
+    if (error instanceof OutOfTime) throw error;
+    log(`::warning::handoff retention skipped ${what}: ${error.message}`);
+  };
+  let asked = 0;
+  try {
+    const runs = [];
+    for (const [repo, full] of identities) {
       try {
-        const path = join(base, repo, run, name);
-        if (!realDirectory(path)) continue;
-        if (remove(path, remaining) === false) {
-          // Taking files out made the folder look new. Put its age back, so the next lane finishes the job.
-          utimesSync(path, new Date(writtenMs), new Date(writtenMs));
-          log(`HUB_RETENTION out of time in ${repo}/${run}/${name}; a later lane removes the rest`);
-          break;
+        if (!full || !realDirectory(join(base, repo))) continue;
+        for (const entry of entriesOf(join(base, repo), remaining)) {
+          if (entry.isDirectory() && /^\d+$/.test(entry.name) && !(full === self?.full && entry.name === self.run)) runs.push({ repo, full, run: entry.name });
         }
-        removed.push(`${repo}/${run}/${name}`);
-        log(`HUB_RETENTION removed ${removed.at(-1)} (terminal and expired)`);
-      } catch (error) {
-        log(`::warning::handoff retention could not remove ${repo}/${run}/${name}: ${error.message}`);
+      } catch (error) { skip(repo, error); }
+    }
+    const first = runs.length && self ? Number(BigInt(self.run) % BigInt(runs.length)) : 0;
+    for (let index = 0; index < runs.length; index++) {
+      const { repo, full, run } = runs[(first + index) % runs.length];
+      inTime(remaining);
+      const runPath = join(base, repo, run);
+      let generations = [];
+      try { if (realDirectory(runPath)) generations = expiredGenerations(runPath, expired, remaining); } catch (error) { skip(`${repo}/${run}`, error); }
+      if (!generations.length) continue;
+      if (asked >= lookups) { log(`HUB_RETENTION sweep stopped after ${asked} GitHub reads; a later lane goes on`); break; }
+      inTime(remaining);
+      asked++;
+      let state;
+      try { state = stateOf(full, run, Math.max(1, Math.min(30_000, Math.ceil(remaining())))); } catch (error) { log(`::warning::handoff state unknown ${full}/${run}: ${error.message}`); continue; }
+      if (!state) { log(`::warning::handoff state unknown ${full}/${run}; check host gh Actions read access`); continue; }
+      if (state.status !== 'completed' || typeof state.conclusion !== 'string' || !Number.isFinite(state.createdMs) || !Number.isFinite(state.endedMs) || state.createdMs > expired || state.endedMs > expired) continue;
+      for (const { name, writtenMs } of generations) {
+        inTime(remaining);
+        const path = join(runPath, name);
+        const label = `${repo}/${run}/${name}`;
+        try {
+          if (!realDirectory(path)) continue;
+          if (remove(path, remaining) !== false) {
+            removed.push(label);
+            log(`HUB_RETENTION removed ${label} (terminal and expired)`);
+            continue;
+          }
+          log(`HUB_RETENTION out of time in ${label}; a later lane removes the rest`);
+        } catch (error) { log(`::warning::handoff retention could not remove ${label}: ${error.message}`); }
+        restoreAge(path, writtenMs, label, log);
       }
     }
+  } catch (error) {
+    if (!(error instanceof OutOfTime)) throw error;
+    log(`HUB_RETENTION sweep stopped at its time limit of ${Math.round(budgetMs / 1000)} s; a later lane goes on`);
   }
   return removed;
 }
