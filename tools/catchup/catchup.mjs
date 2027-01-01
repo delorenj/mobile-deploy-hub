@@ -558,7 +558,9 @@ function saveRecovery(path, data) { writeDurable(path, `${JSON.stringify(data, n
 function supersedeRecovery(ctx, path, journal, r) {
   if (!journal || (journal.id === recoveryId(r) && recoveryFields.every(key => journal.request?.[key] === r[key]))) return journal;
   const old = journal.request;
-  if (!(['verified', 'scheduled-verified', 'scheduled-failed'].includes(journal.result) || dispositionOf(ctx, path, journal)) || journal.event === 'started' || !old || old.target !== r.target || old.slug !== r.slug || old.serial !== r.serial || old.port !== r.port || old.user !== r.user || !Number.isSafeInteger(old.code) || r.code <= old.code) throw new Error('invalid existing receipt or changed binding');
+  // An observed install was read back exactly and its launch check never started, so nothing about it is unknown: the next build replaces it
+  // (MOBI-140). A started install or launch check whose answer never came stays fenced.
+  if (!(['verified', 'scheduled-verified', 'scheduled-failed', 'scheduled-install-observed'].includes(journal.result) || dispositionOf(ctx, path, journal)) || journal.event === 'started' || !old || old.target !== r.target || old.slug !== r.slug || old.serial !== r.serial || old.port !== r.port || old.user !== r.user || !Number.isSafeInteger(old.code) || r.code <= old.code) throw new Error('invalid existing receipt or changed binding');
   saveRecovery(join(dirname(path), `history-${journal.id}.json`), journal);
   return null;
 }

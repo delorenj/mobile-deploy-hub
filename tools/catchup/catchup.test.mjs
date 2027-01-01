@@ -404,6 +404,40 @@ test('MOBI-117: a replaced unknown attempt is recorded once as superseded, touch
   } finally { host.cleanup(); }
 });
 
+test('MOBI-140: an install that was read back but never launch-checked does not keep the next build out; a doubtful install or event still does', async () => {
+  const next = apkText({ version: '0.2.4', code: 6 });
+  for (const [name, edit, installs] of [
+    ['read back', {}, true],
+    ['install in doubt', { result: 'scheduled-install-started' }, false],
+    ['event in doubt', { event: 'started' }, false],
+  ]) {
+    const host = linuxHost();
+    try {
+      publish(host.s3, { latest: latestDoc(), apk: apkText() });
+      host.phone.install(apkText({ version: '0.2.1', code: 3 }));
+      const works = host.ctx.launchSmoke;
+      host.ctx.launchSmoke = async () => { throw Error('the phone is locked'); };
+      await androidPass(host.ctx);
+      const path = join(host.env.HUB_LOCK_DIR, 'recovery', `${sha(JSON.stringify(['adb', slug]))}.json`);
+      const first = JSON.parse(readFileSync(path, 'utf8'));
+      assert.equal(first.result, 'scheduled-install-observed');
+      const old = { ...first, ...edit };
+      writeFileSync(path, JSON.stringify(old));
+      host.ctx.launchSmoke = works;
+      publish(host.s3, { latest: latestDoc({ android: androidBlock({ version: '0.2.4', code: 6, text: next }) }), apk: next });
+      await androidPass(host.ctx);
+      if (installs) {
+        assert.match(host.phone.installed(), / 0\.2\.4 6 /, name);
+        assert.equal(latestOf(host.s3).android.device.status, 'installed');
+        assert.deepEqual(JSON.parse(readFileSync(join(host.env.HUB_LOCK_DIR, 'recovery', `history-${old.id}.json`), 'utf8')), old, 'the old attempt is kept as it was');
+      } else {
+        assert.match(host.phone.installed(), / 0\.2\.2 4 /, name);
+        assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), old, name);
+      }
+    } finally { host.cleanup(); }
+  }
+});
+
 test('MOBI-117: a target rolled back to an older build is recorded as that, and the next build then goes in', async () => {
   const host = await unknownHost({ version: '0.2.1', code: 3 });
   try {
