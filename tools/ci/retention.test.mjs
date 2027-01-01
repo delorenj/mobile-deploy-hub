@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dropRunFolder, githubRunState, handoffExpiryMs, maxRunFolderAgeMs, pruneHandoffFolders, pruneRunFolders, rerunWindowMs, retireHandoffFolder, touchRunFolder } from './lib/retention.mjs';
+import { dropRunFolder, githubRunState, handoffExpiryMs, maxRunFolderAgeMs, pruneHandoffFolders, pruneRunFolders, rerunWindowMs, retireHandoffFolder, sweepBudgetMs, sweepLookups, touchRunFolder } from './lib/retention.mjs';
 import { pruneStaging } from './commands/common.mjs';
 import { keepInOutbox } from './commands/ios.mjs';
 
@@ -177,11 +177,15 @@ test('legacy sweep leaves unfenced paths and rejects root symlink', () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+// A v2 generation is written while its run is alive, so an expired run's folder is at least as old as the run's end.
+const aged = (root, paths, at = Date.now() - handoffExpiryMs - 1000) => { for (const path of paths) utimesSync(join(root, path), new Date(at), new Date(at)); };
+
 test('v2 sweep warns on a deletion failure and continues with other expired generations', () => {
   const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const root = tree([`.v2/other-app/7/1/${id}`, `.v2/other-app/8/1/${id}`]);
   const logs = [];
   const old = Date.now() - handoffExpiryMs - 1000;
+  aged(root, [`.v2/other-app/7/1/${id}`, `.v2/other-app/8/1/${id}`]);
   try {
     const removed = pruneHandoffFolders({ root, apps: ['other/app'], env, stateOf: () => ({ status: 'completed', conclusion: 'failure', createdMs: old, endedMs: old }), log: line => logs.push(line), remove: path => { if (path.includes('/7/')) throw new Error('fixture denial'); rmSync(path, { recursive: true }); } });
     assert.deepEqual(removed, [`other-app/8/1/${id}`]);
@@ -197,6 +201,7 @@ test('v2 sweep isolates malformed app and run paths from valid siblings', () => 
   const outside = tree(['untouched/1']);
   const logs = [];
   const old = Date.now() - handoffExpiryMs - 1000;
+  aged(root, [`.v2/good-app/7/1/${id}`, `.v2/good-app/8/1/${id}`]);
   try {
     symlinkSync(outside, join(root, '.v2/bad-app'));
     symlinkSync(outside, join(root, '.v2/good-app/7/2'));
@@ -205,6 +210,55 @@ test('v2 sweep isolates malformed app and run paths from valid siblings', () => 
     assert.ok(existsSync(join(outside, 'untouched/1/export/build.tgz')));
     assert.ok(logs.some(line => line.includes('bad-app')));
   } finally { rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
+});
+
+test('v2 sweep asks GitHub only about runs that still hold a folder old enough to go', () => {
+  const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const other = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const root = tree([`.v2/other-app/7/1/${id}`, `.v2/other-app/8/1/${id}`, `.v2/other-app/9/1/${id}`, `.v2/other-app/9/2/${other}`]);
+  const old = Date.now() - handoffExpiryMs - 1000;
+  try {
+    aged(root, [`.v2/other-app/7/1/${id}`, `.v2/other-app/9/1/${id}`]); // 8 is recent; 9 was written again by a recent attempt
+    for (const run of ['10', '11']) mkdirSync(join(root, `.v2/other-app/${run}/1`), { recursive: true }); // what a successful lane leaves
+    mkdirSync(join(root, '.v2/other-app/12'));
+    const asked = [];
+    const removed = pruneHandoffFolders({ root, apps: ['other/app'], env, stateOf: (_, run) => { asked.push(run); return { status: 'completed', conclusion: 'success', createdMs: old, endedMs: old }; } });
+    assert.deepEqual(asked, ['7']);
+    assert.deepEqual(removed, [`other-app/7/1/${id}`]);
+    for (const path of [`8/1/${id}`, `9/1/${id}`, `9/2/${other}`]) assert.ok(existsSync(join(root, '.v2/other-app', path)), path);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('v2 sweep never holds the device lock past its limits, and later lanes reach the rest', () => {
+  const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const runs = Array.from({ length: 25 }, (_, i) => String(100 + i));
+  const paths = runs.map(run => `.v2/other-app/${run}/1/${id}`);
+  const root = tree(paths);
+  aged(root, paths);
+  try {
+    const logs = [], seen = new Set();
+    let asked = 0;
+    const sweep = (run, extra = {}) => pruneHandoffFolders({ root, apps: ['other/app'], env: { ...env, GITHUB_RUN_ID: String(run) }, log: line => logs.push(line), stateOf: (_, r) => { asked++; seen.add(r); return null; }, ...extra });
+    assert.deepEqual(sweep(50), []);
+    assert.equal(asked, sweepLookups);
+    assert.ok(logs.some(line => line.includes(`${25 - sweepLookups} old run folders wait`)));
+    for (let run = 51; run < 75; run++) sweep(run);
+    assert.equal(seen.size, 25, 'runs GitHub will not show us never hide the others for good');
+
+    // Every read is slow: the time limit ends the sweep, and no read may outlast what is left of it.
+    let time = 0;
+    const timeouts = [];
+    sweep(50, { lookups: 100, clock: () => time, stateOf: (_, r, timeoutMs) => { timeouts.push(timeoutMs); time += timeoutMs; return null; } });
+    assert.deepEqual(timeouts, [30_000, 30_000]);
+    assert.equal(time, sweepBudgetMs);
+
+    // A slow removal ends it too: what is left stays whole.
+    time = 0;
+    const old = Date.now() - handoffExpiryMs - 1000;
+    const removed = sweep(50, { clock: () => time, stateOf: () => ({ status: 'completed', conclusion: 'success', createdMs: old, endedMs: old }), remove: path => { time += sweepBudgetMs; rmSync(path, { recursive: true }); } });
+    assert.equal(removed.length, 1);
+    assert.equal(paths.filter(path => existsSync(join(root, path, 'export/build.tgz'))).length, 24);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('collector host login drops job tokens without modifying caller env', () => {

@@ -62,10 +62,37 @@ export function dropHandoffGeneration(root, env, attempt, id, log = () => {}) {
   return true;
 }
 
+// The sweep runs while its caller holds the shared mac-ios lock, so all of it is bounded: this many GitHub reads and this much
+// time. What it does not reach stays on disk for a later lane.
+export const sweepLookups = 10;
+export const sweepBudgetMs = 60_000;
+const generationName = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+// The published generations in one run folder, as `<attempt>/<id>`, and the newest time any of them was written.
+function generationsOf(runPath) {
+  const names = [];
+  let newestMs = 0;
+  for (const attempt of readdirSync(runPath, { withFileTypes: true })) {
+    if (!attempt.isDirectory() || !/^[1-9]\d*$/.test(attempt.name)) continue;
+    const attemptPath = join(runPath, attempt.name);
+    if (!realDirectory(attemptPath)) continue;
+    for (const generation of readdirSync(attemptPath, { withFileTypes: true })) {
+      if (!generation.isDirectory() || !generationName.test(generation.name)) continue;
+      names.push(`${attempt.name}/${generation.name}`);
+      newestMs = Math.max(newestMs, lstatSync(join(attemptPath, generation.name)).mtimeMs);
+    }
+  }
+  return { names, newestMs };
+}
+
 // Caller holds mac-ios. Only immutable, uniquely published generations are
 // eligible. Unfenced legacy paths and in-progress incoming copies are untouched.
-export function pruneHandoffFolders({ root, apps = [], env = process.env, now = Date.now(), stateOf = (full, run) => githubRunState(full, run, env, spawnSync, { handoff: true, hostLogin: true }), remove = path => rmSync(path, { recursive: true, force: true }), log = () => {} }) {
+// GitHub is asked only about a run that could be removed: one that still holds a generation, all of them older than the expiry. A
+// run was alive when its generation was written, so a newer one proves the run has not expired; the age alone never removes anything.
+export function pruneHandoffFolders({ root, apps = [], env = process.env, now = Date.now(), stateOf = (full, run, timeoutMs) => githubRunState(full, run, env, spawnSync, { handoff: true, hostLogin: true, timeoutMs }), remove = path => rmSync(path, { recursive: true, force: true }), log = () => {}, lookups = sweepLookups, budgetMs = sweepBudgetMs, clock = () => performance.now() }) {
   const removed = [];
+  const started = clock();
+  const remaining = () => budgetMs - (clock() - started);
   if (!realDirectory(root)) return removed;
   const base = join(root, '.v2');
   if (!realDirectory(base)) return removed;
@@ -77,39 +104,46 @@ export function pruneHandoffFolders({ root, apps = [], env = process.env, now = 
     identities.set(key, identities.has(key) ? null : full);
   }
   const self = runFolderOf(env);
+  const candidates = [];
   for (const [repo, full] of identities) {
     try {
-    if (!full || !realDirectory(join(base, repo))) continue;
-    for (const entry of readdirSync(join(base, repo), { withFileTypes: true })) {
-      const run = entry.name;
-      if (!entry.isDirectory() || !/^\d+$/.test(run) || (full === self?.full && run === self.run)) continue;
-      try {
-      const runPath = join(base, repo, run);
-      if (!realDirectory(runPath)) continue;
-      let state;
-      try { state = stateOf(full, run); } catch (error) { log(`::warning::handoff state unknown ${full}/${run}: ${error.message}`); continue; }
-      if (!state) { log(`::warning::handoff state unknown ${full}/${run}; check host gh Actions read access`); continue; }
-      if (state.status !== 'completed' || typeof state.conclusion !== 'string' || !Number.isFinite(state.createdMs) || !Number.isFinite(state.endedMs) || state.createdMs > now - handoffExpiryMs || state.endedMs > now - handoffExpiryMs) continue;
-      for (const attempt of readdirSync(runPath, { withFileTypes: true })) {
-        if (!attempt.isDirectory() || !/^[1-9]\d*$/.test(attempt.name)) continue;
-        const attemptPath = join(runPath, attempt.name);
-        if (!realDirectory(attemptPath)) continue;
-        for (const generation of readdirSync(attemptPath, { withFileTypes: true })) {
-          if (!generation.isDirectory() || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(generation.name)) continue;
-          const path = join(attemptPath, generation.name);
-          if (!realDirectory(path)) continue;
-          try {
-            remove(path);
-            removed.push(`${repo}/${run}/${attempt.name}/${generation.name}`);
-            log(`HUB_RETENTION removed ${removed.at(-1)} (terminal and expired)`);
-          } catch (error) {
-            log(`::warning::handoff retention could not remove ${repo}/${run}/${attempt.name}/${generation.name}: ${error.message}`);
-          }
-        }
+      if (!full || !realDirectory(join(base, repo))) continue;
+      for (const entry of readdirSync(join(base, repo), { withFileTypes: true })) {
+        const run = entry.name;
+        if (!entry.isDirectory() || !/^\d+$/.test(run) || (full === self?.full && run === self.run)) continue;
+        try {
+          const runPath = join(base, repo, run);
+          if (!realDirectory(runPath)) continue;
+          const { names, newestMs } = generationsOf(runPath);
+          if (names.length && newestMs <= now - handoffExpiryMs) candidates.push({ repo, full, run, names });
+        } catch (error) { log(`::warning::handoff retention skipped ${repo}/${run}: ${error.message}`); }
       }
-      } catch (error) { log(`::warning::handoff retention skipped ${repo}/${run}: ${error.message}`); }
-    }
     } catch (error) { log(`::warning::handoff retention skipped ${repo}: ${error.message}`); }
+  }
+  // Each lane starts at a different place, so runs GitHub will not show us cannot use up every sweep and hide the rest.
+  const first = candidates.length && self ? Number(BigInt(self.run) % BigInt(candidates.length)) : 0;
+  const queue = [...candidates.slice(first), ...candidates.slice(0, first)];
+  for (const [index, { repo, full, run, names }] of queue.entries()) {
+    if (index >= lookups || remaining() <= 0) {
+      log(`HUB_RETENTION sweep stopped at its limit; ${queue.length - index} old run folders wait for a later lane`);
+      break;
+    }
+    let state;
+    try { state = stateOf(full, run, Math.min(30_000, Math.ceil(remaining()))); } catch (error) { log(`::warning::handoff state unknown ${full}/${run}: ${error.message}`); continue; }
+    if (!state) { log(`::warning::handoff state unknown ${full}/${run}; check host gh Actions read access`); continue; }
+    if (state.status !== 'completed' || typeof state.conclusion !== 'string' || !Number.isFinite(state.createdMs) || !Number.isFinite(state.endedMs) || state.createdMs > now - handoffExpiryMs || state.endedMs > now - handoffExpiryMs) continue;
+    for (const name of names) {
+      if (remaining() <= 0) break;
+      try {
+        const path = join(base, repo, run, name);
+        if (!realDirectory(path)) continue;
+        remove(path);
+        removed.push(`${repo}/${run}/${name}`);
+        log(`HUB_RETENTION removed ${removed.at(-1)} (terminal and expired)`);
+      } catch (error) {
+        log(`::warning::handoff retention could not remove ${repo}/${run}/${name}: ${error.message}`);
+      }
+    }
   }
   return removed;
 }
@@ -125,14 +159,14 @@ export function runFolderOf(env = process.env) {
 }
 
 // A run's state from GitHub: { status, conclusion, endedMs } or null when it cannot be read (no token, 404, network).
-export function githubRunState(full, run, env = process.env, invoke = spawnSync, { handoff = false, hostLogin = false } = {}) {
+export function githubRunState(full, run, env = process.env, invoke = spawnSync, { handoff = false, hostLogin = false, timeoutMs = 30_000 } = {}) {
   if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(full ?? '') || !/^\d+$/.test(String(run ?? ''))) return null;
   if (!hostLogin && !env.GH_TOKEN && !env.GITHUB_TOKEN) return null;
   const clean = { ...env };
   if (hostLogin) { delete clean.GH_TOKEN; delete clean.GITHUB_TOKEN; }
   else clean.GH_TOKEN = env.GH_TOKEN || env.GITHUB_TOKEN;
   const result = invoke('gh', ['api', `repos/${full}/actions/runs/${run}`], {
-    env: clean, encoding: 'utf8', timeout: 30_000,
+    env: clean, encoding: 'utf8', timeout: timeoutMs,
   });
   if (result.error || result.status !== 0) return null;
   try {

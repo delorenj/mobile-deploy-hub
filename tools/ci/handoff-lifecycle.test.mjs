@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -47,8 +47,8 @@ test('actual iosExport saves its producer-attempt bytes and ios retry receives t
   const base = join(root, devices.mac.handoff_dir);
   const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const paths = ['1', '2', '3', '4'].map(run => join(base, '.v2/delorenj-gruvato', run, '1', id));
-  for (const path of paths) { mkdirSync(path, { recursive: true }); writeFileSync(join(path, 'payload'), 'fixture'); }
   const old = Date.now() - 33 * 24 * 60 * 60_000;
+  for (const path of paths) { mkdirSync(path, { recursive: true }); writeFileSync(join(path, 'payload'), 'fixture'); utimesSync(path, new Date(old), new Date(old)); }
   const states = { 1: { status: 'completed', conclusion: 'failure', createdMs: old, endedMs: old }, 2: { status: 'queued' }, 3: null, 4: { status: 'completed', conclusion: 'success', createdMs: old, endedMs: Date.now() } };
   await assert.rejects(ios(mac, { env, home: root, runner: writer, log: () => {}, ...boundaries, inspect: () => { throw new Error('inspection failed'); }, retentionStateOf: () => null }), /inspection failed/);
   assert.equal(existsSync(generation), true, 'failed consumer keeps producer handoff');
