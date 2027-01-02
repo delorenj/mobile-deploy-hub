@@ -15,11 +15,19 @@ import { isEntry } from '../ci/lib/entry.mjs';
 import { createAdbWire } from './adb-wire.mjs';
 
 const CONNECT_MS = 10_000; // adb connects to a phone it has just paired by itself
+const LISTED_MS = 3_000; // within the 5 seconds Bloodbank gives `authorize`
 
-// The pairing dialog is open on that phone, at that endpoint, as adb itself lists it. Two listings are neither.
-export async function authorize(wire, { resource, parameters }) {
-  const listed = (await wire.mdnsServices()).filter(each => each.name === resource.id && /^_adb-tls-pairing\._tcp\.?$/.test(each.type));
-  return listed.length === 1 && listed[0].endpoint === `${parameters.address}:${parameters.port}`;
+// The pairing dialog is open on that phone, at that endpoint, as adb itself lists it. Two listings are neither. Any tool may restart
+// the shared adb server: it then refuses connections for a second and hears the phone a moment later, so only a lasting absence counts.
+export async function authorize(wire, { resource, parameters }, { listedMs = LISTED_MS } = {}) {
+  const deadline = Date.now() + listedMs;
+  for (;;) {
+    const services = await wire.mdnsServices().catch(error => { if (Date.now() >= deadline) throw error; return []; });
+    const listed = services.filter(each => each.name === resource.id && /^_adb-tls-pairing\._tcp\.?$/.test(each.type));
+    if (listed.length > 0) return listed.length === 1 && listed[0].endpoint === `${parameters.address}:${parameters.port}`;
+    if (Date.now() >= deadline) return false;
+    await sleep(250);
+  }
 }
 
 const connected = async (wire, name) => (await wire.devices()).some(each => each.id === `${name}._adb-tls-connect._tcp` && each.state === 'device');

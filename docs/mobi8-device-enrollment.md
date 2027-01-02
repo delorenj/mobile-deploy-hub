@@ -135,7 +135,7 @@ exits 78; the unit's `RestartPreventExitStatus=78` keeps it stopped instead of r
 A phone this host's adb has never seen is paired over Wireless debugging, then enrolled. These are two commands, and enrolling did not
 change.
 
-**Not running yet.** Nothing here is deployed and no real phone has been paired this way. The tests use a fake adb server.
+**Running on big-chungus since 2027-01-01**, proved with made-up secrets only. No real phone has been paired this way yet.
 
 1. On the phone, open Wireless debugging, then "Pair device with pairing code". It shows six digits and advertises a pairing service
    named `adb-<serial>-<suffix>` with an address and a port.
@@ -155,17 +155,23 @@ The handle, its binding, expiry and single use, the journal and the replies are 
 program the ingress runs once per question or effect. It gets the code on its standard input and answers with its exit code. It talks to
 adb's socket and starts no program, so the code is in no argv, and it cannot start an adb server that would end with the service.
 
-### Turning it on
+### Where it runs
 
-Bloodbank's activation gates come first. The live broker has no TLS and no login per caller today, and `service.py` refuses to start
-without TLS. Then, on big-chungus:
+`bloodbank-ephemeral-mobile-deploy-hub-pair.service` on big-chungus runs Bloodbank's `service.py` with the installed hub's
+`tools/device/pair-adapter.mjs`. Its unit, configuration and credential references are in Bloodbank's `ops/systemd/ephemeral-ingress/`;
+[Bloodbank's README](https://github.com/delorenj/bloodbank/blob/main/services/ephemeral-ingress/README.md#the-deployment) says how to change
+them. Two callers may send: `holocene` (HOLOC-83) and `big-chungus`, the command line on that host. With the pairing dialog open and its
+row in `adb mdns services`:
 
-- The unit is `bloodbank-ephemeral-mobile-deploy-hub-pair.service`: `KillMode=mixed`, a `TimeoutStopSec` above `operation_seconds`,
-  `MemorySwapMax=0` and enough `LimitMEMLOCK`. The program `service.py` gets is Node 24 by its full path, then
-  `~/.local/share/mobile-deploy-hub/current/tools/device/pair-adapter.mjs`.
-- In its configuration: `"consumer": "mobile-deploy-hub-pair"`, `"operation_seconds": 60`, `"settings": {"adb_port": 5037}` and
-  `"operations": {"wireless_pair": "https://33god.dev/schemas/bloodbank/project/device.pair.json"}`.
-- Pair one real phone and record the result before telling Holocene (HOLOC-83) that it works.
+```sh
+D=~/code/33GOD/bloodbank/ops/systemd/ephemeral-ingress
+op run --env-file=$D/mobile-deploy-hub-pair.caller-big-chungus.env.op -- bb-emit --secret-tty --host 127.0.0.1 --port 4223 \
+  --secret-route ~/.local/state/bloodbank/ephemeral/mobile-deploy-hub-pair/routes/big-chungus.json \
+  --kind command --type bloodbank.project.device.pair \
+  --data '{"scope":{"operation":"wireless_pair","resource":{"kind":"android_adb_pairing_service","id":"adb-<serial>-<suffix>"},"parameters":{"address":"<address>","port":<port>}}}'
+```
+
+Pair one real phone and record the result before telling Holocene (HOLOC-83) that it works.
 
 ## Files
 

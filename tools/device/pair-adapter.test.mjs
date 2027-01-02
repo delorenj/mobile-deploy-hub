@@ -68,19 +68,29 @@ test('MOBI-82: only the one pairing service adb lists, at exactly that endpoint,
       scope({ parameters: { address: '192.0.2.11', port: 37123 } }),
       scope({ parameters: { address: '192.0.2.10', port: 37124 } }),
       scope({ parameters: { address: '192.0.2.010', port: 37123 } }),
-    ]) assert.equal(await authorize(createAdbWire(open.port), other), false, JSON.stringify(other));
+    ]) assert.equal(await authorize(createAdbWire(open.port), other, { listedMs: 0 }), false, JSON.stringify(other));
     for (const rows of [
       [],
       [`${NAME}\t_adb-tls-connect._tcp\t192.0.2.10:37123`],
       [...open.rows, `${NAME}\t_adb-tls-pairing._tcp\t198.51.100.7:37123`],
     ]) {
       open.rows = rows;
-      assert.equal(await authorize(createAdbWire(open.port), scope()), false, JSON.stringify(rows));
+      assert.equal(await authorize(createAdbWire(open.port), scope(), { listedMs: 0 }), false, JSON.stringify(rows));
     }
     open.rows = [`${NAME}\t_adb-tls-pairing._tcp.\t192.0.2.10:37123`];
     assert.equal(await authorize(createAdbWire(open.port), scope()), true, 'an adb that ends the type with a dot');
     assert.deepEqual(open.pairings, []);
   } finally { await open.close(); }
+});
+
+test('MOBI-82: an adb server that is just restarting is waited for, but not forever', async () => {
+  const row = { name: NAME, type: '_adb-tls-pairing._tcp', endpoint: '192.0.2.10:37123' };
+  const answers = [new Error('refused'), [], [row]];
+  const restarting = { mdnsServices: async () => { const next = answers.shift(); if (next instanceof Error) throw next; return next; } };
+  assert.equal(await authorize(restarting, scope()), true);
+  assert.deepEqual(answers, []);
+  const gone = { mdnsServices: async () => { throw new Error('refused'); } };
+  await assert.rejects(authorize(gone, scope(), { listedMs: 300 }), /refused/);
 });
 
 test('MOBI-82: the code pairs the phone once; every other answer is a failure', async () => {
