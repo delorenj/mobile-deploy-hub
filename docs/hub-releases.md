@@ -12,6 +12,7 @@ A section is plain text read in a terminal: everything after its heading up to t
 - Old builds no longer pile up on big-chungus. Each release keeps its own builds and those of the release before it, per app; older ones go, their receipts stay. A recovery of a run whose builds are gone refuses at the missing file.
 - MOBI-82: pairing a phone waits up to three seconds when the shared adb server is just restarting, instead of refusing the code.
 - No track, status or app grant changes, and no app has to copy its `deploy.yml` again.
+- Carries the Mac builds of v1.2.120, whose release went back to v1.2.119: the Mac was away, so Tower's dry run owed TestFlight. Release with the Mac home. Until then a deploy on v1.2.119 draws the builds page without Wingman's card; `mise run desktop:mac-publish` in Wingman puts it back.
 
 ## v1.2.120
 
