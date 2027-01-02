@@ -164,7 +164,17 @@ export const editionPinOf = (app, name) => app?.android?.editions?.[name] ?? nul
 export function parsePolicy(source) {
   let policy;
   try { policy = JSON.parse(source); } catch (error) { fail(`not valid JSON (${error.message})`); }
-  exact('policy', policy, ['schema', 'bump', 'event', 'manifest_schema', 'apps', 'callers', 'runners', 'devices', 'delivery', 'mac', 'catch_up', 'queue', 'registry', 'signals', 'capacity', 'api'], ['completion', 'shared_bundle_allowlist']);
+  exact('policy', policy, ['schema', 'bump', 'event', 'manifest_schema', 'apps', 'callers', 'runners', 'devices', 'delivery', 'mac', 'catch_up', 'queue', 'registry', 'signals', 'capacity', 'api'], ['completion', 'shared_bundle_allowlist', 'desktop']);
+  if ('desktop' in policy) {
+    if (!isObject(policy.desktop)) fail('desktop must be an object keyed by slug');
+    for (const [slug, entry] of Object.entries(policy.desktop)) {
+      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) fail('desktop has invalid slug');
+      exact(`desktop.${slug}`, entry, ['repo', 'name', 'mac']);
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(entry.repo) || typeof entry.name !== 'string' || !entry.name.trim() || /[\r\n]/.test(entry.name)) fail(`desktop.${slug} has invalid repo or name`);
+      exact(`desktop.${slug}.mac`, entry.mac, ['bundle', 'team']);
+      if (!/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(entry.mac.bundle) || !/^[A-Z0-9]{10}$/.test(entry.mac.team)) fail(`desktop.${slug}.mac has invalid bundle or team`);
+    }
+  }
   if (policy.schema !== 1) fail('schema must be 1');
 
   exact('bump', policy.bump, ['levels', 'default']);

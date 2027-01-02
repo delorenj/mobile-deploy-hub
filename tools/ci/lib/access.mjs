@@ -60,6 +60,7 @@ export function bucketPolicy(policy) {
       `${access.slug}/index.html`, `${access.slug}/ios/manifest.plist`,
       `${access.slug}/*.ipa`, `${access.slug}/*/icon-57.png`, `${access.slug}/*/icon-512.png`,
     ])),
+    statement('MacBuilds', Object.keys(policy.desktop ?? {}).sort().flatMap(slug => [`${slug}/mac/latest.json`, `${slug}/mac/*.dmg`])),
     statement('BuildIndex', ['index.html', 'index.json']),
   ].filter(Boolean);
   return { Version: '2012-10-17', Statement: statements };

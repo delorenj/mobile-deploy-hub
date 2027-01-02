@@ -167,10 +167,11 @@ ${older}
 // `access` maps a slug to its lib/access.mjs entry; the root index is anonymous, so it carries a device APK URL or a
 // page link only for an app that publishes them anonymously.
 const openAccess = () => ({ devicePublic: true, pageOpen: true });
-export function indexData(apps, { now = new Date(), access = openAccess } = {}) {
+export function indexData(apps, { now = new Date(), access = openAccess, desktop = [] } = {}) {
   return {
     schema: 1,
     updated_at: now.toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    desktop,
     apps: apps.map(latest => ({
       slug: latest.slug,
       name: latest.name,
@@ -182,7 +183,7 @@ export function indexData(apps, { now = new Date(), access = openAccess } = {}) 
   };
 }
 
-export function indexPage(apps, { access = openAccess, installBase = null } = {}) {
+export function indexPage(apps, { access = openAccess, installBase = null, desktop = [] } = {}) {
   const cards = apps.length === 0
     ? '<p class="muted">No builds yet. The first real deploy of each app publishes here.</p>'
     : apps.map(latest => `<div class="card">
@@ -192,7 +193,8 @@ ${buttons(latest, { apkLinks: access(latest.slug).devicePublic, slug: latest.slu
 ${deviceItems(latest)}
 </ul>
 </div>`).join('\n');
-  return page('Builds', `<h1>Builds</h1>\n<p class="muted">Tower of Lost Things, Green In Between and Gruvato, as mobile-deploy-hub published them.</p>\n${cards}`);
+  const macCards = desktop.map(item => `<div class="card"><h2>${html(item.name)} ${html(item.version)}</h2><div class="buttons"><a class="button" href="${attr(item.url)}">Download for Mac (${megabytes(item.bytes)})</a></div><p class="muted">${html([item.arch === 'arm64' ? 'Apple silicon' : item.arch === 'x86_64' ? 'Intel' : item.arch, item.min_macos ? `macOS ${item.min_macos} or later` : null].filter(Boolean).join(', '))}</p></div>`).join('\n');
+  return page('Builds', `<h1>Builds</h1>\n<p class="muted">Available builds.</p>\n${cards}\n${macCards}`);
 }
 
 // MOBI-14: a public edition's page, builds/<slug>/editions/<edition>/index.html. It carries exactly one APK link (the

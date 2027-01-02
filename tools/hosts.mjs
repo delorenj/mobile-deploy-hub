@@ -26,6 +26,8 @@ import { fileURLToPath } from 'node:url';
 import { accessFor } from './ci/lib/access.mjs';
 import { loadDevices } from './ci/lib/devices.mjs';
 import { latestKey, parseLatest } from './ci/lib/latest.mjs';
+import { readMacPointers } from './ci/lib/mac-builds.mjs';
+import { withLock } from './ci/lib/lock.mjs';
 import { indexData, indexPage } from './ci/lib/pages.mjs';
 import { pause, sleep as realSleep } from './ci/lib/pause.mjs';
 import { loadPolicy } from './ci/lib/policy.mjs';
@@ -299,8 +301,11 @@ export async function hostsInstall({ allowDowngrade = process.argv.includes('--a
     }
     const s3 = createS3({ policy, credentials: keys });
     const access = slug => accessFor(policy, slug);
-    s3.putText(`${JSON.stringify(indexData(apps, { access }), null, 2)}\n`, 'index.json');
-    s3.putText(indexPage(apps, { access, installBase: policy.delivery.install_base ?? null }), 'index.html');
+    await withLock('s3-index', async () => {
+      const desktop = await readMacPointers(policy, key => readObject(policy, key, { credentials: keys, fetchImpl }));
+      s3.putText(`${JSON.stringify(indexData(apps, { access, desktop }), null, 2)}\n`, 'index.json');
+      s3.putText(indexPage(apps, { access, desktop, installBase: policy.delivery.install_base ?? null }), 'index.html');
+    });
     return `rendered ${policy.delivery.s3.public}/index.html (${apps.length} apps)`;
   });
 

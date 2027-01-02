@@ -16,6 +16,7 @@ import { isCredentialVariable } from './config.mjs';
 import { attempt } from './exec.mjs';
 import { compareBuild, compareSemver, latestKey, pageKey, parseLatest, publicUrl, serializeLatest } from './latest.mjs';
 import { withLock } from './lock.mjs';
+import { readMacPointers } from './mac-builds.mjs';
 import { appPage, indexData, indexPage } from './pages.mjs';
 import { assertNotesRevision, notesKey, validateNotes } from './release-notes.mjs';
 import { signedHeaders } from './sigv4.mjs';
@@ -26,6 +27,7 @@ export const writerRefs = Object.freeze({ access: `${writerItem}/username`, secr
 export const alias = 'builds';
 
 export const contentTypes = Object.freeze({
+  '.dmg': 'application/octet-stream',
   '.apk': 'application/vnd.android.package-archive',
   '.ipa': 'application/octet-stream',
   '.plist': 'text/xml',
@@ -235,8 +237,9 @@ export async function publishPages({ s3, policy, slug, latest, currentNotes = nu
       }
     }
     const accessBySlug = slug_ => accessFor(policy, slug_);
-    s3.putText(`${JSON.stringify(indexData(apps, { access: accessBySlug }), null, 2)}\n`, 'index.json');
-    s3.putText(indexPage(apps, { access: accessBySlug, installBase: policy.delivery.install_base ?? null }), 'index.html');
+    const desktop = await readMacPointers(policy, read);
+    s3.putText(`${JSON.stringify(indexData(apps, { access: accessBySlug, desktop }), null, 2)}\n`, 'index.json');
+    s3.putText(indexPage(apps, { access: accessBySlug, desktop, installBase: policy.delivery.install_base ?? null }), 'index.html');
   }, { env, timeoutMs: 10 * 60_000 });
 }
 
