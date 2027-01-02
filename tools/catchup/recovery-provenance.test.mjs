@@ -44,6 +44,29 @@ test('provenance checks the remote tag, fixed ancestry and every installed modul
   assert.throws(() => releasedProvenance({ home, root, git, processEnv: {} }), /differs from release/);
 });
 
+test('MOBI-135 launch-smoke byte replacement is refused even when release blob agrees', t => {
+  const home = mkdtempSync(join(tmpdir(), 'hub-provenance-smoke-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const share = join(home, '.local/share/mobile-deploy-hub');
+  const root = join(share, 'releases/v1.2.98');
+  const smoke = 'tools/ci/lib/launch-smoke.mjs';
+  const records = names.map(name => {
+    const bytes = name === smoke ? Buffer.from('reverted or altered launch smoke') : name.startsWith('tools/ci/lib/') ? readFileSync(new URL(`../ci/lib/${name.split('/').at(-1)}`, import.meta.url)) : name.endsWith('/unknown-assessment.mjs') ? readFileSync(new URL('./unknown-assessment.mjs', import.meta.url)) : Buffer.from(`fixture ${name}`);
+    const file = join(root, name);
+    mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, bytes);
+    return `100644 blob ${createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex')}\t${name}`;
+  });
+  symlinkSync(root, join(share, 'current'));
+  const git = (_bin, args) => {
+    if (args[0] === 'ls-remote') return `${commit}\trefs/tags/v1.2.98\n`;
+    if (args.includes('rev-parse')) return `${commit}\n`;
+    if (args.includes('merge-base')) return '';
+    if (args.includes('ls-tree')) return `${records.join('\n')}\n`;
+    throw new Error(`unexpected ${args}`);
+  };
+  assert.throws(() => releasedProvenance({ home, root, git, processEnv: {} }), /launch-smoke.mjs is not the reviewed parser/);
+});
+
 test('MOBI-101 real Git descendant with reverted parser is refused by installed validator', async t => {
   const scratch = mkdtempSync(join(tmpdir(), 'hub-provenance-git-'));
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
