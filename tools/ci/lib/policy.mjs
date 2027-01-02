@@ -165,16 +165,6 @@ export function parsePolicy(source) {
   let policy;
   try { policy = JSON.parse(source); } catch (error) { fail(`not valid JSON (${error.message})`); }
   exact('policy', policy, ['schema', 'bump', 'event', 'manifest_schema', 'apps', 'callers', 'runners', 'devices', 'delivery', 'mac', 'catch_up', 'queue', 'registry', 'signals', 'capacity', 'api'], ['completion', 'shared_bundle_allowlist', 'desktop']);
-  if ('desktop' in policy) {
-    if (!isObject(policy.desktop)) fail('desktop must be an object keyed by slug');
-    for (const [slug, entry] of Object.entries(policy.desktop)) {
-      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) fail('desktop has invalid slug');
-      exact(`desktop.${slug}`, entry, ['repo', 'name', 'mac']);
-      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(entry.repo) || typeof entry.name !== 'string' || !entry.name.trim() || /[\r\n]/.test(entry.name)) fail(`desktop.${slug} has invalid repo or name`);
-      exact(`desktop.${slug}.mac`, entry.mac, ['bundle', 'team']);
-      if (!/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(entry.mac.bundle) || !/^[A-Z0-9]{10}$/.test(entry.mac.team)) fail(`desktop.${slug}.mac has invalid bundle or team`);
-    }
-  }
   if (policy.schema !== 1) fail('schema must be 1');
 
   exact('bump', policy.bump, ['levels', 'default']);
@@ -312,6 +302,22 @@ export function parsePolicy(source) {
   if (!completionTestflight.includes(policy.completion.required.testflight)) fail(`completion.required.testflight must be one of ${completionTestflight.join(', ')} (store: every app whose manifest declares ios.store owes TestFlight)`);
   if (!laneUnavailable.includes(policy.completion.lane_unavailable)) fail(`completion.lane_unavailable must be one of ${laneUnavailable.join(', ')}`);
   if (!Number.isSafeInteger(policy.completion.reruns) || policy.completion.reruns < 0 || policy.completion.reruns > maxReruns) fail(`completion.reruns must be a whole number from 0 to ${maxReruns}`);
+  // Mac apps on the builds page. They share the bucket with the mobile apps, so a slug belongs to one of them only.
+  if ('desktop' in policy) {
+    if (!isObject(policy.desktop)) fail('desktop must be an object keyed by slug');
+    const matches = (value, pattern) => typeof value === 'string' && pattern.test(value);
+    for (const [slug, entry] of Object.entries(policy.desktop)) {
+      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || slug in Object.prototype) fail(`desktop: ${slug} must be a pjangler slug`);
+      if (slugs.has(slug)) fail(`desktop: slug ${slug} is already a mobile app's`);
+      exact(`desktop.${slug}`, entry, ['repo', 'name', 'mac']);
+      if (!matches(entry.repo, /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)) fail(`desktop.${slug}.repo must be owner/repo`);
+      if (!matches(entry.name, /^[^\r\n]*\S[^\r\n]*$/)) fail(`desktop.${slug}.name must be one line of text`);
+      exact(`desktop.${slug}.mac`, entry.mac, ['bundle', 'team']);
+      if (!matches(entry.mac.bundle, /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/)) fail(`desktop.${slug}.mac.bundle must be a bundle id`);
+      if (!matches(entry.mac.team, /^[A-Z0-9]{10}$/)) fail(`desktop.${slug}.mac.team must be a team id`);
+    }
+  }
+
   return policy;
 }
 

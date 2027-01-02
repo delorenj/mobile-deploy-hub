@@ -297,7 +297,6 @@ export async function hostsInstall({ allowDowngrade = process.argv.includes('--a
       await renderIndex({ s3, policy, read: key => readObject(policy, key, { credentials: keys, fetchImpl }) });
     });
     return `rendered ${policy.delivery.s3.public}/index.html`;
-
   });
 
   await step('hub-mac', async () => {
