@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, utimes } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prune, restore, retain, RETAIN_DAYS } from './lib/run-evidence.mjs';
+import { prune, restore, retain } from './lib/run-evidence.mjs';
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'run-evidence-'));
@@ -46,13 +46,18 @@ test('a per-attempt name is never overwritten, the bundle is, and nothing to kee
   assert.deepEqual(restore({ env: { ...env, GITHUB_RUN_ID: '43' }, into: join(root, 'empty') }), []);
 });
 
-test('age alone cannot prune another run while custody exclusion is unavailable', async () => {
+test('only the newest release before this run keeps its builds; receipts and newer runs are never touched', async () => {
   const { android, env } = await fixture();
-  retain({ env: { ...env, GITHUB_RUN_ID: '7' }, kind: 'play-recovery', from: android });
-  const old = join(env.HUB_RUN_EVIDENCE_ROOT, 'delorenj/app/7');
-  const past = new Date(Date.now() - (RETAIN_DAYS + 1) * 86_400_000);
-  await utimes(old, past, past);
-  retain({ env, kind: 'play-recovery', from: android });
-  assert.ok(existsSync(old));
-  assert.deepEqual(prune(env), []);
+  const as = run => ({ ...env, GITHUB_RUN_ID: run }), held = run => join(env.HUB_RUN_EVIDENCE_ROOT, 'delorenj/app', run);
+  const apk = run => existsSync(join(held(run), 'release-recovery-1/editions/free/app.apk'));
+  retain({ env: as('7'), kind: 'release-recovery', from: android });
+  retain({ env: as('7'), kind: 'play-recovery', from: android });
+  retain({ env: as('100'), kind: 'release-recovery', from: android });
+  assert.ok(apk('7'), 'the release before this run is kept');
+  retain({ env: as('101'), kind: 'play-recovery', from: android });   // a run that never reached its release
+  assert.ok(!apk('7') && !existsSync(join(held('7'), 'play-recovery-1/app.aab')), 'two releases back is gone, numbers compared as numbers');
+  assert.ok(existsSync(join(held('7'), 'release-recovery-1/hub-receipt-android.json')), 'receipts stay');
+  retain({ env: as('102'), kind: 'play-recovery', from: android });
+  assert.ok(apk('100') && existsSync(join(held('101'), 'play-recovery-1/app.apk')), 'an unfinished run never pushes out the last release');
+  assert.deepEqual(prune(as('7')), [], 'a rerun of an old run touches nothing newer');
 });

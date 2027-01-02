@@ -1,0 +1,14 @@
+# Watches Apple's review of every app we have in App Store Connect. Runs the INSTALLED release, like the hub's other
+# candybars. Desk: .candybars/mobile-deploy-hub-apple-review/ (README.md).
+[candybar]
+description = "Say when App Store review changes for any of our apps, and file a ticket when Apple refuses one"
+tags = ["mobile-deploy-hub", "linux"]
+schedule = "17 * * * *"
+timezone = "America/New_York"
+enabled = false
+
+[candybar.runner]
+kind = "exec"
+argv = ["/home/delorenj/.local/share/mise/installs/node/24/bin/node", "/home/delorenj/.local/share/mobile-deploy-hub/current/tools/apple-review-watch.mjs"]
+workdir = "/home/delorenj/.local/share/mobile-deploy-hub/current"
+timeout_s = 600

@@ -7,13 +7,12 @@
 // Layout: <root>/<owner>/<repo>/<run_id>/<name>/<files>, the same tree download-artifact produced under
 // recovery-<run>-<attempt>/, so recoverPlay and the release recovery read it unchanged.
 // Root: HUB_RUN_EVIDENCE_ROOT, else ~/.local/state/mobile-deploy-hub/run-evidence.
-// Custody cannot be inferred from directory age; automatic deletion is suspended
-// until all writers and recovery readers share a disposition/exclusion protocol.
+// Old builds are not kept (Jarad, 2026-12-12 and 2027-01-01): see prune(). Age never decides, order does.
 import { chmodSync, cpSync, existsSync, globSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-export const RETAIN_DAYS = 14;
+const BINARY = /\.(apk|aab|ipa|tgz)$/;
 const NAME = /^(play-recovery-[1-9]\d*|play-intent-[1-9]\d*|release-recovery-[1-9]\d*|play-bundle)$/;
 const OWNER_REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const RUN = /^[1-9]\d*$/;
@@ -40,7 +39,7 @@ export function selection(kind, attempt) {
 
 // retain: copy the selected files under from/ into this run's store. Like upload-artifact with if-no-files-found: error,
 // an empty selection fails. A per-attempt name is never overwritten; play-bundle is (overwrite: true before).
-export function retain({ env, kind, from, now = Date.now() }) {
+export function retain({ env, kind, from }) {
   const { name, patterns, overwrite } = selection(kind, env.GITHUB_RUN_ATTEMPT);
   const files = [...new Set(patterns.flatMap(pattern => globSync(pattern, { cwd: from })))]
     .filter(file => statSync(join(from, file)).isFile()).sort();
@@ -59,7 +58,7 @@ export function retain({ env, kind, from, now = Date.now() }) {
   }
   if (existsSync(target)) rmSync(target, { recursive: true, force: true });
   renameSync(staging, target);
-  prune(env, now);
+  prune(env);
   console.log(`HUB_EVIDENCE_RETAINED ${name} ${files.length} file(s) at ${target} (big-chungus)`);
   return { name, target, files };
 }
@@ -75,7 +74,19 @@ export function restore({ env, into }) {
   return names;
 }
 
+// An app keeps the builds of this run and of the newest release before it (the one players have while this run is
+// unfinished, or needs again if it fails). Runs older than that one lose their binaries and keep every receipt, so a
+// recovery of one of them stops at the missing file instead of shipping an old build again. Run ids only grow, and
+// nothing newer than the kept release is touched, so a run still working never loses a file.
 export function prune(env) {
-  runDir(env); // validate caller identity even while pruning is suspended
-  return [];
+  const here = runDir(env), runs = join(here, '..');
+  const older = readdirSync(runs, { withFileTypes: true }).filter(e => e.isDirectory() && RUN.test(e.name) && BigInt(e.name) < BigInt(env.GITHUB_RUN_ID)).map(e => e.name)
+    .sort((a, b) => (BigInt(a) < BigInt(b) ? 1 : -1));
+  const binaries = run => readdirSync(join(runs, run), { recursive: true, withFileTypes: true }).filter(e => e.isFile() && BINARY.test(e.name)).map(e => join(e.parentPath, e.name));
+  const released = older.findIndex(run => binaries(run).some(file => /\/release-recovery-[1-9]\d*\//.test(file)));
+  if (released < 0) return [];
+  const gone = older.slice(released + 1).flatMap(binaries);
+  for (const file of gone) rmSync(file, { force: true });
+  if (gone.length) console.log(`HUB_EVIDENCE_PRUNED ${gone.length} old build file(s) from runs before ${older[released]}`);
+  return gone;
 }

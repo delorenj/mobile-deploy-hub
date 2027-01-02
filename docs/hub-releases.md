@@ -6,6 +6,13 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.121
+
+- App Store review is watched for every app we have in App Store Connect. Once an hour the hub asks Apple where each stands, sends a notice when that changed, and files one ticket when Apple refuses an app. How we answer Apple, and what to put in the review notes before a first submission, is in `docs/apple-review.md`. After `mise run hosts:install`: `candybar register -n mobile-deploy-hub-apple-review`, run it once, then `candybar resume` it.
+- Old builds no longer pile up on big-chungus. Each release keeps its own builds and those of the release before it, per app; older ones go, their receipts stay. A recovery of a run whose builds are gone refuses at the missing file.
+- MOBI-82: pairing a phone waits up to three seconds when the shared adb server is just restarting, instead of refusing the code.
+- No track, status or app grant changes, and no app has to copy its `deploy.yml` again.
+
 ## v1.2.120
 
 - Mac apps are on the builds page. `mise run publish:mac` puts a signed `.dmg` there with a "Download for Mac" button, for any app in the policy's new `desktop` block. Wingman is the first. The link is public, the newest build replaces the one before, and no mobile app changes.
