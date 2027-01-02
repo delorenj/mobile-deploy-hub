@@ -62,3 +62,8 @@ What it is: one shared deploy pipeline (a reusable GitHub workflow, a composite 
 - Durable TestFlight tracking after the run (processing to valid to assigned, review status in `latest.json`, the event and the completion verdict: "uploaded" is not yet told apart from "testers can install" there; the review state is in the run's receipt only).
 - A Candybar job that rebuilds an app's TestFlight build before its 90-day expiry (the cadence is documented; the clock is not created by the hub).
 - Catch-up heartbeats, so "pending" proves the catch-up is actually running.
+
+
+### macOS builds
+
+Policy-approved desktop apps publish separately from mobile lanes. From big-chungus run `mise -C /home/delorenj/code/mobile-deploy-hub run publish:mac -- --slug wingman --dmg /absolute/path/Wingman.dmg --version 1.2.3 --build 1 --commit <full-git-sha> --min-macos 13.0 --arch arm64`. Add other apps to `desktop` in `tools/ci/policy.json` through a hub policy release; regenerate the bucket policy with `node tools/bucket-policy.mjs write`, then apply it through the normal release procedure. DMGs and desktop pointers are intentionally anonymous; no bucket listing is granted. Publication validates the DMG trailer, enforces forward-only versions and immutable current object bytes, verifies anonymous SHA-256 readback, renders the shared index under its lock, and keeps only the current DMG. It does not verify Apple signatures or notarization; the producer must do that. `index.json` retains its mobile fields and adds `desktop`.

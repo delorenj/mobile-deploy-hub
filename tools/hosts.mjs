@@ -23,15 +23,11 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { accessFor } from './ci/lib/access.mjs';
 import { loadDevices } from './ci/lib/devices.mjs';
-import { latestKey, parseLatest } from './ci/lib/latest.mjs';
-import { readMacPointers } from './ci/lib/mac-builds.mjs';
 import { withLock } from './ci/lib/lock.mjs';
-import { indexData, indexPage } from './ci/lib/pages.mjs';
 import { pause, sleep as realSleep } from './ci/lib/pause.mjs';
 import { loadPolicy } from './ci/lib/policy.mjs';
-import { createS3, readObject, writerCredentials } from './ci/lib/s3.mjs';
+import { createS3, renderIndex, readObject, writerCredentials } from './ci/lib/s3.mjs';
 import { HOST_KEY_FILE, HOST_PLATFORMS, hostKey as claimsHostKey } from './device/claims.mjs';
 import { HOST_AGENT_SERVICE, HUB_API_CONTRACT, HUB_API_SERVICE, request } from './hub-client.mjs';
 
@@ -294,19 +290,14 @@ export async function hostsInstall({ allowDowngrade = process.argv.includes('--a
     const keys = await credentials();
     const existing = await readObject(policy, 'index.html', { credentials: keys, fetchImpl });
     if (existing) return `${policy.delivery.s3.public}/index.html exists`;
-    const apps = [];
-    for (const app of Object.values(policy.apps)) {
-      const text = await readObject(policy, latestKey(app.slug), { credentials: keys, fetchImpl });
-      if (text) apps.push(parseLatest(text, { slug: app.slug }));
-    }
     const s3 = createS3({ policy, credentials: keys });
-    const access = slug => accessFor(policy, slug);
     await withLock('s3-index', async () => {
-      const desktop = await readMacPointers(policy, key => readObject(policy, key, { credentials: keys, fetchImpl }));
-      s3.putText(`${JSON.stringify(indexData(apps, { access, desktop }), null, 2)}\n`, 'index.json');
-      s3.putText(indexPage(apps, { access, desktop, installBase: policy.delivery.install_base ?? null }), 'index.html');
+      // Recheck after acquiring the lock: another writer may have created it.
+      if (await readObject(policy, 'index.html', { credentials: keys, fetchImpl })) return;
+      await renderIndex({ s3, policy, read: key => readObject(policy, key, { credentials: keys, fetchImpl }) });
     });
-    return `rendered ${policy.delivery.s3.public}/index.html (${apps.length} apps)`;
+    return `rendered ${policy.delivery.s3.public}/index.html`;
+
   });
 
   await step('hub-mac', async () => {

@@ -81,6 +81,22 @@
       ]
     },
     {
+      "Sid": "MacBuilds",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "*"
+        ]
+      },
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::builds/wingman/mac/latest.json",
+        "arn:aws:s3:::builds/wingman/mac/*.dmg"
+      ]
+    },
+    {
       "Sid": "BuildIndex",
       "Effect": "Allow",
       "Principal": {

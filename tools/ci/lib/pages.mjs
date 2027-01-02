@@ -184,7 +184,7 @@ export function indexData(apps, { now = new Date(), access = openAccess, desktop
 }
 
 export function indexPage(apps, { access = openAccess, installBase = null, desktop = [] } = {}) {
-  const cards = apps.length === 0
+  const cards = apps.length === 0 && desktop.length === 0
     ? '<p class="muted">No builds yet. The first real deploy of each app publishes here.</p>'
     : apps.map(latest => `<div class="card">
 <h2>${access(latest.slug).pageOpen ? `<a href="${attr(`${latest.slug}/index.html`)}">${html(latest.name)}</a>` : html(latest.name)} ${html(latest.version)}</h2>

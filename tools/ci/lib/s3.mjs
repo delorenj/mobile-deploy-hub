@@ -225,21 +225,7 @@ export async function publishPages({ s3, policy, slug, latest, currentNotes = nu
   }
   s3.putText(appPage({ latest, history, releaseNotes, access: accessFor(policy, slug), installBase: policy.delivery.install_base ?? null }), pageKey(slug));
   await withLock('s3-index', async () => {
-    const apps = [];
-    for (const app of Object.values(policy.apps)) {
-      // Another app's unreadable pointer leaves that app off the index; it never stops this app's publish.
-      try {
-        const text = app.slug === slug ? serializeLatest(latest) : await read(latestKey(app.slug));
-        if (text) apps.push(parseLatest(text, { slug: app.slug }));
-      } catch (error) {
-        if (app.slug === slug) throw error;
-        console.log(`::warning::${latestKey(app.slug)} is left off the index (${error.message.split('\n')[0]})`);
-      }
-    }
-    const accessBySlug = slug_ => accessFor(policy, slug_);
-    const desktop = await readMacPointers(policy, read);
-    s3.putText(`${JSON.stringify(indexData(apps, { access: accessBySlug, desktop }), null, 2)}\n`, 'index.json');
-    s3.putText(indexPage(apps, { access: accessBySlug, desktop, installBase: policy.delivery.install_base ?? null }), 'index.html');
+    await renderIndex({ s3, policy, read, current: { slug, latest } });
   }, { env, timeoutMs: 10 * 60_000 });
 }
 
@@ -265,4 +251,23 @@ export function pruneVersions({ s3, policy, slug, latest, listing = null }) {
     if (!keep.has(folder) || (key.endsWith('.ipa') && !keepIpas.has(key))) { s3.remove(key); removed.push(key); }
   }
   return removed;
+}
+
+// Caller holds s3-index across pointer reads and index writes.
+export async function renderIndex({ s3, policy, read, current = null }) {
+    const apps = [];
+    for (const app of Object.values(policy.apps)) {
+      // Another app's unreadable pointer leaves that app off the index; it never stops this app's publish.
+      try {
+        const text = app.slug === current?.slug ? serializeLatest(current.latest) : await read(latestKey(app.slug));
+        if (text) apps.push(parseLatest(text, { slug: app.slug }));
+      } catch (error) {
+        if (app.slug === current?.slug) throw error;
+        console.log(`::warning::${latestKey(app.slug)} is left off the index (${error.message.split('\n')[0]})`);
+      }
+    }
+    const accessBySlug = slug_ => accessFor(policy, slug_);
+    const desktop = await readMacPointers(policy, read);
+    s3.putText(`${JSON.stringify(indexData(apps, { access: accessBySlug, desktop }), null, 2)}\n`, 'index.json');
+    s3.putText(indexPage(apps, { access: accessBySlug, desktop, installBase: policy.delivery.install_base ?? null }), 'index.html');
 }
