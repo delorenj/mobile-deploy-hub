@@ -18,7 +18,9 @@ const reviewed = Object.freeze({
   // MOBI-131: reviewed delta adds only strict optional Play-track policy parsing and
   // accessor; catch-up's target, lock, device and recovery decisions are unchanged.
   // This validator remains release-local: historical releases retain their old pin.
-  'tools/ci/lib/policy.mjs': '83ab9ef893da8b7ffef1653b9fcece5ce92ed6fbfa4587ae6e0371b6ced8f7b8',
+  // Mac builds, 2027-01-01: independently re-reviewed at ffd8c1f. The parser accepts an optional desktop-app block with
+  // typed identity fields and slugs distinct from mobile apps; mobile policy and recovery decisions are unchanged.
+  'tools/ci/lib/policy.mjs': '62f285187dbe73b7003ce5497dc1d8c1b92a81c473dd5db2963f6d578fd20e20',
   'tools/ci/lib/devices.mjs': '909b35225d641fa373e7463721919974068143b4201b1d3cbcea168581bacc20',
   'tools/ci/lib/exec.mjs': 'b014ce3182b3b4f2a5cc763ef4fc2745fe68753b34522e4127f3c33102f592f9',
   'tools/ci/lib/pause.mjs': 'd5375b09e264555999cc6ed2deffa5210550d396e553b49794332bc4fee0790b',

@@ -6,6 +6,11 @@ A section is plain text read in a terminal: everything after its heading up to t
 
 
 
+## v1.2.120
+
+- Mac apps are on the builds page. `mise run publish:mac` puts a signed `.dmg` there with a "Download for Mac" button, for any app in the policy's new `desktop` block. Wingman is the first. The link is public, the newest build replaces the one before, and no mobile app changes.
+- Every writer of the page keeps the Mac cards once it runs this release. An older one still drops them, until the next publish or deploy draws the page again: run `mise run hosts:install`, then `mise run bucket-policy:apply`.
+
 ## v1.2.118
 
 - Everything in v1.2.117. Its release run was cut off when the terminal on big-chungus crashed, after Tower and Green In Between had passed and before the other apps ran, so this release runs all of them again.
