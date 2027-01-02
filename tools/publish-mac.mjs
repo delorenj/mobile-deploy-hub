@@ -27,7 +27,7 @@ export async function publishMac({ policy, slug, dmg, version, build, commit, mi
     const downloaded = await publicBytes(pointer.url);
     if (digest(downloaded) !== pointer.sha256) throw new Error('anonymous DMG readback SHA-256 mismatch');
     s3.putText(`${JSON.stringify(pointer, null, 2)}\n`, `${slug}/mac/latest.json`);
-    await renderIndex({ s3, policy, read });
+    await renderIndex({ s3, policy, read, currentMac: pointer });
     for (const item of s3.list(`${slug}/`)) if (item.key.startsWith(`${slug}/mac/`) && item.key.endsWith('.dmg') && item.key !== key) s3.remove(item.key);
   }, { timeoutMs: 10 * 60_000 });
   return pointer;

@@ -254,7 +254,7 @@ export function pruneVersions({ s3, policy, slug, latest, listing = null }) {
 }
 
 // Caller holds s3-index across pointer reads and index writes.
-export async function renderIndex({ s3, policy, read, current = null }) {
+export async function renderIndex({ s3, policy, read, current = null, currentMac = null }) {
     const apps = [];
     for (const app of Object.values(policy.apps)) {
       // Another app's unreadable pointer leaves that app off the index; it never stops this app's publish.
@@ -267,7 +267,7 @@ export async function renderIndex({ s3, policy, read, current = null }) {
       }
     }
     const accessBySlug = slug_ => accessFor(policy, slug_);
-    const desktop = await readMacPointers(policy, read);
+    const desktop = await readMacPointers(policy, async key => key === `${currentMac?.slug}/mac/latest.json` ? JSON.stringify(currentMac) : read(key));
     s3.putText(`${JSON.stringify(indexData(apps, { access: accessBySlug, desktop }), null, 2)}\n`, 'index.json');
     s3.putText(indexPage(apps, { access: accessBySlug, desktop, installBase: policy.delivery.install_base ?? null }), 'index.html');
 }

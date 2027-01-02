@@ -20,6 +20,12 @@ import { publishMac } from './publish-mac.mjs';
     const lock = async (name, fn) => { assert.equal(name, 's3-index'); return fn(); };
     const input = { policy, slug: 'wingman', dmg, version: '1.2.3', build: 1, commit: 'a'.repeat(40), arch: 'arm64', min_macos: '13.0', s3, read, readBytes, publicBytes, lock };
     await publishMac(input);
+    let pointerReads = 0;
+    await publishMac({ ...input, read: async key => {
+      if (key === 'wingman/mac/latest.json' && ++pointerReads > 1) throw new Error('transient pointer failure');
+      return read(key);
+    } });
+    assert.equal(pointerReads, 1);
     assert.match(objects.get('index.html').toString(), /Download for Mac/);
     const prior = objects.get('wingman/mac/latest.json');
     objects.set('wingman/mac/latest.json', Buffer.from('{invalid'));
