@@ -1,7 +1,7 @@
 // Publish a desktop DMG using the same index lock and writer as mobile delivery.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
+import { isEntry } from './ci/lib/entry.mjs';
 import { compareSemver } from './ci/lib/latest.mjs';
 import { withLock } from './ci/lib/lock.mjs';
 import { validateMacPointer } from './ci/lib/mac-builds.mjs';
@@ -62,4 +62,4 @@ export async function main(argv = process.argv.slice(2)) {
   const result = await publishMac({ policy, slug: args['--slug'], dmg: args['--dmg'], version: args['--version'], build: Number(args['--build']), commit: args['--commit'], min_macos: args['--min-macos'] ?? null, arch: args['--arch'] ?? null, s3, read, readBytes, publicBytes });
   console.log(`Published and verified ${result.url} sha256=${result.sha256}`);
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch(error => { console.error(error.message); process.exitCode = 1; });
+if (isEntry(import.meta.url)) main().catch(error => { console.error(error.message); process.exitCode = 1; });
