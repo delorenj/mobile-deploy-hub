@@ -1,6 +1,6 @@
 // Read-only App Store review snapshots. No state or credentials are persisted.
-import { pathToFileURL } from 'node:url';
 import { ascClient } from './ci/lib/asc.mjs';
+import { isEntry } from './ci/lib/entry.mjs';
 
 export async function allPages(asc, path) {
   const rows = [];
@@ -36,7 +36,7 @@ export async function reviewSnapshot(asc) {
   return result;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntry(import.meta.url)) {
   try { const result = await reviewSnapshot(ascClient()); console.log(JSON.stringify(result, null, 2)); if (result.some(x => x.error)) process.exitCode = 1; }
   catch (e) { console.error(e.message); process.exitCode = 1; }
 }
